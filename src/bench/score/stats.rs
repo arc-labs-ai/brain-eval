@@ -20,6 +20,150 @@
 //! without a caller-supplied seed.
 
 use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
+
+use crate::bench::config::RepeatScope;
+
+/// Verdict for a repeated metric under the stability tolerance.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum StabilityVerdict {
+    /// The repeated observations are within the configured tolerance.
+    Stable,
+    /// The repeated observations moved farther than the configured tolerance.
+    Unstable,
+}
+
+/// Repeated observations and the stability gate's summary for one metric.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct MetricStability {
+    /// The value produced by each read-phase repetition, in order.
+    pub repetitions: Vec<f64>,
+    /// Maximum minus minimum repetition value.
+    pub spread: f64,
+    /// Median repetition value.
+    pub median: f64,
+    /// Maximum permitted spread.
+    pub tolerance: f64,
+    /// Whether the metric may be presented as a result.
+    pub verdict: StabilityVerdict,
+}
+
+/// Stability details for headline and per-capability figures.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct StabilityReport {
+    /// Repetition scope: `read` reuses one corpus; `full` includes ingest variance.
+    #[serde(default)]
+    pub scope: RepeatScope,
+    /// Stability details keyed by headline metric name.
+    pub headline: BTreeMap<String, MetricStability>,
+    /// Stability details keyed by capability id, then metric name.
+    pub per_capability: BTreeMap<String, BTreeMap<String, MetricStability>>,
+}
+
+/// Aggregated latency and terminal health for one encode stage.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct StageLatencyStats {
+    /// Stage name as reported by the encode trace.
+    pub stage: String,
+    /// Number of traces containing this stage.
+    pub samples: usize,
+    /// Median stage duration in microseconds.
+    pub median_us: u64,
+    /// P95 stage duration in microseconds.
+    pub p95_us: u64,
+    /// Failed stage count.
+    pub failure_count: usize,
+    /// Timed-out stage count, kept separate from ordinary failures.
+    pub timeout_count: usize,
+}
+
+/// One raw stage observation used by [`aggregate_stage_latency`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StageLatencySample {
+    /// Stage name.
+    pub stage: String,
+    /// Stage duration in microseconds.
+    pub latency_us: u64,
+    /// Whether the stage failed.
+    pub failed: bool,
+    /// Whether the stage timed out.
+    pub timed_out: bool,
+}
+
+/// Compute per-stage duration percentiles and terminal counts for a run.
+#[must_use]
+pub fn aggregate_stage_latency(samples: &[StageLatencySample]) -> Vec<StageLatencyStats> {
+    let mut grouped: BTreeMap<String, Vec<&StageLatencySample>> = BTreeMap::new();
+    for sample in samples {
+        grouped
+            .entry(sample.stage.clone())
+            .or_default()
+            .push(sample);
+    }
+    grouped
+        .into_iter()
+        .map(|(stage, entries)| {
+            let mut latencies: Vec<u64> = entries.iter().map(|entry| entry.latency_us).collect();
+            latencies.sort_unstable();
+            let index = |fraction: f64| {
+                #[allow(clippy::cast_precision_loss, clippy::cast_possible_truncation)]
+                let index = (latencies.len() as f64 * fraction) as usize;
+                index.min(latencies.len() - 1)
+            };
+            StageLatencyStats {
+                stage,
+                samples: entries.len(),
+                median_us: latencies[index(0.5)],
+                p95_us: latencies[index(0.95)],
+                failure_count: entries.iter().filter(|entry| entry.failed).count(),
+                timeout_count: entries.iter().filter(|entry| entry.timed_out).count(),
+            }
+        })
+        .collect()
+}
+
+impl StabilityReport {
+    /// Returns true when any published figure exceeded the tolerance.
+    #[must_use]
+    pub fn is_unstable(&self) -> bool {
+        self.headline
+            .values()
+            .any(|m| m.verdict == StabilityVerdict::Unstable)
+            || self
+                .per_capability
+                .values()
+                .flat_map(|metrics| metrics.values())
+                .any(|m| m.verdict == StabilityVerdict::Unstable)
+    }
+}
+
+/// Compute the repeat-and-agree gate for one metric.
+#[must_use]
+pub fn metric_stability(values: &[f64], tolerance: f64) -> Option<MetricStability> {
+    if values.is_empty() {
+        return None;
+    }
+    let mut sorted = values.to_vec();
+    sorted.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
+    let spread = sorted[sorted.len() - 1] - sorted[0];
+    let median = if sorted.len().is_multiple_of(2) {
+        (sorted[sorted.len() / 2 - 1] + sorted[sorted.len() / 2]) / 2.0
+    } else {
+        sorted[sorted.len() / 2]
+    };
+    Some(MetricStability {
+        repetitions: values.to_vec(),
+        spread,
+        median,
+        tolerance,
+        verdict: if spread <= tolerance {
+            StabilityVerdict::Stable
+        } else {
+            StabilityVerdict::Unstable
+        },
+    })
+}
 
 /// A 95%-by-default confidence interval on a metric.
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
@@ -251,6 +395,49 @@ struct SplitMix64 {
     state: u64,
 }
 
+#[cfg(test)]
+mod stability_tests {
+    use super::{metric_stability, StabilityVerdict};
+
+    #[test]
+    fn spread_is_maximum_minus_minimum_and_median_is_reported() {
+        let metric = metric_stability(&[0.8, 0.2, 0.5], 0.6).expect("non-empty");
+        assert!((metric.spread - 0.6).abs() < f64::EPSILON);
+        assert!((metric.median - 0.5).abs() < f64::EPSILON);
+    }
+
+    #[test]
+    fn verdict_is_stable_at_tolerance_and_unstable_on_either_side() {
+        assert_eq!(
+            metric_stability(&[0.2, 0.5], 0.3)
+                .expect("non-empty")
+                .verdict,
+            StabilityVerdict::Stable
+        );
+        assert_eq!(
+            metric_stability(&[0.2, 0.5], 0.299)
+                .expect("non-empty")
+                .verdict,
+            StabilityVerdict::Unstable
+        );
+        assert_eq!(
+            metric_stability(&[0.2, 0.5], 0.301)
+                .expect("non-empty")
+                .verdict,
+            StabilityVerdict::Stable
+        );
+    }
+
+    #[test]
+    fn one_repetition_preserves_its_value_and_has_no_spread() {
+        let metric = metric_stability(&[0.73], 0.0).expect("non-empty");
+        assert_eq!(metric.repetitions, vec![0.73]);
+        assert_eq!(metric.spread, 0.0);
+        assert_eq!(metric.median, 0.73);
+        assert_eq!(metric.verdict, StabilityVerdict::Stable);
+    }
+}
+
 impl SplitMix64 {
     fn new(seed: u64) -> Self {
         Self { state: seed }
@@ -345,5 +532,66 @@ mod tests {
         assert!((m - 5.0).abs() < 1e-9);
         // Bessel-corrected stddev of this classic sample is sqrt(32/7).
         assert!((sample_stddev(&xs, m) - (32.0_f64 / 7.0).sqrt()).abs() < 1e-9);
+    }
+
+    #[test]
+    fn stage_latency_aggregation_reports_percentiles_and_timeout() {
+        let samples_a = vec![
+            StageLatencySample {
+                stage: "persist".into(),
+                latency_us: 10,
+                failed: false,
+                timed_out: false,
+            },
+            StageLatencySample {
+                stage: "persist".into(),
+                latency_us: 20,
+                failed: false,
+                timed_out: false,
+            },
+            StageLatencySample {
+                stage: "persist".into(),
+                latency_us: 100,
+                failed: false,
+                timed_out: true,
+            },
+        ];
+        let stats = aggregate_stage_latency(&samples_a);
+        assert_eq!(stats[0].stage, "persist");
+        assert_eq!(stats[0].median_us, 20);
+        assert_eq!(stats[0].p95_us, 100);
+        assert_eq!(stats[0].failure_count, 0);
+        assert_eq!(stats[0].timeout_count, 1);
+
+        let samples_b = vec![
+            StageLatencySample {
+                stage: "persist".into(),
+                latency_us: 10,
+                failed: false,
+                timed_out: false,
+            },
+            StageLatencySample {
+                stage: "persist".into(),
+                latency_us: 20,
+                failed: false,
+                timed_out: false,
+            },
+            // A timeout bounds the ENCODE waiter's drain budget rather than the worker, so it is not a failure.
+            StageLatencySample {
+                stage: "persist".into(),
+                latency_us: 100,
+                failed: false,
+                timed_out: true,
+            },
+            StageLatencySample {
+                stage: "persist".into(),
+                latency_us: 30,
+                failed: true,
+                timed_out: false,
+            },
+        ];
+        let stats = aggregate_stage_latency(&samples_b);
+        assert_eq!(stats[0].failure_count, 1);
+        assert_eq!(stats[0].timeout_count, 1);
     }
 }

@@ -93,6 +93,7 @@ mod tests {
             write_attempted: 0,
             write_stored: 0,
             write_deduplicated: 0,
+            dataset_category: None,
         }
     }
 

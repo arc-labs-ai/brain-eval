@@ -17,6 +17,7 @@
 
 use brain_db_sdk::{BrainClient, EncodeBuilder, RecallBuilder};
 
+use crate::bench::config::clamp_top_k;
 use crate::client::harness::HarnessError;
 
 /// Targets the substrate commits to (default-tuned index).
@@ -166,6 +167,14 @@ pub async fn run_recall_quality(
     salt: &str,
     targets: &RecallTargets,
 ) -> Result<RecallQualityReport, HarnessError> {
+    // An over-cap `top_k` is CLAMPED by the server, not refused — the
+    // `TopKOutOfRange` refusal was deleted. Clamping here too is what keeps
+    // the report honest: this one value labels `recall@K` / `nDCG@K` and
+    // sizes the ideal DCG, so an unclamped `k` would advertise a cut-off the
+    // server never applied and understate recall with no error raised.
+    // `0` means "server default" and passes through untouched.
+    let top_k = clamp_top_k(top_k);
+
     // Encode N memories, each carrying its own nonce. ENCODE acks on the
     // durable WAL sync (`WaitMode::Ack`) *before* async derivation runs, so a
     // plain encode-then-recall races the index: the just-written vector may not

@@ -122,6 +122,8 @@ pub struct QuestionResult {
     pub question_id: String,
     /// Evaluation dimension.
     pub question_type: QuestionType,
+    /// Dataset-native category label when the benchmark provides one.
+    pub dataset_category: Option<String>,
     /// Question text.
     pub question: String,
     /// Ground-truth answer from the dataset.
@@ -176,11 +178,61 @@ pub struct QuestionResult {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::bench::core::instance::{EvalInstance, Session};
+
+    fn result_from_instance(instance: &EvalInstance) -> QuestionResult {
+        QuestionResult {
+            question_id: instance.question_id.clone(),
+            question_type: instance.question_type,
+            dataset_category: instance.dataset_category.clone(),
+            question: instance.question.clone(),
+            ground_truth: instance.answer.clone(),
+            system_answer: String::new(),
+            answer_kind: AnswerKind::None,
+            verdict: Verdict::NotJudged,
+            score: 0.0,
+            write_latency_ms: 0,
+            read_latency_ms: 0,
+            tokens_write: 0,
+            tokens_read: 0,
+            memories_retrieved: 0,
+            retrieved_memory_contents: Vec::new(),
+            judge_reasoning: String::new(),
+            context_supported: None,
+            context_support_reasoning: String::new(),
+            ingestion_failed: false,
+            retrieval_failed: false,
+            write_attempted: 0,
+            write_stored: 0,
+            write_deduplicated: 0,
+        }
+    }
+
+    fn instance(dataset_category: Option<&str>) -> EvalInstance {
+        EvalInstance {
+            question_id: "q".to_owned(),
+            question: "Where?".to_owned(),
+            answer: "Berlin".to_owned(),
+            question_type: QuestionType::SingleHop,
+            dataset_category: dataset_category.map(str::to_owned),
+            conversation_id: None,
+            sessions: Vec::<Session>::new(),
+        }
+    }
 
     #[test]
     fn verdict_scores_round_trip() {
         assert!((Verdict::Correct.score() - 1.0).abs() < f64::EPSILON);
         assert!((Verdict::Partial.score() - 0.5).abs() < f64::EPSILON);
         assert!(Verdict::Incorrect.score().abs() < f64::EPSILON);
+    }
+
+    #[test]
+    fn dataset_category_survives_result_construction() {
+        assert_eq!(
+            result_from_instance(&instance(Some("category-1"))).dataset_category,
+            Some("category-1".to_owned())
+        );
+        assert_eq!(result_from_instance(&instance(None)).dataset_category, None);
     }
 }

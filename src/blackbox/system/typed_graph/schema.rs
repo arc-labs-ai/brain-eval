@@ -9,7 +9,9 @@
 use std::net::SocketAddr;
 
 use brain_db_sdk::new_id;
-use brain_db_sdk::wire::types::{SchemaGetRequest, SchemaUploadRequest, SchemaValidateRequest};
+use brain_db_sdk::wire::types::{
+    SchemaGetRequest, SchemaScope, SchemaUploadRequest, SchemaValidateRequest,
+};
 
 use super::super::ScenarioOutcome;
 use crate::blackbox::system::hex16;
@@ -66,6 +68,7 @@ async fn run(endpoint: SocketAddr) -> Result<ScenarioOutcome, HarnessError> {
             allow_breaking: false,
             request_id: new_id(),
             act_as: None,
+            scope: SchemaScope::Namespace,
         })
         .await?;
 
@@ -135,6 +138,7 @@ async fn run(endpoint: SocketAddr) -> Result<ScenarioOutcome, HarnessError> {
         .validate_schema(&SchemaValidateRequest {
             schema_document: doc.clone(),
             act_as: None,
+            scope: SchemaScope::Namespace,
         })
         .await?;
     if !valid.validation_errors.is_empty() {
@@ -157,6 +161,7 @@ async fn run(endpoint: SocketAddr) -> Result<ScenarioOutcome, HarnessError> {
         .validate_schema(&SchemaValidateRequest {
             schema_document: bad_doc,
             act_as: None,
+            scope: SchemaScope::Namespace,
         })
         .await?;
 

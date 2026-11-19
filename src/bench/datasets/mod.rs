@@ -8,27 +8,29 @@
 //! | [`lexical_stress`]| Lexical stress | —    | 12    | Compiled-in; question shares no token with gold/memory — proves semantic, not substring, retrieval. |
 //! | [`paraphrase_stress`]| Paraphrase stress | — | ~40 | Compiled-in; procedurally-generated no-overlap triples + distractors — anti-overfit retrieval probe. |
 //! | [`supersession_stress`]| Supersession stress | — | ~40 | Compiled-in; generated OLD→NEW updates; current-vs-prior questions probe knowledge-update direction. |
+//! | [`rule_execution`]| Rule execution | — | 32 | Compiled-in; seeded rules, same-topic distractors, and concrete application questions. |
 //! | [`dmr`]          | DMR (MemGPT)   | 2023 | 500   | Single-hop fact retrieval; simplest shape. |
 //! | [`longmemeval`]  | LongMemEval-S  | 2025 | 500   | Multi-session, multi-dimension; heuristic-judge is directional, LLM judge for honest numbers. |
 //! | [`locomo`]       | LoCoMo         | 2024 | ~1540 | Multi-hop, temporal, adversarial; samples expand to many instances. |
+//! | [`beam`]         | BEAM-100K      | 2025 | 400   | 20 shared conversations; ten balanced memory abilities. |
 //!
 //! Follow-ups: BEAM (1M–10M scale).
 
+pub mod beam;
 pub mod dmr;
 pub mod lexical_stress;
 pub mod locomo;
 pub mod longmemeval;
+pub mod matrix;
 pub mod paraphrase_stress;
 pub mod pin;
+pub mod rule_execution;
 pub mod smoke;
 pub mod supersession_stress;
 
 pub use pin::{
     contamination_report, pin_instances, verify_pin, ContaminationReport, DatasetPin, PinMismatch,
 };
-
-// Follow-ups:
-// pub mod beam;
 
 use std::path::Path;
 
@@ -55,6 +57,15 @@ pub(crate) fn read_dataset_file(path: &Path) -> Result<Vec<u8>, EvalError> {
     })
 }
 
+/// Hash the exact bytes loaded from disk so a report identifies the data that
+/// was actually evaluated, rather than only naming a dataset release.
+#[must_use]
+pub(crate) fn sha256_hex(bytes: &[u8]) -> String {
+    use sha2::{Digest, Sha256};
+    let digest = Sha256::digest(bytes);
+    digest.iter().map(|byte| format!("{byte:02x}")).collect()
+}
+
 /// Parse one JSON value per non-empty, non-`#`-comment line — the
 /// row-oriented JSONL shape some dataset releases ship instead of a
 /// single JSON array. A parse failure reports the 1-based line number so
@@ -76,4 +87,19 @@ pub(crate) fn parse_jsonl<T: serde::de::DeserializeOwned>(
         out.push(row);
     }
     Ok(out)
+}
+
+#[cfg(test)]
+mod hash_tests {
+    use super::sha256_hex;
+
+    #[test]
+    fn identical_dataset_bytes_have_stable_hashes() {
+        assert_eq!(sha256_hex(b"same"), sha256_hex(b"same"));
+    }
+
+    #[test]
+    fn changed_dataset_bytes_have_different_hashes() {
+        assert_ne!(sha256_hex(b"before"), sha256_hex(b"after"));
+    }
 }

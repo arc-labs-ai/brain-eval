@@ -28,6 +28,7 @@ use std::path::Path;
 
 use crate::bench::core::benchmark::{Benchmark, EvalError};
 use crate::bench::core::instance::{EvalInstance, QuestionType, Session, TurnRecord};
+use crate::bench::score::metrics::SignalMetric;
 
 /// Compiled-in smoke benchmark.
 pub struct SmokeBenchmark;
@@ -155,6 +156,9 @@ impl SmokeBenchmark {
 }
 
 impl Benchmark for SmokeBenchmark {
+    fn signal_metric(&self) -> SignalMetric {
+        SignalMetric::SubstringRecall
+    }
     fn id(&self) -> &'static str {
         "smoke"
     }
@@ -183,6 +187,7 @@ impl Benchmark for SmokeBenchmark {
                 question: (*cue).to_owned(),
                 answer: (*gold).to_owned(),
                 question_type: *qtype,
+                dataset_category: None,
                 conversation_id: Some(CONVERSATION_ID.to_owned()),
                 sessions: vec![session.clone()],
             })

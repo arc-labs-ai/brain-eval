@@ -16,18 +16,23 @@
 use std::net::SocketAddr;
 use std::process::ExitCode;
 
-use brain_eval::bench::core::benchmark::Benchmark;
+use brain_eval::bench::config::{
+    estimate_ingest_minutes, MEASURED_INGEST_THROUGHPUT_MEMORIES_PER_MINUTE,
+};
+use brain_eval::bench::core::benchmark::{Benchmark, EvalError};
+use brain_eval::bench::core::instance::EvalInstance;
 use brain_eval::bench::datasets::{
-    dmr::DmrBenchmark, lexical_stress::LexicalStressBenchmark, locomo::LocomoBenchmark,
-    longmemeval::LongMemEvalS, paraphrase_stress::ParaphraseStressBenchmark, smoke::SmokeBenchmark,
-    supersession_stress::SupersessionStressBenchmark,
+    beam::BeamBenchmark, dmr::DmrBenchmark, lexical_stress::LexicalStressBenchmark,
+    locomo::LocomoBenchmark, longmemeval::LongMemEvalS,
+    paraphrase_stress::ParaphraseStressBenchmark, rule_execution::RuleExecutionBenchmark,
+    smoke::SmokeBenchmark, supersession_stress::SupersessionStressBenchmark,
 };
 use brain_eval::bench::report::{
     dmr_competitor_baselines, lexical_stress_competitor_baselines, locomo_competitor_baselines,
     longmemeval_s_competitor_baselines, paraphrase_stress_competitor_baselines,
     smoke_competitor_baselines, supersession_stress_competitor_baselines, CompetitorBaselines,
 };
-use brain_eval::bench::{EvalRunner, RunConfig};
+use brain_eval::bench::{datasets_dir, EvalRunner, RunConfig};
 use brain_eval::blackbox::acceptance::{run_acceptance, AcceptanceConfig};
 use brain_eval::blackbox::soak::{run_soak, SoakConfig};
 
@@ -105,6 +110,7 @@ async fn async_main() -> ExitCode {
             return acceptance_cmd(resolve_endpoint(endpoint_override), full).await;
         }
         "soak" => return soak_cmd(resolve_endpoint(endpoint_override)).await,
+        "matrix" | "dataset-matrix" => return matrix_cmd(),
         "namespace-wide" | "nswide" => {
             return brain_eval::blackbox::namespace_wide::run_namespace_wide(resolve_endpoint(
                 endpoint_override,
@@ -132,6 +138,7 @@ async fn async_main() -> ExitCode {
             Box::new(SupersessionStressBenchmark),
             supersession_stress_competitor_baselines,
         ),
+        "rule-execution" => (Box::new(RuleExecutionBenchmark), smoke_competitor_baselines),
         "dmr" => (Box::new(DmrBenchmark), dmr_competitor_baselines),
         "longmemeval-s" | "longmemeval" | "lme" => {
             (Box::new(LongMemEvalS), longmemeval_s_competitor_baselines)
@@ -171,12 +178,33 @@ async fn async_main() -> ExitCode {
         config.verify_memory_list = true;
     }
 
+    let datasets_path = if benchmark.requires_datasets_dir() {
+        match datasets_dir() {
+            Some(path) => path,
+            None => {
+                eprintln!("error: dataset directory is not configured");
+                return ExitCode::from(1);
+            }
+        }
+    } else {
+        std::path::PathBuf::from(".")
+    };
+    let loaded_instances = match benchmark.load(&datasets_path) {
+        Ok(instances) => instances,
+        Err(error) => {
+            eprintln!("error: dataset load failed: {error}");
+            return ExitCode::from(1);
+        }
+    };
+    let selected_instances = select_instances(&loaded_instances, &config);
+
     println!(
         "brain-eval :: {} ({})",
         benchmark.display_name(),
         benchmark.id()
     );
     println!("  endpoint : {}", config.endpoint);
+    print_cost_preface(loaded_instances.len(), &selected_instances, &config);
     println!();
 
     match EvalRunner::new(config, competitors)
@@ -185,13 +213,193 @@ async fn async_main() -> ExitCode {
     {
         Ok(report) => {
             print_summary(&report);
-            ExitCode::SUCCESS
+            let all_ingests_failed = report.meta.task_completeness.ingest_failed_conversations > 0
+                && report.meta.task_completeness.failed == report.meta.instance_count;
+            if all_ingests_failed {
+                not_a_result_exit(
+                    "every conversation ingest failed; accuracy is unavailable and the run is not a result",
+                )
+            } else if report.is_unstable() {
+                eprintln!("error: stability gate failed; unstable figures must not be quoted");
+                ExitCode::from(1)
+            } else {
+                ExitCode::SUCCESS
+            }
         }
+        Err(EvalError::NotAResult(message)) => not_a_result_exit(&message),
         Err(e) => {
             eprintln!("error: eval run failed: {e}");
             ExitCode::from(1)
         }
     }
+}
+
+/// Apply the same selection order as the runner so the preflight describes
+/// the resolved run rather than the unfiltered dataset.
+fn select_instances(instances: &[EvalInstance], config: &RunConfig) -> Vec<EvalInstance> {
+    let filtered = instances.iter().filter(|instance| {
+        config
+            .question_types
+            .as_ref()
+            .is_none_or(|types| types.iter().any(|t| t == instance.question_type.tag()))
+            && config
+                .only_conversation
+                .as_ref()
+                .is_none_or(|conversation| {
+                    instance.conversation_id.as_deref() == Some(conversation.as_str())
+                })
+    });
+    match config.max_questions {
+        Some(limit) => filtered.take(limit).cloned().collect(),
+        None => filtered.cloned().collect(),
+    }
+}
+
+/// Print a compact, non-interactive estimate before the runner starts work.
+fn print_cost_preface(full_instance_count: usize, instances: &[EvalInstance], config: &RunConfig) {
+    use std::collections::BTreeMap;
+
+    let mut conversations: BTreeMap<String, &EvalInstance> = BTreeMap::new();
+    for instance in instances {
+        let key = instance
+            .conversation_id
+            .clone()
+            .unwrap_or_else(|| instance.question_id.clone());
+        conversations.entry(key).or_insert(instance);
+    }
+    let turn_counts: Vec<usize> = conversations
+        .values()
+        .map(|instance| {
+            instance
+                .sessions
+                .iter()
+                .map(|session| session.turns.len())
+                .sum()
+        })
+        .collect();
+    let has_turn_information = conversations
+        .values()
+        .all(|instance| !instance.sessions.is_empty());
+    let memories = has_turn_information.then(|| turn_counts.iter().sum::<usize>());
+    let fraction = if full_instance_count == 0 {
+        0.0
+    } else {
+        instances.len() as f64 / full_instance_count as f64 * 100.0
+    };
+
+    println!("  cost estimate:");
+    println!(
+        "    instances : {} / {} ({fraction:.1}% of benchmark)",
+        instances.len(),
+        full_instance_count
+    );
+    match memories {
+        Some(count) => {
+            let estimate = estimate_ingest_minutes(
+                count,
+                conversations.len(),
+                config.concurrency,
+            );
+            match estimate {
+                Some(minutes) => println!(
+                    "    ingest    : {count} memories, {} conversations, wait={} — estimated {minutes:.1} min (estimate; measured ceiling {MEASURED_INGEST_THROUGHPUT_MEMORIES_PER_MINUTE:.0} memories/min)",
+                    conversations.len(),
+                    config.ingest_wait.id()
+                ),
+                None => println!(
+                    "    ingest    : {count} memories, {} conversations, wait={} — duration unavailable",
+                    conversations.len(),
+                    config.ingest_wait.id()
+                ),
+            }
+        }
+        None => println!(
+            "    ingest    : turn information unavailable, {} conversations, wait={} — duration omitted",
+            conversations.len(),
+            config.ingest_wait.id()
+        ),
+    }
+
+    let read_multiplier = instances.len() * config.repetitions * config.arms.len();
+    let llm_calls = if config.retrieval_only {
+        (0, 0, 0)
+    } else {
+        (read_multiplier, read_multiplier, read_multiplier)
+    };
+    println!(
+        "    read LLM  : synthesis {}, answer judge {}, support judge {}{}",
+        llm_calls.0,
+        llm_calls.1,
+        llm_calls.2,
+        if config.retrieval_only {
+            " (retrieval-only)"
+        } else {
+            ""
+        }
+    );
+    let full_trace = std::env::var("BRAIN_EVAL_FULL_TRACE")
+        .ok()
+        .map(|value| {
+            matches!(
+                value.trim().to_ascii_lowercase().as_str(),
+                "1" | "true" | "yes" | "on"
+            )
+        })
+        .unwrap_or(false);
+    println!(
+        "    full trace: {}{}",
+        if full_trace { "on" } else { "off" },
+        if full_trace {
+            " (adds server round-trips)"
+        } else {
+            ""
+        }
+    );
+}
+
+/// Report a run that completed its control flow but cannot yield a benchmark
+/// result, using the same non-zero exit path for every such precondition.
+fn not_a_result_exit(message: &str) -> ExitCode {
+    eprintln!("error: {message}");
+    ExitCode::from(1)
+}
+
+/// `brain-eval matrix` — inspect every dataset without a server or ingestion.
+fn matrix_cmd() -> ExitCode {
+    let datasets_dir = match resolve_datasets_dir() {
+        Ok(path) => path,
+        Err(error) => {
+            eprintln!("error: dataset matrix failed: {error}");
+            return ExitCode::from(1);
+        }
+    };
+    match brain_eval::bench::datasets::matrix::inspect(&datasets_dir) {
+        Ok(rows) => {
+            print!("{}", brain_eval::bench::datasets::matrix::render(&rows));
+            ExitCode::SUCCESS
+        }
+        Err(error) => {
+            eprintln!("error: dataset matrix failed: {error}");
+            ExitCode::from(1)
+        }
+    }
+}
+
+fn resolve_datasets_dir() -> Result<std::path::PathBuf, String> {
+    if let Some(path) = std::env::var_os("BRAIN_EVAL_DATASETS_DIR") {
+        return Ok(std::path::PathBuf::from(path));
+    }
+    default_datasets_dir()
+}
+
+fn default_datasets_dir() -> Result<std::path::PathBuf, String> {
+    let home = std::env::home_dir().ok_or_else(|| {
+        "cannot determine the home directory; set BRAIN_EVAL_DATASETS_DIR".to_owned()
+    })?;
+    if !home.is_absolute() {
+        return Err("the home directory is not absolute; set BRAIN_EVAL_DATASETS_DIR".to_owned());
+    }
+    Ok(home.join("brain-eval-datasets"))
 }
 
 /// Resolve the endpoint: explicit `--endpoint` flag, else
@@ -236,11 +444,12 @@ async fn probe_cmd(benchmark: Option<&str>, external_endpoint: Option<SocketAddr
         None => None,
         Some("smoke") => Some(Box::new(SmokeBenchmark)),
         Some("locomo") => Some(Box::new(LocomoBenchmark)),
+        Some("beam") => Some(Box::new(BeamBenchmark)),
         Some("longmemeval-s" | "longmemeval" | "lme") => Some(Box::new(LongMemEvalS)),
         Some("dmr") => Some(Box::new(DmrBenchmark)),
         Some(other) => {
             eprintln!(
-                "probe: unknown benchmark '{other}' (supported: smoke, locomo, longmemeval-s, dmr)"
+                "probe: unknown benchmark '{other}' (supported: smoke, locomo, beam, longmemeval-s, dmr)"
             );
             return ExitCode::from(2);
         }
@@ -515,7 +724,7 @@ fn summary_cmd(rest: &[String]) -> ExitCode {
         eprintln!("error: no parseable question results in {path}");
         return ExitCode::from(1);
     }
-    let metrics = brain_eval::bench::score::metrics::compute_full_metrics(&results);
+    let metrics = brain_eval::bench::score::metrics::compute_full_metrics(&results, &[]);
     println!("=== summary :: {path} ===");
     println!(
         "parsed    : {} graded questions ({unparseable} unparseable lines skipped)",
@@ -535,19 +744,36 @@ fn print_summary(report: &brain_eval::bench::report::BenchmarkReport) {
 /// the committed-answer precision (the hard invariant: never confidently
 /// wrong).
 fn print_metrics(m: &brain_eval::bench::score::metrics::EvalMetrics) {
+    let format_accuracy = |value: Option<f64>, precision: usize| {
+        value.map_or_else(
+            || "unavailable".to_owned(),
+            |value| format!("{value:.precision$}"),
+        )
+    };
     println!("questions : {}", m.total_questions);
     println!(
-        "accuracy  : {:.4}   ({}/{}/{} correct/partial/incorrect)",
-        m.accuracy, m.correct, m.partial, m.incorrect
+        "accuracy  : {}   ({}/{}/{} correct/partial/incorrect)",
+        format_accuracy(m.accuracy, 4),
+        m.correct,
+        m.partial,
+        m.incorrect
     );
     let s = &m.answer_shape;
     println!(
-        "shape     : single {} (acc {:.3}) | many {} (acc {:.3}) | abstained {} (acc {:.3}) | errored {}",
-        s.single, s.single_accuracy, s.many, s.many_accuracy, s.abstained, s.abstained_accuracy, s.errored,
+        "shape     : single {} (acc {}) | many {} (acc {}) | abstained {} (acc {}) | errored {}",
+        s.single,
+        format_accuracy(s.single_accuracy, 3),
+        s.many,
+        format_accuracy(s.many_accuracy, 3),
+        s.abstained,
+        format_accuracy(s.abstained_accuracy, 3),
+        s.errored,
     );
     println!(
-        "precision : {:.4}   ({} committed answers; fraction never scored incorrect)",
-        s.committed_precision, s.committed
+        "precision : {}   ({} committed answers; fraction never scored incorrect)",
+        s.committed_precision
+            .map_or_else(|| "unavailable".to_owned(), |value| format!("{value:.4}")),
+        s.committed
     );
     // Headline retrieval metric: did Brain surface the supporting context?
     // (LLM-judged, semantic — see Kamalloo 2023 / NoLiMa.)
@@ -571,11 +797,19 @@ fn print_metrics(m: &brain_eval::bench::score::metrics::EvalMetrics) {
         println!("mrr       : {:.4}", r.mrr);
     }
     println!(
-        "latency   : write p50/p95 {}/{} ms    read p50/p95 {}/{} ms",
-        m.latency.write_p50_ms,
-        m.latency.write_p95_ms,
-        m.latency.read_p50_ms,
-        m.latency.read_p95_ms,
+        "latency   : write p50/p95 {}/{}    read p50/p95 {}/{}",
+        m.latency
+            .write_p50_ms
+            .map_or_else(|| "unavailable".to_owned(), |v| format!("{v} ms")),
+        m.latency
+            .write_p95_ms
+            .map_or_else(|| "unavailable".to_owned(), |v| format!("{v} ms")),
+        m.latency
+            .read_p50_ms
+            .map_or_else(|| "unavailable".to_owned(), |v| format!("{v} ms")),
+        m.latency
+            .read_p95_ms
+            .map_or_else(|| "unavailable".to_owned(), |v| format!("{v} ms")),
     );
 }
 
@@ -588,13 +822,15 @@ fn print_usage() {
          \x20 lexical-stress  compiled-in no-overlap set (proves semantic, not substring, retrieval)\n\
          \x20 paraphrase-stress    compiled-in generated no-overlap triples + distractors (anti-overfit)\n\
          \x20 supersession-stress  compiled-in generated OLD->NEW updates (current-vs-prior direction)\n\
+         \x20 rule-execution     compiled-in seeded rules + distractors (context execution)\n\
          \x20 dmr             DMR / MemGPT (needs BRAIN_EVAL_DATASETS_DIR)\n\
          \x20 longmemeval-s   LongMemEval-S (needs BRAIN_EVAL_DATASETS_DIR)\n\
          \x20 locomo          LoCoMo (needs BRAIN_EVAL_DATASETS_DIR)\n\
+         \x20 beam            BEAM-100K (needs BRAIN_EVAL_DATASETS_DIR)\n\
          \n\
          system commands:\n\
          \x20 probe [bench]   stage-by-stage want-vs-got; self-boots brain:latest in Docker\n\
-         \x20                 (no bench = one controlled write+read; bench = smoke|locomo|longmemeval-s|dmr)\n\
+         \x20                 (no bench = one controlled write+read; bench = smoke|locomo|beam|longmemeval-s|dmr)\n\
          \x20                 needs BRAIN__LLM__API_KEY; file datasets need BRAIN_EVAL_DATASETS_DIR;\n\
          \x20                 BRAIN_EVAL_MAX_QUESTIONS caps it; --endpoint targets an external server\n\
          \x20 acceptance      v1.0 acceptance suite (latency/throughput/recall/scenarios)\n\
@@ -602,13 +838,14 @@ fn print_usage() {
          \x20                 (1M memories; adds the storage-footprint + chaos gates)\n\
          \x20                 BRAIN_EVAL_RESTART_RECOVERY=1 adds the restart-recovery gate\n\
          \x20 soak            sustained workload + drift sampling (BRAIN_EVAL_SOAK_SECS)\n\
+         \x20 matrix          offline dataset availability, counts, types, and capabilities\n\
          \x20 namespace-wide  cross-space RECALL scope check (namespace-wide hits > space-scoped)\n\
          \x20 summary <file>  recompute metrics from a streamed .partial.jsonl\n\
          \x20                 (recover results from an interrupted run)\n\
          \n\
          env: BRAIN_EVAL_ENDPOINT, BRAIN_EVAL_MAX_QUESTIONS, BRAIN_EVAL_TOP_K,\n\
          \x20    BRAIN_EVAL_OUTPUT_DIR, BRAIN_EVAL_FORMATS, BRAIN_EVAL_QUESTION_TYPES,\n\
-         \x20    BRAIN_EVAL_EXTRACTION_DRAIN\n\
+         \x20    BRAIN_EVAL_NO_DRAIN, BRAIN_EVAL_DRAIN_ADMIN_PORT, BRAIN_EVAL_INGEST_WAIT\n\
          \n\
          auth (external server only; the docker-boot harness sets these itself):\n\
          \x20    BRAIN_EVAL_ADMIN_SECRET   required to mint data-plane keys via the admin plane\n\
@@ -649,5 +886,14 @@ mod tests {
     fn full_and_scale_aliases_both_parse() {
         assert!(parse_bool_flag(&["--full".to_string()], "--full"));
         assert!(parse_bool_flag(&["--scale".to_string()], "--scale"));
+    }
+
+    #[test]
+    fn default_datasets_path_is_absolute_and_has_no_tilde_component() {
+        let path = default_datasets_dir().expect("the test environment has a home directory");
+        assert!(path.is_absolute());
+        assert!(!path
+            .components()
+            .any(|component| component == std::path::Component::Normal("~".as_ref())));
     }
 }

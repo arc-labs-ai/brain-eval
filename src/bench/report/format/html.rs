@@ -15,6 +15,7 @@ use std::path::Path;
 use super::Reporter;
 use crate::bench::core::outcome::{AnswerKind, Verdict};
 use crate::bench::report::shape::BenchmarkReport;
+use crate::bench::report::stability::stability_verdict_label;
 use crate::bench::score::metrics::DimensionMetrics;
 
 /// Self-contained single-page HTML summary.
@@ -76,6 +77,18 @@ fn pct_bar(value: f64) -> String {
     )
 }
 
+fn pct_bar_opt(value: Option<f64>) -> String {
+    value.map_or_else(|| "not covered".to_owned(), pct_bar)
+}
+
+fn latency(value: Option<u64>) -> String {
+    value.map_or_else(|| "unavailable".to_owned(), |value| format!("{value} ms"))
+}
+
+fn rate(value: Option<f64>) -> String {
+    value.map_or_else(|| "unavailable".to_owned(), |value| format!("{value:.4}"))
+}
+
 #[allow(clippy::too_many_lines)]
 fn render(report: &BenchmarkReport) -> String {
     let m = &report.metrics;
@@ -115,6 +128,7 @@ fn render(report: &BenchmarkReport) -> String {
         );
     }
     meta_item(&mut h, "judge", &esc(&meta.judge_type));
+    meta_item(&mut h, "signal metric", &esc(meta.signal_metric.label()));
     meta_item(
         &mut h,
         "judge prompt",
@@ -126,7 +140,8 @@ fn render(report: &BenchmarkReport) -> String {
         )),
     );
     meta_item(&mut h, "instances", &meta.instance_count.to_string());
-    meta_item(&mut h, "brain version", &esc(&meta.brain_version));
+    meta_item(&mut h, "server build", &esc(&meta.server_version));
+    meta_item(&mut h, "brain-eval version", &esc(&meta.brain_eval_version));
     meta_item(
         &mut h,
         "run (unix ns)",
@@ -145,16 +160,64 @@ fn render(report: &BenchmarkReport) -> String {
             meta.judge_heuristic_fallbacks
         );
     }
+    if meta.task_completeness.incomplete_derivation > 0 {
+        let _ = write!(
+            h,
+            "<div class=\"warn\">⚠ {} fresh memor{} lack successful HyPE derivation — this run is not clean.</div>",
+            meta.task_completeness.incomplete_derivation,
+            if meta.task_completeness.incomplete_derivation == 1 { "y" } else { "ies" }
+        );
+        let _ = write!(
+            h,
+            "<div class=\"note\">HyPE detail: failed {}, never observed {}; timeouts are reported separately.</div>",
+            meta.task_completeness.incomplete_derivation_failed,
+            meta.task_completeness.incomplete_derivation_unobserved
+        );
+    }
+    if meta.task_completeness.incomplete_derivation_timed_out > 0 {
+        let _ = write!(
+            h,
+            "<div class=\"note\">HyPE waiter timeouts recorded: {}; derivation completeness is not reduced.</div>",
+            meta.task_completeness.incomplete_derivation_timed_out
+        );
+    }
+
+    if let Some(stability) = &report.stability {
+        let _ = write!(
+            h,
+            "<section class=\"panel\"><h2>{}</h2><p class=\"note\">Each figure shows every repetition, spread, and median. The verdict bounds only the stated scope; an unstable figure must not be quoted.</p><div class=\"tbl-wrap\"><table><thead><tr><th>figure</th><th>repetitions</th><th>spread</th><th>median</th><th>verdict</th></tr></thead><tbody>",
+            esc(stability.scope.stability_heading())
+        );
+        for (name, metric) in &stability.headline {
+            let verdict = stability_verdict_label(
+                stability.scope,
+                metric.verdict == crate::bench::score::stats::StabilityVerdict::Stable,
+            );
+            let _ = write!(
+                h,
+                "<tr><th>{}</th><td>{:?}</td><td>{:.4}</td><td>{:.4}</td><td>{}</td></tr>",
+                esc(name),
+                metric.repetitions,
+                metric.spread,
+                metric.median,
+                verdict
+            );
+        }
+        h.push_str("</tbody></table></div></section>");
+    }
 
     // --- headline stat cards ---------------------------------------------
     h.push_str("<section class=\"cards\">");
     stat_card(
         &mut h,
         "accuracy",
-        &format!("{:.1}%", m.accuracy * 100.0),
+        &m.accuracy.map_or_else(
+            || "not covered".to_owned(),
+            |value| format!("{:.1}%", value * 100.0),
+        ),
         &format!(
-            "{}/{} correct · {} partial · {} incorrect",
-            m.correct, m.total_questions, m.partial, m.incorrect
+            "{}/{} graded correct · {} partial · {} incorrect · {} total questions",
+            m.correct, m.graded_questions, m.partial, m.incorrect, m.total_questions
         ),
         "accent",
     );
@@ -195,10 +258,11 @@ fn render(report: &BenchmarkReport) -> String {
     stat_card(
         &mut h,
         "read latency p50",
-        &format!("{} ms", m.latency.read_p50_ms),
+        &latency(m.latency.read_p50_ms),
         &format!(
-            "p95 {} ms · write p50 {} ms",
-            m.latency.read_p95_ms, m.latency.write_p50_ms
+            "p95 {} · write p50 {}",
+            latency(m.latency.read_p95_ms),
+            latency(m.latency.write_p50_ms)
         ),
         "muted",
     );
@@ -210,13 +274,23 @@ fn render(report: &BenchmarkReport) -> String {
     let _ = write!(
         h,
         "<tr><th>write (ms)</th><td>{}</td><td>{}</td><td>{}</td></tr>",
-        m.latency.write_p50_ms, m.latency.write_p95_ms, m.latency.write_mean_ms
+        latency(m.latency.write_p50_ms),
+        latency(m.latency.write_p95_ms),
+        latency(m.latency.write_mean_ms)
     );
     let _ = write!(
         h,
         "<tr><th>read (ms)</th><td>{}</td><td>{}</td><td>{}</td></tr>",
-        m.latency.read_p50_ms, m.latency.read_p95_ms, m.latency.read_mean_ms
+        latency(m.latency.read_p50_ms),
+        latency(m.latency.read_p95_ms),
+        latency(m.latency.read_mean_ms)
     );
+    let _ = write!(h, "<p class=\"note\">write quality — store rate {} · dedup rate {} · committed precision {} </p>",
+        rate(m.write_quality.store_rate), rate(m.write_quality.dedup_rate), rate(m.answer_shape.committed_precision));
+    let _ = write!(h, "<p class=\"note\">answer shape — single {} (acc {}) · many {} (acc {}) · abstained {} (acc {})</p>",
+        m.answer_shape.single, rate(m.answer_shape.single_accuracy),
+        m.answer_shape.many, rate(m.answer_shape.many_accuracy),
+        m.answer_shape.abstained, rate(m.answer_shape.abstained_accuracy));
     h.push_str("</tbody></table>");
     let _ = write!(
         h,
@@ -225,26 +299,53 @@ fn render(report: &BenchmarkReport) -> String {
     );
     h.push_str("</div></section>");
 
+    if !report.write_stage_latency.is_empty() {
+        h.push_str("<section class=\"panel\"><h2>Encode stage latency <span class=\"note\">(per-memory trace, µs)</span></h2><div class=\"tbl-wrap\"><table class=\"kv\"><thead><tr><th>stage</th><th>median</th><th>p95</th><th>failures</th><th>timeouts</th></tr></thead><tbody>");
+        for stage in &report.write_stage_latency {
+            let _ = write!(
+                h,
+                "<tr><th>{}</th><td>{}</td><td>{}</td><td>{}</td><td>{}</td></tr>",
+                stage.stage,
+                stage.median_us,
+                stage.p95_us,
+                stage.failure_count,
+                stage.timeout_count
+            );
+        }
+        h.push_str("</tbody></table></div></section>");
+    }
+
     // --- retrieval quality ------------------------------------------------
-    h.push_str("<section class=\"panel\"><h2>Retrieval quality</h2>");
+    let _ = write!(
+        h,
+        "<section class=\"panel\"><h2>Retrieval quality</h2><p class=\"note\">Signal metric: <b>{}</b></p>",
+        esc(meta.signal_metric.label())
+    );
     if let Some(r) = &m.retrieval {
         h.push_str("<div class=\"tbl-wrap\"><table class=\"kv\"><thead><tr>\
             <th>substring recall@k <span class=\"dep\">(deprecated diagnostic — Kamalloo 2023 / NoLiMa)</span></th>\
             <th>value</th></tr></thead><tbody>");
         for (label, v) in [
-            ("recall@1", r.recall_at_1),
-            ("recall@5", r.recall_at_5),
-            ("recall@10", r.recall_at_10),
+            ("recall@1", Some(r.recall_at_1)),
+            ("recall@5", Some(r.recall_at_5)),
+            ("recall@10", Some(r.recall_at_10)),
             ("ndcg@5", r.ndcg_at_5),
             ("ndcg@10", r.ndcg_at_10),
             // MRR is the one row here that is NOT a deprecated lexical
             // diagnostic: it reads rank position, so it keeps separating runs
             // after recall@10 saturates at 1.0 on a small corpus.
-            ("mrr", r.mrr),
+            ("mrr", Some(r.mrr)),
         ] {
-            let _ = write!(h, "<tr><th>{label}</th><td>{}</td></tr>", pct_bar(v));
+            let cell = v.map_or_else(|| "n/a".to_owned(), pct_bar);
+            let _ = write!(h, "<tr><th>{label}</th><td>{cell}</td></tr>");
         }
-        h.push_str("</tbody></table></div>");
+        h.push_str("</tbody></table>");
+        let _ = write!(
+            h,
+            "<p class=\"note\">NDCG sample: @5 {}/{} queries · @10 {}/{} queries</p>",
+            r.ndcg_at_5_count, r.query_count, r.ndcg_at_10_count, r.query_count
+        );
+        h.push_str("</div>");
     } else {
         h.push_str("<p class=\"note\">no substring-recall diagnostic recorded.</p>");
     }
@@ -260,12 +361,44 @@ fn render(report: &BenchmarkReport) -> String {
                 h,
                 "<tr><th>{}</th><td>{}</td><td class=\"num\">{}/{}</td></tr>",
                 esc(tag),
-                pct_bar(d.accuracy),
+                pct_bar_opt(d.accuracy),
                 d.correct,
-                d.count
+                d.graded_count
             );
         }
         h.push_str("</tbody></table></div></section>");
+    }
+
+    // --- per-category -----------------------------------------------------
+    if let Some(categories) = &report.per_category {
+        h.push_str("<section class=\"panel\"><h2>Per-category accuracy</h2><div class=\"tbl-wrap\"><table><thead><tr><th>category</th><th>accuracy</th><th>questions</th><th>graded</th></tr></thead><tbody>");
+        for category in categories {
+            let label = format!(
+                "{}  {}",
+                category.category.as_deref().unwrap_or("untagged"),
+                category.meaning
+            );
+            if category.graded_count == 0 {
+                let _ = write!(
+                    h,
+                    "<tr><th>{}</th><td>not covered</td><td class=\"num\">{}</td><td class=\"num\">{}</td></tr>",
+                    esc(&label),
+                    category.count,
+                    category.graded_count
+                );
+            } else {
+                let _ = write!(
+                    h,
+                    "<tr><th>{}</th><td>{}</td><td class=\"num\">{}</td><td class=\"num\">{}</td></tr>",
+                    esc(&label),
+                    pct_bar(category.accuracy.expect("graded category has accuracy")),
+                    category.count,
+                    category.graded_count
+                );
+            }
+        }
+        h.push_str("</tbody></table></div><p class=\"note\">Protocol: LoCoMo accuracy uses all 5 categories, including adversarial category 5; excluding it can inflate scores by about 25 points.");
+        h.push_str("</p></section>");
     }
 
     // --- competitor comparison -------------------------------------------
@@ -275,7 +408,7 @@ fn render(report: &BenchmarkReport) -> String {
         let _ = write!(
             h,
             "<tr class=\"self-row\"><th>Brain (this run)</th><td>{}</td><td>—</td><td>—</td></tr>",
-            pct_bar(m.accuracy)
+            pct_bar_opt(m.accuracy)
         );
         for c in &report.competitors {
             let _ = write!(
@@ -423,3 +556,66 @@ table.kv td{font-variant-numeric:tabular-nums}
 .ledger tr.v-incorrect td:first-child{box-shadow:inset 3px 0 var(--bad)}
 .ftr{max-width:1180px;margin:0 auto;padding:8px 24px 40px;color:var(--muted);font-size:12px}
 </style>"#;
+
+#[cfg(test)]
+mod tests {
+    use super::render;
+    use crate::bench::report::category::CategoryMetrics;
+    use crate::bench::report::shape::{BenchmarkMeta, BenchmarkReport};
+    use crate::bench::score::metrics::compute_full_metrics;
+
+    #[test]
+    fn category_accuracy_and_graded_count_are_consistent() {
+        let mut report = BenchmarkReport::build(
+            BenchmarkMeta::new("test", "Test", "", "heuristic", 0),
+            compute_full_metrics(&[], &[]),
+            Vec::new(),
+            Vec::new(),
+            Vec::new(),
+        );
+        report.per_category = Some(vec![CategoryMetrics {
+            category: Some("1".to_owned()),
+            meaning: "single-hop".to_owned(),
+            count: 2,
+            graded_count: 2,
+            correct_count: 1,
+            accuracy: Some(0.5),
+        }]);
+        let html = render(&report);
+        assert!(html.contains("0.5000"));
+        assert!(html.contains(">2</td>"));
+        assert!(!html.contains("1/2"));
+    }
+
+    #[test]
+    fn category_label_distinguishes_literal_uncategorized_from_untagged() {
+        let mut report = BenchmarkReport::build(
+            BenchmarkMeta::new("test", "Test", "", "heuristic", 0),
+            compute_full_metrics(&[], &[]),
+            Vec::new(),
+            Vec::new(),
+            Vec::new(),
+        );
+        report.per_category = Some(vec![
+            CategoryMetrics {
+                category: Some("uncategorized".to_owned()),
+                meaning: "unknown".to_owned(),
+                count: 1,
+                graded_count: 1,
+                correct_count: 1,
+                accuracy: Some(1.0),
+            },
+            CategoryMetrics {
+                category: None,
+                meaning: "not tagged".to_owned(),
+                count: 1,
+                graded_count: 1,
+                correct_count: 1,
+                accuracy: Some(1.0),
+            },
+        ]);
+        let html = render(&report);
+        assert!(html.contains("uncategorized  unknown"));
+        assert!(html.contains("untagged  not tagged"));
+    }
+}

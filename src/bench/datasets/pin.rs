@@ -245,6 +245,7 @@ mod tests {
             question: q.to_owned(),
             answer: a.to_owned(),
             question_type: QuestionType::SingleHop,
+            dataset_category: None,
             conversation_id: Some("c1".to_owned()),
             sessions: vec![Session {
                 session_id: "s1".to_owned(),

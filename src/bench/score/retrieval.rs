@@ -24,10 +24,16 @@ pub struct RetrievalStats {
     pub recall_at_5: f64,
     /// Recall@10.
     pub recall_at_10: f64,
-    /// NDCG@5.
-    pub ndcg_at_5: f64,
-    /// NDCG@10.
-    pub ndcg_at_10: f64,
+    /// NDCG@5, absent when no query has a relevant item.
+    pub ndcg_at_5: Option<f64>,
+    /// NDCG@10, absent when no query has a relevant item.
+    pub ndcg_at_10: Option<f64>,
+    /// Number of queries contributing to NDCG@5.
+    pub ndcg_at_5_count: usize,
+    /// Number of queries contributing to NDCG@10.
+    pub ndcg_at_10_count: usize,
+    /// Number of queries in the recall/NDCG population.
+    pub query_count: usize,
     /// Mean Reciprocal Rank over the whole ranked list.
     ///
     /// WHY THIS IS HERE AND NOT JUST ANOTHER RECALL CUT. Recall@K is a step
@@ -47,24 +53,47 @@ pub struct RetrievalStats {
     pub mrr: f64,
 }
 
-/// Aggregate retrieval stats over the run. Returns `None` when no
-/// question returned any retrieved memories.
+/// Aggregate retrieval stats over the run. Returns `None` when no question
+/// belongs to the scoreable retrieval population.
 #[must_use]
 pub fn compute_retrieval_stats(results: &[QuestionResult]) -> Option<RetrievalStats> {
-    let any_retrieved = results
-        .iter()
-        .any(|r| !r.retrieved_memory_contents.is_empty());
-    if !any_retrieved {
+    if retrieval_query_count(results) == 0 {
         return None;
+    }
+    let recall_at_10 = mean_recall_at_k(results, 10);
+    let (mut ndcg_at_5, ndcg_at_5_count) = mean_ndcg_at_k(results, 5);
+    let (mut ndcg_at_10, ndcg_at_10_count) = mean_ndcg_at_k(results, 10);
+    // A zero recall@10 means this group produced no successful retrieval at
+    // the widest reported cut. Publishing NDCG beside it would turn an
+    // undefined no-hit comparison into a claim about ranking quality.
+    #[allow(clippy::float_cmp)]
+    if recall_at_10 == 0.0 {
+        ndcg_at_5 = None;
+        ndcg_at_10 = None;
     }
     Some(RetrievalStats {
         recall_at_1: mean_recall_at_k(results, 1),
         recall_at_5: mean_recall_at_k(results, 5),
-        recall_at_10: mean_recall_at_k(results, 10),
-        ndcg_at_5: mean_ndcg_at_k(results, 5),
-        ndcg_at_10: mean_ndcg_at_k(results, 10),
+        recall_at_10,
+        ndcg_at_5,
+        ndcg_at_10,
+        ndcg_at_5_count,
+        ndcg_at_10_count,
+        query_count: retrieval_query_count(results),
         mrr: mean_reciprocal_rank(results),
     })
+}
+
+fn retrieval_query_count(results: &[QuestionResult]) -> usize {
+    results
+        .iter()
+        .filter(|r| {
+            !r.retrieval_failed
+                && !r.ingestion_failed
+                && !r.retrieved_memory_contents.is_empty()
+                && !r.ground_truth.is_empty()
+        })
+        .count()
 }
 
 fn mean_recall_at_k(results: &[QuestionResult], k: usize) -> f64 {
@@ -100,7 +129,7 @@ fn mean_recall_at_k(results: &[QuestionResult], k: usize) -> f64 {
     }
 }
 
-fn mean_ndcg_at_k(results: &[QuestionResult], k: usize) -> f64 {
+fn mean_ndcg_at_k(results: &[QuestionResult], k: usize) -> (Option<f64>, usize) {
     let mut total = 0.0_f64;
     let mut count = 0_usize;
     for r in results {
@@ -124,16 +153,17 @@ fn mean_ndcg_at_k(results: &[QuestionResult], k: usize) -> f64 {
             .filter(|c| c.contains(&ground))
             .cloned()
             .collect();
-        let score = ndcg_at_k(&retrieved_ids, &relevant, k);
-        total += score;
-        count += 1;
+        if let Some(score) = ndcg_at_k(&retrieved_ids, &relevant, k) {
+            total += score;
+            count += 1;
+        }
     }
     if count == 0 {
-        0.0
+        (None, 0)
     } else {
         #[allow(clippy::cast_precision_loss)]
         let denom = count as f64;
-        total / denom
+        (Some(total / denom), count)
     }
 }
 
@@ -205,12 +235,12 @@ pub fn recall_at_k(retrieved: &[String], relevant: &[String], k: usize) -> f64 {
     found as f64 / denom
 }
 
-/// NDCG@K with binary relevance. Returns `1.0` vacuously when
-/// `relevant` is empty.
+/// NDCG@K with binary relevance. Returns `None` when `relevant` is empty:
+/// there is no ideal ranking to compare against for that query.
 #[must_use]
-pub fn ndcg_at_k(retrieved: &[String], relevant: &[String], k: usize) -> f64 {
+pub fn ndcg_at_k(retrieved: &[String], relevant: &[String], k: usize) -> Option<f64> {
     if relevant.is_empty() {
-        return 1.0;
+        return None;
     }
     #[allow(clippy::cast_precision_loss)]
     let dcg: f64 = retrieved
@@ -228,15 +258,49 @@ pub fn ndcg_at_k(retrieved: &[String], relevant: &[String], k: usize) -> f64 {
         .map(|i| 1.0_f64 / (i as f64 + 2.0).log2())
         .sum();
     if idcg == 0.0 {
-        0.0
+        None
     } else {
-        dcg / idcg
+        Some(dcg / idcg)
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::bench::core::instance::QuestionType;
+    use crate::bench::core::outcome::{AnswerKind, Verdict};
+
+    fn question(retrieved: &str, ground_truth: &str) -> QuestionResult {
+        QuestionResult {
+            question_id: "q".into(),
+            question_type: QuestionType::SingleHop,
+            question: "question".into(),
+            ground_truth: ground_truth.into(),
+            system_answer: String::new(),
+            answer_kind: AnswerKind::Single,
+            verdict: Verdict::NotJudged,
+            score: 0.0,
+            write_latency_ms: 0,
+            read_latency_ms: 0,
+            tokens_write: 0,
+            tokens_read: 0,
+            memories_retrieved: if retrieved.is_empty() { 0 } else { 1 },
+            retrieved_memory_contents: if retrieved.is_empty() {
+                Vec::new()
+            } else {
+                vec![retrieved.into()]
+            },
+            judge_reasoning: String::new(),
+            context_supported: None,
+            context_support_reasoning: String::new(),
+            ingestion_failed: false,
+            retrieval_failed: false,
+            write_attempted: 0,
+            write_stored: 0,
+            write_deduplicated: 0,
+            dataset_category: None,
+        }
+    }
 
     #[test]
     fn recall_at_k_perfect() {
@@ -264,12 +328,50 @@ mod tests {
     fn ndcg_at_k_perfect_ordering() {
         let retrieved = vec!["a".to_owned(), "b".to_owned(), "c".to_owned()];
         let relevant = vec!["a".to_owned(), "b".to_owned()];
-        assert!((ndcg_at_k(&retrieved, &relevant, 3) - 1.0).abs() < f64::EPSILON);
+        assert!(
+            (ndcg_at_k(&retrieved, &relevant, 3).expect("scoreable") - 1.0).abs() < f64::EPSILON
+        );
     }
 
     #[test]
-    fn ndcg_at_k_empty_relevant_is_vacuously_one() {
-        assert!((ndcg_at_k(&["a".to_owned()], &[], 3) - 1.0).abs() < f64::EPSILON);
+    fn ndcg_at_k_empty_relevant_is_absent() {
+        assert_eq!(ndcg_at_k(&["a".to_owned()], &[], 3), None);
+    }
+
+    #[test]
+    fn no_relevant_item_is_absent_from_aggregate_ndcg() {
+        let result = question("unrelated", "missing");
+        let stats = compute_retrieval_stats(&[result]).expect("retrieval population");
+        assert_eq!(stats.ndcg_at_5, None);
+        assert_eq!(stats.ndcg_at_10, None);
+        assert_eq!(stats.ndcg_at_5_count, 0);
+        assert_eq!(stats.ndcg_at_10_count, 0);
+    }
+
+    #[test]
+    fn mixed_group_ndcg_uses_only_scoreable_queries_and_reports_count() {
+        let scoreable = question("hit", "hit");
+        let unscoreable = question("unrelated", "missing");
+        let stats =
+            compute_retrieval_stats(&[scoreable, unscoreable]).expect("retrieval population");
+        assert_eq!(stats.ndcg_at_5, Some(1.0));
+        assert_eq!(stats.ndcg_at_5_count, 1);
+        assert_eq!(stats.query_count, 2);
+    }
+
+    #[test]
+    fn zero_recall_at_largest_cut_implies_absent_ndcg() {
+        let result = question("unrelated", "missing");
+        let stats = compute_retrieval_stats(&[result]).expect("retrieval population");
+        assert_eq!(stats.recall_at_10, 0.0);
+        assert!(stats.ndcg_at_5.is_none());
+        assert!(stats.ndcg_at_10.is_none());
+    }
+
+    #[test]
+    fn retrieved_contents_without_ground_truth_are_not_a_measurement_population() {
+        let result = question("answer", "");
+        assert!(compute_retrieval_stats(&[result]).is_none());
     }
 
     // ── MRR ───────────────────────────────────────────────────────────────

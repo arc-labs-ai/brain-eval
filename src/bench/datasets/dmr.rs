@@ -36,11 +36,15 @@ use serde::Deserialize;
 
 use crate::bench::core::benchmark::{Benchmark, EvalError};
 use crate::bench::core::instance::{EvalInstance, QuestionType, Session, TurnRecord};
+use crate::bench::score::metrics::SignalMetric;
 
 /// The DMR benchmark.
 pub struct DmrBenchmark;
 
 impl Benchmark for DmrBenchmark {
+    fn signal_metric(&self) -> SignalMetric {
+        SignalMetric::SubstringRecall
+    }
     fn id(&self) -> &'static str {
         "dmr"
     }
@@ -62,6 +66,10 @@ impl Benchmark for DmrBenchmark {
         })?;
         let rows: Vec<DmrRow> = crate::bench::datasets::parse_jsonl(text, &path)?;
         Ok(rows.into_iter().map(DmrRow::into_eval_instance).collect())
+    }
+
+    fn dataset_files(&self, datasets_dir: &Path) -> Vec<std::path::PathBuf> {
+        vec![datasets_dir.join("dmr").join("dmr.jsonl")]
     }
 
     fn requires_synthesis(&self) -> bool {
@@ -108,6 +116,7 @@ impl DmrRow {
             question: self.question,
             answer: self.answer,
             question_type: QuestionType::SingleHop,
+            dataset_category: None,
             conversation_id: self.conversation_id,
             sessions: self
                 .sessions
@@ -156,9 +165,31 @@ mod tests {
     }
 
     #[test]
-    fn missing_dataset_dir_returns_not_found() {
+    fn missing_dataset_is_reported_as_unavailable_by_the_matrix() {
         let tmp = std::env::temp_dir().join("definitely-not-there-brain-eval");
-        let err = DmrBenchmark.load(&tmp).unwrap_err();
-        assert!(matches!(err, EvalError::DatasetNotFound { .. }));
+        let rows = crate::bench::datasets::matrix::inspect(&tmp).expect("missing is reportable");
+        let dmr = rows.iter().find(|row| row.id == "dmr").expect("DMR row");
+
+        assert!(!dmr.available);
+        assert_eq!(dmr.instance_count, None);
+        assert_eq!(dmr.reason.as_deref(), Some("dataset file not found"));
+        assert_eq!(
+            dmr.expected_path.as_deref(),
+            Some(tmp.join("dmr/dmr.jsonl").to_str().expect("utf-8 path"))
+        );
+    }
+
+    #[test]
+    fn corrupt_dataset_still_returns_a_parse_error() {
+        let root = std::env::temp_dir().join("brain-eval-dmr-corrupt");
+        std::fs::create_dir_all(root.join("dmr")).expect("create test dataset dir");
+        let path = root.join("dmr/dmr.jsonl");
+        std::fs::write(&path, b"not json\n").expect("write corrupt dataset");
+
+        let err = DmrBenchmark.load(&root).unwrap_err();
+        assert!(matches!(err, EvalError::ParseError { .. }));
+        let _ = std::fs::remove_file(path);
+        let _ = std::fs::remove_dir(root.join("dmr"));
+        let _ = std::fs::remove_dir(root);
     }
 }

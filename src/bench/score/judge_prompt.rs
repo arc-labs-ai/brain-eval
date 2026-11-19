@@ -95,6 +95,10 @@ pub fn verdict_type_guidance(qtype: QuestionType) -> &'static str {
              preference (the liked / disliked / favorite thing); reasonable phrasing variants are \
              fine.\n\n"
         }
+        QuestionType::ContextExecution => {
+            "Category rule (context-execution): apply the operative rule to the concrete case and \
+             require the prescribed value or format; mentioning an unrelated rule is incorrect.\n\n"
+        }
         QuestionType::Abstention | QuestionType::Adversarial => {
             "Category rule (unanswerable): the reference indicates the information is unavailable. \
              Mark correct ONLY if the system declined or said it does not know; a confident, \

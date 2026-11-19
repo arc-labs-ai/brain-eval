@@ -63,6 +63,7 @@ async fn smoke_benchmark_runs_against_live_server() {
 
     let m = &report.metrics;
     assert_eq!(m.total_questions, 12, "all 12 smoke questions ran");
+    assert_eq!(m.graded_questions, 12, "all smoke questions were graded");
     assert_eq!(m.ingestion_errors, 0, "no ingest failures expected");
     assert_eq!(m.retrieval_errors, 0, "no recall failures expected");
 
@@ -70,9 +71,12 @@ async fn smoke_benchmark_runs_against_live_server() {
         .retrieval
         .as_ref()
         .expect("retrieval stats present (the corpus is non-empty)");
+    let accuracy = m
+        .accuracy
+        .map_or_else(|| "unavailable".to_owned(), |value| format!("{value:.4}"));
 
     eprintln!("=== smoke @ {addr} ===");
-    eprintln!("accuracy  : {:.4}", m.accuracy);
+    eprintln!("accuracy  : {accuracy}");
     eprintln!(
         "recall@1  : {:.4}    recall@5 : {:.4}    recall@10 : {:.4}",
         r.recall_at_1, r.recall_at_5, r.recall_at_10

@@ -58,12 +58,16 @@ use serde::Deserialize;
 
 use crate::bench::core::benchmark::{Benchmark, EvalError};
 use crate::bench::core::instance::{EvalInstance, QuestionType, Session, TurnRecord};
+use crate::bench::score::metrics::SignalMetric;
 
 /// LongMemEval-S — the 500-question Small variant. Reads
 /// `longmemeval/longmemeval_s.json` under the datasets dir.
 pub struct LongMemEvalS;
 
 impl Benchmark for LongMemEvalS {
+    fn signal_metric(&self) -> SignalMetric {
+        SignalMetric::ContextRecall
+    }
     fn id(&self) -> &'static str {
         "longmemeval-s"
     }
@@ -93,6 +97,10 @@ impl Benchmark for LongMemEvalS {
         })?;
 
         Ok(rows.into_iter().map(LmeRow::into_eval_instance).collect())
+    }
+
+    fn dataset_files(&self, datasets_dir: &Path) -> Vec<std::path::PathBuf> {
+        vec![datasets_dir.join("longmemeval").join("longmemeval_s.json")]
     }
 
     /// LongMemEval expects free-form natural-language answers — the
@@ -159,6 +167,7 @@ impl LmeRow {
             question: self.question,
             answer: self.answer,
             question_type,
+            dataset_category: Some(self.question_type),
             // Every LongMemEval question carries its own haystack; the
             // runner ingests fresh sessions per question. No conversation
             // sharing.

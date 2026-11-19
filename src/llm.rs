@@ -27,9 +27,26 @@ const MAX_RETRIES: u32 = 3;
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(60);
 
 #[derive(Clone, Copy, Debug)]
-enum Provider {
+pub(crate) enum Provider {
+    /// Anthropic's provider API.
     Anthropic,
+    /// OpenAI's provider API.
     OpenAI,
+}
+
+impl Provider {
+    /// The provider label expected by Brain's namespace credential protocol.
+    pub(crate) fn wire_name(self) -> &'static str {
+        match self {
+            Self::Anthropic => "anthropic",
+            Self::OpenAI => "openai",
+        }
+    }
+}
+
+/// Resolve the shared namespace credential model using Brain's normal default.
+pub(crate) fn configured_model() -> String {
+    nonempty_env("BRAIN__LLM__MODEL").unwrap_or_else(|| DEFAULT_MODEL.to_owned())
 }
 
 /// A configured provider client.
@@ -58,8 +75,7 @@ impl LlmClient {
         let model = std::env::var(model_override_env)
             .ok()
             .filter(|s| !s.trim().is_empty())
-            .or_else(|| nonempty_env("BRAIN__LLM__MODEL"))
-            .unwrap_or_else(|| DEFAULT_MODEL.to_string());
+            .unwrap_or_else(configured_model);
         let provider = provider_for_model(&model);
 
         let client = reqwest::Client::builder()
@@ -233,7 +249,7 @@ fn nonempty_env(key: &str) -> Option<String> {
 
 /// Derive the provider from the model id, matching Brain's own rule:
 /// `claude*` → Anthropic, everything else → OpenAI.
-fn provider_for_model(model: &str) -> Provider {
+pub(crate) fn provider_for_model(model: &str) -> Provider {
     if model.to_ascii_lowercase().starts_with("claude") {
         Provider::Anthropic
     } else {
@@ -285,7 +301,16 @@ pub fn truncate(s: &str, max: usize) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::truncate;
+    use super::{provider_for_model, truncate};
+
+    #[test]
+    fn provider_derivation_uses_the_shared_model_helper() {
+        assert_eq!(
+            provider_for_model("claude-3-5-haiku").wire_name(),
+            "anthropic"
+        );
+        assert_eq!(provider_for_model("gpt-4o-mini").wire_name(), "openai");
+    }
 
     #[test]
     fn truncate_short_string_is_unchanged() {

@@ -18,9 +18,11 @@ use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use tracing::warn;
+use tracing::{info, warn};
 
-use crate::bench::config::{ReporterKind, RunConfig};
+use crate::bench::config::{
+    pipeline_code_provenance, EvalArm, IngestWaitMode, RepeatScope, ReporterKind, RunConfig,
+};
 use crate::bench::core::benchmark::{Benchmark, EvalError};
 use crate::bench::core::instance::{EvalInstance, QuestionType};
 use crate::bench::core::outcome::{AnswerKind, JudgeResult, QuestionResult, Verdict};
@@ -30,11 +32,17 @@ use crate::bench::report::format::{
 };
 use crate::bench::report::run_report::{
     ConversationWrite, DrainBarrierStats, ExtractionHealth, FailStage, FailureAttribution,
-    MemoryExtraction, MemoryGraph, PlanTrace, QuestionRecord, ReadReport, RetrievedMemory,
+    GraphEntityView, GraphRelationView, GraphStatementView, MemoryExtraction, MemoryGraph,
+    MemoryLifecycle, MemoryLifecycleStage, PlanTrace, QuestionRecord, ReadReport, RetrievedMemory,
     RunMetadata, RunMode, RunReport, WriteReport,
 };
-use crate::bench::report::shape::{BenchmarkMeta, BenchmarkReport};
-use crate::bench::score::metrics::compute_full_metrics;
+use crate::bench::report::shape::{
+    measured_at_or_below_floor, task_completeness, top_k_violation, ArmReport, BenchmarkMeta,
+    BenchmarkReport, CapabilityBracket, CapabilityBracketMetric, DatasetBundle, QuestionCounts,
+};
+use crate::bench::report::stability::build_stability_report;
+use crate::bench::score::metrics::{compute_full_metrics, ConversationWriteCounts};
+use crate::bench::score::stats::{aggregate_stage_latency, StageLatencySample};
 use crate::bench::space_manifest::SpaceManifest;
 use crate::bench::synthesize::synthesize_answer;
 use crate::client::auth::KeyMinter;
@@ -42,9 +50,13 @@ use crate::client::drain::wait_for_write_flush;
 use crate::client::harness::{BrainEvalHarness, HarnessError, RecallOutcome};
 use crate::client::metrics::PrometheusMetrics;
 use brain_db_sdk::wire::types::{
-    AnswerKindWire, MemoryListDirWire, MemoryListRequest, MemoryListSortWire,
-    MemoryListTimeAxisWire, QueryRequest, QueryTraceRequest, RetrieverSelectionWire, WireMemoryId,
+    AnswerKindWire, ErrorCodeWire, GraphEdge, GraphFetchRequest, GraphFetchResponseFrame,
+    GraphNode, LlmCredentialGetRequest, LlmCredentialPutRequest, LlmCredentialVerifyRequest,
+    MemoryListDirWire, MemoryListRequest, MemoryListSortWire, MemoryListTimeAxisWire, QueryRequest,
+    QueryTraceRequest, RetrieverSelectionWire, StageKind, StageOutcome, VerifyOutcome, WaitMode,
+    WireMemoryId,
 };
+use brain_db_sdk::BrainError;
 use brain_db_sdk::RecallBuilder;
 
 use crate::bench::score::judge::Judge;
@@ -149,6 +161,86 @@ impl EvalRunner {
     /// - [`EvalError::Harness`] for SDK / network errors that prevent
     ///   the run from making progress at all.
     pub async fn run(&self, benchmark: &dyn Benchmark) -> Result<BenchmarkReport, EvalError> {
+        if self.config.repetitions <= 1 {
+            let (report, run_report) = self.run_once(benchmark).await?;
+            self.write_reports(&report, &run_report)
+                .map_err(|e| EvalError::Pipeline(format!("report write failed: {e}")))?;
+            println!(
+                "{}",
+                crate::bench::report::format::text::capability_block(&report)
+            );
+            return Ok(report);
+        }
+
+        let (mut report, run_report, reports) = match self.config.repeat_scope {
+            RepeatScope::Read => {
+                // Read scope bounds only reads over one corpus; ingest-induced
+                // variance is outside this figure and is not reproducibility.
+                let manifest_path = self
+                    .config
+                    .output_dir
+                    .join(format!(".{}-stability-spaces.json", benchmark.id()));
+                let mut ingest_config = self.config.clone();
+                ingest_config.repetitions = 1;
+                ingest_config.persist_spaces = Some(manifest_path.clone());
+                ingest_config.read_only_spaces = None;
+                let ingest_runner = Self::new(ingest_config, self.competitor_fn);
+                let (report, run_report) = ingest_runner.run_once(benchmark).await?;
+                let mut reports = vec![report.clone()];
+                for _ in 1..self.config.repetitions {
+                    let mut read_config = self.config.clone();
+                    read_config.repetitions = 1;
+                    read_config.persist_spaces = None;
+                    read_config.read_only_spaces = Some(manifest_path.clone());
+                    let read_runner = Self::new(read_config, self.competitor_fn);
+                    let (read_report, _) = read_runner.run_once(benchmark).await?;
+                    reports.push(read_report);
+                }
+                (report, run_report, reports)
+            }
+            RepeatScope::Full => {
+                // Full scope bounds the complete benchmark, including ingest.
+                let mut reports = Vec::with_capacity(self.config.repetitions);
+                let mut run_report = None;
+                for _ in 0..self.config.repetitions {
+                    let mut full_config = self.config.clone();
+                    full_config.repetitions = 1;
+                    full_config.persist_spaces = None;
+                    full_config.read_only_spaces = None;
+                    let full_runner = Self::new(full_config, self.competitor_fn);
+                    let (full_report, full_run_report) = full_runner.run_once(benchmark).await?;
+                    if run_report.is_none() {
+                        run_report = Some(full_run_report);
+                    }
+                    reports.push(full_report);
+                }
+                let report = reports[0].clone();
+                (
+                    report,
+                    run_report.expect("full scope has at least one repetition"),
+                    reports,
+                )
+            }
+        };
+
+        report.stability = Some(build_stability_report(
+            &reports,
+            self.config.stability_tolerance,
+            self.config.repeat_scope,
+        ));
+        self.write_reports(&report, &run_report)
+            .map_err(|e| EvalError::Pipeline(format!("report write failed: {e}")))?;
+        println!(
+            "{}",
+            crate::bench::report::format::text::capability_block(&report)
+        );
+        Ok(report)
+    }
+
+    async fn run_once(
+        &self,
+        benchmark: &dyn Benchmark,
+    ) -> Result<(BenchmarkReport, RunReport), EvalError> {
         let datasets_dir = if benchmark.requires_datasets_dir() {
             datasets_dir().ok_or(EvalError::DatasetsDirNotSet)?
         } else {
@@ -156,7 +248,9 @@ impl EvalRunner {
             // placeholder so `load` keeps its uniform signature.
             PathBuf::from(".")
         };
-        let instances = benchmark.load(&datasets_dir)?;
+        let loaded_instances = benchmark.load(&datasets_dir)?;
+        let full_instance_count = loaded_instances.len();
+        let instances = loaded_instances;
         // Type filter runs before the count cap so `max_questions` bounds
         // the filtered set, not the raw load.
         let instances = match &self.config.question_types {
@@ -199,7 +293,17 @@ impl EvalRunner {
             &judge_type,
             instances.len(),
         )
-        .with_concurrency(self.config.concurrency.max(1));
+        .with_signal_metric(benchmark.signal_metric())
+        .with_concurrency(self.config.concurrency.max(1))
+        .with_full_instance_count(full_instance_count)
+        .with_max_questions(self.config.max_questions)
+        .with_repeat_and_top_k(self.config.repetitions, self.config.max_results)
+        .with_retrieval_only(self.config.retrieval_only);
+        meta.ingest_wait = self.config.ingest_wait;
+        meta.repeat_scope = self.config.repeat_scope;
+        meta.pipeline_code = pipeline_code_provenance();
+        meta.question_counts = question_counts(&instances, benchmark);
+        meta.dataset_bundles = dataset_bundles(benchmark, &datasets_dir, &instances);
 
         // Group by conversation_id so we ingest once per conversation.
         // BTreeMap keeps deterministic ordering.
@@ -216,6 +320,9 @@ impl EvalRunner {
         // Exhaustive run-report accumulators, filled alongside the summary
         // results and assembled into the `*.run.json` artifact at the end.
         let mut conversation_writes: Vec<ConversationWrite> = Vec::new();
+        let mut conversation_write_counts: Vec<ConversationWriteCounts> = Vec::new();
+        let mut ingest_failed_conversations = 0usize;
+        let mut ingest_failure_cause: Option<String> = None;
         let mut question_records: Vec<QuestionRecord> = Vec::with_capacity(instances.len());
         // The most recent drain plateau — extraction counters are cumulative
         // and server-wide, so the last conversation's plateau is the most
@@ -234,8 +341,7 @@ impl EvalRunner {
         }
         let mut prepared: Vec<Prepared> = Vec::with_capacity(groups.len());
         // Whether any conversation actually wrote. A read-only run ingests
-        // nothing, so there is nothing to wait for and the barrier is
-        // skipped entirely rather than waiting out its floor for no reason.
+        // nothing, so it has no write-side extraction health to scrape.
         let mut ingested_any = false;
 
         // Incremental tracking: append each result to a JSONL sidecar and
@@ -298,7 +404,7 @@ impl EvalRunner {
         }
         let mut tokens: BTreeMap<[u8; 16], String> = BTreeMap::new();
 
-        // Full-trace capture (default ON): per-read plan trace + graph and
+        // Full-trace capture (opt-in): per-read plan trace + graph and
         // per-stored-memory extraction. Each adds server round-trips, so a
         // large run can opt out with `BRAIN_EVAL_FULL_TRACE=0`. Read-only runs
         // still capture reads; only the write-side capture is skipped there.
@@ -307,9 +413,9 @@ impl EvalRunner {
             println!("eval: BRAIN_EVAL_FULL_TRACE off — skipping per-read trace/graph capture");
         }
 
-        // Drain / extraction-health metrics endpoint — identical for every
-        // conversation, `None` when drain is opted out. Reused after the loop
-        // to scrape run-level extraction health.
+        // Extraction-health metrics endpoint — identical for every
+        // conversation, `None` when health polling is opted out. Reused after
+        // reads to record run-level extraction health.
         let drain_metrics_addr: Option<SocketAddr> = if env_truthy("BRAIN_EVAL_NO_DRAIN") {
             None
         } else {
@@ -385,6 +491,24 @@ impl EvalRunner {
             });
         }
 
+        // Provision the namespace once, before any conversation can attempt
+        // ENCODE. The first authenticated connection is enough because the
+        // credential belongs to the namespace, not to an individual space.
+        let endpoint = self.config.endpoint;
+        if read_only.is_none() {
+            if let Some((space_id, token)) = planned.iter().find_map(|p| p.space.clone()) {
+                let harness = BrainEvalHarness::connect_with_token(endpoint, space_id, token)
+                    .await
+                    .map_err(EvalError::Harness)?;
+                let provisioned =
+                    ensure_namespace_credential(&harness, &self.config.namespace).await;
+                if let Err(e) = harness.close().await {
+                    warn!(error = %e, "credential preflight connection close failed; continuing");
+                }
+                provisioned?;
+            }
+        }
+
         // ---- phase 1: connect + ingest, bounded-concurrently ----
         //
         // Each conversation writes into its own `SpaceId`, so no ingest can
@@ -401,10 +525,12 @@ impl EvalRunner {
             cw: ConvWrite,
             /// Set when the conversation could not be established at all.
             failure: Option<String>,
+            /// Set when Brain cannot write any conversation in this run.
+            missing_llm_credential: bool,
+            server_version: Option<String>,
         }
 
         let ingest_concurrency = self.config.concurrency.max(1);
-        let endpoint = self.config.endpoint;
         let is_read_only = read_only.is_some();
 
         // Borrow, don't move: the instance list outlives every phase and is
@@ -418,6 +544,8 @@ impl EvalRunner {
                     space_id: None,
                     cw: ConvWrite::skipped(),
                     failure: Some(pl.reason),
+                    missing_llm_credential: false,
+                    server_version: None,
                 };
             };
 
@@ -437,17 +565,30 @@ impl EvalRunner {
                         space_id: None,
                         cw: ConvWrite::skipped(),
                         failure: Some(format!("connect failed: {e}")),
+                        missing_llm_credential: false,
+                        server_version: None,
                     };
                 }
             };
 
-            // A read-only reconnect performed no write: there is nothing to
-            // ingest and nothing for the barrier to wait on.
-            let cw = if is_read_only {
-                ConvWrite::skipped()
+            // A read-only reconnect performed no write: there is no ingest
+            // completion policy to apply.
+            let (cw, missing_llm_credential) = if is_read_only {
+                (ConvWrite::skipped(), false)
             } else {
-                ConvWrite::from_ingest(ingest_sessions(&harness, &instances_ref[pl.idxs[0]]).await)
+                let ingest = ingest_sessions(
+                    &harness,
+                    &instances_ref[pl.idxs[0]],
+                    match self.config.ingest_wait {
+                        IngestWaitMode::Derived => WaitMode::Derived,
+                        IngestWaitMode::Ack => WaitMode::Ack,
+                    },
+                )
+                .await;
+                let missing = ingest.missing_llm_credential;
+                (ConvWrite::from_ingest(ingest), missing)
             };
+            let server_version = Some(harness.server_id().to_owned());
 
             // Release the socket before phase 2. Phase 2 reconnects on the
             // cached token, so this costs a handshake rather than an admin
@@ -465,20 +606,31 @@ impl EvalRunner {
                 space_id: Some(space_id),
                 cw,
                 failure: None,
+                missing_llm_credential,
+                server_version,
             }
         });
 
         use futures::StreamExt as _;
-        let ingest_outcomes: Vec<IngestOutcome> = futures::stream::iter(ingest_futures)
-            .buffer_unordered(ingest_concurrency)
-            .collect()
-            .await;
+        let mut ingest_stream =
+            futures::stream::iter(ingest_futures).buffer_unordered(ingest_concurrency);
+        let mut ingest_outcomes = Vec::new();
+        while let Some(outcome) = ingest_stream.next().await {
+            if outcome.missing_llm_credential {
+                return Err(EvalError::NotAResult(missing_llm_credential_message(
+                    &self.config.namespace,
+                )));
+            }
+            ingest_outcomes.push(outcome);
+        }
 
         // Merge in group order so a failure's questions land where the
         // benchmark put them, not where the scheduler finished them.
-        let mut ingest_outcomes = ingest_outcomes;
         ingest_outcomes.sort_by(|a, b| a.conv_key.cmp(&b.conv_key));
         for o in ingest_outcomes {
+            if meta.server_version.starts_with("unknown") {
+                meta = meta.with_server_version(o.server_version.clone());
+            }
             match (o.space_id, o.failure) {
                 (Some(space_id), None) => {
                     if !is_read_only {
@@ -492,6 +644,12 @@ impl EvalRunner {
                     });
                 }
                 (_, failure) => {
+                    if !is_read_only {
+                        ingest_failed_conversations += 1;
+                        if ingest_failure_cause.is_none() {
+                            ingest_failure_cause = failure.clone();
+                        }
+                    }
                     let reason = failure.unwrap_or_else(|| "conversation unavailable".to_owned());
                     for &idx in &o.idxs {
                         let r = failed_question_result(
@@ -507,20 +665,6 @@ impl EvalRunner {
                         );
                     }
                 }
-            }
-        }
-
-        // ---- phase 1.5: one drain barrier for the whole run ----
-        //
-        // `brain_worker_pending_work` is a server-wide gauge, so one wait
-        // settles every conversation's writes. The old code asked the same
-        // global question once per conversation and paid the full wait each
-        // time; on a benchmark whose instances carry no conversation id —
-        // where every question becomes its own group — that was one barrier
-        // PER QUESTION.
-        if ingested_any {
-            if let Some(addr) = drain_metrics_addr {
-                last_drain = Some(wait_for_write_flush(addr, "all-conversations").await);
             }
         }
 
@@ -545,8 +689,12 @@ impl EvalRunner {
         // diffable.
         struct GroupOutcome {
             conversation_write: Option<ConversationWrite>,
+            write_counts: ConversationWriteCounts,
             /// `(instance index, record, result)`, in this group's order.
             questions: Vec<(usize, QuestionRecord, QuestionResult)>,
+            /// Results are kept in separate owned collections for each arm.
+            /// A control arm must never share or replace a measured result.
+            arm_results: BTreeMap<EvalArm, Vec<QuestionResult>>,
         }
 
         let concurrency = self.config.concurrency.max(1);
@@ -565,7 +713,14 @@ impl EvalRunner {
             async move {
                 let mut out = GroupOutcome {
                     conversation_write: None,
+                    write_counts: ConversationWriteCounts {
+                        latency_ms: cw.latency_ms,
+                        attempted: cw.attempted,
+                        stored: cw.stored,
+                        deduplicated: cw.deduplicated,
+                    },
                     questions: Vec::with_capacity(idxs.len()),
+                    arm_results: BTreeMap::new(),
                 };
 
                 // Phase 1 cached this space's token, so the reconnect is a
@@ -609,22 +764,77 @@ impl EvalRunner {
                     }
                 };
 
-                // Ledger the conversation's write (ingesting runs only — a
-                // read-only reconnect performed no write worth recording).
-                // The drain barrier settled before this phase, so the
-                // per-memory extraction capture reads a fully-built graph.
+                // ---- MEMORY_LIST verification (opt-in) ----
+                if self.config.verify_memory_list {
+                    verify_memory_list(harness.client(), conv_key, cw.stored).await;
+                }
+
+                // ---- per-question retrieval + judging ----
+                // `--verify-memory-list` is a list-only diagnostic: it
+                // proves the tenant timeline is enumerable and skips the
+                // (LLM-judged, paid) per-question pass entirely.
+                if !self.config.verify_memory_list {
+                    for &idx in idxs {
+                        for &arm in &self.config.arms {
+                            let run = self
+                            .run_question(
+                                &harness,
+                                &instances[idx],
+                                arm,
+                                shuffled_index(idx, instances.len()).and_then(|i| instances.get(i)),
+                                cw.latency_ms,
+                                cw.attempted,
+                                cw.stored,
+                                cw.deduplicated,
+                                cw.ingest_failed,
+                                full_trace,
+                            )
+                            .await;
+                            out.arm_results.entry(arm).or_default().push(run.result.clone());
+                            if arm == EvalArm::Measured {
+                                out.questions.push((
+                                    idx,
+                                    QuestionRecord {
+                                        result: run.result.clone(),
+                                        retrieved: run.retrieved,
+                                        fail_stage: run.fail_stage,
+                                        plan_trace: run.plan_trace,
+                                    },
+                                    run.result,
+                                ));
+                            }
+                        }
+                    }
+                }
+
+                // Ledger the conversation's write after retrieval has
+                // completed. The graph export is one conversation-wide read,
+                // so it runs after the measured ranking and never adds a
+                // per-memory round trip.
                 if ingesting_run {
-                    let memory_extractions = if full_trace {
-                        capture_memory_extractions(
-                            harness.client(),
-                            &cw.stored_texts,
-                            &cw.stored_ids,
-                            self.config.max_results,
-                        )
-                        .await
+                    debug_assert_eq!(
+                        READ_PHASE_ORDER,
+                        [ReadPhase::MeasuredRetrieval, ReadPhase::GraphCapture]
+                    );
+                    let graph_capture = if full_trace {
+                        Some(capture_conversation_graph(&harness).await)
                     } else {
-                        Vec::new()
+                        None
                     };
+                    let memory_extractions = graph_capture
+                        .as_ref()
+                        .map(|capture| {
+                            vec![MemoryExtraction {
+                                // GRAPH_FETCH is a conversation-wide export,
+                                // not a lookup for one stored memory. Keep it
+                                // in the existing report envelope with an
+                                // explicit conversation key rather than
+                                // pretending the graph belongs to one id.
+                                memory_id: format!("conversation:{conv_key}"),
+                                graph: memory_graph_from_fetch(capture),
+                            }]
+                        })
+                        .unwrap_or_default();
                     out.conversation_write = Some(ConversationWrite {
                         conversation_id: conv_key.to_owned(),
                         space_id: uuid::Uuid::from_bytes(harness.space_id())
@@ -640,44 +850,33 @@ impl EvalRunner {
                             .map(ToString::to_string)
                             .collect(),
                         memory_extractions,
+                        memory_lifecycles: cw
+                            .memory_lifecycles
+                            .iter()
+                            .map(memory_lifecycle_report)
+                            .collect(),
+                        completion_observation_incomplete: cw.completion_observation_incomplete,
+                        pending_stage_count: cw
+                            .memory_lifecycles
+                            .iter()
+                            .map(|lifecycle| lifecycle.pending_stages.len())
+                            .sum(),
+                        unobserved_pending_stage_count: cw
+                            .memory_lifecycles
+                            .iter()
+                            .map(|lifecycle| {
+                                lifecycle.unobserved_pending_stage_count()
+                            })
+                            .sum(),
                         ingest_failed: cw.ingest_failed,
+                        extraction_capture_complete: graph_capture
+                            .as_ref()
+                            .map(|capture| capture.complete)
+                            .unwrap_or(false),
+                        extraction_capture_error: graph_capture
+                            .as_ref()
+                            .and_then(|capture| capture.error.clone()),
                     });
-                }
-
-                // ---- MEMORY_LIST verification (opt-in) ----
-                if self.config.verify_memory_list {
-                    verify_memory_list(harness.client(), conv_key, cw.stored).await;
-                }
-
-                // ---- per-question retrieval + judging ----
-                // `--verify-memory-list` is a list-only diagnostic: it
-                // proves the tenant timeline is enumerable and skips the
-                // (LLM-judged, paid) per-question pass entirely.
-                if !self.config.verify_memory_list {
-                    for &idx in idxs {
-                        let run = self
-                            .run_question(
-                                &harness,
-                                &instances[idx],
-                                cw.latency_ms,
-                                cw.attempted,
-                                cw.stored,
-                                cw.deduplicated,
-                                cw.ingest_failed,
-                                full_trace,
-                            )
-                            .await;
-                        out.questions.push((
-                            idx,
-                            QuestionRecord {
-                                result: run.result.clone(),
-                                retrieved: run.retrieved,
-                                fail_stage: run.fail_stage,
-                                plan_trace: run.plan_trace,
-                            },
-                            run.result,
-                        ));
-                    }
                 }
 
                 if let Err(e) = harness.close().await {
@@ -696,11 +895,16 @@ impl EvalRunner {
         // (itself `BTreeMap` order), and questions are restored to instance
         // order regardless of which group finished first.
         let mut merged: Vec<(usize, QuestionRecord, QuestionResult)> = Vec::new();
+        let mut arm_results: BTreeMap<EvalArm, Vec<QuestionResult>> = BTreeMap::new();
         for o in outcomes {
             if let Some(cwrite) = o.conversation_write {
                 conversation_writes.push(cwrite);
             }
+            conversation_write_counts.push(o.write_counts);
             merged.extend(o.questions);
+            for (arm, results) in o.arm_results {
+                arm_results.entry(arm).or_default().extend(results);
+            }
         }
         conversation_writes.sort_by(|a, b| a.conversation_id.cmp(&b.conversation_id));
         restore_instance_order(&mut merged, |(idx, _, _)| *idx);
@@ -708,6 +912,15 @@ impl EvalRunner {
             tracker.record(&result);
             question_records.push(record);
             question_results.push(result);
+        }
+
+        // This scrape remains a secondary extraction-health signal. Derived
+        // ENCODE waits already make benchmark reads safe; the metrics plateau
+        // is recorded after reads so it cannot gate or change retrieval.
+        if ingested_any {
+            if let Some(addr) = drain_metrics_addr {
+                last_drain = Some(wait_for_write_flush(addr, "all-conversations").await);
+            }
         }
 
         // Persist the conversation→space manifest so a later
@@ -730,15 +943,135 @@ impl EvalRunner {
         // fully LLM-judged in the saved report.
         meta.judge_heuristic_fallbacks = self.judge.heuristic_fallback_count();
 
-        let metrics = compute_full_metrics(&question_results);
+        let mut arm_reports = Vec::new();
+        for arm in &self.config.arms {
+            if let Some(results) = arm_results.remove(arm) {
+                arm_reports.push(ArmReport {
+                    arm: *arm,
+                    metrics: metrics_for_arm(&results, &conversation_write_counts),
+                    brackets: Vec::new(),
+                });
+            }
+        }
+        let metrics = arm_reports
+            .iter()
+            .find(|a| a.arm == EvalArm::Measured)
+            .or_else(|| arm_reports.first())
+            .map_or_else(
+                || compute_full_metrics(&question_results, &conversation_write_counts),
+                |a| a.metrics.clone(),
+            );
+        meta.contract_errors = crate::bench::report::shape::ContractEvidence {
+            top_k_violations: question_results
+                .iter()
+                .filter(|result| {
+                    top_k_violation(result.memories_retrieved, self.config.max_results)
+                })
+                .count(),
+            total_errors: question_results
+                .iter()
+                .filter(|result| {
+                    top_k_violation(result.memories_retrieved, self.config.max_results)
+                })
+                .count(),
+        };
+        let expected_ids = instances
+            .iter()
+            .map(|instance| instance.question_id.clone())
+            .collect::<Vec<_>>();
+        meta.task_completeness = task_completeness(&expected_ids, &question_results);
+        meta.task_completeness.ingest_failed_conversations = ingest_failed_conversations;
+        meta.task_completeness.ingest_failure_cause = ingest_failure_cause;
+        let derivation = incomplete_derivation_counts(&conversation_writes);
+        meta.task_completeness.incomplete_derivation = derivation.total();
+        meta.task_completeness.incomplete_derivation_failed = derivation.failed;
+        meta.task_completeness.incomplete_derivation_timed_out = derivation.timed_out;
+        meta.task_completeness.incomplete_derivation_unobserved = derivation.unobserved;
+        if ingest_failed_conversations > 0 {
+            meta.task_completeness.meets_publication_bar = false;
+        }
+        if meta.task_completeness.incomplete_derivation > 0 {
+            meta.task_completeness.meets_publication_bar = false;
+        }
+        let floor = arm_reports.iter().find(|a| a.arm == EvalArm::None);
+        let ceiling = arm_reports.iter().find(|a| a.arm == EvalArm::Oracle);
+        let measured_metrics = arm_reports
+            .iter()
+            .find(|a| a.arm == EvalArm::Measured)
+            .map(|a| &a.metrics);
+        let brackets = measured_metrics
+            .into_iter()
+            .flat_map(|m| m.per_capability.iter())
+            .filter_map(|measured| {
+                let ceiling_value = ceiling.and_then(|a| {
+                    a.metrics
+                        .per_capability
+                        .iter()
+                        .find(|c| c.capability == measured.capability)
+                        .and_then(|c| bracket_value(c, self.config.retrieval_only))
+                });
+                let metric = bracket_metric(measured, self.config.retrieval_only);
+                metric?;
+                let measured_value = bracket_value(measured, self.config.retrieval_only);
+                let floor_value = floor.and_then(|a| {
+                    a.metrics
+                        .per_capability
+                        .iter()
+                        .find(|c| c.capability == measured.capability)
+                        .and_then(|c| bracket_value(c, self.config.retrieval_only))
+                });
+                let position = match (floor_value, ceiling_value) {
+                    (Some(lo), Some(hi)) if hi > lo => {
+                        measured_value.map(|value| ((value - lo) / (hi - lo)).clamp(0.0, 1.0))
+                    }
+                    (Some(_), Some(_)) => measured_value.map(|_| 0.0),
+                    _ => None,
+                };
+                Some(CapabilityBracket {
+                    capability: measured.capability,
+                    metric,
+                    floor: floor_value,
+                    measured: measured_value,
+                    ceiling: ceiling_value,
+                    at_or_below_floor: measured_value
+                        .zip(floor_value)
+                        .is_some_and(|(value, lo)| measured_at_or_below_floor(value, lo)),
+                    position,
+                })
+            })
+            .collect::<Vec<_>>();
+        if let Some(measured) = arm_reports.iter_mut().find(|a| a.arm == EvalArm::Measured) {
+            measured.brackets = brackets;
+        }
         let competitors = (self.competitor_fn)();
-        let report = BenchmarkReport::build(meta, metrics, competitors.clone(), question_results);
+        let mut report = BenchmarkReport::build(
+            meta,
+            metrics,
+            competitors.clone(),
+            question_results,
+            arm_reports,
+        );
+        report.write_stage_latency = aggregate_stage_latency(
+            &conversation_writes
+                .iter()
+                .flat_map(|conversation| {
+                    conversation.memory_lifecycles.iter().flat_map(|memory| {
+                        memory.stages.iter().map(|stage| StageLatencySample {
+                            stage: stage.name.clone(),
+                            latency_us: stage.latency_us,
+                            failed: stage.status == "failed",
+                            timed_out: stage.status == "timeout",
+                        })
+                    })
+                })
+                .collect::<Vec<_>>(),
+        );
 
         // ---- assemble the exhaustive run report ----
         // Extraction health is a single run-level snapshot: the extractor
-        // counters are cumulative and server-wide, so one scrape after every
-        // conversation has drained is the most complete reading. Only on an
-        // ingesting run with a reachable metrics endpoint.
+        // counters are cumulative and server-wide, so one scrape after the
+        // run's reads is the most complete reading. Only on an ingesting run
+        // with a reachable metrics endpoint.
         let extraction = if read_only.is_none() {
             match drain_metrics_addr {
                 Some(addr) => PrometheusMetrics::scrape(addr)
@@ -760,6 +1093,20 @@ impl EvalRunner {
             run_finished,
         );
         let failure_attribution = FailureAttribution::from_records(&question_records);
+        let stage_latency_samples: Vec<StageLatencySample> = conversation_writes
+            .iter()
+            .flat_map(|conversation| {
+                conversation.memory_lifecycles.iter().flat_map(|memory| {
+                    memory.stages.iter().map(|stage| StageLatencySample {
+                        stage: stage.name.clone(),
+                        latency_us: stage.latency_us,
+                        failed: stage.status == "failed",
+                        timed_out: stage.status == "timeout",
+                    })
+                })
+            })
+            .collect();
+        let stage_latency = aggregate_stage_latency(&stage_latency_samples);
         let run_report = RunReport::new(
             run_meta,
             WriteReport {
@@ -767,6 +1114,7 @@ impl EvalRunner {
                 conversations: conversation_writes,
                 extraction,
                 drain: last_drain,
+                stage_latency,
             },
             ReadReport {
                 per_question: question_records,
@@ -776,11 +1124,7 @@ impl EvalRunner {
             competitors,
         );
 
-        if let Err(e) = self.write_reports(&report, &run_report) {
-            warn!(error = %e, "report write failed");
-        }
-
-        Ok(report)
+        Ok((report, run_report))
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -788,6 +1132,8 @@ impl EvalRunner {
         &self,
         harness: &BrainEvalHarness,
         instance: &EvalInstance,
+        arm: EvalArm,
+        shuffled_instance: Option<&EvalInstance>,
         write_latency_ms: u64,
         write_attempted: u64,
         write_stored: u64,
@@ -795,9 +1141,31 @@ impl EvalRunner {
         ingestion_failed: bool,
         full_trace: bool,
     ) -> QuestionRun {
-        let recall = harness
-            .recall(&instance.question, self.config.max_results)
-            .await;
+        let recall = match arm {
+            EvalArm::None => Ok(RecallOutcome {
+                answer_kind: AnswerKindWire::None,
+                memories: Vec::new(),
+                latency_ms: 0,
+            }),
+            EvalArm::Measured => {
+                harness
+                    .recall(&instance.question, self.config.max_results)
+                    .await
+            }
+            EvalArm::Oracle => {
+                harness
+                    .recall(oracle_cue(instance), self.config.max_results)
+                    .await
+            }
+            EvalArm::Shuffled => {
+                harness
+                    .recall(
+                        shuffled_instance.map_or(instance.question.as_str(), oracle_cue),
+                        self.config.max_results,
+                    )
+                    .await
+            }
+        };
 
         // Keep the FULL retrieved memories, not just their text — the run
         // report captures every scored field the SDK returned.
@@ -839,7 +1207,7 @@ impl EvalRunner {
         // gated on `BRAIN_EVAL_FULL_TRACE`; a failure warns and leaves the
         // capture empty rather than failing the question.
         let mut plan_trace: Option<PlanTrace> = None;
-        if full_trace && !retrieval_failed {
+        if arm == EvalArm::Measured && full_trace && !retrieval_failed {
             plan_trace = self.capture_plan_trace(harness, instance).await;
             self.attach_retrieved_graph(harness, instance, &mut retrieved)
                 .await;
@@ -895,6 +1263,7 @@ impl EvalRunner {
         let result = QuestionResult {
             question_id: instance.question_id.clone(),
             question_type: instance.question_type,
+            dataset_category: instance.dataset_category.clone(),
             question: instance.question.clone(),
             ground_truth: instance.answer.clone(),
             system_answer,
@@ -1037,7 +1406,8 @@ struct ConvWrite {
     deduplicated: u64,
     ingest_failed: bool,
     stored_ids: Vec<WireMemoryId>,
-    stored_texts: Vec<String>,
+    memory_lifecycles: Vec<crate::client::harness::MemoryWriteLifecycle>,
+    completion_observation_incomplete: bool,
 }
 
 impl ConvWrite {
@@ -1050,7 +1420,8 @@ impl ConvWrite {
             deduplicated: 0,
             ingest_failed: false,
             stored_ids: Vec::new(),
-            stored_texts: Vec::new(),
+            memory_lifecycles: Vec::new(),
+            completion_observation_incomplete: false,
         }
     }
 
@@ -1070,14 +1441,274 @@ impl ConvWrite {
             deduplicated: ingest.deduplicated,
             ingest_failed: ingest.failed,
             stored_ids: ingest.stored_ids,
-            stored_texts: ingest.stored_texts,
+            memory_lifecycles: ingest.memory_lifecycles,
+            completion_observation_incomplete: ingest.completion_observation_incomplete,
         }
     }
 }
 
-/// Record an infrastructure-failed question into all three sinks: the
-/// progress tracker, the summary results, and the run-report records (with
-/// no retrieved memories and no attributable fail stage).
+fn memory_lifecycle_report(
+    lifecycle: &crate::client::harness::MemoryWriteLifecycle,
+) -> MemoryLifecycle {
+    let synchronous_latency_us = lifecycle
+        .stages
+        .iter()
+        .filter(|stage| {
+            matches!(
+                stage.name.as_str(),
+                "validate" | "embed" | "reserve" | "persist"
+            )
+        })
+        .map(|stage| stage.latency_us)
+        .sum();
+    let async_latency_us = lifecycle
+        .stages
+        .iter()
+        .filter(|stage| {
+            !matches!(
+                stage.name.as_str(),
+                "validate" | "embed" | "reserve" | "persist"
+            )
+        })
+        .map(|stage| stage.latency_us)
+        .sum();
+    // The server reports durations, not stage clock times. These timestamps are
+    // client-side composition from issue time plus synchronous stage duration.
+    MemoryLifecycle {
+        memory_id: lifecycle.memory_id.to_string(),
+        lsn: lifecycle.lsn,
+        text_sha256: lifecycle.text_sha256.clone(),
+        issued_at_unix_nanos: lifecycle.issued_at_unix_nanos,
+        returned_at_unix_nanos: lifecycle.returned_at_unix_nanos,
+        pending_stages: lifecycle.pending_stages.clone(),
+        observed_completions: lifecycle
+            .observed_completions
+            .iter()
+            .map(
+                |completion| crate::bench::report::run_report::ObservedStageCompletion {
+                    stage_kind: completion.stage_kind,
+                    outcome: completion.outcome,
+                    observed_at_unix_nanos: completion.observed_at_unix_nanos,
+                },
+            )
+            .collect(),
+        fully_written_at_unix_nanos: (!lifecycle.has_unobserved_pending_stage()).then(|| {
+            lifecycle
+                .observed_completions
+                .iter()
+                .map(|c| c.observed_at_unix_nanos)
+                .max()
+                .unwrap_or(lifecycle.returned_at_unix_nanos)
+        }),
+        total_latency_us: lifecycle.total_latency_us,
+        synchronous_latency_us,
+        async_latency_us,
+        estimated_async_started_at_unix_nanos: lifecycle
+            .issued_at_unix_nanos
+            .saturating_add(u128::from(synchronous_latency_us) * 1_000),
+        stages: lifecycle
+            .stages
+            .iter()
+            .map(|stage| MemoryLifecycleStage {
+                name: stage.name.clone(),
+                status: stage.status.clone(),
+                latency_us: stage.latency_us,
+            })
+            .collect(),
+    }
+}
+
+#[derive(Debug, Default, PartialEq, Eq)]
+struct IncompleteDerivationCounts {
+    failed: usize,
+    timed_out: usize,
+    unobserved: usize,
+}
+
+impl IncompleteDerivationCounts {
+    fn total(&self) -> usize {
+        self.failed + self.unobserved
+    }
+}
+
+fn incomplete_derivation_counts(conversations: &[ConversationWrite]) -> IncompleteDerivationCounts {
+    let mut counts = IncompleteDerivationCounts::default();
+    for lifecycle in conversations.iter().flat_map(|conversation| {
+        conversation.memory_lifecycles.iter().filter(|lifecycle| {
+            conversation
+                .stored_memory_ids
+                .iter()
+                .any(|id| id == &lifecycle.memory_id)
+        })
+    }) {
+        let completion_timed_out = lifecycle.observed_completions.iter().any(|completion| {
+            completion.stage_kind == StageKind::Hype
+                && format!("{:?}", completion.outcome).eq_ignore_ascii_case("timeout")
+        });
+        let failed = lifecycle.observed_completions.iter().any(|completion| {
+            completion.stage_kind == StageKind::Hype
+                && completion.outcome != StageOutcome::Ok
+                && !format!("{:?}", completion.outcome).eq_ignore_ascii_case("timeout")
+        }) || lifecycle
+            .stages
+            .iter()
+            .any(|stage| stage.name.eq_ignore_ascii_case("hype") && stage.status == "failed");
+        let timed_out = lifecycle
+            .stages
+            .iter()
+            .any(|stage| stage.name.eq_ignore_ascii_case("hype") && stage.status == "timeout")
+            || completion_timed_out;
+        let unobserved = lifecycle.pending_stages.iter().any(|stage| {
+            *stage == StageKind::Hype
+                && !lifecycle
+                    .observed_completions
+                    .iter()
+                    .any(|completion| completion.stage_kind == StageKind::Hype)
+        });
+        if failed {
+            counts.failed += 1;
+        } else if timed_out {
+            counts.timed_out += 1;
+        } else if unobserved {
+            counts.unobserved += 1;
+        }
+    }
+    counts
+}
+
+#[cfg(test)]
+mod incomplete_derivation_tests {
+    use super::{incomplete_derivation_counts, ConversationWrite, MemoryLifecycle};
+    use brain_db_sdk::wire::types::StageKind;
+
+    #[test]
+    fn pending_unobserved_hype_is_incomplete_and_distinguished() {
+        let conversations = [ConversationWrite {
+            conversation_id: "conversation".to_owned(),
+            space_id: "space".to_owned(),
+            write_latency_ms: 0,
+            attempted: 1,
+            stored: 1,
+            deduplicated: 0,
+            stored_memory_ids: vec!["memory".to_owned()],
+            memory_extractions: Vec::new(),
+            extraction_capture_complete: false,
+            extraction_capture_error: None,
+            memory_lifecycles: vec![MemoryLifecycle {
+                memory_id: "memory".to_owned(),
+                lsn: 1,
+                text_sha256: String::new(),
+                issued_at_unix_nanos: 0,
+                returned_at_unix_nanos: 0,
+                pending_stages: vec![StageKind::Hype],
+                observed_completions: Vec::new(),
+                fully_written_at_unix_nanos: None,
+                synchronous_latency_us: 0,
+                async_latency_us: 0,
+                estimated_async_started_at_unix_nanos: 0,
+                total_latency_us: None,
+                stages: Vec::new(),
+            }],
+            completion_observation_incomplete: true,
+            pending_stage_count: 1,
+            unobserved_pending_stage_count: 1,
+            ingest_failed: false,
+        }];
+        assert_eq!(
+            incomplete_derivation_counts(&conversations),
+            super::IncompleteDerivationCounts {
+                failed: 0,
+                timed_out: 0,
+                unobserved: 1,
+            }
+        );
+    }
+
+    #[test]
+    fn timeout_only_hype_is_reported_without_blocking_publication() {
+        let conversations = [ConversationWrite {
+            conversation_id: "conversation".to_owned(),
+            space_id: "space".to_owned(),
+            write_latency_ms: 0,
+            attempted: 1,
+            stored: 1,
+            deduplicated: 0,
+            stored_memory_ids: vec!["memory".to_owned()],
+            memory_extractions: Vec::new(),
+            extraction_capture_complete: false,
+            extraction_capture_error: None,
+            memory_lifecycles: vec![MemoryLifecycle {
+                memory_id: "memory".to_owned(),
+                lsn: 1,
+                text_sha256: String::new(),
+                issued_at_unix_nanos: 0,
+                returned_at_unix_nanos: 0,
+                pending_stages: Vec::new(),
+                observed_completions: Vec::new(),
+                fully_written_at_unix_nanos: None,
+                synchronous_latency_us: 0,
+                async_latency_us: 0,
+                estimated_async_started_at_unix_nanos: 0,
+                total_latency_us: None,
+                stages: vec![super::MemoryLifecycleStage {
+                    name: "hype".to_owned(),
+                    status: "timeout".to_owned(),
+                    latency_us: 0,
+                }],
+            }],
+            completion_observation_incomplete: false,
+            pending_stage_count: 0,
+            unobserved_pending_stage_count: 0,
+            ingest_failed: false,
+        }];
+        let counts = incomplete_derivation_counts(&conversations);
+        assert_eq!(counts.timed_out, 1);
+        assert_eq!(counts.total(), 0);
+    }
+}
+
+fn bracket_retrieval_value(
+    metrics: &crate::bench::score::metrics::CapabilityMetrics,
+) -> Option<f64> {
+    metrics
+        .retrieval
+        .as_ref()
+        .map(|retrieval| retrieval.recall_at_1)
+}
+
+fn metrics_for_arm(
+    arm_results: &[QuestionResult],
+    conversation_writes: &[ConversationWriteCounts],
+) -> crate::bench::score::metrics::EvalMetrics {
+    compute_full_metrics(arm_results, conversation_writes)
+}
+
+fn bracket_value(
+    metrics: &crate::bench::score::metrics::CapabilityMetrics,
+    retrieval_only: bool,
+) -> Option<f64> {
+    if retrieval_only {
+        bracket_retrieval_value(metrics)
+    } else if metrics.graded_count > 0 {
+        metrics.accuracy
+    } else {
+        None
+    }
+}
+
+fn bracket_metric(
+    metrics: &crate::bench::score::metrics::CapabilityMetrics,
+    retrieval_only: bool,
+) -> Option<CapabilityBracketMetric> {
+    if retrieval_only {
+        bracket_retrieval_value(metrics).map(|_| CapabilityBracketMetric::RetrievalRecallAt1)
+    } else if metrics.graded_count > 0 {
+        Some(CapabilityBracketMetric::Accuracy)
+    } else {
+        None
+    }
+}
+
 /// Put concurrently-produced results back into instance order.
 ///
 /// `buffer_unordered` yields groups as they finish, so without this the
@@ -1121,16 +1752,184 @@ fn record_failed(
     results.push(r);
 }
 
-/// Whether full-trace stage capture is enabled — default ON. Only an explicit
-/// falsey value (`0`/`false`/`no`/`off`) turns it off, so a fresh run captures
-/// everything unless the operator opts out for a large batch.
+/// Whether full-trace stage capture is enabled. An affirmative value opts in;
+/// falsey values retain the existing opt-out spelling.
 fn full_trace_enabled() -> bool {
     match std::env::var("BRAIN_EVAL_FULL_TRACE") {
-        Ok(v) => !matches!(
+        Ok(v) => matches!(
             v.trim().to_ascii_lowercase().as_str(),
-            "0" | "false" | "no" | "off"
+            "1" | "true" | "yes" | "on"
         ),
-        Err(_) => true,
+        Err(_) => false,
+    }
+}
+
+/// GRAPH_FETCH is deliberately a conversation-level export. A 500-row page
+/// keeps the request bounded, while this cap prevents a corrupt continuation
+/// token or pathological space from turning an opt-in trace into an unbounded
+/// benchmark run.
+const GRAPH_FETCH_PAGE_SIZE: u32 = 500;
+const GRAPH_FETCH_MAX_PAGES: usize = 64;
+
+#[derive(Debug, Default)]
+struct GraphCapture {
+    nodes: Vec<GraphNode>,
+    edges: Vec<GraphEdge>,
+    complete: bool,
+    error: Option<String>,
+}
+
+/// Fetch one conversation's graph, following the opaque cursor until the
+/// server reports exhaustion or the safety bound is reached. A failed fetch
+/// returns an empty, incomplete capture because extraction observability must
+/// never turn an already-paid-for ingest into a failed benchmark run.
+async fn capture_conversation_graph(harness: &BrainEvalHarness) -> GraphCapture {
+    let mut pages = Vec::new();
+    let mut cursor = Vec::new();
+
+    for _ in 0..GRAPH_FETCH_MAX_PAGES {
+        let request = graph_fetch_request(cursor);
+        let frames = match harness.client().graph_fetch_frames(&request).await {
+            Ok(frames) => frames,
+            Err(error) => {
+                warn!(error = %error, "GRAPH_FETCH failed; extraction capture is incomplete");
+                let mut capture = collect_graph_pages(pages, GRAPH_FETCH_MAX_PAGES);
+                capture.error = Some(error.to_string());
+                return capture;
+            }
+        };
+        let next_cursor = frames
+            .last()
+            .map(|frame| frame.next_cursor.clone())
+            .unwrap_or_default();
+        pages.extend(frames.into_iter().map(Ok));
+        if next_cursor.is_empty() {
+            return collect_graph_pages(pages, GRAPH_FETCH_MAX_PAGES);
+        }
+        cursor = next_cursor;
+    }
+
+    warn!(
+        max_pages = GRAPH_FETCH_MAX_PAGES,
+        "GRAPH_FETCH page bound reached; extraction capture is incomplete"
+    );
+    collect_graph_pages(pages, GRAPH_FETCH_MAX_PAGES)
+}
+
+fn graph_fetch_request(cursor: Vec<u8>) -> GraphFetchRequest {
+    GraphFetchRequest {
+        limit: GRAPH_FETCH_PAGE_SIZE,
+        cursor,
+        include_statements: true,
+        include_memories: false,
+        // The SDK/server reject this flag unless memories are included.
+        include_memory_edges: false,
+        include_tombstoned: false,
+        act_as: None,
+    }
+}
+
+/// Concatenate streamed GRAPH_FETCH frames and deduplicate repeated rows.
+/// The wire contract permits repeats across pages, so completeness is based
+/// on the cursor rather than on row counts.
+fn collect_graph_pages(
+    pages: Vec<Result<GraphFetchResponseFrame, String>>,
+    max_pages: usize,
+) -> GraphCapture {
+    let mut capture = GraphCapture::default();
+    if max_pages == 0 {
+        return capture;
+    }
+
+    let total_pages = pages.len();
+    for (page_index, page) in pages.into_iter().enumerate() {
+        if page_index >= max_pages {
+            break;
+        }
+        let frame = match page {
+            Ok(frame) => frame,
+            Err(error) => {
+                return GraphCapture {
+                    error: Some(error),
+                    ..capture
+                };
+            }
+        };
+        let next_cursor = frame.next_cursor.clone();
+        for node in frame.nodes {
+            if !capture
+                .nodes
+                .iter()
+                .any(|existing| existing.id == node.id && existing.kind == node.kind)
+            {
+                capture.nodes.push(node);
+            }
+        }
+        for edge in frame.edges {
+            if !capture.edges.iter().any(|existing| {
+                existing.from_id == edge.from_id
+                    && existing.to_id == edge.to_id
+                    && existing.kind == edge.kind
+                    && existing.label == edge.label
+            }) {
+                capture.edges.push(edge);
+            }
+        }
+        if page_index + 1 == total_pages && next_cursor.is_empty() {
+            capture.complete = true;
+        }
+    }
+    capture
+}
+
+/// Project the node/edge export into the report's established display shape.
+/// Fact and relation edges carry the useful predicate label; statement-node
+/// plumbing edges are intentionally omitted because MemoryGraph has no raw
+/// node/edge fields.
+fn memory_graph_from_fetch(capture: &GraphCapture) -> MemoryGraph {
+    let labels = capture
+        .nodes
+        .iter()
+        .map(|node| ((node.kind, node.id), node.label.as_str()))
+        .collect::<BTreeMap<_, _>>();
+    let entities = capture
+        .nodes
+        .iter()
+        .filter(|node| node.kind == 0)
+        .map(|node| GraphEntityView {
+            name: node.label.clone(),
+            type_qname: node.type_qname.clone(),
+        })
+        .collect();
+    let statements = capture
+        .edges
+        .iter()
+        .filter(|edge| edge.kind == 1)
+        .filter_map(|edge| {
+            Some(GraphStatementView {
+                subject: labels.get(&(0, edge.from_id))?.to_string(),
+                predicate: edge.label.clone(),
+                object: labels.get(&(0, edge.to_id))?.to_string(),
+                confidence: 0.0,
+            })
+        })
+        .collect();
+    let relations = capture
+        .edges
+        .iter()
+        .filter(|edge| edge.kind == 0)
+        .filter_map(|edge| {
+            Some(GraphRelationView {
+                subject: labels.get(&(0, edge.from_id))?.to_string(),
+                predicate: edge.label.clone(),
+                object: labels.get(&(0, edge.to_id))?.to_string(),
+            })
+        })
+        .collect();
+    MemoryGraph {
+        entities,
+        statements,
+        relations,
     }
 }
 
@@ -1233,42 +2032,6 @@ async fn verify_memory_list(client: &brain_db_sdk::BrainClient, conv_key: &str, 
     );
 }
 
-/// Capture the extracted typed-graph for each stored memory. For every
-/// `(text, id)` pair, recall by the memory's own turn text with graph
-/// enrichment and pick out the hit whose id matches, recording its graph.
-/// Best-effort per memory: a failed recall or a missing hit is skipped, not
-/// fatal. Only memories whose graph was found are recorded.
-async fn capture_memory_extractions(
-    client: &brain_db_sdk::BrainClient,
-    stored_texts: &[String],
-    stored_ids: &[WireMemoryId],
-    max_results: u32,
-) -> Vec<MemoryExtraction> {
-    let mut out: Vec<MemoryExtraction> = Vec::new();
-    for (text, id) in stored_texts.iter().zip(stored_ids.iter()) {
-        let req = RecallBuilder::new(text.as_str())
-            .max_results(max_results)
-            .include_graph(true)
-            .include_text(true)
-            .build();
-        let ans = match client.recall(&req).await {
-            Ok(a) => a,
-            Err(e) => {
-                warn!(memory_id = %id, error = %e, "write-side graph recall failed; skipping");
-                continue;
-            }
-        };
-        let hit = ans.memories.iter().find(|m| m.memory_id == *id);
-        if let Some(g) = hit.and_then(|m| m.graph.as_ref()) {
-            out.push(MemoryExtraction {
-                memory_id: id.to_string(),
-                graph: MemoryGraph::from_wire(g),
-            });
-        }
-    }
-    out
-}
-
 /// Streams per-question results to a JSONL sidecar as the run progresses
 /// and prints a running tally. The point is durability of *partial*
 /// results: if the run is interrupted (crash, Ctrl-C, server death) the
@@ -1328,6 +2091,8 @@ impl IncrementalTracker {
             result.question_id,
             flag,
         );
+        use std::io::Write as _;
+        let _ = std::io::stdout().flush();
     }
 
     fn append_line(&self, result: &QuestionResult) -> std::io::Result<()> {
@@ -1365,6 +2130,47 @@ pub fn datasets_dir() -> Option<PathBuf> {
     std::env::var_os("BRAIN_EVAL_DATASETS_DIR").map(PathBuf::from)
 }
 
+fn question_counts(instances: &[EvalInstance], benchmark: &dyn Benchmark) -> QuestionCounts {
+    let mut by_question_type = BTreeMap::new();
+    for instance in instances {
+        *by_question_type
+            .entry(instance.question_type.tag().to_owned())
+            .or_insert(0) += 1;
+    }
+    QuestionCounts {
+        total_instances: instances.len(),
+        by_question_type,
+        by_dataset_category: benchmark.category_counts(instances),
+    }
+}
+
+fn dataset_bundles(
+    benchmark: &dyn Benchmark,
+    datasets_dir: &Path,
+    instances: &[EvalInstance],
+) -> Vec<DatasetBundle> {
+    let files = benchmark.dataset_files(datasets_dir);
+    if files.is_empty() {
+        let bytes = serde_json::to_vec(instances).unwrap_or_default();
+        return vec![DatasetBundle {
+            path: format!("generated:{}", benchmark.id()),
+            size_bytes: bytes.len() as u64,
+            sha256: crate::bench::datasets::sha256_hex(&bytes),
+        }];
+    }
+    files
+        .into_iter()
+        .filter_map(|path| {
+            let bytes = std::fs::read(&path).ok()?;
+            Some(DatasetBundle {
+                path: path.display().to_string(),
+                size_bytes: bytes.len() as u64,
+                sha256: crate::bench::datasets::sha256_hex(&bytes),
+            })
+        })
+        .collect()
+}
+
 /// The aggregate outcome of ingesting one conversation's sessions.
 struct IngestAggregate {
     latency_ms: u64,
@@ -1374,26 +2180,153 @@ struct IngestAggregate {
     /// Ids of the fresh memories the substrate accepted — previously
     /// discarded after counting, now retained for the run report.
     stored_ids: Vec<WireMemoryId>,
-    /// Source turn text per stored id (same order/length as `stored_ids`),
-    /// used to re-fetch each stored memory's extracted graph.
-    stored_texts: Vec<String>,
+    memory_lifecycles: Vec<crate::client::harness::MemoryWriteLifecycle>,
+    completion_observation_incomplete: bool,
+    /// Brain refuses all writes in this namespace until its LLM credential is
+    /// registered, so the benchmark cannot produce a meaningful result.
+    missing_llm_credential: bool,
 }
 
-async fn ingest_sessions(harness: &BrainEvalHarness, inst: &EvalInstance) -> IngestAggregate {
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ReadPhase {
+    MeasuredRetrieval,
+    GraphCapture,
+}
+
+const READ_PHASE_ORDER: [ReadPhase; 2] = [ReadPhase::MeasuredRetrieval, ReadPhase::GraphCapture];
+
+async fn ensure_namespace_credential(
+    harness: &BrainEvalHarness,
+    namespace: &str,
+) -> Result<(), EvalError> {
+    let existing = harness
+        .client()
+        .get_llm_credential(&LlmCredentialGetRequest { act_as: None })
+        .await
+        .map_err(HarnessError::from)
+        .map_err(EvalError::Harness)?;
+
+    if let Some(credential) = existing.credential {
+        info!(
+            namespace,
+            provider = %credential.provider,
+            model = %credential.model,
+            fingerprint = %credential.fingerprint,
+            "namespace LLM credential already registered"
+        );
+    } else if let Some(api_key) = std::env::var("BRAIN__LLM__API_KEY")
+        .ok()
+        .filter(|key| !key.trim().is_empty())
+    {
+        let model = crate::llm::configured_model();
+        let provider = crate::llm::provider_for_model(&model).wire_name();
+        let put = harness
+            .client()
+            .put_llm_credential(&LlmCredentialPutRequest {
+                provider: provider.to_owned(),
+                model: model.clone(),
+                api_key,
+                request_id: brain_db_sdk::new_id(),
+                act_as: None,
+            })
+            .await;
+        let put = put.map_err(HarnessError::from);
+        let response = match put {
+            Ok(response) => response,
+            Err(error) if is_loopback_registration_refusal(&error) => {
+                return Err(EvalError::NotAResult(loopback_registration_refusal_message(
+                    namespace,
+                )))
+            }
+            Err(error) => {
+                return Err(EvalError::NotAResult(format!(
+                    "namespace '{namespace}' has no credential and credential registration failed for provider '{provider}' and model '{model}': {error}. The key was not logged."
+                )))
+            }
+        };
+        // The fingerprint is the key's last four characters, so it is mildly
+        // sensitive and must not be treated as an opaque identifier.
+        info!(
+            namespace,
+            provider = %response.provider,
+            model = %response.model,
+            fingerprint = %response.fingerprint,
+            "registered namespace LLM credential"
+        );
+    } else {
+        // Leave the established ingest-time check as the backstop when
+        // provisioning is disabled because no provider key was supplied.
+        warn!(namespace, "namespace has no LLM credential; provisioning disabled because BRAIN__LLM__API_KEY is unset");
+        return Ok(());
+    }
+
+    let verified = harness
+        .client()
+        .verify_llm_credential(&LlmCredentialVerifyRequest {
+            request_id: brain_db_sdk::new_id(),
+            act_as: None,
+        })
+        .await
+        .map_err(HarnessError::from)
+        .map_err(EvalError::Harness)?;
+    match verified.outcome {
+        VerifyOutcome::Ok => Ok(()),
+        VerifyOutcome::Unreachable => {
+            warn!(
+                namespace,
+                provider = ?verified.provider,
+                model = ?verified.model,
+                detail = ?verified.detail,
+                "namespace LLM credential verification was inconclusive; proceeding"
+            );
+            Ok(())
+        }
+        outcome => Err(EvalError::NotAResult(format!(
+            "namespace '{namespace}' LLM credential verification returned {outcome:?}: {}",
+            verified.detail.as_deref().unwrap_or("no provider detail")
+        ))),
+    }
+}
+
+fn is_loopback_registration_refusal(error: &HarnessError) -> bool {
+    matches!(
+        error,
+        HarnessError::Sdk(BrainError::Server {
+            code: ErrorCodeWire::PermissionDenied,
+            message,
+            ..
+        }) if message.contains("requires a TLS, mTLS or loopback connection")
+    )
+}
+
+fn loopback_registration_refusal_message(namespace: &str) -> String {
+    format!(
+        "namespace '{namespace}' has no credential and I could not register one from here: Brain only admits plaintext credential registration over TLS, mTLS, or loopback. A published Docker port is not loopback; run the eval in the engine's network namespace or against a host-local brain. This is a network-namespace restriction, not evidence that the key is bad."
+    )
+}
+
+async fn ingest_sessions(
+    harness: &BrainEvalHarness,
+    inst: &EvalInstance,
+    wait: WaitMode,
+) -> IngestAggregate {
     let mut total_latency_ms = 0u64;
     let mut attempted = 0u64;
     let mut deduplicated = 0u64;
     let mut failed = false;
     let mut stored_ids: Vec<WireMemoryId> = Vec::new();
-    let mut stored_texts: Vec<String> = Vec::new();
+    let mut memory_lifecycles = Vec::new();
+    let mut completion_observation_incomplete = false;
+    let mut missing_llm_credential = false;
 
     for session in &inst.sessions {
-        match harness.ingest(&session.turns).await {
+        match harness.ingest_with_wait(&session.turns, wait).await {
             Ok(out) => {
                 total_latency_ms = total_latency_ms.saturating_add(out.latency_ms);
                 attempted = attempted.saturating_add(out.attempted);
                 stored_ids.extend(out.stored_ids);
-                stored_texts.extend(out.stored_texts);
+                memory_lifecycles.extend(out.memory_lifecycles);
+                completion_observation_incomplete |= out.completion_incomplete;
                 deduplicated = deduplicated.saturating_add(out.deduplicated);
             }
             Err(e) => {
@@ -1403,6 +2336,10 @@ async fn ingest_sessions(harness: &BrainEvalHarness, inst: &EvalInstance) -> Ing
                     "session ingest failed",
                 );
                 failed = true;
+                if is_missing_llm_credential(&e) {
+                    missing_llm_credential = true;
+                    break;
+                }
             }
         }
     }
@@ -1413,7 +2350,240 @@ async fn ingest_sessions(harness: &BrainEvalHarness, inst: &EvalInstance) -> Ing
         deduplicated,
         failed,
         stored_ids,
-        stored_texts,
+        memory_lifecycles,
+        completion_observation_incomplete,
+        missing_llm_credential,
+    }
+}
+
+fn is_missing_llm_credential(error: &HarnessError) -> bool {
+    matches!(error, HarnessError::Sdk(error) if error.is_llm_credential_missing())
+}
+
+/// Explain the namespace-wide precondition that makes a credential failure
+/// different from an ordinary conversation ingest failure.
+fn missing_llm_credential_message(namespace: &str) -> String {
+    format!(
+        "namespace '{namespace}' has no LLM credential; Brain refuses every write until one is registered because extraction and HyPE are mandatory. LLM_CREDENTIAL_PUT must be sent to brain-server over loopback, which is the only transport it accepts for a plaintext provider key. The existing wrapper that does this is brain-harness/.run/live/sidecar.sh"
+    )
+}
+
+/// Select the benchmark-provided evidence text when the normalized gold
+/// answer identifies it; the answer itself is the fallback for datasets whose
+/// evidence is paraphrased rather than quoted.
+fn oracle_cue(instance: &EvalInstance) -> &str {
+    let answer = instance.answer.to_ascii_lowercase();
+    instance
+        .sessions
+        .iter()
+        .flat_map(|s| s.turns.iter())
+        .find(|turn| turn.role == "user" && turn.content.to_ascii_lowercase().contains(&answer))
+        .map_or(instance.answer.as_str(), |turn| turn.content.as_str())
+}
+
+/// Pair each question with the next instance, wrapping at the run boundary.
+/// This makes the mutation arm reproducible and ensures a non-self memory
+/// source whenever the run has more than one instance.
+#[must_use]
+fn shuffled_index(index: usize, instance_count: usize) -> Option<usize> {
+    if instance_count < 2 {
+        None
+    } else {
+        Some((index + 1) % instance_count)
+    }
+}
+
+#[cfg(test)]
+mod arm_tests {
+    use super::{
+        bracket_metric, bracket_retrieval_value, measured_at_or_below_floor, metrics_for_arm,
+        shuffled_index,
+    };
+    use crate::bench::capability::Capability;
+    use crate::bench::core::instance::QuestionType;
+    use crate::bench::core::outcome::{AnswerKind, QuestionResult, Verdict};
+    use crate::bench::report::shape::CapabilityBracketMetric;
+    use crate::bench::score::metrics::{CapabilityCoverage, CapabilityMetrics};
+    use crate::bench::score::retrieval::RetrievalStats;
+
+    fn retrieval_question() -> QuestionResult {
+        QuestionResult {
+            question_id: "q".into(),
+            question_type: QuestionType::SingleHop,
+            dataset_category: None,
+            question: "Where?".into(),
+            ground_truth: "Berlin".into(),
+            system_answer: String::new(),
+            answer_kind: AnswerKind::Single,
+            verdict: Verdict::NotJudged,
+            score: 0.0,
+            write_latency_ms: 0,
+            read_latency_ms: 0,
+            tokens_write: 0,
+            tokens_read: 0,
+            memories_retrieved: 1,
+            retrieved_memory_contents: vec!["Berlin".into()],
+            judge_reasoning: String::new(),
+            context_supported: None,
+            context_support_reasoning: String::new(),
+            ingestion_failed: false,
+            retrieval_failed: false,
+            write_attempted: 0,
+            write_stored: 0,
+            write_deduplicated: 0,
+        }
+    }
+
+    #[test]
+    fn shuffled_pairing_is_deterministic_and_non_self() {
+        assert_eq!(
+            (0..4).map(|i| shuffled_index(i, 4)).collect::<Vec<_>>(),
+            vec![Some(1), Some(2), Some(3), Some(0)]
+        );
+        assert_eq!(shuffled_index(0, 1), None);
+    }
+
+    #[test]
+    fn retrieval_only_brackets_do_not_warn_on_unjudged_accuracy() {
+        let metrics = CapabilityMetrics {
+            capability: Capability::FactRecall,
+            coverage: CapabilityCoverage::Covered,
+            count: 1,
+            graded_count: 0,
+            accuracy: None,
+            context_recall: None,
+            retrieval: Some(RetrievalStats {
+                recall_at_1: 1.0,
+                ..RetrievalStats::default()
+            }),
+            low_confidence: true,
+        };
+        assert_eq!(
+            bracket_metric(&metrics, true),
+            Some(CapabilityBracketMetric::RetrievalRecallAt1)
+        );
+        assert_eq!(bracket_retrieval_value(&metrics), Some(1.0));
+        assert!(!measured_at_or_below_floor(1.0, 0.0));
+    }
+
+    #[test]
+    fn unavailable_retrieval_metric_produces_no_bracket_or_floor_warning() {
+        let metrics = CapabilityMetrics {
+            capability: Capability::TemporalReasoning,
+            coverage: CapabilityCoverage::Covered,
+            count: 1,
+            graded_count: 0,
+            accuracy: None,
+            context_recall: None,
+            retrieval: None,
+            low_confidence: true,
+        };
+        assert_eq!(bracket_metric(&metrics, true), None);
+        assert_eq!(bracket_retrieval_value(&metrics), None);
+        assert!(!bracket_retrieval_value(&metrics)
+            .zip(Some(0.0))
+            .is_some_and(|(value, floor)| measured_at_or_below_floor(value, floor)));
+    }
+
+    #[test]
+    fn measured_arm_retrieval_survives_other_arm_aggregation() {
+        let measured = retrieval_question();
+        let none = QuestionResult {
+            retrieved_memory_contents: Vec::new(),
+            memories_retrieved: 0,
+            ..retrieval_question()
+        };
+        let one_arm = metrics_for_arm(std::slice::from_ref(&measured), &[]);
+        let four_arms = metrics_for_arm(&[measured.clone(), none.clone(), none.clone()], &[]);
+        let one_retrieval = one_arm.per_capability[0].retrieval.as_ref();
+        let four_retrieval = four_arms.per_capability[0].retrieval.as_ref();
+        assert_eq!(
+            four_retrieval.map(|r| r.recall_at_1),
+            one_retrieval.map(|r| r.recall_at_1)
+        );
+        assert_eq!(
+            four_retrieval.map(|r| r.recall_at_5),
+            one_retrieval.map(|r| r.recall_at_5)
+        );
+        assert_eq!(
+            four_retrieval.map(|r| r.ndcg_at_5),
+            one_retrieval.map(|r| r.ndcg_at_5)
+        );
+        assert_eq!(four_retrieval.map(|r| r.mrr), one_retrieval.map(|r| r.mrr));
+    }
+}
+
+#[cfg(test)]
+mod read_order_tests {
+    use super::{ReadPhase, READ_PHASE_ORDER};
+
+    #[test]
+    fn measured_retrieval_precedes_graph_capture() {
+        assert_eq!(
+            READ_PHASE_ORDER,
+            [ReadPhase::MeasuredRetrieval, ReadPhase::GraphCapture]
+        );
+    }
+}
+
+#[cfg(test)]
+mod ingest_failure_tests {
+    use super::{
+        is_loopback_registration_refusal, is_missing_llm_credential,
+        loopback_registration_refusal_message, missing_llm_credential_message,
+    };
+    use crate::client::harness::HarnessError;
+    use brain_db_sdk::wire::types::{ErrorCategoryWire, ErrorCodeWire, ErrorResponse};
+    use brain_db_sdk::BrainError;
+
+    fn sdk_error(code: ErrorCodeWire) -> HarnessError {
+        HarnessError::Sdk(BrainError::from_server(ErrorResponse {
+            code,
+            category: ErrorCategoryWire::Conflict,
+            message: "test failure".to_owned(),
+            details: None,
+            retry_after_ms: None,
+        }))
+    }
+
+    #[test]
+    fn only_missing_credential_is_fatal() {
+        assert!(is_missing_llm_credential(&sdk_error(
+            ErrorCodeWire::LlmCredentialMissing
+        )));
+        assert!(!is_missing_llm_credential(&sdk_error(
+            ErrorCodeWire::Internal
+        )));
+        assert!(!is_missing_llm_credential(&HarnessError::Sdk(
+            BrainError::Closed
+        )));
+    }
+
+    #[test]
+    fn missing_credential_message_leads_with_namespace_and_action() {
+        let message = missing_llm_credential_message("eval-test");
+        assert!(message.starts_with("namespace 'eval-test'"));
+        assert!(message.contains("Brain refuses every write"));
+        assert!(message.contains("extraction and HyPE are mandatory"));
+        assert!(message.contains("LLM_CREDENTIAL_PUT"));
+        assert!(message.contains("loopback"));
+        assert!(message.contains("brain-harness/.run/live/sidecar.sh"));
+    }
+
+    #[test]
+    fn loopback_registration_refusal_is_distinct_and_actionable() {
+        let error = HarnessError::Sdk(BrainError::from_server(ErrorResponse {
+            code: ErrorCodeWire::PermissionDenied,
+            category: ErrorCategoryWire::Authorization,
+            message: "requires a TLS, mTLS or loopback connection".to_owned(),
+            details: None,
+            retry_after_ms: None,
+        }));
+        assert!(is_loopback_registration_refusal(&error));
+        let message = loopback_registration_refusal_message("eval-test");
+        assert!(message.contains("no credential and I could not register one from here"));
+        assert!(message.contains("network-namespace"));
+        assert!(message.contains("key is bad"));
     }
 }
 
@@ -1425,6 +2595,7 @@ fn failed_question_result(
     QuestionResult {
         question_id: inst.question_id.clone(),
         question_type: inst.question_type,
+        dataset_category: inst.dataset_category.clone(),
         question: inst.question.clone(),
         ground_truth: inst.answer.clone(),
         system_answer: String::new(),
@@ -1529,5 +2700,68 @@ mod ordering_tests {
             merged.iter().map(|(i, _)| *i).collect::<Vec<_>>(),
             vec![0, 1, 2, 3, 4, 5]
         );
+    }
+}
+
+#[cfg(test)]
+mod graph_capture_tests {
+    use super::{
+        collect_graph_pages, graph_fetch_request, GraphFetchResponseFrame, GraphNode,
+        GRAPH_FETCH_MAX_PAGES,
+    };
+
+    fn page(next_cursor: Vec<u8>, label: &str) -> GraphFetchResponseFrame {
+        GraphFetchResponseFrame {
+            nodes: vec![GraphNode {
+                id: [label.as_bytes()[0]; 16],
+                kind: 0,
+                label: label.to_owned(),
+                type_qname: "brain:Thing".to_owned(),
+            }],
+            edges: Vec::new(),
+            next_cursor,
+            is_final: false,
+        }
+    }
+
+    #[test]
+    fn pagination_concatenates_pages_and_deduplicates_rows() {
+        let capture = collect_graph_pages(
+            vec![
+                Ok(page(vec![1], "a")),
+                Ok(page(Vec::new(), "b")),
+                Ok(page(Vec::new(), "a")),
+            ],
+            GRAPH_FETCH_MAX_PAGES,
+        );
+        assert!(capture.complete);
+        assert_eq!(capture.nodes.len(), 2);
+    }
+
+    #[test]
+    fn page_bound_marks_capture_incomplete() {
+        let capture = collect_graph_pages(vec![Ok(page(vec![1], "a")), Ok(page(vec![2], "b"))], 2);
+        assert!(!capture.complete);
+        assert_eq!(capture.nodes.len(), 2);
+    }
+
+    #[test]
+    fn fetch_error_preserves_prior_pages_and_message_without_propagating() {
+        let capture = collect_graph_pages(
+            vec![Ok(page(vec![1], "a")), Err("later page failed".to_owned())],
+            GRAPH_FETCH_MAX_PAGES,
+        );
+        assert!(!capture.complete);
+        assert_eq!(capture.nodes.len(), 1);
+        assert_eq!(capture.nodes[0].label, "a");
+        assert!(capture.edges.is_empty());
+        assert_eq!(capture.error.as_deref(), Some("later page failed"));
+    }
+
+    #[test]
+    fn memory_edges_are_never_requested_without_memories() {
+        let request = graph_fetch_request(Vec::new());
+        assert!(!request.include_memories);
+        assert!(!request.include_memory_edges);
     }
 }

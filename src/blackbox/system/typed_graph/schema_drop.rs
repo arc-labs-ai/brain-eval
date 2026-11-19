@@ -15,7 +15,7 @@ use std::net::SocketAddr;
 
 use brain_db_sdk::new_id;
 use brain_db_sdk::wire::types::{
-    schema_drop_target, SchemaDropRequest, SchemaGetRequest, SchemaUploadRequest,
+    schema_drop_target, SchemaDropRequest, SchemaGetRequest, SchemaScope, SchemaUploadRequest,
 };
 
 use super::super::ScenarioOutcome;
@@ -75,6 +75,7 @@ async fn run(endpoint: SocketAddr) -> Result<ScenarioOutcome, HarnessError> {
             allow_breaking: false,
             request_id: new_id(),
             act_as: None,
+            scope: SchemaScope::Namespace,
         })
         .await?;
     if !up.validation_errors.is_empty() {
@@ -100,6 +101,7 @@ async fn run(endpoint: SocketAddr) -> Result<ScenarioOutcome, HarnessError> {
             force: false,
             request_id: new_id(),
             act_as: None,
+            scope: SchemaScope::Namespace,
         })
         .await?;
 
@@ -176,6 +178,7 @@ async fn run(endpoint: SocketAddr) -> Result<ScenarioOutcome, HarnessError> {
             force: false,
             request_id: new_id(),
             act_as: None,
+            scope: SchemaScope::Namespace,
         })
         .await?;
 

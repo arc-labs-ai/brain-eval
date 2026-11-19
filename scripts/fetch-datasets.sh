@@ -6,6 +6,7 @@
 #   $DIR/locomo/locomo10.json
 #   $DIR/longmemeval/longmemeval_s.json
 #   $DIR/dmr/dmr.jsonl
+#   $DIR/beam/beam-100K.jsonl
 #
 # LoCoMo is fetched automatically from its stable raw GitHub URL. LongMemEval
 # and DMR are released through gated / large hosts (HuggingFace, Google Drive),
@@ -19,7 +20,7 @@ set -euo pipefail
 
 DIR="${BRAIN_EVAL_DATASETS_DIR:-$(pwd)/datasets}"
 echo "datasets dir: $DIR"
-mkdir -p "$DIR/locomo" "$DIR/longmemeval" "$DIR/dmr"
+mkdir -p "$DIR/locomo" "$DIR/longmemeval" "$DIR/dmr" "$DIR/beam"
 
 missing=0
 
@@ -77,6 +78,12 @@ echo "== DMR =="
 # start with; DMR is single-hop fact retrieval.)
 manual "DMR" "https://github.com/letta-ai/letta (MemGPT MSC/DMR data) — convert to the normalized dmr.jsonl shape above" \
        "$DIR/dmr/dmr.jsonl"
+
+echo "== BEAM-100K =="
+# Download the parquet source separately, then convert it offline. The Rust
+# loader intentionally reads only the committed JSONL shape.
+manual "BEAM-100K" "the BEAM-100K parquet source — run scripts/convert-beam.py SOURCE.parquet $DIR/beam/beam-100K.jsonl" \
+       "$DIR/beam/beam-100K.jsonl"
 
 echo
 if [[ "$missing" -eq 0 ]]; then

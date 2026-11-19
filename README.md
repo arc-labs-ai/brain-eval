@@ -4,6 +4,12 @@ Evaluation, benchmarking, and report generation for [Brain](https://github.com/a
 
 A client-side rig that talks to a running `brain-server` over the wire (via `brain-db-sdk`), drives a benchmark dataset through the cognitive ops loop (ENCODE → RECALL), judges answers against ground truth, and produces a `BenchmarkReport` in JSON + plain-text form.
 
+## Comparability limit
+
+Reports record dataset-byte hashes, question counts, pipeline commit and dirty-tree state, top-k contract evidence, context-budget behavior, and task completeness. The public leaderboard does not disclose its Overall weighting, denominator rules, judge model settings, rubric, or capability-score derivation. Our per-dataset metrics can be compared with published per-dataset numbers only under a stated protocol; our overall and per-capability figures are our aggregation and must not be presented as leaderboard-comparable scores.
+
+Each benchmark declares its retrieval signal metric. Smoke and DMR use substring recall; lexical-stress and paraphrase-stress are deliberate no-overlap sets, so their substring recall is not meaningful and context recall carries the signal; LoCoMo and LongMemEval are free-form and use context recall. Reports name this metric beside the retrieval figures while retaining the other diagnostics.
+
 ## What this crate is
 
 | Layer | Purpose |
@@ -145,6 +151,22 @@ stops showing one, which is how MRR came to be missing from all three in the
 first place.
 
 ## Quick start
+
+### Offline dataset matrix
+
+Use the dataset matrix as a cheap health check before any evaluation. It loads
+each benchmark without contacting a server or ingesting data, reports available
+instance counts and question types, marks missing optional datasets as
+`UNAVAILABLE` with their expected path, and shows which capability axes are
+reachable:
+
+```bash
+BRAIN_EVAL_DATASETS_DIR="$HOME/.brain-eval-datasets" cargo run --bin brain-eval -- matrix
+```
+
+The command covers smoke, lexical-stress, paraphrase-stress,
+supersession-stress, DMR, LongMemEval-S, and LoCoMo. A malformed dataset still
+fails the check so corrupt input is not mistaken for an unavailable dataset.
 
 ### Build
 
@@ -289,7 +311,8 @@ full paid run.
 ### What the numbers mean
 
 - `meta.judge_type` records which judge actually scored the run (see [Judges](#judges)). On the default heuristic judge, numbers are cross-comparable for `single-session-user` and `single-session-preference` questions but **directional only** for `multi-session`, `temporal-reasoning`, `knowledge-update`, `abstention`. Use the LLM judge (Step 6) before quoting numbers against [Wu et al.'s published Table 4](https://arxiv.org/abs/2410.10813) or the competitor baselines.
-- `metrics.tokens.*` are all `0` — Brain's wire doesn't surface per-request token counts to the SDK yet. Honest zeros, not invented numbers.
+- `metrics.tokens.*` render as `unavailable` in text and serialize as `null`. Brain's wire protocol carries no token counts on `EncodeResponse`, `EncodeTrace`, `RecallResponseFrame`, or `RecallTrace`, so this is a protocol limitation, not a measurement of zero. Do not report `0 tokens` as a finding.
+- Reports for benchmarks with dataset-native category tags include a **Per-category accuracy** section. LoCoMo uses categories `1`–`5`: single-hop, multi-hop, temporal, open-domain, and adversarial / unanswerable. The table reports each category's question count, graded count, and accuracy; untagged benchmarks do not get this section. Its figures are descriptive slices, not permission to quote a category-subset score: the published LoCoMo protocol uses a five-category denominator including adversarial category 5, and a well-known published figure inflated its score by roughly 25 points by dropping category 5 while still counting correct abstentions.
 - `metrics.write_quality.*` reflects the substrate's fingerprint dedupe behaviour (driven by `EncodeBuilder::deduplicate(true)` in the harness).
 
 ### Zero-config smoke run (Recall@1 canary)
@@ -414,19 +437,26 @@ brain-eval/
 | `BRAIN_EVAL_ENDPOINT` | `127.0.0.1:9090` | Brain-server endpoint. |
 | `BRAIN_EVAL_DATASETS_DIR` | _(unset)_ | Root containing `dmr/dmr.jsonl`, etc. |
 | `BRAIN_EVAL_MAX_QUESTIONS` | _(unset = all)_ | Smoke-mode cap. |
-| `BRAIN_EVAL_TOP_K` | `50` | `top_k` (max_results) passed to RECALL. |
+| `BRAIN_EVAL_TOP_K` | `100` | `top_k` (max_results) passed to RECALL. Formal leaderboard runs use `100`. Clamped to the server's ceiling of `1000`; a larger value logs a warning and runs at `1000`. The server clamps an over-cap value silently rather than refusing it, so an unclamped request would label `recall@k` / `nDCG@k` with a cut-off that was never applied. `0` means "use the server default". |
 | `BRAIN_EVAL_RETRIEVAL_ONLY` | _(unset = off)_ | Truthy (`1`/`true`) skips answer synthesis and both judges — zero LLM calls per question. Verdicts come back `NotJudged`, accuracy is scored over graded questions only, and the retrieval metrics (recall@k, nDCG@k, MRR) carry the signal. See [Retrieval-only runs](#retrieval-only-runs). |
+| `BRAIN_EVAL_ARMS` | `measured` | Comma-separated retrieval arms: `none` (floor), `oracle` (ceiling), and `shuffled` (wrong-memory mutation), alongside the always-present measured arm. |
 | `BRAIN_EVAL_OUTPUT_DIR` | `target/eval-reports` | Where reports land. |
 | `BRAIN_EVAL_FORMATS` | `json,text` | Comma list of `json` / `text`. |
 | `BRAIN_EVAL_QUESTION_TYPES` | _(unset = all)_ | Comma list restricting the run to specific question-type tags (e.g. `single_hop`). |
 | `BRAIN_EVAL_PERSIST_SPACES` | _(unset)_ | Write the per-conversation `space_id` manifest here during an ingesting run. |
 | `BRAIN_EVAL_READ_ONLY_SPACES` | _(unset)_ | Skip ingest; reconnect to the spaces in this manifest and only retrieve/judge. |
+| `BRAIN_EVAL_REPETITIONS` | `3` | Number of stability repetitions. With `BRAIN_EVAL_REPEAT_SCOPE=read`, ingest runs once and later repetitions reuse the same spaces. Set to `1` for the historical single-run behaviour. |
+| `BRAIN_EVAL_REPEAT_SCOPE` | `read` | Stability scope: `read` is the fast inner loop over one ingest and does **not** cover ingest-induced variance; `full` repeats ingest and read, so it includes that variance and is the scope required for a quotable figure. `full` multiplies the roughly 118-second-per-question derived-ingest cost by the repetition count. |
+| `BRAIN_EVAL_STABILITY_TOLERANCE` | `0` | Maximum allowed spread (max − min) for each headline and per-capability figure. A larger spread labels the figure **UNSTABLE**, refuses to publish it as a result, and exits non-zero. |
 | `BRAIN_EVAL_ADMIN_SECRET` | _(unset)_ | Admin bearer secret — **required** to mint data-plane keys against an **external** server; must equal the server's own `BRAIN__ADMIN__TOKEN` (the docker-boot harness sets this itself). See [Authentication](#authentication-mandatory). |
 | `BRAIN_EVAL_ADMIN_PORT` | `9092` | Admin listener port on the endpoint host. |
 | `BRAIN_EVAL_NAMESPACE` | `eval` | Tenant namespace minted keys bind to. |
-| `BRAIN_EVAL_NO_DRAIN` | _(unset = drain)_ | Truthy (`1`/`true`/`yes`/`on`) skips waiting for the async write-time extraction pipeline (entity/statement/relation + statement embedding) to plateau before reading — reads against the live, still-settling graph instead. |
-| `BRAIN_EVAL_DRAIN_ADMIN_PORT` | `9091` | Metrics port polled for the extraction-drain plateau check above (the server's public `/metrics`, not the admin plane). |
-| `BRAIN_EVAL_FULL_TRACE` | _(unset = on)_ | Default ON. Captures per-read stage detail into `*.run.json` (each question's `QUERY_TRACE` plan trace + the extracted graph per retrieved memory) and per-write detail (the extracted graph per stored memory). Adds a few server round-trips per question and per stored memory. Set falsey (`0`/`false`/`no`/`off`) to skip the heavy captures on a large run. |
+| `BRAIN_EVAL_NO_DRAIN` | _(unset = health check)_ | Truthy (`1`/`true`/`yes`/`on`) skips the secondary async write-time extraction health check. It does not control read safety; `BRAIN_EVAL_INGEST_WAIT` controls whether each write waits for indexing. |
+| `BRAIN_EVAL_DRAIN_ADMIN_PORT` | `9091` | Metrics port polled for the secondary extraction-health check above (the server's public `/metrics`, not the admin plane). |
+| `BRAIN_EVAL_INGEST_WAIT` | `derived` | `derived` waits for embedding and index insertion before each write is acknowledged; `ack` opts into faster, ungated ingest. Derived ingest is substantially slower, but it keeps benchmark reads from racing indexing so the reported number measures retrieval quality rather than indexing lag. |
+| `BRAIN_EVAL_FULL_TRACE` | _(unset = off)_ | Default OFF. An explicit truthy value (`1`/`true`/`yes`/`on`) opts in to full-trace capture in `*.run.json`: a bounded, paginated `GRAPH_FETCH` export taken once per conversation space, rather than one extraction lookup per stored memory. It costs extra server round-trips (roughly 20 for a full run instead of 5,882), so leave it off for a large run. |
+| `BRAIN_EVAL_WRITE_TRACE` | _(unset = on)_ | Default ON. Retains each encode's client issue/return timestamps, text hash, server trace timeline, and total latency in `*.run.json`; stage distributions include median, p95, failures, and timeouts. Set falsey to avoid this trace payload. |
+| `BRAIN_EVAL_STAGE_SUBSCRIBE` | _(unset = on)_ | Default ON. Opens a SUBSCRIBE stream during ingest to observe `StageCompleted` events and record fully-written timestamps. If disabled or unavailable, ingest continues and the report marks completion observation incomplete. |
 | `BRAIN_EVAL_RESTART_RECOVERY` | _(unset)_ | `1` adds the (slower, docker-booting) restart-recovery gate to `brain-eval acceptance`. |
 | `BRAIN_EVAL_SOAK_SECS` | `5` | Soak run duration for `brain-eval soak`. |
 | `BRAIN_EVAL_JUDGE_MODEL` | _(unset)_ | `live-llm` only: override the judge's model (else `BRAIN__LLM__MODEL`, else `gpt-4o-mini`). See [Judges](#judges). |
@@ -503,13 +533,13 @@ JSON array. Each sample carries one conversation + many QA pairs sharing it. The
 ]
 ```
 
-Category mapping: `1 → SingleHop`, `2 → MultiHop`, `3 → Temporal`, `4 → Other`, `5 → Adversarial`. **Adversarial (category 5) is included in the denominator** per the standard protocol — see `datasets/locomo.rs` for the methodology footnote.
+Category mapping: `1 → SingleHop`, `2 → MultiHop`, `3 → Temporal`, `4 → open-domain`, `5 → Adversarial / unanswerable`. **Adversarial (category 5) is included in the denominator** per the standard protocol — see `datasets/locomo.rs` for the methodology footnote.
 
 ## Design notes
 
 - **Per-question space isolation.** Each `EvalRunner` group spins up a fresh `BrainEvalHarness` with a fresh `SpaceId`. Brain routes by `BLAKE3(space_uuid) mod shard_count`, so two harnesses with different space ids touch independent slices of substrate state. This is the natural isolation primitive for benchmark questions — no "scope" or "namespace" wrapper needed.
 - **Honest numbers.** `BenchmarkMeta.judge_type` records which judge actually scored a run (see [Judges](#judges)), so a run that partially fell back from the LLM judge to the heuristic is never misreported as fully LLM-judged.
-- **No invented features.** Brain's wire today doesn't surface per-request token counts to the SDK, so `tokens_write` and `tokens_read` are zeros until the wire grows the fields. Better an honest zero than an invented number.
+- **No invented features.** Brain's wire today doesn't surface per-request token counts to the SDK, so token metrics are unavailable (`unavailable` in text, `null` in JSON) until the wire grows the fields. This is a protocol limitation, not an observed zero.
 - **Single-shard scope.** Each connection is pinned to one shard at AUTH (spec §12/02). Multi-shard spaces are v2; this eval crate runs the v1 single-shard contract.
 
 Authoritative source: `spec/19_benchmarks/ (in the brain-db repo)` — read before adding any new benchmark dimension.

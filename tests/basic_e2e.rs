@@ -42,6 +42,7 @@ fn deterministic_single_hop(n: usize) -> Vec<EvalInstance> {
                 question: question.to_string(),
                 answer: answer.to_string(),
                 question_type: QuestionType::SingleHop,
+                dataset_category: None,
                 conversation_id: None,
                 sessions: vec![Session {
                     session_id: format!("sess-{i}"),

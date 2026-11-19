@@ -78,11 +78,15 @@ use serde::Deserialize;
 
 use crate::bench::core::benchmark::{Benchmark, EvalError};
 use crate::bench::core::instance::{EvalInstance, QuestionType, Session, TurnRecord};
+use crate::bench::score::metrics::SignalMetric;
 
 /// LoCoMo — drives the hybrid path under multi-hop / adversarial load.
 pub struct LocomoBenchmark;
 
 impl Benchmark for LocomoBenchmark {
+    fn signal_metric(&self) -> SignalMetric {
+        SignalMetric::ContextRecall
+    }
     fn id(&self) -> &'static str {
         "locomo"
     }
@@ -109,6 +113,10 @@ impl Benchmark for LocomoBenchmark {
             sample.expand_into(&mut out);
         }
         Ok(out)
+    }
+
+    fn dataset_files(&self, datasets_dir: &Path) -> Vec<std::path::PathBuf> {
+        vec![datasets_dir.join("locomo").join("locomo10.json")]
     }
 
     /// LoCoMo expects free-form answers; reliable scoring needs an LLM
@@ -264,6 +272,7 @@ impl LocomoSample {
                 question: qa.question,
                 answer,
                 question_type,
+                dataset_category: qa.category.map(|category| category.to_string()),
                 conversation_id: Some(conv_id.clone()),
                 sessions: sessions.clone(),
             });

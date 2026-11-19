@@ -16,6 +16,9 @@ pub struct EvalInstance {
     /// The evaluation dimension this question targets (used for the
     /// per-dimension accuracy breakdown).
     pub question_type: QuestionType,
+    /// Dataset-native category label when the source provides one.
+    #[serde(default)]
+    pub dataset_category: Option<String>,
     /// Optional conversation key — instances sharing the same
     /// `conversation_id` are ingested once and queried per-question.
     /// `None` means each question gets its own isolated session.
@@ -72,6 +75,8 @@ pub enum QuestionType {
     Abstention,
     /// Preference recall (likes / dislikes / favorites).
     Preference,
+    /// Applying a remembered rule or workflow to a concrete case.
+    ContextExecution,
     /// Adversarial / unanswerable (LoCoMo category 5).
     Adversarial,
     /// Catch-all for benchmark types that don't map cleanly.
@@ -89,6 +94,7 @@ impl QuestionType {
             Self::KnowledgeUpdate => "knowledge_update",
             Self::Abstention => "abstention",
             Self::Preference => "preference",
+            Self::ContextExecution => "context_execution",
             Self::Adversarial => "adversarial",
             Self::Other => "other",
         }

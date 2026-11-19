@@ -26,9 +26,12 @@ pub use judge::judge_answer_heuristic;
 pub use latency::{compute_latency_stats, LatencyStats};
 pub use meta_judge::{disagreement_rate, meta_evaluate, JudgeMetaReport, LabeledVerdict};
 pub use metrics::{
-    compute_full_metrics, DimensionMetrics, EvalMetrics, TokenStats, WriteQualityMetrics,
+    compute_full_metrics, ConversationWriteCounts, DimensionMetrics, EvalMetrics, TokenStats,
+    WriteQualityMetrics,
 };
 pub use retrieval::{ndcg_at_k, recall_at_k, RetrievalStats};
 pub use stats::{
-    bootstrap_ci, bootstrap_ci_seeded, noise_band, regressed, ConfidenceInterval, NoiseBand,
+    aggregate_stage_latency, bootstrap_ci, bootstrap_ci_seeded, metric_stability, noise_band,
+    regressed, ConfidenceInterval, MetricStability, NoiseBand, StabilityReport, StabilityVerdict,
+    StageLatencySample, StageLatencyStats,
 };

@@ -36,6 +36,7 @@ use std::path::Path;
 
 use crate::bench::core::benchmark::{Benchmark, EvalError};
 use crate::bench::core::instance::{EvalInstance, QuestionType, Session, TurnRecord};
+use crate::bench::score::metrics::SignalMetric;
 
 /// Compiled-in paraphrase-stress benchmark.
 pub struct ParaphraseStressBenchmark;
@@ -296,6 +297,9 @@ impl ParaphraseStressBenchmark {
 }
 
 impl Benchmark for ParaphraseStressBenchmark {
+    fn signal_metric(&self) -> SignalMetric {
+        SignalMetric::ContextRecall
+    }
     fn id(&self) -> &'static str {
         "paraphrase-stress"
     }
@@ -329,6 +333,7 @@ impl Benchmark for ParaphraseStressBenchmark {
                 question: t.question.clone(),
                 answer: t.gold.clone(),
                 question_type: t.qtype,
+                dataset_category: None,
                 conversation_id: Some(CONVERSATION_ID.to_owned()),
                 sessions: vec![session.clone()],
             })

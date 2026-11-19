@@ -27,6 +27,7 @@ use std::path::Path;
 
 use crate::bench::core::benchmark::{Benchmark, EvalError};
 use crate::bench::core::instance::{EvalInstance, QuestionType, Session, TurnRecord};
+use crate::bench::score::metrics::SignalMetric;
 
 /// Compiled-in lexical-stress benchmark.
 pub struct LexicalStressBenchmark;
@@ -145,6 +146,9 @@ impl LexicalStressBenchmark {
 }
 
 impl Benchmark for LexicalStressBenchmark {
+    fn signal_metric(&self) -> SignalMetric {
+        SignalMetric::ContextRecall
+    }
     fn id(&self) -> &'static str {
         "lexical-stress"
     }
@@ -176,6 +180,7 @@ impl Benchmark for LexicalStressBenchmark {
                 question: (*question).to_owned(),
                 answer: (*gold).to_owned(),
                 question_type: *qtype,
+                dataset_category: None,
                 conversation_id: Some(CONVERSATION_ID.to_owned()),
                 sessions: vec![session.clone()],
             })
@@ -262,5 +267,13 @@ mod tests {
     #[test]
     fn requires_synthesis_is_true() {
         assert!(LexicalStressBenchmark.requires_synthesis());
+    }
+
+    #[test]
+    fn no_overlap_declares_context_recall_as_signal() {
+        assert_eq!(
+            LexicalStressBenchmark.signal_metric(),
+            SignalMetric::ContextRecall
+        );
     }
 }

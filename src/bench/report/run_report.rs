@@ -19,13 +19,17 @@
 use serde::{Deserialize, Serialize};
 
 use brain_db_sdk::wire::types::{
-    GraphEnrichment, MemoryResult, QueryTraceResponse, RetrieverNameWire,
+    GraphEnrichment, MemoryResult, QueryTraceResponse, RetrieverNameWire, StageKind, StageOutcome,
 };
 
 use crate::bench::config::RunConfig;
 use crate::bench::core::outcome::QuestionResult;
-use crate::bench::report::shape::{BenchmarkMeta, CompetitorRow};
+use crate::bench::report::shape::{
+    BenchmarkMeta, CompetitorRow, ContextBudget, ContractEvidence, DatasetBundle, QuestionCounts,
+    TaskCompleteness,
+};
 use crate::bench::score::metrics::{EvalMetrics, WriteQualityMetrics};
+use crate::bench::score::stats::StageLatencyStats;
 use crate::client::metrics::PrometheusMetrics;
 
 /// The current [`RunReport`] schema version. Bumped on any
@@ -34,8 +38,8 @@ use crate::client::metrics::PrometheusMetrics;
 /// - **v1** — the original exhaustive artifact.
 /// - **v2** — adds stage-level detail per read and per write: a
 ///   [`QuestionRecord::plan_trace`] (the server's `QUERY_TRACE` output), a
-///   per-retrieved-memory [`RetrievedMemory::graph`], and a per-stored-memory
-///   [`ConversationWrite::memory_extractions`]. All additive and optional, so
+///   per-retrieved-memory [`RetrievedMemory::graph`], and a conversation-wide
+///   [`ConversationWrite::memory_extractions`] graph export. All additive and optional, so
 ///   a v1 consumer keeps deserializing.
 pub const RUN_REPORT_SCHEMA_VERSION: u32 = 2;
 
@@ -118,6 +122,9 @@ pub struct RunMetadata {
     pub benchmark_url: String,
     /// How many instances were loaded (post type/count filtering).
     pub instance_count: usize,
+    /// Full loaded benchmark size before filters and caps, when known.
+    #[serde(default)]
+    pub full_instance_count: Option<usize>,
     /// Endpoint the harness connected to (`ip:port`).
     pub endpoint: String,
     /// Tenant namespace minted keys bound to.
@@ -136,6 +143,9 @@ pub struct RunMetadata {
     pub judge_type: String,
     /// Judge model, or `"heuristic"`.
     pub judge_model: String,
+    /// Whether answer judging was skipped for a retrieval-only run.
+    #[serde(default)]
+    pub retrieval_only: bool,
     /// Judge prompt version.
     pub judge_prompt_version: String,
     /// Hex sha256 of the rendered judge templates.
@@ -144,12 +154,57 @@ pub struct RunMetadata {
     pub judge_temperature: f64,
     /// How many questions fell back to the heuristic grader.
     pub judge_heuristic_fallbacks: usize,
-    /// brain-eval version reporting this run.
-    pub brain_version: String,
+    /// Build identifier reported by the measured Brain server.
+    #[serde(default)]
+    pub server_version: String,
+    /// brain-eval's own crate version.
+    #[serde(default)]
+    pub brain_eval_version: String,
+    /// Build profile of the eval binary.
+    #[serde(default)]
+    pub build_profile: String,
+    /// Concurrent conversations in flight.
+    #[serde(default)]
+    pub concurrency: usize,
+    /// RECALL cap used as top-k.
+    #[serde(default)]
+    pub top_k: u32,
+    /// Number of stability repetitions.
+    #[serde(default)]
+    pub repetitions: usize,
     /// Run start, Unix nanos.
     pub run_started_unix_nanos: u128,
     /// Run finish, Unix nanos — captured after the whole run completes.
     pub run_finished_unix_nanos: u128,
+    /// ENCODE completion policy used by benchmark ingest.
+    #[serde(default)]
+    pub ingest_wait: crate::bench::config::IngestWaitMode,
+    /// Scope used for repeated stability observations.
+    #[serde(default)]
+    pub repeat_scope: crate::bench::config::RepeatScope,
+    /// Dataset bytes and counts used by this run.
+    #[serde(default)]
+    pub dataset_bundles: Vec<DatasetBundle>,
+    /// Totals per question type and dataset category; publication is gated on
+    /// these counts matching a baseline, since disagreement means the runs
+    /// did not evaluate the same set.
+    #[serde(default)]
+    pub question_counts: QuestionCounts,
+    /// Repository commit and dirty-tree state.
+    #[serde(default)]
+    pub pipeline_code: crate::bench::config::PipelineCodeProvenance,
+    /// Input budget applied and anything trimmed to fit it.
+    #[serde(default)]
+    pub context_budget: ContextBudget,
+    /// Returned sets that exceeded `top_k` or otherwise failed contract
+    /// validation; these are errors, not content to trim away silently.
+    #[serde(default)]
+    pub contract_errors: ContractEvidence,
+    /// Failed, missing, and duplicated task counts; any non-zero value means
+    /// the run does not meet the publication bar because every task must
+    /// succeed.
+    #[serde(default)]
+    pub task_completeness: TaskCompleteness,
 }
 
 impl RunMetadata {
@@ -170,6 +225,7 @@ impl RunMetadata {
             benchmark_name: meta.benchmark_name.clone(),
             benchmark_url: meta.benchmark_url.clone(),
             instance_count: meta.instance_count,
+            full_instance_count: meta.full_instance_count,
             endpoint: config.endpoint.to_string(),
             namespace: config.namespace.clone(),
             max_results: config.max_results,
@@ -178,13 +234,27 @@ impl RunMetadata {
             mode,
             judge_type: meta.judge_type.clone(),
             judge_model: meta.judge_model.clone(),
+            retrieval_only: meta.retrieval_only,
             judge_prompt_version: meta.judge_prompt_version.clone(),
             judge_prompt_sha256: meta.judge_prompt_sha256.clone(),
             judge_temperature: meta.judge_temperature,
             judge_heuristic_fallbacks: meta.judge_heuristic_fallbacks,
-            brain_version: meta.brain_version.clone(),
+            server_version: meta.server_version.clone(),
+            brain_eval_version: meta.brain_eval_version.clone(),
+            build_profile: meta.build_profile.clone(),
+            concurrency: meta.concurrency,
+            top_k: meta.top_k,
+            repetitions: meta.repetitions,
             run_started_unix_nanos: meta.run_started_unix_nanos,
             run_finished_unix_nanos,
+            ingest_wait: meta.ingest_wait,
+            repeat_scope: meta.repeat_scope,
+            dataset_bundles: meta.dataset_bundles.clone(),
+            question_counts: meta.question_counts.clone(),
+            pipeline_code: meta.pipeline_code.clone(),
+            context_budget: meta.context_budget.clone(),
+            contract_errors: meta.contract_errors.clone(),
+            task_completeness: meta.task_completeness.clone(),
         }
     }
 }
@@ -207,6 +277,9 @@ pub struct WriteReport {
     /// The final drain-barrier plateau, when the run waited on one.
     #[serde(default)]
     pub drain: Option<DrainBarrierStats>,
+    /// Per-stage latency distributions across encode traces in this run.
+    #[serde(default)]
+    pub stage_latency: Vec<StageLatencyStats>,
 }
 
 /// The extracted typed-graph for one memory, flattened to display strings.
@@ -333,15 +406,92 @@ pub struct ConversationWrite {
     /// discarded after counting.
     #[serde(default)]
     pub stored_memory_ids: Vec<String>,
-    /// Per-stored-memory extraction detail: what the async typed-graph
-    /// extractor produced for each id in `stored_memory_ids`. Populated only
-    /// when full-trace capture is on (`BRAIN_EVAL_FULL_TRACE`), and only for
-    /// stored memories whose graph could be re-fetched; empty otherwise. This
-    /// is per-memory detail alongside the aggregate [`ExtractionHealth`].
+    /// Conversation-wide graph export from `GRAPH_FETCH`, when capture was
+    /// enabled and completed successfully. This is not per-stored-memory
+    /// detail; at most one export is recorded for the conversation.
     #[serde(default)]
     pub memory_extractions: Vec<MemoryExtraction>,
+    /// Whether the conversation-wide `GRAPH_FETCH` capture completed.
+    #[serde(default)]
+    pub extraction_capture_complete: bool,
+    /// Error from the conversation-wide `GRAPH_FETCH` capture, if any.
+    #[serde(default)]
+    pub extraction_capture_error: Option<String>,
+    /// Client timestamps and server stage timeline for every attempted memory.
+    #[serde(default)]
+    pub memory_lifecycles: Vec<MemoryLifecycle>,
+    /// Whether the completion stream was unavailable or ended before all
+    /// pending stages could be reconciled.
+    #[serde(default)]
+    pub completion_observation_incomplete: bool,
+    /// Pending stages reported by ENCODE acknowledgements.
+    #[serde(default)]
+    pub pending_stage_count: usize,
+    /// Pending stages for which no matching completion was observed.
+    #[serde(default)]
+    pub unobserved_pending_stage_count: usize,
     /// `true` if any session in this conversation failed to ingest.
     pub ingest_failed: bool,
+}
+
+/// Durable write timing detail for one attempted memory.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct MemoryLifecycle {
+    /// Decimal memory id returned by ENCODE.
+    pub memory_id: String,
+    /// Log sequence number used to correlate subscription events.
+    #[serde(default)]
+    pub lsn: u64,
+    /// Stable hash of the submitted text.
+    pub text_sha256: String,
+    /// Client issue timestamp, Unix nanoseconds.
+    pub issued_at_unix_nanos: u128,
+    /// Client response timestamp, Unix nanoseconds.
+    pub returned_at_unix_nanos: u128,
+    /// Background stages still outstanding when ENCODE acknowledged.
+    #[serde(default)]
+    pub pending_stages: Vec<StageKind>,
+    /// Stage completions observed after acknowledgement.
+    #[serde(default)]
+    pub observed_completions: Vec<ObservedStageCompletion>,
+    /// Arrival time of the last observed pending-stage completion, when all
+    /// pending stages were observed.
+    #[serde(default)]
+    pub fully_written_at_unix_nanos: Option<u128>,
+    /// Sum of validate/embed/reserve/persist durations.
+    pub synchronous_latency_us: u64,
+    /// Sum of asynchronous derivation-stage durations.
+    pub async_latency_us: u64,
+    /// Client-composed estimate of when async work began, based on durations.
+    pub estimated_async_started_at_unix_nanos: u128,
+    /// End-to-end server trace duration, when returned.
+    #[serde(default)]
+    pub total_latency_us: Option<u64>,
+    /// Ordered synchronous and asynchronous server stages.
+    #[serde(default)]
+    pub stages: Vec<MemoryLifecycleStage>,
+}
+
+/// One stage completion received from SUBSCRIBE.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ObservedStageCompletion {
+    /// Completed background stage.
+    pub stage_kind: StageKind,
+    /// Server completion outcome.
+    pub outcome: StageOutcome,
+    /// Client wall-clock arrival timestamp, Unix nanoseconds.
+    pub observed_at_unix_nanos: u128,
+}
+
+/// One stage in a memory's ordered encode timeline.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct MemoryLifecycleStage {
+    /// Stage name.
+    pub name: String,
+    /// Stage status (`ok`, `failed`, `timeout`, or `skipped`).
+    pub status: String,
+    /// Server-reported duration.
+    pub latency_us: u64,
 }
 
 /// Server-side extraction health, scraped from the extractor metrics.
@@ -626,12 +776,14 @@ impl FailureAttribution {
     }
 }
 
-/// Map a wire retriever family to its lower-case name.
+/// Map a wire retriever family to its lower-case name, preserving newer
+/// unrecognised values as `unknown` rather than assigning a known family.
 fn retriever_name(r: RetrieverNameWire) -> &'static str {
     match r {
         RetrieverNameWire::Semantic => "semantic",
         RetrieverNameWire::Lexical => "lexical",
         RetrieverNameWire::Graph => "graph",
+        RetrieverNameWire::Unknown => "unknown",
     }
 }
 
@@ -729,6 +881,7 @@ brain_extractor_items_written_total{shard=\"0\",item_kind=\"relation\"} 1
         let record = QuestionRecord {
             result: QuestionResult {
                 question_id: "q1".to_owned(),
+                dataset_category: None,
                 question_type: QuestionType::SingleHop,
                 question: "Where does Alice work?".to_owned(),
                 ground_truth: "Acme Corporation".to_owned(),
@@ -803,6 +956,12 @@ brain_extractor_items_written_total{shard=\"0\",item_kind=\"relation\"} 1
                     relations: Vec::new(),
                 },
             }],
+            extraction_capture_complete: true,
+            extraction_capture_error: None,
+            memory_lifecycles: Vec::new(),
+            completion_observation_incomplete: false,
+            pending_stage_count: 0,
+            unobserved_pending_stage_count: 0,
             ingest_failed: false,
         };
         let json = serde_json::to_string(&cw).expect("serialize");
@@ -823,6 +982,8 @@ brain_extractor_items_written_total{shard=\"0\",item_kind=\"relation\"} 1
         }"#;
         let cw: ConversationWrite = serde_json::from_str(v1).expect("v1 deserialize");
         assert!(cw.memory_extractions.is_empty());
+        assert!(!cw.extraction_capture_complete);
+        assert_eq!(cw.extraction_capture_error, None);
     }
 
     #[test]

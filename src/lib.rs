@@ -36,7 +36,10 @@
 //! let config = RunConfig::default_for(endpoint);
 //! let runner = EvalRunner::new(config, dmr_competitor_baselines);
 //! let report = runner.run(&DmrBenchmark).await?;
-//! println!("accuracy: {:.3}", report.metrics.accuracy);
+//! match report.metrics.accuracy {
+//!     Some(accuracy) => println!("accuracy: {accuracy:.3}"),
+//!     None => println!("accuracy: not measured"),
+//! }
 //! # Ok(()) }
 //! ```
 
@@ -57,6 +60,6 @@
 pub mod bench;
 pub mod blackbox;
 pub mod client;
-/// Shared LLM HTTP client for the `live-llm` synthesis + judge paths.
-#[cfg(feature = "live-llm")]
+/// Shared LLM configuration and HTTP client backing credential provisioning,
+/// the `live-llm` judge, and answer synthesis paths.
 pub mod llm;

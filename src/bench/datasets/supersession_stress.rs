@@ -26,6 +26,7 @@ use std::path::Path;
 
 use crate::bench::core::benchmark::{Benchmark, EvalError};
 use crate::bench::core::instance::{EvalInstance, QuestionType, Session, TurnRecord};
+use crate::bench::score::metrics::SignalMetric;
 
 /// Compiled-in supersession-stress benchmark.
 pub struct SupersessionStressBenchmark;
@@ -176,6 +177,9 @@ impl SupersessionStressBenchmark {
 }
 
 impl Benchmark for SupersessionStressBenchmark {
+    fn signal_metric(&self) -> SignalMetric {
+        SignalMetric::ContextRecall
+    }
     fn id(&self) -> &'static str {
         "supersession-stress"
     }
@@ -208,6 +212,7 @@ impl Benchmark for SupersessionStressBenchmark {
                 question: p.current_question.clone(),
                 answer: p.current_gold.clone(),
                 question_type: QuestionType::KnowledgeUpdate,
+                dataset_category: None,
                 conversation_id: Some(CONVERSATION_ID.to_owned()),
                 sessions: vec![session.clone()],
             });
@@ -216,6 +221,7 @@ impl Benchmark for SupersessionStressBenchmark {
                 question: p.prior_question.clone(),
                 answer: p.prior_gold.clone(),
                 question_type: QuestionType::Temporal,
+                dataset_category: None,
                 conversation_id: Some(CONVERSATION_ID.to_owned()),
                 sessions: vec![session.clone()],
             });

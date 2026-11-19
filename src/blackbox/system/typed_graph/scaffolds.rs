@@ -45,7 +45,7 @@ use std::net::SocketAddr;
 
 use brain_db_sdk::new_id;
 use brain_db_sdk::wire::types::{
-    EntityCreateRequest, EntityResolveRequest, EvidenceRefWire, SchemaUploadRequest,
+    EntityCreateRequest, EntityResolveRequest, EvidenceRefWire, SchemaScope, SchemaUploadRequest,
     StatementCreateRequest, StatementGetRequest, StatementKindWire, StatementListRequest,
     StatementObjectWire, StatementValueWire,
 };
@@ -135,6 +135,7 @@ async fn run_schema_transition(endpoint: SocketAddr) -> Result<ScenarioOutcome, 
             allow_breaking: false,
             request_id: new_id(),
             act_as: None,
+            scope: SchemaScope::Namespace,
         })
         .await?;
     if !anchor_up.validation_errors.is_empty() {
@@ -199,6 +200,7 @@ async fn run_schema_transition(endpoint: SocketAddr) -> Result<ScenarioOutcome, 
             allow_breaking: false,
             request_id: new_id(),
             act_as: None,
+            scope: SchemaScope::Namespace,
         })
         .await?;
     if !up.validation_errors.is_empty() {
@@ -266,6 +268,7 @@ async fn run_contradiction(endpoint: SocketAddr) -> Result<ScenarioOutcome, Harn
             allow_breaking: false,
             request_id: new_id(),
             act_as: None,
+            scope: SchemaScope::Namespace,
         })
         .await?;
     if !up.validation_errors.is_empty() {

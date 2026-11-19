@@ -19,12 +19,17 @@
 //!   one unified real-memory path and the router shapes the result.
 
 use std::net::SocketAddr;
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
+use brain_db_sdk::transport::BrainStream;
 use brain_db_sdk::wire::types::{
-    AnswerKindWire, MemoryResult, RecallScopeWire, WireMemoryId, WireUuid,
+    AnswerKindWire, EncodeTraceStageStatus, EventType, MemoryResult, RecallScopeWire, StageKind,
+    StageOutcome, SubscribeRequest, SubscriptionEvent, SubscriptionFilter, WaitMode, WireMemoryId,
+    WireUuid,
 };
 use brain_db_sdk::{Auth, BrainClient, BrainError, ClientConfig, EncodeBuilder, RecallBuilder};
+use sha2::{Digest, Sha256};
+use tracing::info;
 
 use crate::bench::core::instance::TurnRecord;
 use crate::client::auth::{KeyMinter, MintError};
@@ -138,6 +143,12 @@ impl BrainEvalHarness {
         &self.client
     }
 
+    /// The build identifier supplied by the server during the live handshake.
+    #[must_use]
+    pub fn server_id(&self) -> &str {
+        &self.client.connection().server_id
+    }
+
     /// Ingest a session's turns. Each user turn becomes one ENCODE;
     /// assistant turns are dropped because the dataset's ground truth
     /// was authored against user utterances. The returned
@@ -149,11 +160,53 @@ impl BrainEvalHarness {
     /// count the server's `was_deduplicated` verdict for write-quality
     /// reporting.
     pub async fn ingest(&self, turns: &[TurnRecord]) -> Result<IngestOutcome, HarnessError> {
+        self.ingest_with_wait(turns, WaitMode::Derived).await
+    }
+
+    /// Ingest a session with an explicit ENCODE completion policy.
+    pub async fn ingest_with_wait(
+        &self,
+        turns: &[TurnRecord],
+        wait: WaitMode,
+    ) -> Result<IngestOutcome, HarnessError> {
         let start = Instant::now();
         let mut stored_ids: Vec<WireMemoryId> = Vec::new();
         let mut stored_texts: Vec<String> = Vec::new();
+        let mut memory_lifecycles = Vec::new();
         let mut attempted = 0u64;
         let mut deduplicated = 0u64;
+        let mut completion_incomplete = false;
+        let mut subscription = if stage_subscription_enabled() {
+            let request = SubscribeRequest {
+                filter: SubscriptionFilter {
+                    session_filter: None,
+                    kinds: None,
+                    similar_to: None,
+                    spaces: Some(vec![self.space_id]),
+                    memory_ids: None,
+                },
+                include_history: false,
+                from_lsn: None,
+                max_inflight: 1024,
+                act_as: None,
+            };
+            match self.client.subscribe(&request).await {
+                Ok(subscription) => Some(subscription),
+                Err(error) => {
+                    completion_incomplete = true;
+                    tracing::warn!(%error, "stage completion subscription unavailable");
+                    None
+                }
+            }
+        } else {
+            completion_incomplete = true;
+            None
+        };
+        let progress_start = Instant::now();
+        let total = turns
+            .iter()
+            .filter(|turn| turn.role == "user" && !turn.content.trim().is_empty())
+            .count() as u64;
 
         for turn in turns {
             if turn.role != "user" {
@@ -163,19 +216,83 @@ impl BrainEvalHarness {
                 continue;
             }
             attempted += 1;
+            let issued_at_unix_nanos = wall_clock_nanos();
             let mut b = EncodeBuilder::new(turn.content.as_str());
             if let Some(ts) = turn.occurred_at_unix_nanos {
                 b = b.occurred_at(ts);
             }
-            let request = b.build();
+            let request = b.wait(wait).build();
+            if attempted == 1 || attempted.is_multiple_of(PROGRESS_EVERY) {
+                log_ingest_progress(
+                    attempted,
+                    attempted - 1,
+                    pending_in_flight(&memory_lifecycles),
+                    total,
+                    progress_start,
+                    wait,
+                );
+            }
             let resp = self.client.encode(&request).await?;
+            let returned_at_unix_nanos = wall_clock_nanos();
+            memory_lifecycles.push(MemoryWriteLifecycle::from_response(
+                resp.memory_id,
+                resp.lsn,
+                &turn.content,
+                issued_at_unix_nanos,
+                returned_at_unix_nanos,
+                resp.pending_stages.clone(),
+                resp.trace.as_ref().filter(|_| write_trace_enabled()),
+            ));
+            drain_stage_events(
+                &mut subscription,
+                &mut memory_lifecycles,
+                &mut completion_incomplete,
+            )
+            .await;
             if resp.was_deduplicated {
                 deduplicated += 1;
             } else {
                 stored_ids.push(resp.memory_id);
                 stored_texts.push(turn.content.clone());
             }
+            if attempted.is_multiple_of(PROGRESS_EVERY) {
+                log_ingest_progress(
+                    attempted,
+                    attempted,
+                    pending_in_flight(&memory_lifecycles),
+                    total,
+                    progress_start,
+                    wait,
+                );
+            }
         }
+        if attempted > 0 && !attempted.is_multiple_of(PROGRESS_EVERY) {
+            log_ingest_progress(
+                attempted,
+                attempted,
+                pending_in_flight(&memory_lifecycles),
+                total,
+                progress_start,
+                wait,
+            );
+        }
+
+        drain_stage_events_until_settled(
+            &mut subscription,
+            &mut memory_lifecycles,
+            &mut completion_incomplete,
+        )
+        .await;
+        if let Some(subscription) = subscription {
+            if subscription.unsubscribe().await.is_err() {
+                completion_incomplete = true;
+            }
+        }
+        let in_flight = memory_lifecycles
+            .iter()
+            .filter(|lifecycle| lifecycle.has_unobserved_pending_stage())
+            .count() as u64;
+        log_ingest_progress(attempted, attempted, in_flight, total, progress_start, wait);
 
         let latency_ms = elapsed_ms(start);
         Ok(IngestOutcome {
@@ -184,6 +301,8 @@ impl BrainEvalHarness {
             attempted,
             deduplicated,
             latency_ms,
+            memory_lifecycles,
+            completion_incomplete,
         })
     }
 
@@ -248,6 +367,311 @@ pub struct IngestOutcome {
     pub deduplicated: u64,
     /// Wall-clock time for the whole ingest, in milliseconds.
     pub latency_ms: u64,
+    /// Client-observed lifecycle and server-reported stage timeline per encode.
+    pub memory_lifecycles: Vec<MemoryWriteLifecycle>,
+    /// Whether completion observation was unavailable or ended before all
+    /// pending stages could be reconciled.
+    pub completion_incomplete: bool,
+}
+
+/// Client-visible lifecycle for one encode, including the server's ordered stage timeline.
+#[derive(Debug, Clone)]
+pub struct MemoryWriteLifecycle {
+    /// Memory id returned by ENCODE, including a deduplication hit's existing id.
+    pub memory_id: WireMemoryId,
+    /// Log sequence number used to correlate asynchronous stage events.
+    pub lsn: u64,
+    /// Stable SHA-256 of the submitted text, not the text itself.
+    pub text_sha256: String,
+    /// Client wall-clock issue timestamp, Unix nanoseconds.
+    pub issued_at_unix_nanos: u128,
+    /// Client wall-clock response timestamp, Unix nanoseconds.
+    pub returned_at_unix_nanos: u128,
+    /// Background stages still outstanding when ENCODE acknowledged.
+    pub pending_stages: Vec<StageKind>,
+    /// End-to-end server trace latency, when the response carried a trace.
+    pub total_latency_us: Option<u64>,
+    /// Ordered trace stages; absent in ack mode or when capture is disabled.
+    pub stages: Vec<MemoryWriteStage>,
+    /// Stage completions observed on SUBSCRIBE after acknowledgement.
+    pub observed_completions: Vec<MemoryStageCompletion>,
+}
+
+/// A background stage completion observed on the subscription stream.
+#[derive(Debug, Clone)]
+pub struct MemoryStageCompletion {
+    /// Stage reported by the server.
+    pub stage_kind: StageKind,
+    /// Server outcome label.
+    pub outcome: StageOutcome,
+    /// Client wall-clock arrival timestamp, Unix nanoseconds.
+    pub observed_at_unix_nanos: u128,
+}
+
+/// One ordered stage from an encode trace.
+#[derive(Debug, Clone)]
+pub struct MemoryWriteStage {
+    /// Server stage name.
+    pub name: String,
+    /// Stable status label for operators and report consumers, including
+    /// `unknown` when the server sends a newer status value.
+    pub status: String,
+    /// Server-reported stage duration.
+    pub latency_us: u64,
+}
+
+impl MemoryWriteLifecycle {
+    fn from_response(
+        memory_id: WireMemoryId,
+        lsn: u64,
+        text: &str,
+        issued_at_unix_nanos: u128,
+        returned_at_unix_nanos: u128,
+        pending_stages: Vec<StageKind>,
+        trace: Option<&brain_db_sdk::wire::types::EncodeTrace>,
+    ) -> Self {
+        let (total_latency_us, stages) = trace.map_or((None, Vec::new()), |trace| {
+            (
+                Some(trace.total_latency_us),
+                trace
+                    .stages
+                    .iter()
+                    .map(|stage| MemoryWriteStage {
+                        name: stage.name.clone(),
+                        status: match stage.status {
+                            EncodeTraceStageStatus::Ok => "ok",
+                            EncodeTraceStageStatus::Skipped => "skipped",
+                            EncodeTraceStageStatus::Failed => "failed",
+                            EncodeTraceStageStatus::Timeout => "timeout",
+                            EncodeTraceStageStatus::Unknown => "unknown",
+                        }
+                        .to_owned(),
+                        latency_us: stage.latency_us,
+                    })
+                    .collect(),
+            )
+        });
+        Self {
+            memory_id,
+            lsn,
+            text_sha256: stable_text_hash(text),
+            issued_at_unix_nanos,
+            returned_at_unix_nanos,
+            pending_stages,
+            total_latency_us,
+            stages,
+            observed_completions: Vec::new(),
+        }
+    }
+
+    pub(crate) fn has_unobserved_pending_stage(&self) -> bool {
+        self.unobserved_pending_stage_count() > 0
+    }
+
+    pub(crate) fn unobserved_pending_stage_count(&self) -> usize {
+        self.pending_stages
+            .iter()
+            .filter(|stage| {
+                !self
+                    .observed_completions
+                    .iter()
+                    .any(|completion| completion.stage_kind == **stage)
+            })
+            .count()
+    }
+}
+
+const PROGRESS_EVERY: u64 = 10;
+
+fn write_trace_enabled() -> bool {
+    match std::env::var("BRAIN_EVAL_WRITE_TRACE") {
+        Ok(value) => !matches!(
+            value.trim().to_ascii_lowercase().as_str(),
+            "0" | "false" | "no" | "off"
+        ),
+        Err(_) => true,
+    }
+}
+
+fn stage_subscription_enabled() -> bool {
+    match std::env::var(crate::bench::config::ENV_STAGE_SUBSCRIBE) {
+        Ok(value) => !matches!(
+            value.trim().to_ascii_lowercase().as_str(),
+            "0" | "false" | "no" | "off"
+        ),
+        Err(_) => true,
+    }
+}
+
+fn pending_in_flight(lifecycles: &[MemoryWriteLifecycle]) -> u64 {
+    lifecycles
+        .iter()
+        .filter(|lifecycle| lifecycle.has_unobserved_pending_stage())
+        .count() as u64
+}
+
+async fn drain_stage_events(
+    subscription: &mut Option<brain_db_sdk::Subscription<BrainStream>>,
+    lifecycles: &mut [MemoryWriteLifecycle],
+    incomplete: &mut bool,
+) {
+    let Some(subscription_ref) = subscription.as_mut() else {
+        return;
+    };
+    let mut dropped = false;
+    loop {
+        let next = tokio::time::timeout(Duration::from_millis(0), subscription_ref.next()).await;
+        let result = match next {
+            Ok(Some(result)) => result,
+            Ok(None) => {
+                dropped = true;
+                break;
+            }
+            Err(_) => break,
+        };
+        let event = match result {
+            Ok(event) => event,
+            Err(error) => {
+                *incomplete = true;
+                tracing::warn!(%error, "stage completion subscription dropped");
+                dropped = true;
+                break;
+            }
+        };
+        if event.event_type == EventType::StageCompleted {
+            record_stage_event(lifecycles, &event);
+        }
+    }
+    if dropped {
+        *incomplete = true;
+        *subscription = None;
+    }
+}
+
+async fn drain_stage_events_until_settled(
+    subscription: &mut Option<brain_db_sdk::Subscription<BrainStream>>,
+    lifecycles: &mut [MemoryWriteLifecycle],
+    incomplete: &mut bool,
+) {
+    const COMPLETION_WAIT: Duration = Duration::from_secs(30);
+    while pending_in_flight(lifecycles) > 0 && subscription.is_some() {
+        let next = {
+            let Some(subscription_ref) = subscription.as_mut() else {
+                break;
+            };
+            tokio::time::timeout(COMPLETION_WAIT, subscription_ref.next()).await
+        };
+        match next {
+            Ok(Some(Ok(event))) => {
+                if event.event_type == EventType::StageCompleted {
+                    record_stage_event(lifecycles, &event);
+                }
+            }
+            Ok(Some(Err(error))) => {
+                tracing::warn!(%error, "stage completion subscription dropped");
+                *incomplete = true;
+                *subscription = None;
+            }
+            Ok(None) | Err(_) => {
+                *incomplete = true;
+                *subscription = None;
+            }
+        }
+    }
+    if pending_in_flight(lifecycles) > 0 {
+        *incomplete = true;
+    }
+}
+
+fn record_stage_event(lifecycles: &mut [MemoryWriteLifecycle], event: &SubscriptionEvent) {
+    let Some(stage_kind) = event.stage_kind else {
+        return;
+    };
+    let Some(stage_outcome) = event.stage_outcome else {
+        return;
+    };
+    if let Some(lifecycle) = lifecycles
+        .iter_mut()
+        .find(|lifecycle| lifecycle.lsn == event.lsn)
+    {
+        lifecycle.observed_completions.push(MemoryStageCompletion {
+            stage_kind,
+            outcome: stage_outcome,
+            observed_at_unix_nanos: wall_clock_nanos(),
+        });
+    }
+}
+
+fn stable_text_hash(text: &str) -> String {
+    let digest = Sha256::digest(text.as_bytes());
+    digest.iter().map(|byte| format!("{byte:02x}")).collect()
+}
+
+fn wall_clock_nanos() -> u128 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |duration| duration.as_nanos())
+}
+
+fn log_ingest_progress(
+    attempted: u64,
+    completed: u64,
+    in_flight: u64,
+    total: u64,
+    started: Instant,
+    _wait: WaitMode,
+) {
+    let elapsed = started.elapsed().as_secs_f64();
+    let rate = if elapsed > 0.0 {
+        completed as f64 / elapsed
+    } else {
+        0.0
+    };
+    let eta_secs = if rate > 0.0 {
+        (total.saturating_sub(completed) as f64) / rate
+    } else {
+        0.0
+    };
+    info!(
+        attempted,
+        completed,
+        total,
+        in_flight,
+        rate_per_sec = rate,
+        elapsed_secs = elapsed,
+        eta_secs,
+        "ingest progress"
+    );
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{MemoryStageCompletion, MemoryWriteLifecycle};
+    use brain_db_sdk::wire::types::{StageKind, StageOutcome};
+
+    #[test]
+    fn pending_stage_is_in_flight_until_completion_is_observed() {
+        let mut lifecycle = MemoryWriteLifecycle {
+            memory_id: 1,
+            lsn: 7,
+            text_sha256: String::new(),
+            issued_at_unix_nanos: 0,
+            returned_at_unix_nanos: 0,
+            pending_stages: vec![StageKind::Extractor],
+            total_latency_us: None,
+            stages: Vec::new(),
+            observed_completions: Vec::new(),
+        };
+        assert!(lifecycle.has_unobserved_pending_stage());
+        assert_eq!(lifecycle.unobserved_pending_stage_count(), 1);
+        lifecycle.observed_completions.push(MemoryStageCompletion {
+            stage_kind: StageKind::Extractor,
+            outcome: StageOutcome::Ok,
+            observed_at_unix_nanos: 1,
+        });
+        assert!(!lifecycle.has_unobserved_pending_stage());
+        assert_eq!(lifecycle.unobserved_pending_stage_count(), 0);
+    }
 }
 
 /// Outcome of one [`BrainEvalHarness::recall`] call — the memories the

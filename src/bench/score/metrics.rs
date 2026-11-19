@@ -9,23 +9,77 @@
 
 use std::collections::HashMap;
 
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Deserializer, Serialize, Serializer};
+use std::fmt;
 
+use crate::bench::capability::Capability;
 use crate::bench::core::instance::QuestionType;
 use crate::bench::core::outcome::{AnswerKind, JudgeResult, QuestionResult};
 use crate::bench::score::context_recall::{compute_context_recall, ContextRecallStats};
 use crate::bench::score::latency::{compute_latency_stats, LatencyStats};
 use crate::bench::score::retrieval::{compute_retrieval_stats, RetrievalStats};
 
+/// Retrieval metric whose value should be trusted for a benchmark's primary
+/// retrieval reading.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SignalMetric {
+    /// LLM-judged answer-supporting context.
+    ContextRecall,
+    /// Exact answer-string overlap in the ranked memories.
+    SubstringRecall,
+    /// Rank-sensitive retrieval quality at five results.
+    NdcgAt5,
+}
+
+impl Default for SignalMetric {
+    /// Context recall is the conservative default: it is judged against
+    /// whether the retrieved memories actually support the gold answer,
+    /// so it cannot credit a benchmark whose questions share no wording
+    /// with their evidence. A benchmark that declares nothing is read
+    /// under the metric least likely to overstate it.
+    fn default() -> Self {
+        Self::ContextRecall
+    }
+}
+
+impl SignalMetric {
+    /// Stable identifier used in machine-readable reports.
+    #[must_use]
+    pub const fn id(self) -> &'static str {
+        match self {
+            Self::ContextRecall => "context_recall",
+            Self::SubstringRecall => "substring_recall",
+            Self::NdcgAt5 => "ndcg_at_5",
+        }
+    }
+
+    /// Human-readable report label.
+    #[must_use]
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::ContextRecall => "context recall",
+            Self::SubstringRecall => "substring recall",
+            Self::NdcgAt5 => "NDCG@5",
+        }
+    }
+}
+
 /// Full aggregate metrics for one benchmark run.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct EvalMetrics {
     /// Mean score across all questions (1.0 / 0.5 / 0.0).
-    pub accuracy: f64,
+    pub accuracy: Option<f64>,
     /// Per-dimension accuracy breakdown, keyed by [`QuestionType::tag`].
     pub per_dimension: HashMap<String, DimensionMetrics>,
+    /// Accuracy and retrieval figures for every stable memory capability axis.
+    #[serde(default)]
+    pub per_capability: Vec<CapabilityMetrics>,
     /// Total questions evaluated.
     pub total_questions: usize,
+    /// Questions with a graded verdict; the denominator for accuracy and the
+    /// correct/partial/incorrect counts.
+    pub graded_questions: usize,
     /// Questions scored 1.0.
     pub correct: usize,
     /// Questions scored 0.5.
@@ -63,6 +117,40 @@ pub struct EvalMetrics {
     pub write_quality: WriteQualityMetrics,
 }
 
+/// Whether a capability has any benchmark questions to measure it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CapabilityCoverage {
+    /// At least one question in this run mapped to the axis, so its score is a measurement.
+    Covered,
+    /// No question exercised the axis, so it has no score; this is reported as a gap rather than as zero.
+    NotCovered,
+}
+
+/// Aggregate accuracy and retrieval signals for one capability axis.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CapabilityMetrics {
+    /// Stable capability id and report ordering key.
+    pub capability: Capability,
+    /// Explicitly distinguishes an absent axis from a measured zero.
+    pub coverage: CapabilityCoverage,
+    /// Questions mapped to this capability, including ungraded questions.
+    pub count: usize,
+    /// Questions contributing to accuracy.
+    pub graded_count: usize,
+    /// Mean score over graded questions, matching the headline denominator.
+    pub accuracy: Option<f64>,
+    /// Answer-supporting retrieval signal, when support verdicts exist.
+    pub context_recall: Option<ContextRecallStats>,
+    /// Lexical retrieval diagnostics, when ranked memories exist.
+    pub retrieval: Option<RetrievalStats>,
+    /// True when the axis has fewer than the minimum useful sample size.
+    pub low_confidence: bool,
+}
+
+/// Fewer than this many questions is reported as low-confidence.
+pub const CAPABILITY_MIN_CONFIDENCE_COUNT: usize = 5;
+
 /// Accuracy + precision split by the router's answer shape.
 ///
 /// The headline `EvalMetrics::accuracy` answers "how often is the system
@@ -75,35 +163,37 @@ pub struct AnswerShapeMetrics {
     /// `single` answers returned (the router surfaced exactly one memory).
     pub single: usize,
     /// Mean score among `single` answers.
-    pub single_accuracy: f64,
+    pub single_accuracy: Option<f64>,
     /// `many` answers returned (the router surfaced a set of memories).
     pub many: usize,
     /// Mean score among `many` answers.
-    pub many_accuracy: f64,
+    pub many_accuracy: Option<f64>,
     /// Honest abstentions returned (`none` — the router surfaced nothing).
     pub abstained: usize,
     /// Mean score among abstentions (correct when the truth was
     /// genuinely unanswerable, wrong when the system gave up on an
     /// answerable question).
-    pub abstained_accuracy: f64,
+    pub abstained_accuracy: Option<f64>,
     /// Questions whose RECALL errored (infrastructure, not model).
     pub errored: usize,
     /// Committed answers: `single` or `many` where the system actually
     /// asserted something (did not decline).
     pub committed: usize,
-    /// Of committed answers, the fraction that were NOT scored
-    /// `Incorrect`. The hard invariant: a committed answer must never be
-    /// confidently wrong. `1.0` = the system never asserted a falsehood.
-    pub committed_precision: f64,
+    /// Of graded committed answers, the fraction that were NOT scored
+    /// `Incorrect`. `None` means no graded commitment supplied a denominator.
+    pub committed_precision: Option<f64>,
 }
 
 /// Accuracy for a single evaluation dimension.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct DimensionMetrics {
     /// Mean score for this dimension.
-    pub accuracy: f64,
-    /// Total questions in this dimension.
+    pub accuracy: Option<f64>,
+    /// Total questions in this dimension, including ungraded questions.
     pub count: usize,
+    /// Graded questions in this dimension; the denominator for accuracy and
+    /// the correct/partial/incorrect counts.
+    pub graded_count: usize,
     /// Questions scored 1.0.
     pub correct: usize,
     /// Questions scored 0.5.
@@ -112,41 +202,114 @@ pub struct DimensionMetrics {
     pub incorrect: usize,
 }
 
+/// A token metric that can distinguish an observed zero from no wire value.
+///
+/// The current protocol does not report token counts, so benchmark reports
+/// must carry the latter state instead of presenting a synthetic zero.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct TokenMetric(Option<f64>);
+
+impl TokenMetric {
+    /// A metric for which the protocol supplied no token count.
+    #[must_use]
+    pub const fn unavailable() -> Self {
+        Self(None)
+    }
+
+    /// A metric backed by a token count reported by the protocol.
+    #[must_use]
+    pub const fn reported(value: f64) -> Self {
+        Self(Some(value))
+    }
+
+    /// Whether this metric has a server-reported value.
+    #[must_use]
+    pub const fn is_available(self) -> bool {
+        self.0.is_some()
+    }
+}
+
+impl Default for TokenMetric {
+    fn default() -> Self {
+        Self::unavailable()
+    }
+}
+
+impl fmt::Display for TokenMetric {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self.0 {
+            Some(value) => match formatter.precision() {
+                Some(precision) => write!(formatter, "{value:.prec$}", prec = precision),
+                None => write!(formatter, "{value}"),
+            },
+            None => formatter.write_str("unavailable"),
+        }
+    }
+}
+
+impl Serialize for TokenMetric {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        self.0.serialize(serializer)
+    }
+}
+
+impl<'de> Deserialize<'de> for TokenMetric {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        Option::<f64>::deserialize(deserializer).map(Self)
+    }
+}
+
 /// Token usage summary across all questions.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct TokenStats {
-    /// Average write tokens per question.
-    pub write_avg: f64,
-    /// Average read tokens per question.
-    pub read_avg: f64,
-    /// Average total tokens per question.
-    pub total_avg: f64,
-    /// Grand total across the entire run.
-    pub grand_total: u64,
+    /// Average write tokens per question, or unavailable when the wire omits it.
+    pub write_avg: TokenMetric,
+    /// Average read tokens per question, or unavailable when the wire omits it.
+    pub read_avg: TokenMetric,
+    /// Average total tokens per question, or unavailable when the wire omits it.
+    pub total_avg: TokenMetric,
+    /// Grand total across the entire run, or unavailable when the wire omits it.
+    pub grand_total: TokenMetric,
 }
 
 /// Encode-side quality summary.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct WriteQualityMetrics {
-    /// Total ENCODE attempts across all questions.
+    /// Total ENCODE attempts across all ingested conversations.
     pub total_attempted: u64,
-    /// Total ENCODEs that produced a fresh memory.
+    /// Total ENCODEs that produced a fresh memory across all conversations.
     pub total_stored: u64,
-    /// Total ENCODEs that hit the fingerprint dedupe path.
+    /// Total ENCODEs that hit the fingerprint dedupe path across all conversations.
     pub total_deduplicated: u64,
     /// `total_stored / total_attempted`.
-    pub store_rate: f64,
+    pub store_rate: Option<f64>,
     /// `total_deduplicated / total_attempted`.
-    pub dedup_rate: f64,
+    pub dedup_rate: Option<f64>,
+}
+
+/// Write counters recorded once for each ingested conversation.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct ConversationWriteCounts {
+    /// Total ingest latency for the conversation, in milliseconds.
+    pub latency_ms: u64,
+    /// Total ENCODE attempts for the conversation.
+    pub attempted: u64,
+    /// Total ENCODEs that produced a fresh memory for the conversation.
+    pub stored: u64,
+    /// Total ENCODEs that hit the fingerprint dedupe path for the conversation.
+    pub deduplicated: u64,
 }
 
 // ---------------------------------------------------------------------------
 // compute_full_metrics
 // ---------------------------------------------------------------------------
 
-/// Compute aggregate metrics from a slice of `QuestionResult`.
+/// Compute aggregate metrics from question results and per-conversation writes.
 #[must_use]
-pub fn compute_full_metrics(results: &[QuestionResult]) -> EvalMetrics {
+pub fn compute_full_metrics(
+    results: &[QuestionResult],
+    conversation_writes: &[ConversationWriteCounts],
+) -> EvalMetrics {
     let total_questions = results.len();
     // ACCURACY IS SCORED OVER GRADED QUESTIONS ONLY.
     //
@@ -154,7 +317,7 @@ pub fn compute_full_metrics(results: &[QuestionResult]) -> EvalMetrics {
     // verdict comes back `NotJudged`. Counting those in the denominator would
     // report a flawless retrieval run as 0.0 accuracy — the exact misreading
     // the variant exists to prevent. They are excluded from both sides, so a
-    // retrieval-only run reports accuracy over zero questions (0.0, with
+    // retrieval-only run reports accuracy over zero questions (unavailable, with
     // `correct`/`partial`/`incorrect` all zero) and the retrieval metrics
     // carry the signal.
     let graded: Vec<f64> = results
@@ -172,11 +335,11 @@ pub fn compute_full_metrics(results: &[QuestionResult]) -> EvalMetrics {
         .count();
     let incorrect = graded_questions.saturating_sub(correct + partial);
     let accuracy = if graded_questions == 0 {
-        0.0
+        None
     } else {
         #[allow(clippy::cast_precision_loss)]
         let denom = graded_questions as f64;
-        graded.iter().sum::<f64>() / denom
+        Some(graded.iter().sum::<f64>() / denom)
     };
 
     let judge_results: Vec<JudgeResult> = results
@@ -190,6 +353,7 @@ pub fn compute_full_metrics(results: &[QuestionResult]) -> EvalMetrics {
         .collect();
     let types: Vec<QuestionType> = results.iter().map(|r| r.question_type).collect();
     let per_dimension = aggregate_dimensions(&judge_results, &types);
+    let per_capability = aggregate_capabilities(results);
 
     let ingestion_errors = results.iter().filter(|r| r.ingestion_failed).count();
     let retrieval_errors = results.iter().filter(|r| r.retrieval_failed).count();
@@ -197,19 +361,62 @@ pub fn compute_full_metrics(results: &[QuestionResult]) -> EvalMetrics {
     EvalMetrics {
         accuracy,
         per_dimension,
+        per_capability,
         total_questions,
+        graded_questions,
         correct,
         partial,
         incorrect,
-        latency: compute_latency_stats(results),
+        latency: compute_latency_stats(results, conversation_writes),
         tokens: compute_token_stats(results),
         context_recall: compute_context_recall(results),
         retrieval: compute_retrieval_stats(results),
         answer_shape: compute_answer_shape(results),
         ingestion_errors,
         retrieval_errors,
-        write_quality: compute_write_quality(results),
+        write_quality: compute_write_quality(conversation_writes),
     }
+}
+
+fn aggregate_capabilities(results: &[QuestionResult]) -> Vec<CapabilityMetrics> {
+    Capability::ALL
+        .into_iter()
+        .map(|capability| {
+            let selected: Vec<QuestionResult> = results
+                .iter()
+                .filter(|result| Capability::from(result.question_type) == capability)
+                .cloned()
+                .collect();
+            let graded_count = selected.iter().filter(|r| r.verdict.is_graded()).count();
+            let accuracy = if graded_count == 0 {
+                None
+            } else {
+                Some(
+                    selected
+                        .iter()
+                        .filter(|r| r.verdict.is_graded())
+                        .map(|r| r.score)
+                        .sum::<f64>()
+                        / graded_count as f64,
+                )
+            };
+            CapabilityMetrics {
+                capability,
+                coverage: if selected.is_empty() {
+                    CapabilityCoverage::NotCovered
+                } else {
+                    CapabilityCoverage::Covered
+                },
+                count: selected.len(),
+                graded_count,
+                accuracy,
+                context_recall: compute_context_recall(&selected),
+                retrieval: compute_retrieval_stats(&selected),
+                low_confidence: !selected.is_empty()
+                    && selected.len() < CAPABILITY_MIN_CONFIDENCE_COUNT,
+            }
+        })
+        .collect()
 }
 
 /// A system answer that declines rather than asserts. Mirrors the
@@ -299,7 +506,7 @@ fn compute_answer_shape(results: &[QuestionResult]) -> AnswerShapeMetrics {
     }
 
     #[allow(clippy::cast_precision_loss)]
-    let mean = |sum: f64, n: usize| if n == 0 { 0.0 } else { sum / n as f64 };
+    let mean = |sum: f64, n: usize| if n == 0 { None } else { Some(sum / n as f64) };
     m.single_accuracy = mean(single_sum, single_graded);
     m.many_accuracy = mean(many_sum, many_graded);
     m.abstained_accuracy = mean(abstained_sum, abstained_graded);
@@ -316,9 +523,9 @@ fn compute_answer_shape(results: &[QuestionResult]) -> AnswerShapeMetrics {
         // with 0.0; a run with nothing to measure says so in the retrieval
         // metrics, not in a precision of 1.0.
         m.committed_precision = if committed_graded == 0 {
-            0.0
+            None
         } else {
-            committed_not_wrong as f64 / committed_graded as f64
+            Some(committed_not_wrong as f64 / committed_graded as f64)
         };
     }
     m
@@ -330,25 +537,39 @@ fn aggregate_dimensions(
 ) -> HashMap<String, DimensionMetrics> {
     let mut by_type: HashMap<QuestionType, Vec<f64>> = HashMap::new();
     for (result, qtype) in results.iter().zip(types.iter()) {
-        by_type.entry(*qtype).or_default().push(result.score);
+        if result.verdict.is_graded() {
+            by_type.entry(*qtype).or_default().push(result.score);
+        } else {
+            by_type.entry(*qtype).or_default();
+        }
     }
     by_type
         .into_iter()
         .map(|(qtype, scores)| {
-            let count = scores.len();
+            let count = results
+                .iter()
+                .zip(types.iter())
+                .filter(|(_, result_type)| **result_type == qtype)
+                .count();
+            let graded_count = scores.len();
             #[allow(clippy::float_cmp)]
             let correct = scores.iter().filter(|&&s| s == 1.0).count();
             let partial = scores
                 .iter()
                 .filter(|&&s| (s - 0.5).abs() < f64::EPSILON)
                 .count();
-            let incorrect = count.saturating_sub(correct + partial);
-            let accuracy = scores.iter().sum::<f64>() / count as f64;
+            let incorrect = graded_count.saturating_sub(correct + partial);
+            let accuracy = if graded_count == 0 {
+                None
+            } else {
+                Some(scores.iter().sum::<f64>() / graded_count as f64)
+            };
             (
                 qtype.tag().to_owned(),
                 DimensionMetrics {
                     accuracy,
                     count,
+                    graded_count,
                     correct,
                     partial,
                     incorrect,
@@ -358,36 +579,25 @@ fn aggregate_dimensions(
         .collect()
 }
 
-fn compute_token_stats(results: &[QuestionResult]) -> TokenStats {
-    if results.is_empty() {
-        return TokenStats::default();
-    }
-    #[allow(clippy::cast_precision_loss)]
-    let n = results.len() as f64;
-    let write_total: u64 = results.iter().map(|r| r.tokens_write).sum();
-    let read_total: u64 = results.iter().map(|r| r.tokens_read).sum();
-    let grand_total = write_total + read_total;
-    #[allow(clippy::cast_precision_loss)]
-    TokenStats {
-        write_avg: write_total as f64 / n,
-        read_avg: read_total as f64 / n,
-        total_avg: grand_total as f64 / n,
-        grand_total,
-    }
+fn compute_token_stats(_results: &[QuestionResult]) -> TokenStats {
+    // QuestionResult retains the historical integer placeholders, but zero
+    // there means that no protocol value was available. Summing those
+    // placeholders would publish an unknown measurement as a hard zero.
+    TokenStats::default()
 }
 
-fn compute_write_quality(results: &[QuestionResult]) -> WriteQualityMetrics {
-    let total_attempted: u64 = results.iter().map(|r| r.write_attempted).sum();
-    let total_stored: u64 = results.iter().map(|r| r.write_stored).sum();
-    let total_deduplicated: u64 = results.iter().map(|r| r.write_deduplicated).sum();
+fn compute_write_quality(conversation_writes: &[ConversationWriteCounts]) -> WriteQualityMetrics {
+    let total_attempted: u64 = conversation_writes.iter().map(|w| w.attempted).sum();
+    let total_stored: u64 = conversation_writes.iter().map(|w| w.stored).sum();
+    let total_deduplicated: u64 = conversation_writes.iter().map(|w| w.deduplicated).sum();
     #[allow(clippy::cast_precision_loss)]
     let (store_rate, dedup_rate) = if total_attempted > 0 {
         (
-            total_stored as f64 / total_attempted as f64,
-            total_deduplicated as f64 / total_attempted as f64,
+            Some(total_stored as f64 / total_attempted as f64),
+            Some(total_deduplicated as f64 / total_attempted as f64),
         )
     } else {
-        (0.0, 0.0)
+        (None, None)
     };
     WriteQualityMetrics {
         total_attempted,
@@ -428,6 +638,7 @@ mod tests {
             write_attempted: 0,
             write_stored: 0,
             write_deduplicated: 0,
+            dataset_category: None,
         }
     }
 
@@ -458,7 +669,7 @@ mod tests {
         ];
         let m = compute_answer_shape(&results);
         assert_eq!(m.committed, 3);
-        assert!((m.committed_precision - 2.0 / 3.0).abs() < 1e-9);
+        assert!((m.committed_precision.expect("graded commitments") - 2.0 / 3.0).abs() < 1e-9);
     }
 
     #[test]
@@ -471,7 +682,7 @@ mod tests {
         ];
         let m = compute_answer_shape(&results);
         assert_eq!(m.committed, 1);
-        assert!((m.committed_precision - 1.0).abs() < f64::EPSILON);
+        assert!((m.committed_precision.expect("graded commitments") - 1.0).abs() < f64::EPSILON);
     }
 
     /// A run that committed to nothing reports no precision, not perfect
@@ -489,7 +700,7 @@ mod tests {
         let m = compute_answer_shape(&results);
         assert_eq!(m.committed, 0, "an abstention commits to nothing");
         assert!(
-            m.committed_precision.abs() < f64::EPSILON,
+            m.committed_precision.is_none(),
             "no graded commitments => nothing to report, not a perfect score"
         );
     }
@@ -507,7 +718,7 @@ mod tests {
             qr(AnswerKind::Single, Verdict::NotJudged, ""),
             qr(AnswerKind::Many, Verdict::NotJudged, ""),
         ];
-        let m = compute_full_metrics(&results);
+        let m = compute_full_metrics(&results, &[]);
         assert_eq!(m.total_questions, 3, "the run still saw three questions");
         assert_eq!(m.correct, 0);
         assert_eq!(m.partial, 0);
@@ -516,9 +727,30 @@ mod tests {
             "ungraded must NOT be counted as incorrect — that is the bug"
         );
         assert!(
-            m.accuracy.abs() < f64::EPSILON,
-            "no graded questions => accuracy over an empty set"
+            m.accuracy.is_none(),
+            "no graded questions => accuracy is unavailable"
         );
+    }
+
+    #[test]
+    fn write_quality_counts_each_conversation_once() {
+        let results: Vec<QuestionResult> = (0..199)
+            .map(|_| qr(AnswerKind::Single, Verdict::NotJudged, ""))
+            .collect();
+        let conversation_writes = [ConversationWriteCounts {
+            latency_ms: 0,
+            attempted: 419,
+            stored: 419,
+            deduplicated: 0,
+        }];
+
+        let metrics = compute_full_metrics(&results, &conversation_writes);
+
+        assert_eq!(metrics.write_quality.total_attempted, 419);
+        assert_eq!(metrics.write_quality.total_stored, 419);
+        assert_eq!(metrics.write_quality.total_deduplicated, 0);
+        assert!((metrics.write_quality.store_rate.expect("attempts") - 1.0).abs() < f64::EPSILON);
+        assert!(metrics.write_quality.dedup_rate.expect("attempts").abs() < f64::EPSILON);
     }
 
     /// The answer-shape breakdown follows the same rule as the headline
@@ -545,12 +777,12 @@ mod tests {
 
         // Accuracies have nothing to average over.
         assert!(
-            m.single_accuracy.abs() < f64::EPSILON,
-            "no graded single answers => accuracy over an empty set"
+            m.single_accuracy.is_none(),
+            "no graded single answers => unavailable"
         );
-        assert!(m.many_accuracy.abs() < f64::EPSILON, "likewise for many");
+        assert!(m.many_accuracy.is_none(), "likewise for many");
         assert!(
-            m.committed_precision.abs() < f64::EPSILON,
+            m.committed_precision.is_none(),
             "committed answers nobody judged must NOT report perfect precision \
              — claiming 1.0 here is the bug"
         );
@@ -568,11 +800,11 @@ mod tests {
 
         assert_eq!(m.committed, 2, "both committed, graded or not");
         assert!(
-            (m.committed_precision - 1.0).abs() < f64::EPSILON,
+            (m.committed_precision.expect("graded commitment") - 1.0).abs() < f64::EPSILON,
             "one graded commitment, not wrong => 1.0, not 0.5"
         );
         assert!(
-            (m.single_accuracy - 1.0).abs() < f64::EPSILON,
+            (m.single_accuracy.expect("graded single answers") - 1.0).abs() < f64::EPSILON,
             "one graded single answer, correct => 1.0, not 0.5"
         );
     }
@@ -586,13 +818,13 @@ mod tests {
             qr(AnswerKind::Single, Verdict::NotJudged, ""),
             qr(AnswerKind::Single, Verdict::NotJudged, ""),
         ];
-        let m = compute_full_metrics(&results);
+        let m = compute_full_metrics(&results, &[]);
         assert_eq!(m.correct, 1);
         assert_eq!(m.incorrect, 0);
         assert!(
-            (m.accuracy - 1.0).abs() < f64::EPSILON,
+            (m.accuracy.unwrap_or_default() - 1.0).abs() < f64::EPSILON,
             "1 correct of 1 graded = 1.0, not 1/3; got {}",
-            m.accuracy
+            m.accuracy.unwrap_or_default()
         );
     }
 
@@ -602,5 +834,58 @@ mod tests {
         for v in [Verdict::Correct, Verdict::Partial, Verdict::Incorrect] {
             assert!(v.is_graded(), "{v:?} is a judgement");
         }
+    }
+
+    #[test]
+    fn unavailable_tokens_do_not_render_as_zero() {
+        let metrics =
+            compute_full_metrics(&[qr(AnswerKind::Single, Verdict::Correct, "Berlin")], &[]);
+
+        assert!(!metrics.tokens.write_avg.is_available());
+        assert!(!metrics.tokens.read_avg.is_available());
+        assert_eq!(format!("{:.1}", metrics.tokens.write_avg), "unavailable");
+        assert_eq!(format!("{}", metrics.tokens.grand_total), "unavailable");
+        assert!(TokenMetric::reported(0.0).is_available());
+    }
+
+    #[test]
+    fn capability_aggregation_keeps_accuracy_and_retrieval_together() {
+        let mut fact = qr(AnswerKind::Single, Verdict::Correct, "Berlin");
+        fact.question_type = QuestionType::SingleHop;
+        fact.ground_truth = "Berlin".into();
+        fact.retrieved_memory_contents = vec!["Berlin".into()];
+        let mut temporal = qr(AnswerKind::Single, Verdict::Incorrect, "Paris");
+        temporal.question_type = QuestionType::Temporal;
+        temporal.ground_truth = "Paris".into();
+        temporal.retrieved_memory_contents = vec!["Paris".into()];
+
+        let metrics = compute_full_metrics(&[fact, temporal], &[]);
+        let fact_metrics = &metrics.per_capability[0];
+        let temporal_metrics = &metrics.per_capability[2];
+        assert_eq!(fact_metrics.capability.id(), "fact_recall");
+        assert_eq!(fact_metrics.count, 1);
+        assert_eq!(fact_metrics.graded_count, 1);
+        assert_eq!(fact_metrics.accuracy, Some(1.0));
+        assert_eq!(
+            fact_metrics.retrieval.as_ref().map(|r| r.recall_at_1),
+            Some(1.0)
+        );
+        assert_eq!(temporal_metrics.count, 1);
+        assert_eq!(temporal_metrics.accuracy, Some(0.0));
+    }
+
+    #[test]
+    fn capability_aggregation_marks_uncovered_axes_explicitly() {
+        let metrics =
+            compute_full_metrics(&[qr(AnswerKind::Single, Verdict::Correct, "Berlin")], &[]);
+        let context_execution = metrics
+            .per_capability
+            .iter()
+            .find(|m| m.capability == Capability::ContextExecution)
+            .expect("all capability axes are present");
+        assert_eq!(context_execution.coverage, CapabilityCoverage::NotCovered);
+        assert_eq!(context_execution.count, 0);
+        assert!(!context_execution.low_confidence);
+        assert!(context_execution.retrieval.is_none());
     }
 }
