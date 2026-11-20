@@ -22,11 +22,17 @@
 //!
 //! | Category | Description           | Maps to                     |
 //! |----------|-----------------------|-----------------------------|
-//! | 1        | Single-hop            | `QuestionType::SingleHop`   |
-//! | 2        | Multi-hop             | `QuestionType::MultiHop`    |
-//! | 3        | Temporal              | `QuestionType::Temporal`    |
-//! | 4        | Open-domain           | `QuestionType::Other`       |
+//! | 1        | Multi-hop             | `QuestionType::MultiHop`    |
+//! | 2        | Temporal              | `QuestionType::Temporal`    |
+//! | 3        | Open-domain           | `QuestionType::Other`       |
+//! | 4        | Single-hop            | `QuestionType::SingleHop`   |
 //! | 5        | Adversarial / unanswerable | `QuestionType::Adversarial` |
+//!
+//! The 1/4 pairing is the one that reads backwards and was wrong here until
+//! `category_ids_follow_locomo_semantics` pinned it. In locomo10.json category
+//! 1 carries a mean of 3.13 evidence turns with 97.9% of questions citing more
+//! than one, and category 4 a mean of 1.07 with 94.5% citing exactly one — so
+//! 1 is the multi-hop set and 4 the single-hop set, not the other way round.
 //!
 //! ## Honest-scoring note
 //!
@@ -261,8 +267,25 @@ impl LocomoSample {
         for (idx, qa) in self.qa.into_iter().enumerate() {
             let question_id = format!("{}-{idx:04}", self.sample_id);
             let question_type = map_category(qa.category);
-            // Adversarial questions carry `adversarial_answer`, not `answer`.
-            let answer = if qa.answer.is_empty() {
+            // Category 5 is a FALSE-PREMISE question: it asks about something
+            // the conversation never says, usually by re-attributing one
+            // speaker's fact to the other. `adversarial_answer` is NOT the
+            // target — it is the distractor, the answer a system produces when
+            // it falls for the premise. Only 2 of its 437 distinct values in
+            // locomo10.json read like a refusal.
+            //
+            // Scoring against it inverts the test: abstaining correctly counts
+            // as wrong and swallowing the false premise counts as right. It
+            // also contradicts the judge, which is told for this type that
+            // "the reference indicates the information is unavailable" — so
+            // the model was handed a reference asserting the opposite and
+            // resolved the conflict differently from case to case.
+            //
+            // The target is therefore an explicit refusal, which is the
+            // behaviour LoCoMo is testing for.
+            let answer = if question_type == QuestionType::Adversarial {
+                ADVERSARIAL_REFUSAL.to_string()
+            } else if qa.answer.is_empty() {
                 qa.adversarial_answer
             } else {
                 qa.answer
@@ -367,12 +390,20 @@ fn days_from_civil(year: i64, month: u32, day: u32) -> i64 {
     era * 146_097 + doe - 719_468
 }
 
+/// The ground truth for a LoCoMo category-5 question.
+///
+/// Phrased as a statement of unavailability because the judge's rule for this
+/// type reads "the reference indicates the information is unavailable, mark
+/// correct ONLY if the system declined or said it does not know".
+const ADVERSARIAL_REFUSAL: &str =
+    "No information available: the conversation does not support this question.";
+
 fn map_category(cat: Option<u8>) -> QuestionType {
     match cat {
-        Some(1) => QuestionType::SingleHop,
-        Some(2) => QuestionType::MultiHop,
-        Some(3) => QuestionType::Temporal,
-        Some(4) => QuestionType::Other,
+        Some(1) => QuestionType::MultiHop,
+        Some(2) => QuestionType::Temporal,
+        Some(3) => QuestionType::Other,
+        Some(4) => QuestionType::SingleHop,
         Some(5) => QuestionType::Adversarial,
         _ => QuestionType::Other,
     }
@@ -418,11 +449,82 @@ mod tests {
             s.expand_into(&mut out);
         }
         assert_eq!(out.len(), 2);
-        assert_eq!(out[0].question_type, QuestionType::SingleHop);
+        // Category 1 is LoCoMo's MULTI-hop set, not single-hop.
+        assert_eq!(out[0].question_type, QuestionType::MultiHop);
         assert_eq!(out[1].question_type, QuestionType::Adversarial);
         // Both share the same conversation_id.
         assert_eq!(out[0].conversation_id, out[1].conversation_id);
         assert!(out[0].conversation_id.is_some());
+    }
+
+    /// The mapping that was wrong, pinned so it cannot drift back.
+    ///
+    /// 1 and 4 are the pair that reads backwards: the low id is the multi-hop
+    /// set and the high id the single-hop one. Getting it wrong does not fail
+    /// anything at run time — every per-dimension number simply reports under
+    /// the wrong heading, which is how it survived a full 1,986-question run
+    /// and was published.
+    #[test]
+    fn category_ids_follow_locomo_semantics() {
+        assert_eq!(map_category(Some(1)), QuestionType::MultiHop);
+        assert_eq!(map_category(Some(2)), QuestionType::Temporal);
+        assert_eq!(map_category(Some(3)), QuestionType::Other);
+        assert_eq!(map_category(Some(4)), QuestionType::SingleHop);
+        assert_eq!(map_category(Some(5)), QuestionType::Adversarial);
+        assert_eq!(map_category(None), QuestionType::Other);
+        assert_eq!(map_category(Some(9)), QuestionType::Other);
+    }
+
+    /// A category-5 question is graded on refusing, not on reproducing the
+    /// distractor `adversarial_answer` carries.
+    ///
+    /// Scoring against the distractor inverts the test: a system that falls
+    /// for the false premise scores, and one that correctly declines does not.
+    #[test]
+    fn adversarial_target_is_a_refusal_not_the_distractor() {
+        let text = r#"[
+            {
+                "sample_id": "s",
+                "conversation": {"speaker_a": "A", "speaker_b": "B",
+                    "session_1": [{"speaker": "A", "text": "hi", "date_time": "2024-01-01"}]},
+                "qa": [
+                    {"question": "What did B realize after her race?",
+                     "adversarial_answer": "self-care is important", "category": 5}
+                ]
+            }
+        ]"#;
+        let samples: Vec<LocomoSample> = serde_json::from_str(text).expect("parse");
+        let mut out = Vec::new();
+        for s in samples {
+            s.expand_into(&mut out);
+        }
+        assert_eq!(out.len(), 1);
+        assert_eq!(out[0].question_type, QuestionType::Adversarial);
+        assert_eq!(out[0].answer, ADVERSARIAL_REFUSAL);
+        assert!(
+            !out[0].answer.contains("self-care"),
+            "the distractor must not become the grading target"
+        );
+    }
+
+    /// A non-adversarial question still grades on its own answer.
+    #[test]
+    fn non_adversarial_answers_are_untouched() {
+        let text = r#"[
+            {
+                "sample_id": "s",
+                "conversation": {"speaker_a": "A", "speaker_b": "B",
+                    "session_1": [{"speaker": "A", "text": "hi", "date_time": "2024-01-01"}]},
+                "qa": [{"question": "q", "answer": "bowls, cup", "category": 4}]
+            }
+        ]"#;
+        let samples: Vec<LocomoSample> = serde_json::from_str(text).expect("parse");
+        let mut out = Vec::new();
+        for s in samples {
+            s.expand_into(&mut out);
+        }
+        assert_eq!(out[0].question_type, QuestionType::SingleHop);
+        assert_eq!(out[0].answer, "bowls, cup");
     }
 
     #[test]
