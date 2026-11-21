@@ -155,6 +155,221 @@ mod tests {
 }
 
 #[cfg(test)]
+mod stability_presentation_tests {
+    use std::collections::BTreeMap;
+
+    use crate::bench::capability::Capability;
+    use crate::bench::config::RepeatScope;
+    use crate::bench::report::format::Reporter;
+    use crate::bench::report::shape::{BenchmarkMeta, BenchmarkReport, CompetitorRow};
+    use crate::bench::report::stability::UNGATED_FIGURES;
+    use crate::bench::score::metrics::{compute_full_metrics, CapabilityCoverage};
+    use crate::bench::score::stats::{metric_stability, ConfidenceInterval, StabilityReport};
+
+    /// `label` must be unique per test, as in `write_path_caveat_tests`: these
+    /// run in parallel in one process and a shared path lets one test read
+    /// another's output.
+    fn render(report: &BenchmarkReport, label: &str) -> String {
+        let out = std::env::temp_dir().join(format!(
+            "brain-eval-stability-presentation-{}-{}.txt",
+            std::process::id(),
+            label
+        ));
+        super::TextReporter.write(report, &out).expect("write");
+        let text = std::fs::read_to_string(&out).expect("read back");
+        let _ = std::fs::remove_file(&out);
+        text
+    }
+
+    /// Five repetitions, of which only two produced the headline accuracy —
+    /// the case where the scope note's run-level arithmetic and the figure's
+    /// own basis disagree. Carries one per-figure unbounded reason beside the
+    /// families the note already names in aggregate.
+    fn stability() -> StabilityReport {
+        let mut stability = StabilityReport {
+            scope: RepeatScope::Full,
+            repetitions: 5,
+            ..StabilityReport::default()
+        };
+        stability.headline.insert(
+            "accuracy".to_owned(),
+            metric_stability(&[Some(0.6734), None, None, None, Some(0.6281)], 0.5)
+                .expect("two repetitions produced the figure"),
+        );
+        stability.unbounded.insert(
+            "context_recall".to_owned(),
+            "no repetition produced this figure".to_owned(),
+        );
+        for (family, reason) in UNGATED_FIGURES {
+            stability
+                .unbounded
+                .insert((*family).to_owned(), (*reason).to_owned());
+        }
+        stability.accuracy_sampling_ci = Some(ConfidenceInterval {
+            point: 0.6734,
+            lower: 0.608,
+            upper: 0.734,
+            level: 0.95,
+            resamples: 1000,
+        });
+        stability
+    }
+
+    /// A binary-graded LoCoMo run, repeated, carrying [`stability`].
+    fn repeated_report() -> BenchmarkReport {
+        let mut metrics = compute_full_metrics(&[], &[]);
+        metrics.accuracy = Some(0.6734);
+        metrics.total_questions = 199;
+        metrics.graded_questions = 199;
+        metrics.correct = 134;
+        metrics.incorrect = 65;
+        let mut meta = BenchmarkMeta::new("locomo", "LoCoMo", "", "llm:openai:gpt-4o-mini@v3", 199);
+        meta.build_profile = "release".to_owned();
+        meta.repeat_scope = RepeatScope::Full;
+        meta.repetitions = 5;
+        meta.task_completeness.meets_publication_bar = true;
+        let mut report = BenchmarkReport::build(meta, metrics, Vec::new(), Vec::new(), Vec::new());
+        report.stability = Some(stability());
+        report
+    }
+
+    /// The question-sampling interval is the axis that decides whether the gap
+    /// to the published 0.58 row exists at all, and it has to reach the reader
+    /// who meets the headline figure — not only the JSON sidecar.
+    #[test]
+    fn the_stability_block_prints_the_question_sampling_interval() {
+        let text = render(&repeated_report(), "sampling-ci");
+        assert!(
+            text.contains("question sampling: accuracy 0.6734"),
+            "{text}"
+        );
+        assert!(text.contains("95% CI ±0.0630"), "{text}");
+        assert!(
+            text.contains("([0.6080, 0.7340], 1000 resamples)"),
+            "{text}"
+        );
+        assert!(
+            text.contains("bounds which QUESTIONS were asked, not which repetition"),
+            "{text}"
+        );
+    }
+
+    /// One interval, one rendering. A report that prints it beside the
+    /// headline AND again beside the competitor rows reads as two findings.
+    #[test]
+    fn the_sampling_interval_is_rendered_once_in_a_comparable_report() {
+        let mut report = repeated_report();
+        report.competitors.push(CompetitorRow {
+            system: "GPT-4 (full-context)".to_owned(),
+            accuracy: 0.58,
+            source: "Maharana et al., ACL 2024".to_owned(),
+            note: String::new(),
+        });
+        let text = render(&report, "sampling-ci-once");
+        assert!(
+            text.contains("directly comparable"),
+            "the fixture must reach the branch that invites the comparison: {text}"
+        );
+        assert_eq!(text.matches("±0.0630").count(), 1, "{text}");
+        assert_eq!(text.matches("[0.6080, 0.7340]").count(), 1, "{text}");
+        assert!(
+            text.contains("printed in the stability block above"),
+            "the competitor caveat points at the one rendering: {text}"
+        );
+    }
+
+    /// A figure's basis is classified from its OWN observed count, so a
+    /// five-repetition run whose accuracy landed in two of them carries a
+    /// two-sample range however the scope note describes the run. Both facts
+    /// have to be on the line, or the figure reads as a five-run band.
+    #[test]
+    fn a_headline_figure_prints_its_basis_and_its_missing_repetitions() {
+        let text = render(&repeated_report(), "basis-missing");
+        assert!(
+            text.contains("5 repetitions support a mean ± 2σ run-to-run band per figure"),
+            "the scope note describes the run: {text}"
+        );
+        assert!(
+            text.contains("basis range (3 of 5 repetitions produced no value)"),
+            "the figure must not read as a five-run band: {text}"
+        );
+    }
+
+    /// A published figure with no spread must carry the reason it has none.
+    /// The families the scope note names in aggregate are not repeated here.
+    #[test]
+    fn an_unbounded_headline_figure_prints_its_reason_once() {
+        let text = render(&repeated_report(), "unbounded-headline");
+        assert!(
+            text.contains("NO SPREAD — no repetition produced this figure"),
+            "{text}"
+        );
+        assert!(text.contains("context_recall"), "{text}");
+        assert_eq!(
+            text.matches("NO SPREAD").count(),
+            1,
+            "the ungated families are named by the scope note, not repeated per figure: {text}"
+        );
+        for (family, _) in UNGATED_FIGURES {
+            assert!(
+                text.contains(family),
+                "{family} must still be named by the scope note: {text}"
+            );
+        }
+    }
+
+    /// The per-capability table is where a reader meets a capability's
+    /// figures, so that is where its spread basis and its unbounded figures
+    /// belong.
+    #[test]
+    fn a_capability_figure_carries_its_basis_and_its_unbounded_reasons() {
+        let mut report = repeated_report();
+        let fact_recall = report
+            .metrics
+            .per_capability
+            .iter_mut()
+            .find(|c| c.capability == Capability::FactRecall)
+            .expect("every axis is reported");
+        fact_recall.coverage = CapabilityCoverage::Covered;
+        fact_recall.count = 10;
+        fact_recall.graded_count = 10;
+        fact_recall.accuracy = Some(0.7);
+
+        let stability = report.stability.as_mut().expect("the fixture repeats");
+        let mut figures = BTreeMap::new();
+        figures.insert(
+            "accuracy".to_owned(),
+            metric_stability(&[Some(0.7), None, None, None, Some(0.65)], 0.5)
+                .expect("two repetitions produced the figure"),
+        );
+        stability
+            .per_capability
+            .insert("fact_recall".to_owned(), figures);
+        stability.unbounded.insert(
+            "per_capability.fact_recall.ndcg_at_5".to_owned(),
+            "no repetition produced this figure".to_owned(),
+        );
+
+        let text = render(&report, "capability-basis");
+        assert!(
+            text.contains(
+                "stability accuracy: repetitions [0.7, 0.65], spread 0.0500, median 0.6750, \
+                 basis range (3 of 5 repetitions produced no value)"
+            ),
+            "{text}"
+        );
+        assert!(
+            text.contains("stability ndcg_at_5: NO SPREAD — no repetition produced this figure"),
+            "{text}"
+        );
+        assert!(
+            !text.contains("per_capability.fact_recall"),
+            "the key is rendered beside its own axis, not as a flat path: {text}"
+        );
+    }
+}
+
+#[cfg(test)]
 mod write_path_caveat_tests {
     use std::collections::BTreeMap;
 

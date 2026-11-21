@@ -5,9 +5,9 @@ use std::fs::File;
 use std::io::Write;
 
 use super::scoring::scoring_regime;
-use super::values::{accuracy, latency, rate};
+use super::values::{accuracy, latency, missing_repetitions, rate};
 use crate::bench::report::shape::BenchmarkReport;
-use crate::bench::report::stability::stability_scope_note;
+use crate::bench::report::stability::{stability_scope_note, UNGATED_FIGURES};
 
 pub(super) fn summary_block(f: &mut File, report: &BenchmarkReport) -> std::io::Result<()> {
     let m = &report.metrics;
@@ -61,12 +61,48 @@ pub(super) fn summary_block(f: &mut File, report: &BenchmarkReport) -> std::io::
             // repetition directly above three-value spreads.
             stability_scope_note(stability.scope, stability.repetitions)
         )?;
+        // The other axis of uncertainty on the accuracy printed above, and on
+        // the LoCoMo corpus the wider of the two: it bounds which QUESTIONS
+        // were asked rather than which repetition was quoted. The two add, and
+        // a reader setting the headline against a published baseline needs
+        // both. This is the report's only rendering of it — the competitor
+        // caveat points here rather than restating the numbers.
+        if let Some(ci) = stability.accuracy_sampling_ci {
+            writeln!(
+                f,
+                "  question sampling: accuracy {:.4}, {:.0}% CI ±{:.4} ([{:.4}, {:.4}], {} resamples) — bounds which QUESTIONS were asked, not which repetition; repeating the run does not shrink it",
+                ci.point,
+                ci.level * 100.0,
+                ci.half_width(),
+                ci.lower,
+                ci.upper,
+                ci.resamples
+            )?;
+        }
         for (name, metric) in &stability.headline {
             writeln!(
                 f,
-                "  {name:<18}: repetitions {:?}  spread {:.4}  median {:.4}",
-                metric.repetitions, metric.spread, metric.median,
+                "  {name:<18}: repetitions {:?}  spread {:.4}  median {:.4}  basis {}{}",
+                metric.repetitions,
+                metric.spread,
+                metric.median,
+                metric.basis.id(),
+                missing_repetitions(metric)
             )?;
+        }
+        // Every published figure carries a spread or the reason it has none,
+        // or a figure with neither reads as the steadier number. The
+        // per-capability axes are named beside their own table, and the
+        // families in `UNGATED_FIGURES` are named by the scope note above.
+        for (figure, reason) in &stability.unbounded {
+            if figure.starts_with("per_capability.")
+                || UNGATED_FIGURES
+                    .iter()
+                    .any(|(family, _)| *family == figure.as_str())
+            {
+                continue;
+            }
+            writeln!(f, "  {figure:<18}: NO SPREAD — {reason}")?;
         }
     }
     writeln!(

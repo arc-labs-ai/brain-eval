@@ -96,27 +96,25 @@ impl ComparabilityGates {
     }
 }
 
-/// The question-sampling interval on our headline accuracy, for the one branch
-/// that invites a reader to set it beside a published row.
+/// Name the question-sampling interval that bounds the comparison, for the one
+/// branch that invites a reader to set our figure beside a published row.
 ///
-/// The repetition spreads in the summary bound which RUN was quoted. This
-/// bounds which QUESTIONS were asked, which no number of repetitions reduces,
-/// and on the LoCoMo corpus it is the wider of the two: a published row inside
-/// the interval is not separated from our figure at all. It is available
+/// The repetition spreads in the summary bound which RUN was quoted. The
+/// interval bounds which QUESTIONS were asked, which no number of repetitions
+/// reduces, and on the LoCoMo corpus it is the wider of the two: a published
+/// row inside the interval is not separated from our figure at all. The
+/// numbers are printed once, beside the headline accuracy they bound; this
+/// clause names them in the same breath as the comparison. It is available
 /// exactly where it is needed — a run can only reach the comparable branch
 /// with more than one repetition, and that is also what produces the stability
 /// report this interval travels on.
-fn sampling_interval_clause(sampling_ci: Option<ConfidenceInterval>) -> String {
-    sampling_ci.map_or_else(String::new, |ci| {
-        format!(
-            ", to within our question-sampling {:.0}% CI of ±{:.4} ([{:.4}, {:.4}]); a row inside \
-             that interval is not separated from our figure",
-            ci.level * 100.0,
-            ci.half_width(),
-            ci.lower,
-            ci.upper,
-        )
-    })
+fn sampling_interval_clause(sampling_ci: Option<ConfidenceInterval>) -> &'static str {
+    if sampling_ci.is_some() {
+        ", to within the question-sampling CI on our accuracy printed in the stability block above; \
+         a row inside that interval is not separated from our figure"
+    } else {
+        ""
+    }
 }
 
 /// The lines that have to sit above the competitor rows so the table is not
@@ -315,9 +313,15 @@ mod tests {
     }
 
     /// The comparable branch is the only one that invites the comparison, so
-    /// it is the one that carries the question-sampling interval — ±0.063 on
-    /// the measured LoCoMo runs, wider than the run-to-run spread, and the
-    /// axis that decides whether the gap to a published row exists.
+    /// it is the one that bounds it by the question-sampling interval —
+    /// ±0.063 on the measured LoCoMo runs, wider than the run-to-run spread,
+    /// and the axis that decides whether the gap to a published row exists.
+    ///
+    /// The interval's NUMBERS belong to the stability block, beside the
+    /// headline accuracy they bound. Restating them here would print the same
+    /// interval twice in one report, so this clause points at that block
+    /// instead — the same idiom the blockers use for the `verdict` and
+    /// `PUBLICATION` lines.
     #[test]
     fn competitor_caveat_bounds_a_comparable_figure_with_the_sampling_interval() {
         let caveat = competitor_scoring_caveat(
@@ -334,9 +338,25 @@ mod tests {
             }),
         );
         assert!(caveat.contains("directly comparable"), "{caveat}");
-        assert!(caveat.contains("95% CI of ±0.0630"), "{caveat}");
-        assert!(caveat.contains("[0.6080, 0.7340]"), "{caveat}");
+        assert!(
+            caveat.contains("question-sampling CI on our accuracy printed in the stability block"),
+            "{caveat}"
+        );
         assert!(caveat.contains("not separated from our figure"), "{caveat}");
+        assert!(
+            !caveat.contains("0.0630") && !caveat.contains("0.6080"),
+            "the interval is printed beside the headline accuracy, not twice: {caveat}"
+        );
+    }
+
+    /// Without a stability report there is no interval and no block to point
+    /// at, so the comparable sentence must not gesture at one.
+    #[test]
+    fn competitor_caveat_claims_no_interval_without_a_stability_report() {
+        let caveat = competitor_scoring_caveat(134, 0, 199, clear(), None);
+        assert!(caveat.contains("directly comparable"), "{caveat}");
+        assert!(!caveat.contains("question-sampling"), "{caveat}");
+        assert!(!caveat.contains("stability block"), "{caveat}");
     }
 
     /// An ungraded run has no figure of ours at all, so the gates have nothing

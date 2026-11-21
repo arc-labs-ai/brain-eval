@@ -10,7 +10,7 @@ use std::fmt::Write as FmtWrite;
 use std::fs::File;
 use std::io::Write;
 
-use super::values::format_ndcg;
+use super::values::{format_ndcg, missing_repetitions};
 use crate::bench::capability::Capability;
 use crate::bench::report::shape::BenchmarkReport;
 
@@ -70,9 +70,23 @@ pub(super) fn capability_section(f: &mut File, report: &BenchmarkReport) -> std:
                 for (name, metric) in metrics {
                     writeln!(
                         f,
-                        "    stability {name}: repetitions {:?}, spread {:.4}, median {:.4}",
-                        metric.repetitions, metric.spread, metric.median,
+                        "    stability {name}: repetitions {:?}, spread {:.4}, median {:.4}, basis {}{}",
+                        metric.repetitions,
+                        metric.spread,
+                        metric.median,
+                        metric.basis.id(),
+                        missing_repetitions(metric)
                     )?;
+                }
+            }
+            // Every figure this axis publishes carries a spread or the reason
+            // it has none. An axis no question exercised is named by the `not
+            // covered` row above instead, which is the branch that skipped
+            // this one.
+            let prefix = format!("per_capability.{}.", c.capability.id());
+            for (figure, reason) in &stability.unbounded {
+                if let Some(name) = figure.strip_prefix(prefix.as_str()) {
+                    writeln!(f, "    stability {name}: NO SPREAD — {reason}")?;
                 }
             }
         }

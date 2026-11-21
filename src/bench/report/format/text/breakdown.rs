@@ -24,9 +24,14 @@ pub(super) fn breakdown_block(f: &mut File, report: &BenchmarkReport) -> std::io
 
 /// Render the dataset-native category section, or nothing for an untagged
 /// benchmark.
+///
+/// `uncategorized_count` is the questions the dataset gave no category. They
+/// are a row of the table like any other, but the dataset's own categories do
+/// not account for them, so the count is stated beneath the rows for a reader
+/// reconciling the table against the headline denominator.
 pub(crate) fn category_block(
     categories: Option<&[crate::bench::report::category::CategoryMetrics]>,
-    _uncategorized_count: usize,
+    uncategorized_count: usize,
 ) -> String {
     let Some(categories) = categories else {
         return String::new();
@@ -61,6 +66,12 @@ pub(crate) fn category_block(
                 category.graded_count
             );
         }
+    }
+    if uncategorized_count > 0 {
+        let _ = writeln!(
+            out,
+            "  untagged: {uncategorized_count} question(s) carry no dataset category — the `untagged` row above — so the dataset's own categories do not account for the whole run."
+        );
     }
     let _ = writeln!(
         out,
@@ -145,6 +156,57 @@ mod tests {
         assert!(block.contains("0.7500"));
         assert!(block.contains("graded"));
         assert!(!block.contains("1/2 correct/graded"));
+    }
+
+    /// A per-category table whose rows do not all come from the dataset's own
+    /// categories has to say so: the untagged row is easy to read as a sixth
+    /// LoCoMo category, and the protocol note below it names five.
+    #[test]
+    fn category_block_states_how_many_questions_carry_no_category() {
+        let categories = vec![
+            CategoryMetrics {
+                category: Some(String::from("1")),
+                meaning: String::from("multi-hop"),
+                count: 2,
+                graded_count: 2,
+                correct_count: 2,
+                accuracy: Some(1.0),
+            },
+            CategoryMetrics {
+                category: None,
+                meaning: String::from("not tagged"),
+                count: 3,
+                graded_count: 3,
+                correct_count: 0,
+                accuracy: Some(0.0),
+            },
+        ];
+        let block = category_block(Some(categories.as_slice()), 3);
+        assert!(
+            block.contains("untagged: 3 question(s) carry no dataset category"),
+            "{block}"
+        );
+        assert!(
+            block.contains("do not account for the whole run"),
+            "{block}"
+        );
+    }
+
+    /// A fully tagged run must not grow a line about questions it does not
+    /// have.
+    #[test]
+    fn a_fully_tagged_category_block_says_nothing_about_untagged_questions() {
+        let categories = vec![CategoryMetrics {
+            category: Some(String::from("1")),
+            meaning: String::from("multi-hop"),
+            count: 2,
+            graded_count: 2,
+            correct_count: 2,
+            accuracy: Some(1.0),
+        }];
+        let block = category_block(Some(categories.as_slice()), 0);
+        assert!(!block.contains("carry no dataset category"), "{block}");
+        assert!(block.contains("protocol: LoCoMo accuracy"), "{block}");
     }
 
     #[test]
