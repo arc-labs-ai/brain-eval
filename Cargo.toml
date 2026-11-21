@@ -48,11 +48,9 @@ live-llm = []
 # Keep the version requirement and the patched checkout compatible: a patch
 # whose version cannot satisfy the requirement is silently ignored by Cargo
 # (it only warns "patch ... was not used in the crate graph") and the registry
-# copy is used instead. The current local SDK is 0.4.4, which satisfies `0.4`.
+# copy is used instead. The local SDK is 0.4.5, which satisfies `0.4`.
 # ----------------------------------------------------------------------------
 
-[patch.crates-io]
-brain-db-sdk = { path = "../brain-sdk/rust" }
 
 [dependencies]
 brain-db-sdk = "0.4"

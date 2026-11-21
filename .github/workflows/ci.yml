@@ -36,26 +36,6 @@ jobs:
         with:
           path: brain-eval
 
-      # `Cargo.toml` patches `brain-db-sdk` to `../brain-sdk/rust` and
-      # `Cargo.lock` resolves it as that path package, so brain-eval does not
-      # build from a bare clone: with the directory absent, cargo exits 101
-      # on `patch location ... does not contain packages matching
-      # brain-db-sdk` before it compiles anything, and every step after
-      # `cargo fmt` fails. `path: brain-sdk` lands the repo beside brain-eval
-      # in the workspace, which is the path the patch names.
-      #
-      # What this job therefore builds is the SDK's default branch, not a
-      # developer's working tree: a local uncommitted SDK change is in the
-      # local build and not in this one.
-      #
-      # brain-sdk is public, so the default job token reads it and no
-      # repo-scoped PAT is involved.
-      - name: Checkout brain-db-sdk (the `[patch.crates-io]` target)
-        uses: actions/checkout@v7
-        with:
-          repository: arc-labs-ai/brain-sdk
-          path: brain-sdk
-
       - name: Install Rust
         uses: dtolnay/rust-toolchain@stable
         with:
@@ -154,14 +134,6 @@ jobs:
         uses: actions/checkout@v7
         with:
           path: brain-eval
-      # This job compiles brain-eval as well, so it needs the
-      # `[patch.crates-io]` target beside it for the same reason the `check`
-      # job does.
-      - name: Checkout brain-db-sdk (the `[patch.crates-io]` target)
-        uses: actions/checkout@v7
-        with:
-          repository: arc-labs-ai/brain-sdk
-          path: brain-sdk
       # The server image is built from the brain repo's Dockerfile. If brain
       # is private, set a repo-scoped PAT in the `BRAIN_REPO_TOKEN` secret;
       # for a public repo the default checkout suffices.
