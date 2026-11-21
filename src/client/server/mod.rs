@@ -27,10 +27,19 @@
 use std::net::SocketAddr;
 use std::time::Duration;
 
-use tokio::process::Command;
-use tokio::time::{sleep, Instant};
-
 use crate::client::auth::{KeyMinter, Secret, DEFAULT_NAMESPACE};
+
+mod docker;
+mod health;
+mod opts;
+mod secrets;
+
+use docker::run_docker;
+use opts::{EMBED_DIR_ENV, MODELS_MOUNT, RERANK_DIR_ENV, XDG_ENV};
+use secrets::SecretEnvFile;
+
+pub use docker::remove_volume;
+pub use opts::DockerServerOpts;
 
 /// Fixed admin bearer secret the eval boots its docker servers with and
 /// mints against. The brain image ships a placeholder secret; we override it
@@ -65,90 +74,6 @@ pub struct ServerHandle {
     /// read-only reuse across runs). The caller then removes it manually.
     keep: bool,
 }
-
-/// Knobs for [`ServerHandle::start_docker`]. `Default` mirrors
-/// `just serve-local`: `brain:latest`, embed-only, BGE model from the
-/// XDG default path.
-#[derive(Debug, Clone)]
-pub struct DockerServerOpts {
-    /// Image tag to run (`brain:<tag>`).
-    pub image_tag: String,
-    /// Container name. Made unique by the caller when running in parallel.
-    pub container_name: String,
-    /// Host port mapped to the container's data plane (`8080`).
-    pub data_port: u16,
-    /// Host port mapped to the container's metrics/health plane (`9091`).
-    pub metrics_port: u16,
-    /// Host port mapped to the container's admin plane (`9092`). The eval
-    /// mints data-plane keys through this port. Kept distinct from
-    /// `data_port` / `metrics_port`.
-    pub admin_port: u16,
-    /// Enable the cross-encoder reranker.
-    ///
-    /// Off by default, and deliberately so: Brain treats an
-    /// enabled-but-unloadable capability as a hard shard-spawn failure, and
-    /// reranking every read is several times slower. Most live gates neither
-    /// measure rerank nor want to pay for it — `soak_live`'s recall floor is
-    /// calibrated without it, and turning it on globally dropped that gate to
-    /// recall@1 0.200.
-    ///
-    /// `regression_live` opts in, because its committed baseline was blessed
-    /// with the cross-encoder on; comparing a rerank-off run against it is
-    /// apples to oranges and fails permanently.
-    pub rerank: bool,
-    /// Named docker volume holding the model set (embed + classifier; the
-    /// gliner), mounted read-only at `/models`. Provisioned by brain-db's
-    /// `.devcontainer/bootstrap-model.sh`. The three subdirectories
-    /// (`bge-small-en-v1.5`, `gliner-small-v2.1`) are
-    /// pointed at via the model env vars.
-    pub models_volume: String,
-    /// Per-shard arena size (env `BRAIN__SHARD__ARENA_CAPACITY_BYTES`).
-    pub arena_capacity: String,
-    /// Named docker volume to mount at the server's data dir
-    /// (`/var/lib/brain/data`). `None` = ephemeral (data dies with the
-    /// container). `Some(name)` persists across container restarts —
-    /// required for restart-recovery scenarios. Remove it with
-    /// [`remove_volume`].
-    pub data_volume: Option<String>,
-    /// How long to wait for the container's healthcheck to go `healthy`.
-    pub health_timeout: Duration,
-}
-
-impl Default for DockerServerOpts {
-    fn default() -> Self {
-        Self {
-            image_tag: "latest".to_string(),
-            container_name: "brain-eval-server".to_string(),
-            data_port: 18080,
-            metrics_port: 19091,
-            admin_port: 19092,
-            rerank: false,
-            models_volume: "brain-models".to_string(),
-            arena_capacity: "256MiB".to_string(),
-            data_volume: None,
-            health_timeout: Duration::from_secs(120),
-        }
-    }
-}
-
-/// Remove a named docker volume (best-effort). Use after the last
-/// container on it is gone to clean up a restart-recovery scenario.
-pub async fn remove_volume(volume: &str) {
-    let _ = run_docker(&["volume", "rm", "-f", volume]).await;
-}
-
-/// Where the model volume is mounted inside the container. Chosen to match
-/// Brain's own XDG lookup (`$XDG_DATA_HOME/brain/models/<name>`) so nothing
-/// has to pin a model path.
-const MODELS_MOUNT: &str = "/xdg/brain/models";
-/// Points Brain's model discovery at [`MODELS_MOUNT`].
-const XDG_ENV: &str = "XDG_DATA_HOME=/xdg";
-/// The embedder is mandatory, so its directory stays explicit: a missing
-/// embed model should fail with that path in the message rather than fall
-/// through discovery.
-const EMBED_DIR_ENV: &str = "BRAIN_EMBED_MODEL_DIR=/xdg/brain/models/bge-small-en-v1.5";
-/// Points the cross-encoder at the reranker in the same mounted volume.
-const RERANK_DIR_ENV: &str = "BRAIN_RERANK_MODEL_DIR=/xdg/brain/models/bge-reranker-base";
 
 /// Errors from booting or probing a docker-backed server.
 #[derive(Debug, thiserror::Error)]
@@ -197,62 +122,6 @@ pub enum ServerError {
     /// into the container without putting it in the process's argv.
     #[error("failed writing secret env file: {0}")]
     Io(#[from] std::io::Error),
-}
-
-/// A temp env-file holding one `KEY=VALUE` line per secret, created with owner-only
-/// permissions and removed on drop. Used to forward a real secret (e.g.
-/// an LLM provider key) into `docker run` via `--env-file` instead of
-/// `-e KEY=VALUE` — `-e` bakes the value into the process's argv, which
-/// `ps aux` reveals to *every* user on the host, not just those with
-/// docker-socket access. This does **not** hide the value from `docker
-/// inspect` afterward: Docker always records resolved env vars in the
-/// container's own `Config.Env`, regardless of how they were supplied.
-/// Closing that residual exposure needs Docker secrets (swarm-only) or a
-/// vault-backed `_FILE` config convention in brain-server itself — out of
-/// scope for this harness.
-struct SecretEnvFile {
-    path: std::path::PathBuf,
-}
-
-impl SecretEnvFile {
-    /// Write every `(key, value)` pair as its own line.
-    ///
-    /// Plural because there are now two secrets to forward — the provider key
-    /// and the broker service key — and one file keeps them on the same 0600
-    /// lifetime rather than two paths to clean up.
-    fn write_many(pairs: &[(String, String)]) -> std::io::Result<Self> {
-        use std::io::Write;
-
-        let path = std::env::temp_dir().join(format!(
-            "brain-eval-env-{}-{}.env",
-            std::process::id(),
-            uuid::Uuid::now_v7()
-        ));
-        let mut opts = std::fs::OpenOptions::new();
-        opts.write(true).create_new(true);
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::OpenOptionsExt;
-            opts.mode(0o600);
-        }
-        let mut file = opts.open(&path)?;
-        for (key, value) in pairs {
-            writeln!(file, "{key}={value}")?;
-        }
-        Ok(Self { path })
-    }
-
-    fn path_str(&self) -> &str {
-        self.path
-            .to_str()
-            .expect("invariant: temp_dir()-derived path is valid UTF-8 on this host")
-    }
-}
-
-impl Drop for SecretEnvFile {
-    fn drop(&mut self) {
-        let _ = std::fs::remove_file(&self.path);
-    }
 }
 
 impl ServerHandle {
@@ -673,55 +542,6 @@ impl ServerHandle {
         }
         true
     }
-
-    /// Poll the container's docker healthcheck until `healthy`.
-    ///
-    /// Returns as soon as the container has *exited*, rather than polling a
-    /// corpse until the deadline. A container that dies on a config error is
-    /// dead in a second or two; waiting the full timeout for it turned one
-    /// bad env var into `timeout * number_of_live_tests` of CI with nothing
-    /// to show for it.
-    async fn wait_healthy(&self, name: &str, timeout: Duration) -> Result<(), ServerError> {
-        let deadline = Instant::now() + timeout;
-        loop {
-            let status = run_docker(&["inspect", "-f", "{{.State.Health.Status}}", name])
-                .await
-                .map(|out| out.trim().to_string())
-                .unwrap_or_default();
-
-            if status == "healthy" {
-                return Ok(());
-            }
-
-            // `.State.Health.Status` is empty for a container that is not
-            // running, so a dead container is indistinguishable from one
-            // still starting. Ask about the state itself.
-            let state = run_docker(&["inspect", "-f", "{{.State.Status}}", name])
-                .await
-                .map(|out| out.trim().to_string())
-                .unwrap_or_default();
-            if state == "exited" || state == "dead" {
-                let code = run_docker(&["inspect", "-f", "{{.State.ExitCode}}", name])
-                    .await
-                    .map(|out| out.trim().to_string())
-                    .unwrap_or_else(|_| "?".to_string());
-                return Err(ServerError::ContainerExited {
-                    code,
-                    log_tail: container_log_tail(name).await,
-                });
-            }
-
-            if Instant::now() >= deadline {
-                // Read the log BEFORE returning: `Drop` removes the
-                // container, taking the cause with it.
-                return Err(ServerError::HealthTimeout {
-                    timeout,
-                    log_tail: container_log_tail(name).await,
-                });
-            }
-            sleep(Duration::from_millis(500)).await;
-        }
-    }
 }
 
 impl Drop for ServerHandle {
@@ -737,94 +557,5 @@ impl Drop for ServerHandle {
                 .stderr(std::process::Stdio::null())
                 .status();
         }
-    }
-}
-
-/// Run a `docker` subcommand, returning stdout on success.
-/// Tail of a container's log, merging both streams.
-///
-/// `docker logs` replays the container's stdout on stdout and its stderr on
-/// stderr. `run_docker` returns stdout only, so a server that reports a fatal
-/// config error on stderr — which Brain does — produced an empty tail, and
-/// every boot failure read `log_tail: ""`. The whole point of capturing the
-/// tail is the line that says why; dropping half the streams dropped it.
-async fn container_log_tail(name: &str) -> String {
-    let output = Command::new("docker")
-        .args(["logs", "--tail", "40", name])
-        .output()
-        .await;
-    match output {
-        Ok(out) => {
-            let mut text = String::from_utf8_lossy(&out.stdout).into_owned();
-            let err = String::from_utf8_lossy(&out.stderr);
-            if !err.trim().is_empty() {
-                if !text.is_empty() {
-                    text.push('\n');
-                }
-                text.push_str(&err);
-            }
-            let text = text.trim().to_string();
-            if text.is_empty() {
-                "(container produced no log output)".to_string()
-            } else {
-                text
-            }
-        }
-        Err(e) => format!("(could not read container log: {e})"),
-    }
-}
-
-async fn run_docker(args: &[&str]) -> Result<String, ServerError> {
-    let output = Command::new("docker")
-        .args(args)
-        .output()
-        .await
-        .map_err(|e| ServerError::Docker {
-            context: args.first().unwrap_or(&"?").to_string(),
-            detail: format!("spawn failed: {e}"),
-        })?;
-    if !output.status.success() {
-        return Err(ServerError::Docker {
-            context: args.first().unwrap_or(&"?").to_string(),
-            detail: String::from_utf8_lossy(&output.stderr).trim().to_string(),
-        });
-    }
-    Ok(String::from_utf8_lossy(&output.stdout).into_owned())
-}
-
-#[cfg(test)]
-mod model_discovery_tests {
-    use super::{EMBED_DIR_ENV, MODELS_MOUNT, XDG_ENV};
-
-    /// The mount point and the env vars have to agree, or the classifier
-    /// silently goes dark again: Brain looks under
-    /// `$XDG_DATA_HOME/brain/models`, and a volume mounted anywhere else is
-    /// simply not found. That mismatch is exactly why the tier was inactive
-    /// in every self-booting suite, and it is invisible — the server boots
-    /// fine and just skips the tier — so it is worth a test rather than a
-    /// comment.
-    #[test]
-    fn the_mount_point_is_where_brain_looks_for_models() {
-        let xdg = XDG_ENV
-            .strip_prefix("XDG_DATA_HOME=")
-            .expect("XDG_ENV sets XDG_DATA_HOME");
-        assert_eq!(
-            MODELS_MOUNT,
-            format!("{xdg}/brain/models"),
-            "models must mount at $XDG_DATA_HOME/brain/models or discovery misses them"
-        );
-    }
-
-    /// The embedder is pinned by path, so that path must point inside the
-    /// same mount.
-    #[test]
-    fn the_embed_model_path_is_inside_the_mount() {
-        let dir = EMBED_DIR_ENV
-            .strip_prefix("BRAIN_EMBED_MODEL_DIR=")
-            .expect("EMBED_DIR_ENV sets BRAIN_EMBED_MODEL_DIR");
-        assert!(
-            dir.starts_with(&format!("{MODELS_MOUNT}/")),
-            "{dir} is not inside {MODELS_MOUNT}"
-        );
     }
 }
