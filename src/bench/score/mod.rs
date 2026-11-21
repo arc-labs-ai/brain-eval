@@ -32,6 +32,6 @@ pub use metrics::{
 pub use retrieval::{ndcg_at_k, recall_at_k, RetrievalStats};
 pub use stats::{
     aggregate_stage_latency, bootstrap_ci, bootstrap_ci_seeded, metric_stability, noise_band,
-    regressed, ConfidenceInterval, MetricStability, NoiseBand, StabilityReport, StabilityVerdict,
-    StageLatencySample, StageLatencyStats,
+    regressed, ConfidenceInterval, MetricStability, NoiseBand, SpreadBasis, StabilityReport,
+    StabilityVerdict, StageLatencySample, StageLatencyStats, BAND_Z, MIN_BAND_REPETITIONS,
 };

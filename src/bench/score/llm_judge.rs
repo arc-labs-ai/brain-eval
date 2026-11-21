@@ -13,12 +13,12 @@
 //! heuristic for that one question and prints a one-time stderr warning so
 //! a credit-less / wrong key can't masquerade as LLM-judged.
 
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 
 use tracing::warn;
 
 use crate::bench::core::instance::QuestionType;
-use crate::bench::core::outcome::{JudgeResult, Verdict};
+use crate::bench::core::outcome::{JudgeResult, SupportGrade, Verdict};
 use crate::bench::score::judge::judge_answer_heuristic;
 use crate::bench::score::judge_prompt::{
     verdict_type_guidance, JUDGE_PROMPT_VERSION, SUPPORT_PROMPT_TEMPLATE, VERDICT_PROMPT_TEMPLATE,
@@ -28,7 +28,52 @@ use crate::llm::{truncate, LlmClient};
 /// Token budget for the verdict JSON. Generous so a verbose `reasoning`
 /// can't get truncated mid-object (which would leave the JSON unclosed and
 /// unparseable, forcing a heuristic fallback).
-const MAX_TOKENS: u32 = 512;
+/// Ceiling for a judge reply.
+///
+/// 512 was too tight and failed in a way that looked like a parse bug. The
+/// prompt asks for `{"reasoning": "<1-2 sentences>", "correct": bool}` with
+/// reasoning FIRST — deliberately, so the verdict follows the reasoning
+/// instead of rationalising it. A model that ignores "1-2 sentences" then
+/// spends the whole budget inside the `reasoning` string and the reply ends
+/// mid-string, carrying no closing brace and, worse, no `correct` field at
+/// all. The brace-span parser returns `None` and the grade silently drops to
+/// the heuristic judge, so an over-talkative model quietly degrades the
+/// score rather than erroring.
+///
+/// `max_tokens` is a ceiling, not a charge: raising it costs nothing on
+/// replies that stay short, and buys the verdict on the ones that do not.
+const MAX_TOKENS: u32 = 1536;
+
+/// Shape the verdict judge must return. `required` is the load-bearing part:
+/// on Anthropic this schema IS the constraint, and without `correct` listed
+/// the model may answer with reasoning alone — which deserialises to nothing
+/// (`VerdictReply::correct` has no serde default) and silently falls back to
+/// the heuristic judge.
+///
+/// `reasoning` stays first to match the prompt, which asks for it before the
+/// verdict on purpose so the judgement follows the reasoning.
+fn verdict_schema() -> serde_json::Value {
+    serde_json::json!({
+        "type": "object",
+        "properties": {
+            "reasoning": { "type": "string", "description": "1-2 sentences." },
+            "correct": { "type": "boolean" },
+        },
+        "required": ["reasoning", "correct"],
+    })
+}
+
+/// Shape the support judge must return. Same reasoning as above.
+fn support_schema() -> serde_json::Value {
+    serde_json::json!({
+        "type": "object",
+        "properties": {
+            "supported": { "type": "boolean" },
+            "reasoning": { "type": "string", "description": "One short sentence." },
+        },
+        "required": ["supported", "reasoning"],
+    })
+}
 
 /// A configured LLM grader.
 pub struct LlmJudge {
@@ -41,6 +86,16 @@ pub struct LlmJudge {
     /// Surfaced in the report so a run where the judge died partway can
     /// never look fully LLM-judged in the saved artifact.
     heuristic_fallbacks: AtomicUsize,
+    /// Provider-reported tokens this grader has spent, over both the verdict
+    /// and support calls. See [`Self::judge_token_total`] for why the figure
+    /// is run-level rather than per question.
+    tokens: AtomicU64,
+    /// Calls whose spend the provider reported.
+    metered_calls: AtomicUsize,
+    /// Calls whose spend is unknown — no readable `usage`, a retry whose cost
+    /// could not be established, or a call that failed outright. Tracked
+    /// because the sum beside it is then a floor, not the bill.
+    unmetered_calls: AtomicUsize,
 }
 
 impl LlmJudge {
@@ -52,6 +107,9 @@ impl LlmJudge {
             client: LlmClient::from_env("BRAIN_EVAL_JUDGE_MODEL")?,
             warned: AtomicBool::new(false),
             heuristic_fallbacks: AtomicUsize::new(0),
+            tokens: AtomicU64::new(0),
+            metered_calls: AtomicUsize::new(0),
+            unmetered_calls: AtomicUsize::new(0),
         })
     }
 
@@ -74,16 +132,46 @@ impl LlmJudge {
         system_answer: &str,
     ) -> JudgeResult {
         let prompt = render_verdict_prompt(qtype, question, ground_truth, system_answer);
-        match self.client.complete_json(&prompt, MAX_TOKENS).await {
-            Ok(reply) => parse_verdict(question_id, &reply).unwrap_or_else(|| {
-                self.heuristic_fallbacks.fetch_add(1, Ordering::Relaxed);
-                self.warn_once(&format!("unparseable reply: {}", truncate(&reply, 120)));
-                judge_answer_heuristic(question_id, qtype, ground_truth, system_answer)
-            }),
+        match self
+            .client
+            .complete_json(&prompt, MAX_TOKENS, verdict_schema())
+            .await
+        {
+            Ok(out) => {
+                // One figure, read once and used twice: the run-level
+                // accumulator and this question's `grading_tokens` must be fed
+                // the SAME value, or the run total stops reconciling with the
+                // sum of its questions.
+                //
+                // Recorded before the reply is parsed: an unparseable verdict
+                // was still generated and still billed, and that spend is
+                // exactly the spend worth seeing.
+                let tokens = out.usage.total();
+                self.record_spend(tokens);
+                parse_verdict(question_id, &out.text, tokens).unwrap_or_else(|| {
+                    self.heuristic_fallbacks.fetch_add(1, Ordering::Relaxed);
+                    self.warn_once(&format!("unparseable reply: {}", truncate(&out.text, 800)));
+                    // The grade is the heuristic's, but the COST is this call's:
+                    // the model generated and billed a reply we could not read.
+                    // Leaving the heuristic's `Some(0)` would report the
+                    // question as free and lose the spend from the run total.
+                    JudgeResult {
+                        grading_tokens: tokens,
+                        ..judge_answer_heuristic(question_id, qtype, ground_truth, system_answer)
+                    }
+                })
+            }
             Err(e) => {
+                self.record_spend(None);
                 self.heuristic_fallbacks.fetch_add(1, Ordering::Relaxed);
                 self.warn_once(&e);
-                judge_answer_heuristic(question_id, qtype, ground_truth, system_answer)
+                // A failed call may still have been billed for a reply that
+                // never arrived, so its cost is unknown — not the heuristic's
+                // known zero.
+                JudgeResult {
+                    grading_tokens: None,
+                    ..judge_answer_heuristic(question_id, qtype, ground_truth, system_answer)
+                }
             }
         }
     }
@@ -96,40 +184,124 @@ impl LlmJudge {
         self.heuristic_fallbacks.load(Ordering::Relaxed)
     }
 
+    /// Fold one judge call's provider-reported spend in. `None` means the
+    /// call's cost is unknown — never that it was free.
+    fn record_spend(&self, tokens: Option<u64>) {
+        match tokens {
+            Some(n) => {
+                self.tokens.fetch_add(n, Ordering::Relaxed);
+                self.metered_calls.fetch_add(1, Ordering::Relaxed);
+            }
+            None => {
+                self.unmetered_calls.fetch_add(1, Ordering::Relaxed);
+            }
+        }
+    }
+
+    /// Harness-side tokens this grader spent over its whole lifetime — verdict
+    /// and support calls together. `None` when the figure would be a floor
+    /// rather than the bill: no call reported usage, or at least one call's cost
+    /// is unknown. This is what answers "what did grading cost" and "did the
+    /// judge get dearer at a larger `MAX_TOKENS`".
+    ///
+    /// # Reconciliation with the per-question figures
+    ///
+    /// Every call this accumulator counts is made inside one question's
+    /// grading, and each hands its own cost back on
+    /// [`JudgeResult::grading_tokens`] or [`SupportGrade::grading_tokens`]. So
+    /// within a single report this total and the sum of its questions' grading
+    /// costs are the same number, down to the `None`-absorbing rule both apply.
+    ///
+    /// They diverge on exactly one axis: **this figure is cumulative over the
+    /// grader's lifetime, and a repeated run (`--repetitions N`) shares one
+    /// grader across all N passes.** Report 2 would therefore read report 1's
+    /// spend as its own. `BenchmarkMeta::judge_token_total` is consequently
+    /// filled from the per-question sum of the pass being reported, which is
+    /// the authoritative per-report figure; this method is the lifetime total,
+    /// and the two agree only when the runner made a single pass. It stays
+    /// because it is the grader's own view of what it spent — the one number
+    /// that survives a run whose questions were never collected.
+    #[must_use]
+    pub fn judge_token_total(&self) -> Option<u64> {
+        if self.unmetered_calls.load(Ordering::Relaxed) > 0
+            || self.metered_calls.load(Ordering::Relaxed) == 0
+        {
+            return None;
+        }
+        Some(self.tokens.load(Ordering::Relaxed))
+    }
+
     /// Answer-supporting context recall: does the *retrieved context*
     /// contain enough to derive the gold answer? This grades retrieval,
     /// not synthesis — separate from [`Self::judge`].
     ///
-    /// Returns `None` on a failed call or unparseable reply (so the
-    /// caller records the question as unjudged rather than guessing) and
-    /// surfaces the failure on stderr once, matching `judge`'s fallback
-    /// honesty. An empty retrieved set short-circuits to `Some(false)`:
-    /// nothing was retrieved, so nothing can support the answer — no
-    /// reason to spend a judge call.
+    /// The returned [`SupportGrade`] carries `supported: None` on a failed call
+    /// or unparseable reply (so the caller records the question as unjudged
+    /// rather than guessing) and surfaces the failure on stderr once, matching
+    /// `judge`'s fallback honesty. An empty retrieved set short-circuits to
+    /// `Some(false)`: nothing was retrieved, so nothing can support the answer
+    /// — no reason to spend a judge call.
+    ///
+    /// The grade carries its own cost in every one of those cases, including
+    /// the ones with no usable verdict. A billed-but-unreadable reply still
+    /// spent money, and dropping that spend here is what used to make the
+    /// support judge — roughly half of grading — invisible per question.
     pub async fn judge_support(
         &self,
         question: &str,
         ground_truth: &str,
         retrieved: &[String],
-    ) -> Option<SupportVerdict> {
+    ) -> SupportGrade {
         if retrieved.is_empty() {
-            return Some(SupportVerdict {
-                supported: false,
+            return SupportGrade {
+                supported: Some(false),
                 reasoning: "no memories retrieved".to_owned(),
-            });
+                // No call was made, so this is a known zero.
+                grading_tokens: Some(0),
+            };
         }
         let prompt = render_support_prompt(question, ground_truth, retrieved);
-        match self.client.complete(&prompt, MAX_TOKENS).await {
-            Ok(reply) => parse_support(&reply).or_else(|| {
-                self.warn_once(&format!(
-                    "unparseable support reply: {}",
-                    truncate(&reply, 120)
-                ));
-                None
-            }),
+        // `complete_json`, not `complete`: this reply is parsed as a
+        // `{supported, reasoning}` object exactly like the verdict above,
+        // so it needs the same structured-output constraint. Asking for
+        // free text and then parsing JSON out of it is what made the
+        // support judge the first thing to fall back to the heuristic.
+        match self
+            .client
+            .complete_json(&prompt, MAX_TOKENS, support_schema())
+            .await
+        {
+            Ok(out) => {
+                let tokens = out.usage.total();
+                self.record_spend(tokens);
+                match parse_support(&out.text) {
+                    Some(v) => SupportGrade {
+                        supported: Some(v.supported),
+                        reasoning: v.reasoning,
+                        grading_tokens: tokens,
+                    },
+                    None => {
+                        self.warn_once(&format!(
+                            "unparseable support reply: {}",
+                            truncate(&out.text, 800)
+                        ));
+                        SupportGrade {
+                            supported: None,
+                            reasoning: String::new(),
+                            grading_tokens: tokens,
+                        }
+                    }
+                }
+            }
             Err(e) => {
+                self.record_spend(None);
                 self.warn_once(&e);
-                None
+                SupportGrade {
+                    supported: None,
+                    reasoning: String::new(),
+                    // Possibly billed, amount unknowable — not zero.
+                    grading_tokens: None,
+                }
             }
         }
     }
@@ -188,7 +360,10 @@ fn render_support_prompt(question: &str, ground_truth: &str, retrieved: &[String
         .replace("}}", "}")
 }
 
-/// A support verdict: did the retrieved context support the gold answer?
+/// A parsed support verdict: did the retrieved context support the gold
+/// answer? What the model SAID, with no notion of what saying it cost — the
+/// cost belongs to the call, not the reply, and rides on the
+/// [`SupportGrade`] built around this.
 #[derive(Debug, Clone)]
 pub struct SupportVerdict {
     /// Whether the gold answer is derivable from the retrieved memories.
@@ -233,7 +408,11 @@ fn parse_support(reply: &str) -> Option<SupportVerdict> {
 /// `None` if no usable verdict is found. This judge is binary, so it only
 /// ever yields `Correct` / `Incorrect` — `Partial` is reachable only by
 /// other grading paths.
-fn parse_verdict(question_id: &str, reply: &str) -> Option<JudgeResult> {
+///
+/// `tokens` is what the call that produced `reply` cost; it is threaded in
+/// rather than looked up because the caller has already read it once for the
+/// run-level accumulator, and reading it twice is how the two figures drift.
+fn parse_verdict(question_id: &str, reply: &str, tokens: Option<u64>) -> Option<JudgeResult> {
     let start = reply.find('{')?;
     let end = reply.rfind('}')?;
     if end < start {
@@ -251,6 +430,7 @@ fn parse_verdict(question_id: &str, reply: &str) -> Option<JudgeResult> {
         verdict,
         score: verdict.score(),
         reasoning: parsed.reasoning,
+        grading_tokens: tokens,
     })
 }
 
@@ -260,7 +440,8 @@ mod tests {
 
     #[test]
     fn parses_clean_json() {
-        let r = parse_verdict("q1", r#"{"reasoning":"matches","correct":true}"#).unwrap();
+        let r =
+            parse_verdict("q1", r#"{"reasoning":"matches","correct":true}"#, Some(120)).unwrap();
         assert_eq!(r.verdict, Verdict::Correct);
         assert_eq!(r.reasoning, "matches");
         assert_eq!(r.question_id, "q1");
@@ -270,32 +451,52 @@ mod tests {
     fn parses_json_wrapped_in_prose() {
         let reply =
             "Here is my grade:\n{\"reasoning\": \"missing date\", \"correct\": false}\nThanks.";
-        let r = parse_verdict("q2", reply).unwrap();
+        let r = parse_verdict("q2", reply, Some(7)).unwrap();
         assert_eq!(r.verdict, Verdict::Incorrect);
         assert!(r.score.abs() < f64::EPSILON);
     }
 
     #[test]
     fn incorrect_maps_to_zero() {
-        let r = parse_verdict("q3", r#"{"reasoning":"wrong","correct":false}"#).unwrap();
+        let r = parse_verdict("q3", r#"{"reasoning":"wrong","correct":false}"#, None).unwrap();
         assert_eq!(r.verdict, Verdict::Incorrect);
         assert!(r.score.abs() < f64::EPSILON);
     }
 
     #[test]
     fn unknown_or_garbage_is_none() {
-        assert!(parse_verdict("q", "no json here").is_none());
+        assert!(parse_verdict("q", "no json here", Some(10)).is_none());
         // Missing the required `correct` boolean.
-        assert!(parse_verdict("q", r#"{"reasoning":"maybe"}"#).is_none());
+        assert!(parse_verdict("q", r#"{"reasoning":"maybe"}"#, Some(10)).is_none());
         // Wrong type for `correct`.
-        assert!(parse_verdict("q", r#"{"correct":"maybe"}"#).is_none());
+        assert!(parse_verdict("q", r#"{"correct":"maybe"}"#, Some(10)).is_none());
     }
 
     #[test]
     fn missing_reasoning_defaults_empty() {
-        let r = parse_verdict("q", r#"{"correct":true}"#).unwrap();
+        let r = parse_verdict("q", r#"{"correct":true}"#, Some(0)).unwrap();
         assert_eq!(r.verdict, Verdict::Correct);
         assert_eq!(r.reasoning, "");
+    }
+
+    /// What an LLM-graded question cost is what its verdict call cost, and it
+    /// survives the parse rather than being recoverable only from the run
+    /// total.
+    #[test]
+    fn a_graded_verdict_carries_the_calls_cost() {
+        let r = parse_verdict("q-cost", r#"{"reasoning":"ok","correct":true}"#, Some(1234))
+            .expect("parse");
+        assert_eq!(r.grading_tokens, Some(1234));
+    }
+
+    /// A metered call that genuinely cost nothing stays distinguishable from a
+    /// call whose cost could not be read — the whole point of the three states.
+    #[test]
+    fn an_unreadable_verdict_cost_is_not_zero() {
+        let measured = parse_verdict("q", r#"{"reasoning":"ok","correct":true}"#, Some(0));
+        let unknown = parse_verdict("q", r#"{"reasoning":"ok","correct":true}"#, None);
+        assert_eq!(measured.expect("parse").grading_tokens, Some(0));
+        assert_eq!(unknown.expect("parse").grading_tokens, None);
     }
 
     #[test]
