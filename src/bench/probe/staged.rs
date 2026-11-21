@@ -155,9 +155,16 @@ pub async fn run_staged(
             // metrics plateau, so we count and read a *fully* built graph for
             // every write, not a half-extracted one — the difference between
             // measuring the system and measuring a race.
+            // The verdict is not advisory here: everything below this line
+            // READS. A read issued past an unsettled pipeline measures a
+            // race, and its per-stage report is indistinguishable from one
+            // taken off a fully built graph — so stop instead of publishing
+            // it.
             if let Some(addr) = metrics_addr {
                 println!("  draining write pipeline (waiting for all stages to settle)…");
-                crate::client::drain::wait_for_write_flush(addr, conv.as_str()).await;
+                crate::client::drain::drain_write_path(addr, conv.as_str())
+                    .await
+                    .require_settled()?;
             }
 
             let yld = drain_and_count(&harness, &turn_texts).await?;
@@ -367,9 +374,10 @@ async fn focus_read(
         )
         .await;
     let retrieved: Vec<String> = recall.memories.iter().map(|m| m.text.clone()).collect();
-    let (supported, _why) = judge
+    let supported = judge
         .grade_support(&inst.question, &inst.answer, &retrieved)
-        .await;
+        .await
+        .supported;
     println!();
     println!(
         "  verdict  : {:?} | gold-in-retrieved(support-judge) = {:?}",
@@ -423,7 +431,7 @@ async fn staged_read(
             match judge
                 .grade_support(&inst.question, &inst.answer, &retrieved)
                 .await
-                .0
+                .supported
             {
                 Some(true) => Some("answer dropped it (gold WAS retrieved)"),
                 Some(false) => Some("retrieval missed the gold"),

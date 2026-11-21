@@ -79,6 +79,14 @@ pub enum ProbeError {
     /// Loading the benchmark's instances failed (staged runs only).
     #[error("load: {0}")]
     Load(String),
+    /// The pre-read write-drain barrier gave up without the pipeline
+    /// settling (staged runs only).
+    ///
+    /// A probe's whole output is a per-stage "want vs got", and a read taken
+    /// past a still-draining pipeline produces one that looks identical to a
+    /// real one. So this is an error rather than a line in the report.
+    #[error("write drain: {0}")]
+    Drain(#[from] crate::client::drain::DrainNotSettled),
 }
 
 /// Run the probe against a live server. Returns `true` iff both the write

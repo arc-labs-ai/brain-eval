@@ -25,7 +25,7 @@ use crate::bench::config::{
 };
 use crate::bench::core::benchmark::{Benchmark, EvalError};
 use crate::bench::core::instance::{EvalInstance, QuestionType};
-use crate::bench::core::outcome::{AnswerKind, JudgeResult, QuestionResult, Verdict};
+use crate::bench::core::outcome::{AnswerKind, JudgeResult, QuestionResult, SupportGrade, Verdict};
 use crate::bench::report::baselines::CompetitorBaselines;
 use crate::bench::report::format::{
     html::HtmlReporter, json::JsonReporter, run_json::JsonRunReporter, text::TextReporter, Reporter,
@@ -43,10 +43,12 @@ use crate::bench::report::shape::{
 use crate::bench::report::stability::build_stability_report;
 use crate::bench::score::metrics::{compute_full_metrics, ConversationWriteCounts};
 use crate::bench::score::stats::{aggregate_stage_latency, StageLatencySample};
-use crate::bench::space_manifest::SpaceManifest;
-use crate::bench::synthesize::synthesize_answer;
+use crate::bench::space_manifest::{
+    ConversationIngest, CorpusFingerprint, CorpusMismatch, SpaceManifest,
+};
+use crate::bench::synthesize::{synthesize_answer, SynthOutput};
 use crate::client::auth::KeyMinter;
-use crate::client::drain::wait_for_write_flush;
+use crate::client::drain::drain_write_path;
 use crate::client::harness::{BrainEvalHarness, HarnessError, RecallOutcome};
 use crate::client::metrics::PrometheusMetrics;
 use brain_db_sdk::wire::types::{
@@ -85,14 +87,20 @@ impl SynthSlot {
         outcome: &RecallOutcome,
         qtype: QuestionType,
         episodic_cap: usize,
-    ) -> String {
+    ) -> SynthOutput {
         #[cfg(feature = "live-llm")]
         if let Some(synth) = &self.synth {
             return synth
                 .synthesize(question, outcome, qtype, episodic_cap)
                 .await;
         }
-        synthesize_answer(question, outcome, qtype, episodic_cap)
+        SynthOutput {
+            answer: synthesize_answer(question, outcome, qtype, episodic_cap),
+            // The heuristic path spends no provider tokens — unmeasured
+            // rather than zero, so the report cannot read a heuristic run as
+            // a metered run that happened to cost nothing.
+            tokens: None,
+        }
     }
 }
 
@@ -117,7 +125,7 @@ impl EvalRunner {
     }
 
     /// Compose an answer from a RECALL outcome.
-    async fn synth_answer(&self, instance: &EvalInstance, outcome: &RecallOutcome) -> String {
+    async fn synth_answer(&self, instance: &EvalInstance, outcome: &RecallOutcome) -> SynthOutput {
         let cap = self.config.max_results as usize;
         self.synth
             .synthesize(&instance.question, outcome, instance.question_type, cap)
@@ -138,11 +146,7 @@ impl EvalRunner {
     }
 
     /// Answer-supporting context recall — see [`Judge::grade_support`].
-    async fn judge_support(
-        &self,
-        instance: &EvalInstance,
-        retrieved: &[String],
-    ) -> (Option<bool>, String) {
+    async fn judge_support(&self, instance: &EvalInstance, retrieved: &[String]) -> SupportGrade {
         self.judge
             .grade_support(&instance.question, &instance.answer, retrieved)
             .await
@@ -161,6 +165,7 @@ impl EvalRunner {
     /// - [`EvalError::Harness`] for SDK / network errors that prevent
     ///   the run from making progress at all.
     pub async fn run(&self, benchmark: &dyn Benchmark) -> Result<BenchmarkReport, EvalError> {
+        guard_repetitions(&self.config)?;
         if self.config.repetitions <= 1 {
             let (report, run_report) = self.run_once(benchmark).await?;
             self.write_reports(&report, &run_report)
@@ -176,26 +181,56 @@ impl EvalRunner {
             RepeatScope::Read => {
                 // Read scope bounds only reads over one corpus; ingest-induced
                 // variance is outside this figure and is not reproducibility.
-                let manifest_path = self
-                    .config
-                    .output_dir
-                    .join(format!(".{}-stability-spaces.json", benchmark.id()));
-                let mut ingest_config = self.config.clone();
-                ingest_config.repetitions = 1;
-                ingest_config.persist_spaces = Some(manifest_path.clone());
-                ingest_config.read_only_spaces = None;
-                let ingest_runner = Self::new(ingest_config, self.competitor_fn);
-                let (report, run_report) = ingest_runner.run_once(benchmark).await?;
-                let mut reports = vec![report.clone()];
-                for _ in 1..self.config.repetitions {
+                //
+                // Which corpus, in precedence order:
+                //  1. `read_only_spaces` — the caller already has one. No
+                //     ingest pass runs at all; all N repetitions read it.
+                //     This is the measurement the guard used to make
+                //     unreachable.
+                //  2. `persist_spaces` — one ingest pass fills it, at the
+                //     caller's path rather than one minted behind their back.
+                //  3. neither — one ingest pass into a private path, as
+                //     before.
+                let reuse = self.config.read_only_spaces.clone();
+                let manifest_path = reuse.clone().or_else(|| self.config.persist_spaces.clone());
+                let manifest_path = manifest_path.unwrap_or_else(|| {
+                    self.config
+                        .output_dir
+                        .join(format!(".{}-stability-spaces.json", benchmark.id()))
+                });
+
+                let mut reports: Vec<BenchmarkReport> = Vec::with_capacity(self.config.repetitions);
+                // The published report and `*.run.json` come from the first
+                // sub-run, whichever kind that is: with a caller-supplied
+                // corpus there is no ingest pass to take them from.
+                let mut first: Option<(BenchmarkReport, RunReport)> = None;
+
+                if reuse.is_none() {
+                    let mut ingest_config = self.config.clone();
+                    ingest_config.repetitions = 1;
+                    ingest_config.persist_spaces = Some(manifest_path.clone());
+                    ingest_config.read_only_spaces = None;
+                    let ingest_runner = Self::new(ingest_config, self.competitor_fn);
+                    let (report, run_report) = ingest_runner.run_once(benchmark).await?;
+                    reports.push(report.clone());
+                    first = Some((report, run_report));
+                }
+
+                while reports.len() < self.config.repetitions {
                     let mut read_config = self.config.clone();
                     read_config.repetitions = 1;
                     read_config.persist_spaces = None;
                     read_config.read_only_spaces = Some(manifest_path.clone());
                     let read_runner = Self::new(read_config, self.competitor_fn);
-                    let (read_report, _) = read_runner.run_once(benchmark).await?;
-                    reports.push(read_report);
+                    let (read_report, read_run_report) = read_runner.run_once(benchmark).await?;
+                    reports.push(read_report.clone());
+                    if first.is_none() {
+                        first = Some((read_report, read_run_report));
+                    }
                 }
+
+                let (report, run_report) =
+                    first.expect("read scope runs at least one repetition above repetitions = 1");
                 (report, run_report, reports)
             }
             RepeatScope::Full => {
@@ -223,6 +258,21 @@ impl EvalRunner {
             }
         };
 
+        // Restore the count this run actually repeated.
+        //
+        // Every sub-run above was built with `repetitions = 1` so it would
+        // not recurse into this branch, and the published report is one of
+        // those sub-runs — so `meta.repetitions` (and the comparability
+        // block copied from it) read 1 on a report that carries an N-value
+        // stability spread. The text reporter feeds exactly that field into
+        // its stability note, which would then announce one repetition
+        // directly above three numbers.
+        //
+        // `StabilityReport::repetitions` is the authoritative count for
+        // readers that have it; this keeps the two from disagreeing for the
+        // ones that read the meta.
+        report.meta.repetitions = self.config.repetitions;
+        report.comparability.repetitions = self.config.repetitions;
         report.stability = Some(build_stability_report(
             &reports,
             self.config.stability_tolerance,
@@ -305,6 +355,20 @@ impl EvalRunner {
         meta.question_counts = question_counts(&instances, benchmark);
         meta.dataset_bundles = dataset_bundles(benchmark, &datasets_dir, &instances);
 
+        // Identity of the corpus THIS run's inputs describe. Computed from
+        // the same `DatasetBundle` values the report publishes, so the
+        // manifest's notion of "this corpus" and the report's
+        // comparability block can never disagree. An ingesting run records
+        // it; a read-only run checks the manifest against it, because
+        // reused space ids resolve whether or not the bytes behind them are
+        // the ones these questions were written against.
+        let corpus = CorpusFingerprint::for_run(
+            benchmark.id(),
+            &self.config,
+            &meta.dataset_bundles,
+            instances.len(),
+        );
+
         // Group by conversation_id so we ingest once per conversation.
         // BTreeMap keeps deterministic ordering.
         let mut groups: BTreeMap<String, Vec<usize>> = BTreeMap::new();
@@ -366,22 +430,40 @@ impl EvalRunner {
                     path: path.display().to_string(),
                     reason: format!("read-only space manifest: {e}"),
                 })?;
+                // The space ids resolve either way, so a corpus mismatch is
+                // not an error the store will raise — it surfaces only as
+                // plausible accuracy taken off the wrong haystack, under a
+                // report that publishes THIS run's dataset hash.
+                verify_reused_corpus(&m, &corpus, path, self.config.allow_unverified_spaces)?;
                 println!(
                     "eval: read-only mode — reusing {} spaces from {} (no ingest)",
                     m.len(),
                     path.display()
                 );
+                // A read-only run has no write phase, so its own report
+                // records `write.drain = null` and `write` counts of zero.
+                // Whatever bounds the ingesting run observed can only reach
+                // this run's reader through the manifest.
+                let caveats = m.reuse_caveats();
+                for caveat in &caveats {
+                    println!("eval: reused-corpus caveat — {caveat}");
+                    warn!(manifest = %path.display(), caveat = %caveat, "reused corpus caveat");
+                }
+                // Into the report as well as onto stdout: a reader of the
+                // saved artifact never saw this run's console, and a read-only
+                // report that says nothing about the ingest behind its numbers
+                // is how runs get published with no provenance at all.
+                meta.corpus_caveats = caveats;
                 Some(m)
             }
             None => None,
         };
         // Persist mode: record each conversation's space id so a later
         // read-only run can reuse it. Only meaningful on an ingesting run.
-        let mut persist = self
-            .config
-            .persist_spaces
-            .as_ref()
-            .map(|_| SpaceManifest::new(benchmark.id(), self.config.endpoint.to_string()));
+        let mut persist = self.config.persist_spaces.as_ref().map(|_| {
+            SpaceManifest::new(benchmark.id(), self.config.endpoint.to_string())
+                .with_corpus(corpus.clone())
+        });
 
         // One minter for the whole run; mint a data-plane key per space and
         // cache it so a reconnect of the same space reuses its token rather
@@ -631,6 +713,29 @@ impl EvalRunner {
             if meta.server_version.starts_with("unknown") {
                 meta = meta.with_server_version(o.server_version.clone());
             }
+            // A space id is recorded BEFORE the first write, so on its own it
+            // says only "a space was minted for this key": a conversation
+            // whose writes all failed leaves exactly the same manifest entry
+            // as one that stored every turn. Record what the ingest achieved
+            // next to it, so a later read-only run can tell the two apart.
+            //
+            // Guarded on an already-recorded space because `record_ingest`
+            // for a key with no space id is a manifest `validate()` refusal:
+            // a conversation whose data-plane mint failed never got one.
+            if !is_read_only {
+                if let Some(pp) = persist.as_mut() {
+                    if pp.space_for(&o.conv_key).is_some() {
+                        pp.record_ingest(
+                            &o.conv_key,
+                            ConversationIngest {
+                                attempted: o.cw.attempted,
+                                stored: o.cw.stored,
+                                failed: o.cw.ingest_failed || o.failure.is_some(),
+                            },
+                        );
+                    }
+                }
+            }
             match (o.space_id, o.failure) {
                 (Some(space_id), None) => {
                     if !is_read_only {
@@ -695,6 +800,10 @@ impl EvalRunner {
             /// Results are kept in separate owned collections for each arm.
             /// A control arm must never share or replace a measured result.
             arm_results: BTreeMap<EvalArm, Vec<QuestionResult>>,
+            /// What grading every question in this group cost, over every arm.
+            /// Accumulated inside the task because the tasks run concurrently
+            /// and the grader's own counter cannot be split per report.
+            grading: GradingSpend,
         }
 
         let concurrency = self.config.concurrency.max(1);
@@ -721,6 +830,7 @@ impl EvalRunner {
                     },
                     questions: Vec::with_capacity(idxs.len()),
                     arm_results: BTreeMap::new(),
+                    grading: GradingSpend::default(),
                 };
 
                 // Phase 1 cached this space's token, so the reconnect is a
@@ -790,6 +900,10 @@ impl EvalRunner {
                                 full_trace,
                             )
                             .await;
+                            // Every arm is graded, so every arm's grading is
+                            // billed: counting only the measured arm would
+                            // report a fraction of what the run actually spent.
+                            out.grading.push(run.judge_tokens);
                             out.arm_results.entry(arm).or_default().push(run.result.clone());
                             if arm == EvalArm::Measured {
                                 out.questions.push((
@@ -896,10 +1010,12 @@ impl EvalRunner {
         // order regardless of which group finished first.
         let mut merged: Vec<(usize, QuestionRecord, QuestionResult)> = Vec::new();
         let mut arm_results: BTreeMap<EvalArm, Vec<QuestionResult>> = BTreeMap::new();
+        let mut grading = GradingSpend::default();
         for o in outcomes {
             if let Some(cwrite) = o.conversation_write {
                 conversation_writes.push(cwrite);
             }
+            grading.merge(o.grading);
             conversation_write_counts.push(o.write_counts);
             merged.extend(o.questions);
             for (arm, results) in o.arm_results {
@@ -919,29 +1035,66 @@ impl EvalRunner {
         // is recorded after reads so it cannot gate or change retrieval.
         if ingested_any {
             if let Some(addr) = drain_metrics_addr {
-                last_drain = Some(wait_for_write_flush(addr, "all-conversations").await);
+                // The full outcome, not just `flushed`: a wait that stopped
+                // because the metrics endpoint never answered and one that
+                // stopped with the queues full are the same boolean and
+                // different problems, and only the verdict says which.
+                let out = drain_write_path(addr, "all-conversations").await;
+                if !out.settled() {
+                    println!(
+                        "eval: write-path drain did not settle — {} (waited {} ms){}",
+                        out.verdict.as_str(),
+                        out.waited_ms,
+                        out.pending_at_end
+                            .map(|p| format!("; {p} item(s) still queued"))
+                            .unwrap_or_default()
+                    );
+                }
+                // Before the save, so the corpus carries its own verdict: a
+                // read-only run off this manifest records `write.drain =
+                // null` and has no other way to learn that the ingest behind
+                // its numbers never settled.
+                if let Some(pp) = persist.as_mut() {
+                    pp.record_drain(out.stats.clone());
+                }
+                last_drain = Some(out.stats);
             }
         }
 
         // Persist the conversation→space manifest so a later
         // `BRAIN_EVAL_READ_ONLY_SPACES` run can re-query this populated
         // store without re-ingesting.
+        //
+        // A failure here fails the RUN. It used to warn and continue, which
+        // is the 838/419 shape in a different costume: the ingest happened,
+        // the operator was told nothing actionable, and the next run either
+        // re-ingested a corpus meant to be reused or reused a stale manifest
+        // written by something else. The write is atomic and refuses to
+        // clobber a different corpus, so the only failures left are ones the
+        // operator has to act on.
         if let (Some(p), Some(path)) = (persist.as_ref(), self.config.persist_spaces.as_ref()) {
-            match p.save(path) {
-                Ok(()) => println!(
-                    "eval: wrote {} spaces to {} (reuse with BRAIN_EVAL_READ_ONLY_SPACES={})",
-                    p.len(),
-                    path.display(),
-                    path.display()
-                ),
-                Err(e) => warn!(error = %e, "failed to write space manifest"),
-            }
+            save_space_manifest(p, path)?;
+            println!(
+                "eval: wrote {} spaces to {} (reuse with BRAIN_EVAL_READ_ONLY_SPACES={})",
+                p.len(),
+                path.display(),
+                path.display()
+            );
         }
 
         // Record how many questions the LLM judge graded with its heuristic
         // fallback, so a run where the judge died partway can never look
         // fully LLM-judged in the saved report.
         meta.judge_heuristic_fallbacks = self.judge.heuristic_fallback_count();
+        // What grading this report's questions cost, summed from the questions
+        // themselves rather than read off the grader.
+        //
+        // One authority, and the per-question sum is the one that is right per
+        // report: a repeated run shares ONE grader across every pass, so
+        // `LlmJudge::judge_token_total` is a lifetime total that would bill
+        // pass 2 for pass 1's spend. Within a single pass the two figures are
+        // the same number — see that method's reconciliation note.
+        meta.judge_token_total = grading.total();
 
         let mut arm_reports = Vec::new();
         for arm in &self.config.arms {
@@ -1107,6 +1260,12 @@ impl EvalRunner {
             })
             .collect();
         let stage_latency = aggregate_stage_latency(&stage_latency_samples);
+        // Carry the two write-path caveats into the summary report as well as
+        // the sidecar. An unsettled drain or a non-zero `dropped` bounds every
+        // accuracy figure the text report prints, and a reader of the summary
+        // should not have to open the run JSON to learn that.
+        report.drain = last_drain.clone();
+        report.extraction = extraction.clone();
         let run_report = RunReport::new(
             run_meta,
             WriteReport {
@@ -1169,36 +1328,52 @@ impl EvalRunner {
 
         // Keep the FULL retrieved memories, not just their text — the run
         // report captures every scored field the SDK returned.
-        let (answer_kind, mut retrieved, read_latency_ms, retrieval_failed, system_answer) =
-            match recall {
-                Ok(outcome) => {
-                    let answer_kind = answer_kind_from_wire(outcome.answer_kind);
-                    let retrieved: Vec<RetrievedMemory> = outcome
-                        .memories
-                        .iter()
-                        .map(RetrievedMemory::from_wire)
-                        .collect();
-                    let latency = outcome.latency_ms;
-                    // Retrieval-only: the ranked list is already captured
-                    // above, and every retrieval metric is computed from it
-                    // plus the ground truth. Synthesis is pure downstream
-                    // cost here, so it does not run.
-                    let answer = if self.config.retrieval_only {
-                        String::new()
-                    } else {
-                        self.synth_answer(instance, &outcome).await
-                    };
-                    (answer_kind, retrieved, latency, false, answer)
-                }
-                Err(e) => {
-                    warn!(
-                        question_id = %instance.question_id,
-                        error = %e,
-                        "recall failed; recording as retrieval_failed",
-                    );
-                    (AnswerKind::Error, Vec::new(), 0, true, String::new())
-                }
-            };
+        let (
+            answer_kind,
+            mut retrieved,
+            read_latency_ms,
+            retrieval_failed,
+            system_answer,
+            synth_tokens,
+        ) = match recall {
+            Ok(outcome) => {
+                let answer_kind = answer_kind_from_wire(outcome.answer_kind);
+                let retrieved: Vec<RetrievedMemory> = outcome
+                    .memories
+                    .iter()
+                    .map(RetrievedMemory::from_wire)
+                    .collect();
+                let latency = outcome.latency_ms;
+                // Retrieval-only: the ranked list is already captured
+                // above, and every retrieval metric is computed from it
+                // plus the ground truth. Synthesis is pure downstream
+                // cost here, so it does not run.
+                let synth = if self.config.retrieval_only {
+                    SynthOutput {
+                        answer: String::new(),
+                        tokens: None,
+                    }
+                } else {
+                    self.synth_answer(instance, &outcome).await
+                };
+                (
+                    answer_kind,
+                    retrieved,
+                    latency,
+                    false,
+                    synth.answer,
+                    synth.tokens,
+                )
+            }
+            Err(e) => {
+                warn!(
+                    question_id = %instance.question_id,
+                    error = %e,
+                    "recall failed; recording as retrieval_failed",
+                );
+                (AnswerKind::Error, Vec::new(), 0, true, String::new(), None)
+            }
+        };
 
         // Stage-level read capture (full-trace only): the server's per-stage
         // plan/execution trace for this cue, and the extracted typed-graph per
@@ -1229,6 +1404,10 @@ impl EvalRunner {
                 verdict: Verdict::NotJudged,
                 score: Verdict::NotJudged.score(),
                 reasoning: "retrieval-only run: no answer synthesised, nothing judged".to_owned(),
+                // No judge ran, so grading cost a known nothing — not an
+                // unmeasured amount. A retrieval-only run's grading total is
+                // legitimately zero.
+                grading_tokens: Some(0),
             }
         } else {
             self.judge_answer(instance, &system_answer).await
@@ -1236,13 +1415,16 @@ impl EvalRunner {
         // Grade retrieval independently of synthesis: did Brain surface the
         // memory that supports the gold answer? Skip on a retrieval error
         // (nothing meaningful to grade).
-        let (context_supported, context_support_reasoning) =
-            if retrieval_failed || self.config.retrieval_only {
-                (None, String::new())
-            } else {
-                self.judge_support(instance, &retrieved_memory_contents)
-                    .await
-            };
+        let support = if retrieval_failed || self.config.retrieval_only {
+            SupportGrade::not_graded()
+        } else {
+            self.judge_support(instance, &retrieved_memory_contents)
+                .await
+        };
+        let context_supported = support.supported;
+        // What this question cost to grade: both judge calls, since both are
+        // LLM calls made for this question alone.
+        let judge_tokens = add_grading_tokens(judged.grading_tokens, support.grading_tokens);
 
         // Attribute a non-correct answer to the stage that lost it. Skip
         // attribution on an infrastructure retrieval failure — that is not a
@@ -1272,13 +1454,17 @@ impl EvalRunner {
             score: judged.score,
             write_latency_ms,
             read_latency_ms,
+            // Still `0`: the SDK reports no server-side token counts. The
+            // harness's own synthesis spend is a separate category and goes
+            // in `synth_tokens`, not here.
             tokens_write: 0,
             tokens_read: 0,
+            synth_tokens,
             memories_retrieved,
             retrieved_memory_contents,
             judge_reasoning: judged.reasoning,
             context_supported,
-            context_support_reasoning,
+            context_support_reasoning: support.reasoning,
             ingestion_failed,
             retrieval_failed,
             write_attempted,
@@ -1290,6 +1476,7 @@ impl EvalRunner {
             retrieved,
             fail_stage,
             plan_trace,
+            judge_tokens,
         }
     }
 
@@ -1394,6 +1581,62 @@ struct QuestionRun {
     retrieved: Vec<RetrievedMemory>,
     fail_stage: Option<FailStage>,
     plan_trace: Option<PlanTrace>,
+    /// Harness-side LLM tokens grading this question cost — the verdict call
+    /// and the support call added.
+    ///
+    /// Not on [`QuestionResult`], so it does not reach the report's
+    /// `per_question` array: the figure is summed into
+    /// `BenchmarkMeta::judge_token_total` and that is the only place it
+    /// currently surfaces. Publishing it per question needs a field on
+    /// `QuestionResult`, whose construction sites span ten files.
+    judge_tokens: Option<u64>,
+}
+
+/// Add two grading-cost figures under the convention on
+/// [`JudgeResult::grading_tokens`]: `None` absorbs, because a sum that includes
+/// one unknowable call is a floor and not the bill.
+fn add_grading_tokens(verdict: Option<u64>, support: Option<u64>) -> Option<u64> {
+    Some(verdict?.saturating_add(support?))
+}
+
+/// Grading spend for one report, accumulated from the per-question figures.
+///
+/// The authority for `BenchmarkMeta::judge_token_total`. It is built from the
+/// questions rather than read off `LlmJudge::judge_token_total` because one
+/// grader is shared across every pass of a repeated run, making the grader's
+/// own accumulator a lifetime total while this is per report — see that
+/// method's reconciliation note. Within one pass the two agree.
+#[derive(Clone, Copy, Default)]
+struct GradingSpend {
+    tokens: u64,
+    /// Set once any question's cost could not be established. While it is set
+    /// the sum is a floor, so [`Self::total`] withholds a number rather than
+    /// publishing the floor as one — the rule `UsageTally::total` applies one
+    /// level down.
+    unmeasured: bool,
+}
+
+impl GradingSpend {
+    /// Fold one question's grading cost in.
+    fn push(&mut self, question: Option<u64>) {
+        match question {
+            Some(n) => self.tokens = self.tokens.saturating_add(n),
+            None => self.unmeasured = true,
+        }
+    }
+
+    /// Fold in the spend accumulated by one conversation's task.
+    fn merge(&mut self, other: Self) {
+        self.tokens = self.tokens.saturating_add(other.tokens);
+        self.unmeasured |= other.unmeasured;
+    }
+
+    /// Tokens this report's grading billed, or `None` when the figure would be
+    /// a floor. `Some(0)` is a real answer: a heuristic or retrieval-only run
+    /// grades without a model and genuinely spends nothing.
+    fn total(self) -> Option<u64> {
+        (!self.unmeasured).then_some(self.tokens)
+    }
 }
 
 /// Per-conversation write state threaded from ingest through to the
@@ -2195,6 +2438,465 @@ enum ReadPhase {
 
 const READ_PHASE_ORDER: [ReadPhase; 2] = [ReadPhase::MeasuredRetrieval, ReadPhase::GraphCapture];
 
+/// Resolve a loaded space manifest against the corpus this run describes.
+///
+/// A read-only run reuses a haystack this process never wrote: the questions
+/// come from the dataset on disk NOW, the haystack came from whatever an
+/// earlier process wrote THEN. Every space id in the manifest resolves
+/// regardless, so a mismatch produces no error from the store — only
+/// plausible-looking accuracy, published under a `DatasetBundle.sha256` this
+/// run computed from bytes that never reached the store.
+///
+/// `allow_unverified` waives the ABSENCE of a fingerprint and nothing else.
+/// A fingerprint that is present and different is always a refusal: the
+/// manifest then positively states it was filled from another corpus.
+///
+/// # Errors
+///
+/// [`EvalError::Pipeline`] naming the field that differs, what each side
+/// holds, and the knob or re-ingest that resolves it.
+fn verify_reused_corpus(
+    manifest: &SpaceManifest,
+    corpus: &CorpusFingerprint,
+    path: &Path,
+    allow_unverified: bool,
+) -> Result<(), EvalError> {
+    match manifest.verify_for(corpus) {
+        Ok(()) => Ok(()),
+        Err(CorpusMismatch::Unfingerprinted) if allow_unverified => {
+            warn!(
+                manifest = %path.display(),
+                "{} records no corpus fingerprint; reusing it anyway because \
+                 {} is set — nothing in the file relates its spaces to this run's dataset",
+                path.display(),
+                crate::bench::config::ENV_ALLOW_UNVERIFIED_SPACES,
+            );
+            println!(
+                "eval: WARNING — reusing UNVERIFIED spaces from {} ({}=1): no fingerprint \
+                 relates them to this run's dataset",
+                path.display(),
+                crate::bench::config::ENV_ALLOW_UNVERIFIED_SPACES,
+            );
+            Ok(())
+        }
+        // `{e}` already names the override and its scope (a missing
+        // fingerprint only, never a disagreeing one), so this wrapper adds the
+        // two facts it does not carry: how to get a checkable manifest, and
+        // what reusing one unverified costs. Naming the variable again here
+        // read as two separate offers of the same flag.
+        Err(e @ CorpusMismatch::Unfingerprinted) => Err(EvalError::Pipeline(format!(
+            "read-only space manifest {}: {e}. Re-ingest with BRAIN_EVAL_PERSIST_SPACES to \
+             produce a checkable manifest; reusing this one unverified makes the \
+             dataset_files this run reports a claim about bytes nothing proves were ingested.",
+            path.display(),
+        ))),
+        Err(e @ CorpusMismatch::Changed { .. }) => Err(EvalError::Pipeline(format!(
+            "read-only space manifest {}: {e}. Re-ingest this corpus with \
+             BRAIN_EVAL_PERSIST_SPACES=<new path>, or point BRAIN_EVAL_READ_ONLY_SPACES at \
+             the manifest written for it — do not delete this one, it is the only record of \
+             the corpus its spaces hold.",
+            path.display(),
+        ))),
+    }
+}
+
+/// Write the space manifest, failing the run if it did not land.
+///
+/// # Errors
+///
+/// [`EvalError::Pipeline`] with the filesystem or refusal reason and the
+/// consequence of proceeding without the manifest.
+fn save_space_manifest(manifest: &SpaceManifest, path: &Path) -> Result<(), EvalError> {
+    manifest.save(path).map_err(|e| {
+        EvalError::Pipeline(format!(
+            "failed to write the space manifest to {}: {e}. The ingest already ran, so \
+             continuing would leave this corpus unreachable: a later \
+             BRAIN_EVAL_READ_ONLY_SPACES run would find no manifest (and re-ingest on top of \
+             it) or find an older one describing different spaces.",
+            path.display(),
+        ))
+    })
+}
+
+/// Refuse caller settings the stability branch would silently discard.
+///
+/// Above `repetitions = 1`, `run` takes the stability branch, which rebuilds
+/// the config for each sub-run. Under [`RepeatScope::Full`] that branch MUST
+/// own both space knobs: it re-ingests per repetition, so a read-only
+/// manifest contradicts the scope outright, and N ingests pointed at one
+/// `persist_spaces` path would overwrite it N times. Overriding a caller
+/// setting quietly is how a run asked to SKIP ingest ingests anyway.
+///
+/// Measured cost of not having this: a `persist_spaces` run wrote its
+/// manifest somewhere else, the next run re-ingested a corpus meant to be
+/// reused, and an ingest left at the default 3 repetitions stored every turn
+/// twice — 838 memories for 419 distinct turns. Every number taken off that
+/// corpus was unusable. A refusal would have cost one error message.
+///
+/// That incident was under [`RepeatScope::Read`], where the branch used to
+/// null `read_only_spaces` and mint its own manifest path regardless of what
+/// the caller asked for. The hazard was real and the refusal was strictly
+/// better than the silent override — but the remedy was too wide: under
+/// `Read` the branch does not NEED either field, because the whole scope is
+/// "one corpus, N reads". It now honours them (see `run`), and the only
+/// cheap measurement worth having — point at an already-persisted corpus and
+/// read it N times, ingesting nothing — stops being unreachable. The three
+/// read-only LoCoMo runs that scored 0.6281 / 0.6482 / 0.6734 had to be
+/// produced by invoking the binary three times and diffing the JSON by hand;
+/// no stability report covered them.
+///
+/// So the guard now keys on [`RunConfig::repeat_scope`]: `Read` allows both
+/// knobs, `Full` still refuses both, with the message naming which field and
+/// how to proceed.
+fn guard_repetitions(config: &RunConfig) -> Result<(), EvalError> {
+    if config.repetitions <= 1 {
+        return Ok(());
+    }
+    // Read scope repeats reads over ONE corpus, which is exactly what both
+    // knobs describe. The branch honours them rather than replacing them.
+    if config.repeat_scope == RepeatScope::Read {
+        return Ok(());
+    }
+    if let Some(path) = &config.read_only_spaces {
+        return Err(EvalError::Pipeline(format!(
+            "read_only_spaces ({}) cannot be combined with repetitions = {} under \
+             repeat_scope = full: the stability branch runs its own ingest pass per \
+             repetition and would discard it. Set BRAIN_EVAL_REPEAT_SCOPE=read to repeat \
+             reads over this corpus, or BRAIN_EVAL_REPETITIONS=1 to reuse an existing \
+             corpus once.",
+            path.display(),
+            config.repetitions
+        )));
+    }
+    if let Some(path) = &config.persist_spaces {
+        return Err(EvalError::Pipeline(format!(
+            "persist_spaces ({}) cannot be combined with repetitions = {} under \
+             repeat_scope = full: the branch ingests once per repetition and all {} of them \
+             would overwrite this one path. Set BRAIN_EVAL_REPEAT_SCOPE=read so a single \
+             ingest writes it, or BRAIN_EVAL_REPETITIONS=1 to control where the manifest \
+             lands.",
+            path.display(),
+            config.repetitions,
+            config.repetitions
+        )));
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod repetition_guard_tests {
+    use super::*;
+    use std::path::PathBuf;
+
+    fn cfg(reps: usize) -> RunConfig {
+        let mut c = RunConfig::default_for("127.0.0.1:9090".parse().unwrap());
+        c.repetitions = reps;
+        c
+    }
+
+    #[test]
+    fn read_only_spaces_above_one_repetition_is_refused() {
+        let mut c = cfg(3);
+        c.repeat_scope = RepeatScope::Full;
+        c.read_only_spaces = Some(PathBuf::from("/out/spaces.json"));
+        let msg = format!("{}", guard_repetitions(&c).unwrap_err());
+        assert!(msg.contains("read_only_spaces"), "{msg}");
+        assert!(
+            msg.contains("BRAIN_EVAL_REPETITIONS=1"),
+            "must name the fix: {msg}"
+        );
+    }
+
+    #[test]
+    fn persist_spaces_above_one_repetition_is_refused() {
+        let mut c = cfg(3);
+        c.repeat_scope = RepeatScope::Full;
+        c.persist_spaces = Some(PathBuf::from("/out/spaces.json"));
+        let msg = format!("{}", guard_repetitions(&c).unwrap_err());
+        assert!(msg.contains("persist_spaces"), "{msg}");
+    }
+
+    /// The measurement the guard used to make unreachable: point at an
+    /// already-persisted corpus and read it N times, ingesting nothing.
+    #[test]
+    fn read_scope_allows_reusing_a_corpus_across_repetitions() {
+        let mut c = cfg(3);
+        c.repeat_scope = RepeatScope::Read;
+        c.read_only_spaces = Some(PathBuf::from("/out/spaces.json"));
+        assert!(guard_repetitions(&c).is_ok());
+    }
+
+    /// Under `Read` the single ingest pass can write the caller's path
+    /// instead of one minted behind their back.
+    #[test]
+    fn read_scope_allows_persisting_to_the_callers_path() {
+        let mut c = cfg(3);
+        c.repeat_scope = RepeatScope::Read;
+        c.persist_spaces = Some(PathBuf::from("/out/spaces.json"));
+        assert!(guard_repetitions(&c).is_ok());
+    }
+
+    /// `Full` re-ingests per repetition, so a read-only manifest contradicts
+    /// the scope outright — and the message has to say which knob to move.
+    #[test]
+    fn full_scope_still_refuses_a_read_only_manifest() {
+        let mut c = cfg(3);
+        c.repeat_scope = RepeatScope::Full;
+        c.read_only_spaces = Some(PathBuf::from("/out/spaces.json"));
+        let msg = format!("{}", guard_repetitions(&c).unwrap_err());
+        assert!(msg.contains("read_only_spaces"), "{msg}");
+        assert!(msg.contains("BRAIN_EVAL_REPEAT_SCOPE=read"), "{msg}");
+    }
+
+    /// `Full` ingests N times; all N would overwrite one manifest path.
+    #[test]
+    fn full_scope_still_refuses_a_persist_path() {
+        let mut c = cfg(3);
+        c.repeat_scope = RepeatScope::Full;
+        c.persist_spaces = Some(PathBuf::from("/out/spaces.json"));
+        let msg = format!("{}", guard_repetitions(&c).unwrap_err());
+        assert!(msg.contains("persist_spaces"), "{msg}");
+        assert!(msg.contains("BRAIN_EVAL_REPEAT_SCOPE=read"), "{msg}");
+    }
+
+    /// The supported combination must still pass.
+    #[test]
+    fn one_repetition_allows_both_knobs() {
+        let mut c = cfg(1);
+        c.read_only_spaces = Some(PathBuf::from("/out/a.json"));
+        c.persist_spaces = Some(PathBuf::from("/out/b.json"));
+        assert!(guard_repetitions(&c).is_ok());
+    }
+
+    /// Plain multi-repetition stability runs are untouched.
+    #[test]
+    fn repetitions_without_either_knob_are_allowed() {
+        assert!(guard_repetitions(&cfg(3)).is_ok());
+    }
+}
+
+/// Reusing a persisted corpus, and landing the manifest that describes one.
+///
+/// Both are the same defect from opposite ends: a read-only run that reuses
+/// the wrong haystack publishes a number off bytes that never reached the
+/// store, and an ingesting run whose manifest did not land leaves a corpus
+/// nothing can address.
+#[cfg(test)]
+mod reused_corpus_tests {
+    use super::*;
+    use std::path::PathBuf;
+
+    fn cfg() -> RunConfig {
+        let mut c = RunConfig::default_for("127.0.0.1:9090".parse().unwrap());
+        c.namespace = "eval".to_owned();
+        c.repetitions = 1;
+        c.question_types = None;
+        c.max_questions = None;
+        c.only_conversation = None;
+        c
+    }
+
+    fn bundle(sha: &str) -> DatasetBundle {
+        DatasetBundle {
+            path: "locomo/locomo10.json".to_owned(),
+            size_bytes: 128,
+            sha256: sha.to_owned(),
+        }
+    }
+
+    fn corpus(config: &RunConfig) -> CorpusFingerprint {
+        CorpusFingerprint::for_run("locomo", config, &[bundle("aa")], 199)
+    }
+
+    /// A manifest written by an ingest of `config`'s corpus.
+    fn manifest_for(config: &RunConfig) -> SpaceManifest {
+        let mut m = SpaceManifest::new("locomo", "127.0.0.1:9090").with_corpus(corpus(config));
+        m.record("conv-26", [7u8; 16]);
+        m
+    }
+
+    fn path() -> PathBuf {
+        PathBuf::from("/out/spaces.json")
+    }
+
+    fn temp_path(label: &str) -> PathBuf {
+        std::env::temp_dir().join(format!(
+            "brain_eval_runner_spaces_{}_{label}.json",
+            std::process::id()
+        ))
+    }
+
+    #[test]
+    fn a_matching_corpus_is_reused() {
+        let config = cfg();
+        assert!(
+            verify_reused_corpus(&manifest_for(&config), &corpus(&config), &path(), false).is_ok()
+        );
+    }
+
+    /// Every dimension that changed what was WRITTEN has to refuse, and the
+    /// message has to name it: "corpus mismatch" with no field is how an
+    /// operator ends up deleting the manifest they needed.
+    #[test]
+    fn each_corpus_dimension_is_refused_by_name() {
+        let recorded = manifest_for(&cfg());
+
+        // dataset bytes: same benchmark, same questions, different file.
+        let changed_bytes = CorpusFingerprint::for_run("locomo", &cfg(), &[bundle("bb")], 199);
+        // instance count: a loader change the file hashes do not show.
+        let changed_count = CorpusFingerprint::for_run("locomo", &cfg(), &[bundle("aa")], 42);
+        // benchmark: two benchmarks can mint the same conversation key.
+        let changed_benchmark =
+            CorpusFingerprint::for_run("longmemeval-s", &cfg(), &[bundle("aa")], 199);
+
+        let mut other_ns = cfg();
+        other_ns.namespace = "eval-2".to_owned();
+        let mut filtered = cfg();
+        filtered.question_types = Some(vec!["single_hop".to_owned()]);
+        let mut capped = cfg();
+        capped.max_questions = Some(50);
+        let mut one_conv = cfg();
+        one_conv.only_conversation = Some("conv-26".to_owned());
+        let mut doubled = cfg();
+        doubled.repetitions = 3;
+
+        let cases: [(&str, CorpusFingerprint); 7] = [
+            ("dataset_sha256", changed_bytes),
+            ("instance_count", changed_count),
+            ("benchmark", changed_benchmark),
+            ("namespace", corpus(&other_ns)),
+            ("selector", corpus(&filtered)),
+            ("selector", corpus(&capped)),
+            ("ingest_repetitions", corpus(&doubled)),
+        ];
+        for (field, want) in cases {
+            let msg = format!(
+                "{}",
+                verify_reused_corpus(&recorded, &want, &path(), false).unwrap_err()
+            );
+            assert!(msg.contains(field), "must name {field}: {msg}");
+            assert!(
+                msg.contains("BRAIN_EVAL_PERSIST_SPACES")
+                    || msg.contains("BRAIN_EVAL_READ_ONLY_SPACES"),
+                "must say what to do about it: {msg}"
+            );
+        }
+
+        // A narrowed selector must refuse even though it only ever writes a
+        // SUBSET: the missing conversations would score as retrieval misses.
+        let msg = format!(
+            "{}",
+            verify_reused_corpus(&recorded, &corpus(&one_conv), &path(), false).unwrap_err()
+        );
+        assert!(msg.contains("selector"), "{msg}");
+    }
+
+    /// The absence of evidence is the defect, not an inconvenience: every
+    /// manifest written before fingerprinting is in this state and its space
+    /// ids resolve perfectly.
+    #[test]
+    fn an_unfingerprinted_manifest_is_refused_by_default() {
+        let mut m = SpaceManifest::new("locomo", "127.0.0.1:9090");
+        m.record("conv-26", [7u8; 16]);
+        let msg = format!(
+            "{}",
+            verify_reused_corpus(&m, &corpus(&cfg()), &path(), false).unwrap_err()
+        );
+        assert!(msg.contains("no corpus fingerprint"), "{msg}");
+        assert!(
+            msg.contains(crate::bench::config::ENV_ALLOW_UNVERIFIED_SPACES),
+            "must name the escape hatch: {msg}"
+        );
+    }
+
+    #[test]
+    fn the_escape_hatch_accepts_an_unfingerprinted_manifest() {
+        let mut m = SpaceManifest::new("locomo", "127.0.0.1:9090");
+        m.record("conv-26", [7u8; 16]);
+        assert!(verify_reused_corpus(&m, &corpus(&cfg()), &path(), true).is_ok());
+    }
+
+    /// The hatch waives the ABSENCE of a fingerprint and nothing else. A
+    /// fingerprint that is present and different is a positive statement
+    /// that the spaces hold another corpus.
+    #[test]
+    fn the_escape_hatch_does_not_waive_a_changed_fingerprint() {
+        let want = CorpusFingerprint::for_run("locomo", &cfg(), &[bundle("bb")], 199);
+        let msg = format!(
+            "{}",
+            verify_reused_corpus(&manifest_for(&cfg()), &want, &path(), true).unwrap_err()
+        );
+        assert!(msg.contains("dataset_sha256"), "{msg}");
+    }
+
+    /// A manifest that did not land used to be a `warn!` and a successful
+    /// run. That is the 838/419 shape in a different costume: the ingest
+    /// happened, nothing addressable came out of it, and the operator was
+    /// told in a log line.
+    #[test]
+    fn a_save_that_does_not_land_fails_the_run() {
+        let target = temp_path("clobber");
+        manifest_for(&cfg()).save(&target).expect("first save");
+
+        let mut other = cfg();
+        other.namespace = "eval-2".to_owned();
+        let err = save_space_manifest(&manifest_for(&other), &target).unwrap_err();
+        let msg = format!("{err}");
+        assert!(matches!(err, EvalError::Pipeline(_)), "{msg}");
+        assert!(msg.contains("different corpus"), "{msg}");
+        assert!(msg.contains(&target.display().to_string()), "{msg}");
+
+        // The corpus already on disk survives, which is why the refusal is
+        // the right behaviour rather than a last-writer-wins overwrite.
+        let kept = SpaceManifest::load(&target).expect("load");
+        assert_eq!(kept.space_for("conv-26"), Some([7u8; 16]));
+        let _ = std::fs::remove_file(&target);
+    }
+
+    /// An unwritable location is the plain filesystem case, and it must fail
+    /// the run too rather than leaving the corpus unaddressable.
+    #[test]
+    fn an_unwritable_manifest_path_fails_the_run() {
+        let blocker = temp_path("blocker");
+        std::fs::write(&blocker, b"not a directory").expect("write blocker");
+        let under_a_file = blocker.join("spaces.json");
+        let err = save_space_manifest(&manifest_for(&cfg()), &under_a_file).unwrap_err();
+        let msg = format!("{err}");
+        assert!(matches!(err, EvalError::Pipeline(_)), "{msg}");
+        assert!(msg.contains("space manifest"), "{msg}");
+        let _ = std::fs::remove_file(&blocker);
+    }
+
+    /// The supported write still works, and carries the corpus the runner
+    /// attached — a `save` with no fingerprint is refused by the manifest.
+    #[test]
+    fn the_runner_attaches_a_fingerprint_before_saving() {
+        let target = temp_path("fingerprinted");
+        save_space_manifest(&manifest_for(&cfg()), &target).expect("save");
+        let loaded = SpaceManifest::load(&target).expect("load");
+        assert_eq!(loaded.corpus.as_ref(), Some(&corpus(&cfg())));
+        let _ = std::fs::remove_file(&target);
+    }
+
+    /// A read-only run records `write.drain = null` and zero writes of its
+    /// own, so the only route for the ingesting run's caveats is the
+    /// manifest. The runner prints these; the check here is that a corpus
+    /// with an unattested ingest produces them at all.
+    #[test]
+    fn an_unattested_corpus_carries_caveats_into_a_reusing_run() {
+        let m = manifest_for(&cfg());
+        let caveats = m.reuse_caveats();
+        assert!(
+            caveats.iter().any(|c| c.contains("no drain verdict")),
+            "{caveats:?}"
+        );
+        assert!(
+            caveats.iter().any(|c| c.contains("no recorded ingest")),
+            "{caveats:?}"
+        );
+    }
+}
+
 async fn ensure_namespace_credential(
     harness: &BrainEvalHarness,
     namespace: &str,
@@ -2393,6 +3095,92 @@ fn shuffled_index(index: usize, instance_count: usize) -> Option<usize> {
     }
 }
 
+/// Grading cost: per question, and what a report's total is allowed to say
+/// about a run whose cost is partly unknowable.
+#[cfg(test)]
+mod grading_spend_tests {
+    use super::{add_grading_tokens, GradingSpend};
+
+    /// A question's grading cost is BOTH judge calls. The support judge is
+    /// roughly half of grading spend, and it used to be dropped on the floor
+    /// by the time the runner saw it.
+    #[test]
+    fn a_questions_cost_includes_the_support_judges_share() {
+        assert_eq!(add_grading_tokens(Some(900), Some(600)), Some(1500));
+        // A heuristic grade beside a real support call, and the reverse.
+        assert_eq!(add_grading_tokens(Some(0), Some(600)), Some(600));
+        assert_eq!(add_grading_tokens(Some(900), Some(0)), Some(900));
+    }
+
+    /// Either call being unknowable makes the question's cost unknowable: a
+    /// sum missing one of its terms is a floor, and publishing a floor as a
+    /// bill is the under-report this convention exists to prevent.
+    #[test]
+    fn an_unknowable_call_absorbs_the_questions_cost() {
+        assert_eq!(add_grading_tokens(None, Some(600)), None);
+        assert_eq!(add_grading_tokens(Some(900), None), None);
+        assert_eq!(add_grading_tokens(None, None), None);
+    }
+
+    /// The reconciliation the report depends on: `judge_token_total` is the
+    /// arithmetic sum of the per-question figures, across concurrent groups.
+    #[test]
+    fn the_run_total_is_the_sum_of_the_per_question_costs() {
+        let questions = [
+            add_grading_tokens(Some(900), Some(600)),
+            add_grading_tokens(Some(100), Some(50)),
+            add_grading_tokens(Some(0), Some(0)),
+        ];
+        let mut group_a = GradingSpend::default();
+        group_a.push(questions[0]);
+        let mut group_b = GradingSpend::default();
+        group_b.push(questions[1]);
+        group_b.push(questions[2]);
+
+        let mut run = GradingSpend::default();
+        run.merge(group_a);
+        run.merge(group_b);
+
+        let expected: u64 = questions.iter().map(|q| q.expect("all metered")).sum();
+        assert_eq!(run.total(), Some(expected));
+        assert_eq!(expected, 1650);
+    }
+
+    /// One unmeasured question bounds the whole report, and the bound survives
+    /// the merge from the group that observed it.
+    #[test]
+    fn one_unknowable_question_withholds_the_run_total() {
+        let mut metered = GradingSpend::default();
+        metered.push(Some(900));
+        let mut unknown = GradingSpend::default();
+        unknown.push(None);
+
+        let mut run = GradingSpend::default();
+        run.merge(metered);
+        run.merge(unknown);
+        assert_eq!(run.total(), None);
+    }
+
+    /// A heuristic or retrieval-only run grades without a model, so its total
+    /// is a measured zero. `None` here would report a genuinely free run as
+    /// unmeasured — see [`crate::bench::core::outcome::JudgeResult::grading_tokens`].
+    #[test]
+    fn a_run_that_graded_without_a_model_totals_a_measured_zero() {
+        let mut run = GradingSpend::default();
+        for _ in 0..5 {
+            run.push(add_grading_tokens(Some(0), Some(0)));
+        }
+        assert_eq!(run.total(), Some(0));
+    }
+
+    /// A report whose questions were never graded at all (none collected) is
+    /// zero rather than unavailable: nothing was spent, and nothing is unknown.
+    #[test]
+    fn a_report_with_no_graded_questions_totals_zero() {
+        assert_eq!(GradingSpend::default().total(), Some(0));
+    }
+}
+
 #[cfg(test)]
 mod arm_tests {
     use super::{
@@ -2421,6 +3209,7 @@ mod arm_tests {
             read_latency_ms: 0,
             tokens_write: 0,
             tokens_read: 0,
+            synth_tokens: None,
             memories_retrieved: 1,
             retrieved_memory_contents: vec!["Berlin".into()],
             judge_reasoning: String::new(),
@@ -2606,6 +3395,9 @@ fn failed_question_result(
         read_latency_ms: 0,
         tokens_write: 0,
         tokens_read: 0,
+        // This question failed before any answer was composed, so there is
+        // nothing to have spent — but nothing measured either.
+        synth_tokens: None,
         memories_retrieved: 0,
         retrieved_memory_contents: Vec::new(),
         judge_reasoning: reason,
