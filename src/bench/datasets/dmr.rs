@@ -1,6 +1,27 @@
 //! DMR — the Deep Memory Retrieval benchmark from the MemGPT paper
 //! (2023), single-hop fact retrieval across multi-session
-//! conversations. 500 questions in the canonical release.
+//! conversations.
+//!
+//! ## The 500 is the paper's figure, not a measured one
+//!
+//! DMR is **not** published in the shape this loader reads. MemGPT ships the
+//! augmented MSC data, and `scripts/fetch-datasets.sh` asks for a one-time
+//! manual conversion into the `dmr.jsonl` shape below; there is no download.
+//! No `dmr/dmr.jsonl` exists in the local dataset cache, so nothing here —
+//! the 500 questions the MemGPT paper reports, the field names, the session
+//! nesting — has been checked against a file. Everything below describes the
+//! target shape we convert *to*.
+//!
+//! Two consequences worth knowing before quoting a DMR number:
+//!
+//! - The row count a run reports is whatever the conversion produced, which
+//!   may not be 500. Read it off the run, not off this comment.
+//! - The shape carries no timestamps, so every turn is ingested with
+//!   `occurred_at_unix_nanos: None` and the server anchors relative dates to
+//!   ingest time. If the conversion is ever extended to carry per-session
+//!   dates, pass them through the way
+//!   [`crate::bench::datasets::longmemeval`] does — single-hop retrieval
+//!   does not need them, but anything temporal would.
 //!
 //! ## File layout
 //!
@@ -181,7 +202,11 @@ mod tests {
 
     #[test]
     fn corrupt_dataset_still_returns_a_parse_error() {
-        let root = std::env::temp_dir().join("brain-eval-dmr-corrupt");
+        // The pid keeps two concurrent `cargo test` invocations apart: a
+        // fixed path lets one run delete the dataset the other is loading,
+        // and the loser reports a parse error it never wrote.
+        let root =
+            std::env::temp_dir().join(format!("brain-eval-dmr-corrupt-{}", std::process::id()));
         std::fs::create_dir_all(root.join("dmr")).expect("create test dataset dir");
         let path = root.join("dmr/dmr.jsonl");
         std::fs::write(&path, b"not json\n").expect("write corrupt dataset");

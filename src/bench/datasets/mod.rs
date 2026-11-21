@@ -4,15 +4,40 @@
 //!
 //! | Module | Benchmark | Year | Questions | Notes |
 //! |---|---|---|---|---|
-//! | [`smoke`]        | Smoke (Aurora) | —    | 12    | Compiled-in; zero download; fast inner-loop Recall@1 canary. |
+//! | [`smoke`]        | Smoke (Aurora) | —    | 12    | Compiled-in; zero download; fast inner-loop Recall@1 canary. 12 questions over an 18-memory corpus. |
 //! | [`lexical_stress`]| Lexical stress | —    | 12    | Compiled-in; question shares no token with gold/memory — proves semantic, not substring, retrieval. |
-//! | [`paraphrase_stress`]| Paraphrase stress | — | ~40 | Compiled-in; procedurally-generated no-overlap triples + distractors — anti-overfit retrieval probe. |
-//! | [`supersession_stress`]| Supersession stress | — | ~40 | Compiled-in; generated OLD→NEW updates; current-vs-prior questions probe knowledge-update direction. |
+//! | [`paraphrase_stress`]| Paraphrase stress | — | 39 | Compiled-in; procedurally-generated triples whose question shares no token with its gold, plus 40 distractors — anti-overfit retrieval probe. The no-overlap property is the question-to-gold one: 31 of the 40 distractors deliberately reuse a name a question also asks about, separated only by a `-Dnn` suffix. |
+//! | [`supersession_stress`]| Supersession stress | — | 40 | Compiled-in; 20 generated OLD→NEW updates, two questions each; current-vs-prior probes knowledge-update direction. |
 //! | [`rule_execution`]| Rule execution | — | 32 | Compiled-in; seeded rules, same-topic distractors, and concrete application questions. |
-//! | [`dmr`]          | DMR (MemGPT)   | 2023 | 500   | Single-hop fact retrieval; simplest shape. |
+//! | [`dmr`]          | DMR (MemGPT)   | 2023 | 500? | Single-hop fact retrieval; simplest shape. **Count unverified** — see below. |
 //! | [`longmemeval`]  | LongMemEval-S  | 2025 | 500   | Multi-session, multi-dimension; heuristic-judge is directional, LLM judge for honest numbers. |
-//! | [`locomo`]       | LoCoMo         | 2024 | ~1540 | Multi-hop, temporal, adversarial; samples expand to many instances. |
-//! | [`beam`]         | BEAM-100K      | 2025 | 400   | 20 shared conversations; ten balanced memory abilities. |
+//! | [`locomo`]       | LoCoMo         | 2024 | 1,986 | Multi-hop, temporal, adversarial; samples expand to many instances. |
+//! | [`beam`]         | BEAM-100K      | 2025 | 400? | 20 shared conversations; ten balanced memory abilities. **Count unverified** — see below. |
+//!
+//! ## Where these counts come from
+//!
+//! A count in the table above is only worth as much as the file it was taken
+//! off. The compiled-in sets are counted from their own generators, so they
+//! are exact by construction and pinned by a test in each module. Of the
+//! file-backed four:
+//!
+//! - **LongMemEval-S — 500, counted.** From `longmemeval_s.json` as fetched
+//!   by `scripts/fetch-datasets.sh`. Its per-type split is in
+//!   [`longmemeval`], along with the 30 abstention rows the release marks with
+//!   an `_abs` id suffix rather than a `question_type`.
+//! - **LoCoMo — 1,986, counted.** From `locomo10.json`. The figure once
+//!   quoted here was ~1,540, which is 1,986 − 446: the total after dropping
+//!   every category-5 question. [`locomo`] argues against that exclusion, so
+//!   quoting it as the size of the file contradicted the module that owns it.
+//! - **DMR — unverified.** Nothing is published in our normalized shape;
+//!   `fetch-datasets.sh` asks for a manual conversion, and no `dmr/dmr.jsonl`
+//!   exists in the local dataset cache. The 500 is the figure the MemGPT paper
+//!   reports, not one measured off a file here.
+//! - **BEAM-100K — unverified.** Likewise manual: `scripts/convert-beam.py`
+//!   turns a parquet release into `beam/beam-100K.jsonl`, and no such file
+//!   exists locally. The 400 (and the 20 conversations) are the shape of the
+//!   *inline fixture* in [`beam`]'s own tests, which that test generates
+//!   itself — not a measurement of BEAM.
 //!
 //! Follow-ups: BEAM (1M–10M scale).
 
@@ -41,7 +66,7 @@ use crate::bench::core::benchmark::EvalError;
 /// permissions, a directory where a file was expected, etc. — which must
 /// surface as [`EvalError::ParseError`] rather than being misreported as
 /// "dataset not found". Shared by every file-backed loader
-/// ([`dmr`], [`locomo`], [`longmemeval`]).
+/// ([`beam`], [`dmr`], [`locomo`], [`longmemeval`]).
 pub(crate) fn read_dataset_file(path: &Path) -> Result<Vec<u8>, EvalError> {
     std::fs::read(path).map_err(|e| {
         if e.kind() == std::io::ErrorKind::NotFound {

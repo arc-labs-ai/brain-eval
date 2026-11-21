@@ -170,7 +170,11 @@ mod tests {
 
     #[test]
     fn corrupt_file_is_still_an_error() {
-        let root = std::env::temp_dir().join("brain-eval-matrix-corrupt");
+        // The pid keeps two concurrent `cargo test` invocations apart: a
+        // fixed path lets one run delete the dataset the other is loading,
+        // and the loser reports a parse error it never wrote.
+        let root =
+            std::env::temp_dir().join(format!("brain-eval-matrix-corrupt-{}", std::process::id()));
         std::fs::create_dir_all(root.join("dmr")).expect("create test dataset dir");
         std::fs::write(root.join("dmr/dmr.jsonl"), b"not json\n").expect("write corrupt dataset");
         let error = inspect(&root).unwrap_err();
