@@ -23,6 +23,21 @@ use crate::client::harness::RecallOutcome;
 /// Sentinel answer for "no answer available".
 const DONT_KNOW: &str = "I don't know.";
 
+/// A synthesized answer and the harness-side LLM tokens it cost.
+///
+/// The cost travels with the answer rather than accumulating on the
+/// synthesizer because the runner answers questions concurrently: a shared
+/// counter read after the fact cannot say which question spent what.
+#[derive(Debug, Clone)]
+pub struct SynthOutput {
+    /// The candidate answer the judge will grade.
+    pub answer: String,
+    /// Provider-reported tokens spent composing it. `None` when no LLM ran
+    /// (heuristic path, or an abstention that needs no call) or when the
+    /// provider reported no usable `usage` — never read as zero.
+    pub tokens: Option<u64>,
+}
+
 /// Build a candidate answer from a RECALL outcome (heuristic path).
 ///
 /// Abstention (no memories) → "I don't know."; otherwise the top-`cap`
@@ -104,9 +119,12 @@ impl LlmSynthesizer {
         outcome: &RecallOutcome,
         qtype: QuestionType,
         episodic_cap: usize,
-    ) -> String {
+    ) -> SynthOutput {
         if outcome.memories.is_empty() {
-            return DONT_KNOW.to_owned();
+            return SynthOutput {
+                answer: DONT_KNOW.to_owned(),
+                tokens: None,
+            };
         }
         let prompt = format!(
             "Answer the question using the retrieved memory snippets below. \
@@ -165,14 +183,27 @@ impl LlmSynthesizer {
             memory_block(&outcome.memories, episodic_cap)
         );
         match self.client.complete(&prompt, 512).await {
-            Ok(answer) if !answer.trim().is_empty() => answer.trim().to_owned(),
-            Ok(_) => {
+            // An empty reply still cost what it cost, so the fallback keeps
+            // the usage: the answer degraded, the bill did not.
+            Ok(out) if out.text.trim().is_empty() => {
                 self.warn_once("empty reply");
-                synthesize_answer(question, outcome, qtype, episodic_cap)
+                SynthOutput {
+                    answer: synthesize_answer(question, outcome, qtype, episodic_cap),
+                    tokens: out.usage.total(),
+                }
             }
+            Ok(out) => SynthOutput {
+                answer: out.text.trim().to_owned(),
+                tokens: out.usage.total(),
+            },
             Err(e) => {
                 self.warn_once(&e);
-                synthesize_answer(question, outcome, qtype, episodic_cap)
+                SynthOutput {
+                    answer: synthesize_answer(question, outcome, qtype, episodic_cap),
+                    // A failed call's spend is unknowable — it may have
+                    // generated and been billed before the error.
+                    tokens: None,
+                }
             }
         }
     }

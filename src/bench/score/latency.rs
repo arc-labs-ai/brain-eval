@@ -83,6 +83,7 @@ mod tests {
             read_latency_ms: 0,
             tokens_write: 0,
             tokens_read: 0,
+            synth_tokens: None,
             memories_retrieved: 0,
             retrieved_memory_contents: Vec::new(),
             judge_reasoning: String::new(),

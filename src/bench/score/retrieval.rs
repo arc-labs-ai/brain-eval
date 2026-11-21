@@ -284,6 +284,7 @@ mod tests {
             read_latency_ms: 0,
             tokens_write: 0,
             tokens_read: 0,
+            synth_tokens: None,
             memories_retrieved: if retrieved.is_empty() { 0 } else { 1 },
             retrieved_memory_contents: if retrieved.is_empty() {
                 Vec::new()

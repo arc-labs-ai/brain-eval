@@ -71,6 +71,60 @@ pub struct JudgeResult {
     pub score: f64,
     /// Free-text reasoning (heuristic explanation or LLM rationale).
     pub reasoning: String,
+    /// Harness-side LLM tokens this question's VERDICT grading spent.
+    ///
+    /// Three states, the same convention [`QuestionResult::synth_tokens`] set
+    /// one cost category over, and for the same reason: `Some(n)` is a measured
+    /// spend, `Some(0)` is a KNOWN zero, and `None` means a call was made and
+    /// its cost could not be read. The heuristic judge makes no model call, so
+    /// a question it graded is `Some(0)` — a free run must not read as
+    /// unmeasured, nor an unmeasured one as free, and collapsing the last two
+    /// states is how both happen.
+    ///
+    /// The verdict call only. Support grading is a SECOND call against the same
+    /// question and carries its own figure on [`SupportGrade::grading_tokens`];
+    /// what a question cost to grade is the two added, with `None` absorbing.
+    pub grading_tokens: Option<u64>,
+}
+
+/// What one support grading produced: the verdict, its rationale, and what the
+/// call cost.
+///
+/// Declared here rather than beside the LLM judge that fills it because
+/// `score::llm_judge` compiles only under `live-llm` while every caller —
+/// [`crate::bench::score::judge`], [`crate::bench::runner`] and
+/// `crate::bench::probe::staged` — compiles without the feature.
+///
+/// This used to be a `(Option<bool>, String)` tuple, which dropped the cost on
+/// the floor and left grading spend reportable only as a run-level total.
+#[derive(Debug, Clone)]
+pub struct SupportGrade {
+    /// Whether the retrieved memories fully support the gold answer. `None`
+    /// when nothing graded it — no LLM judge was configured, the call failed,
+    /// or its reply was unusable — never a guess.
+    pub supported: Option<bool>,
+    /// One-line rationale from the judge; empty when `supported` is `None`.
+    pub reasoning: String,
+    /// Harness-side LLM tokens this support call spent, under the convention
+    /// documented on [`JudgeResult::grading_tokens`].
+    pub grading_tokens: Option<u64>,
+}
+
+impl SupportGrade {
+    /// No support grading happened: no verdict, no rationale, nothing spent.
+    ///
+    /// `Some(0)` rather than `None` because a call that was never made is a
+    /// known zero. `None` here would make a heuristic run — which grades no
+    /// support at all — report its grading cost as unmeasured instead of as
+    /// the genuine nothing it was.
+    #[must_use]
+    pub fn not_graded() -> Self {
+        Self {
+            supported: None,
+            reasoning: String::new(),
+            grading_tokens: Some(0),
+        }
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -149,6 +203,27 @@ pub struct QuestionResult {
     pub tokens_write: u64,
     /// Tokens spent during retrieval (same caveat).
     pub tokens_read: u64,
+    /// Harness-side LLM tokens spent synthesizing this question's answer.
+    ///
+    /// A THIRD cost category, kept apart from the two above on purpose.
+    /// `tokens_write` / `tokens_read` are what BRAIN spent ingesting and
+    /// retrieving; this is what the eval rig spent asking a provider to
+    /// compose an answer. Folding harness spend into the server fields would
+    /// make "what did Brain cost" and "what did this eval run cost" the same
+    /// number, and neither answerable.
+    ///
+    /// `Option`, unlike the server fields, because an unmetered question is a
+    /// real and common state that must not read as free: a heuristic (no-key)
+    /// run spends nothing here, an abstention needs no call, and a provider
+    /// that stops reporting `usage` leaves the amount unknown. `None` means
+    /// unmeasured; `Some(0)` would mean measured as zero.
+    ///
+    /// Grading spend is NOT included — it is a fourth category again, carried
+    /// per question on [`JudgeResult::grading_tokens`] plus
+    /// [`SupportGrade::grading_tokens`] and summed into
+    /// `BenchmarkMeta::judge_token_total`. Summing this field therefore gives
+    /// the run's synthesis cost, not its total harness cost.
+    pub synth_tokens: Option<u64>,
     /// Number of memories returned by the RECALL.
     pub memories_retrieved: usize,
     /// Text content of retrieved memories (for downstream Recall@K
@@ -195,6 +270,7 @@ mod tests {
             read_latency_ms: 0,
             tokens_write: 0,
             tokens_read: 0,
+            synth_tokens: None,
             memories_retrieved: 0,
             retrieved_memory_contents: Vec::new(),
             judge_reasoning: String::new(),
@@ -225,6 +301,16 @@ mod tests {
         assert!((Verdict::Correct.score() - 1.0).abs() < f64::EPSILON);
         assert!((Verdict::Partial.score() - 0.5).abs() < f64::EPSILON);
         assert!(Verdict::Incorrect.score().abs() < f64::EPSILON);
+    }
+
+    /// A support grading that never ran is free, not unmeasured — the
+    /// distinction the whole three-state convention rests on.
+    #[test]
+    fn support_grade_not_graded_is_a_known_zero() {
+        let grade = SupportGrade::not_graded();
+        assert_eq!(grade.supported, None);
+        assert!(grade.reasoning.is_empty());
+        assert_eq!(grade.grading_tokens, Some(0));
     }
 
     #[test]
