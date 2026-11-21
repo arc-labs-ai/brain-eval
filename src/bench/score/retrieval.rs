@@ -406,8 +406,24 @@ mod tests {
         // The two file reporters are the complete record and must carry
         // every stat. The CLI summary is a deliberate one-screen subset (it
         // prints recall@k and MRR, not nDCG), so it is not held to this.
+        // The text reporter is a module of per-block files, so the record it
+        // must carry is all of them together: the retrieval cuts are rendered
+        // in two of them today. A new block file must be added to this list or
+        // this test silently stops covering it.
+        let text_src = concat!(
+            include_str!("../report/format/text/mod.rs"),
+            include_str!("../report/format/text/breakdown.rs"),
+            include_str!("../report/format/text/capability.rs"),
+            include_str!("../report/format/text/comparability.rs"),
+            include_str!("../report/format/text/competitors.rs"),
+            include_str!("../report/format/text/meta.rs"),
+            include_str!("../report/format/text/retrieval.rs"),
+            include_str!("../report/format/text/scoring.rs"),
+            include_str!("../report/format/text/summary.rs"),
+            include_str!("../report/format/text/values.rs"),
+        );
         for (reporter, src) in [
-            ("text", include_str!("../report/format/text.rs")),
+            ("text", text_src),
             ("html", include_str!("../report/format/html.rs")),
         ] {
             for field in &fields {
