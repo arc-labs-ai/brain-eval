@@ -91,13 +91,31 @@ pub fn aggregate_categories(
 }
 
 /// Return the benchmark-published meaning for the LoCoMo category number.
+///
+/// WHY THIS RESTATES THE LOADER. [`crate::bench::datasets::locomo`] maps the
+/// same five ids in its own `map_category`, and for as long as both existed the
+/// two disagreed: this table read 1 as single-hop and 4 as open-domain, while
+/// the loader read 1 as multi-hop and 4 as single-hop. The loader is right —
+/// in `locomo10.json` category 1 cites a mean of 3.13 evidence turns with 97.9%
+/// of its questions citing more than one, and category 4 a mean of 1.07 with
+/// 94.5% citing exactly one. So one report printed the 282 multi-hop questions
+/// under `single-hop` in its per-category table while its per-dimension table,
+/// fed by the loader, had them right.
+///
+/// The duplicate cannot simply be deleted from here. `map_category` is private
+/// to its module, and it returns a
+/// [`QuestionType`](crate::bench::core::instance::QuestionType), which is lossy
+/// in the direction this function needs: LoCoMo's open-domain class and an
+/// unrecognized id both land on `Other`, so a question type does not identify
+/// the published label. `locomo_category_labels_agree_with_the_loader` instead
+/// drives the public loader and fails if either table moves.
 #[must_use]
 pub fn category_meaning(category: &str) -> &'static str {
     match category {
-        "1" => "single-hop",
-        "2" => "multi-hop",
-        "3" => "temporal",
-        "4" => "open-domain",
+        "1" => "multi-hop",
+        "2" => "temporal",
+        "3" => "open-domain",
+        "4" => "single-hop",
         "5" => "adversarial / unanswerable",
         _ => "unknown",
     }
@@ -105,9 +123,11 @@ pub fn category_meaning(category: &str) -> &'static str {
 
 #[cfg(test)]
 mod tests {
-    use super::aggregate_categories;
+    use super::{aggregate_categories, category_meaning};
+    use crate::bench::core::benchmark::Benchmark;
     use crate::bench::core::instance::QuestionType;
     use crate::bench::core::outcome::{AnswerKind, QuestionResult, Verdict};
+    use crate::bench::datasets::locomo::LocomoBenchmark;
     use std::collections::BTreeMap;
 
     fn result(category: Option<&str>, verdict: Verdict, score: f64) -> QuestionResult {
@@ -125,6 +145,7 @@ mod tests {
             read_latency_ms: 0,
             tokens_write: 0,
             tokens_read: 0,
+            synth_tokens: None,
             memories_retrieved: 0,
             retrieved_memory_contents: Vec::new(),
             judge_reasoning: String::new(),
@@ -224,6 +245,89 @@ mod tests {
         assert_eq!(category.count, 1);
         assert_eq!(category.graded_count, 0);
         assert_eq!(category.accuracy, None);
+    }
+
+    /// The per-category table's labels and the loader's question-type mapping
+    /// are two statements about the same five LoCoMo ids, and they disagreed:
+    /// this module called 1 single-hop and 4 open-domain, the loader called 1
+    /// multi-hop and 4 single-hop. One report then printed two breakdowns of
+    /// the same 1,986 questions under different headings.
+    ///
+    /// Driving the public loader is the only way to compare the two —
+    /// `map_category` is private to its module — and it is enough: the loader
+    /// stamps each instance with both the raw id and the question type it
+    /// chose, so one fixture carrying one question per category pins both
+    /// sides. This test fails if either table is edited alone.
+    #[test]
+    fn locomo_category_labels_agree_with_the_loader() {
+        let root = std::env::temp_dir().join(format!(
+            "brain-eval-category-meaning-{}",
+            std::process::id()
+        ));
+        let dir = root.join("locomo");
+        std::fs::create_dir_all(&dir).expect("create fixture dir");
+        std::fs::write(
+            dir.join("locomo10.json"),
+            r#"[
+                {
+                    "sample_id": "sample-0",
+                    "conversation": {
+                        "speaker_a": "Alice",
+                        "speaker_b": "Bob",
+                        "session_1": [
+                            {"speaker": "Alice", "text": "Hi Bob.", "date_time": "2024-01-01"}
+                        ]
+                    },
+                    "qa": [
+                        {"question": "q1", "answer": "a1", "category": 1},
+                        {"question": "q2", "answer": "a2", "category": 2},
+                        {"question": "q3", "answer": "a3", "category": 3},
+                        {"question": "q4", "answer": "a4", "category": 4},
+                        {"question": "q5", "answer": "a5", "category": 5}
+                    ]
+                }
+            ]"#,
+        )
+        .expect("write fixture");
+
+        let instances = LocomoBenchmark.load(&root).expect("fixture loads");
+        let _ = std::fs::remove_dir_all(&root);
+        assert_eq!(
+            instances.len(),
+            5,
+            "the fixture must exercise every category, or the check is partial"
+        );
+
+        for instance in &instances {
+            let id = instance
+                .dataset_category
+                .as_deref()
+                .expect("the fixture tags every question");
+            let published = category_meaning(id);
+            let tag = instance.question_type.tag();
+            if id == "3" {
+                // The one id where the two surfaces legitimately differ.
+                // LoCoMo names this class "open-domain"; this crate has no
+                // such dimension, so the loader files it under the `Other`
+                // catch-all. Asserting the pair keeps that a decision rather
+                // than drift.
+                assert_eq!((published, tag), ("open-domain", "other"));
+                continue;
+            }
+            // Everywhere else the published label IS the dimension tag spelled
+            // for a reader: hyphens for underscores, and the qualifier after
+            // " / " dropped.
+            let normalized = published
+                .split(" / ")
+                .next()
+                .expect("split yields at least one piece")
+                .replace('-', "_");
+            assert_eq!(
+                normalized, tag,
+                "category {id}: the per-category table prints {published:?} \
+                 while the loader files it as {tag:?}",
+            );
+        }
     }
 
     #[test]
