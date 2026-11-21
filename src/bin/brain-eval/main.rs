@@ -23,10 +23,10 @@ use std::process::ExitCode;
 
 use brain_eval::bench::core::benchmark::{Benchmark, EvalError};
 use brain_eval::bench::datasets::{
-    dmr::DmrBenchmark, lexical_stress::LexicalStressBenchmark, locomo::LocomoBenchmark,
-    longmemeval::LongMemEvalS, paraphrase_stress::ParaphraseStressBenchmark,
-    rule_execution::RuleExecutionBenchmark, smoke::SmokeBenchmark,
-    supersession_stress::SupersessionStressBenchmark,
+    beam::BeamBenchmark, dmr::DmrBenchmark, lexical_stress::LexicalStressBenchmark,
+    locomo::LocomoBenchmark, longmemeval::LongMemEvalS,
+    paraphrase_stress::ParaphraseStressBenchmark, rule_execution::RuleExecutionBenchmark,
+    smoke::SmokeBenchmark, supersession_stress::SupersessionStressBenchmark,
 };
 use brain_eval::bench::report::{
     dmr_competitor_baselines, lexical_stress_competitor_baselines, locomo_competitor_baselines,
@@ -115,6 +115,44 @@ fn system_command(name: &str) -> Option<SystemCommand> {
     })
 }
 
+/// Resolve a benchmark name to its implementation and its competitor table.
+/// `None` ⇒ no such benchmark.
+///
+/// Split out of [`async_main`]'s dispatch for the same reason
+/// [`system_command`] was: every name [`print_usage`] advertises has to
+/// resolve here, and a cross-check can only assert that against a function.
+fn resolve_benchmark(name: &str) -> Option<(Box<dyn Benchmark>, CompetitorBaselines)> {
+    Some(match name {
+        "smoke" => (Box::new(SmokeBenchmark), smoke_competitor_baselines),
+        "lexical-stress" => (
+            Box::new(LexicalStressBenchmark),
+            lexical_stress_competitor_baselines,
+        ),
+        "paraphrase-stress" => (
+            Box::new(ParaphraseStressBenchmark),
+            paraphrase_stress_competitor_baselines,
+        ),
+        "supersession-stress" => (
+            Box::new(SupersessionStressBenchmark),
+            supersession_stress_competitor_baselines,
+        ),
+        "rule-execution" => (Box::new(RuleExecutionBenchmark), smoke_competitor_baselines),
+        "dmr" => (Box::new(DmrBenchmark), dmr_competitor_baselines),
+        "longmemeval-s" | "longmemeval" | "lme" => {
+            (Box::new(LongMemEvalS), longmemeval_s_competitor_baselines)
+        }
+        "locomo" => (Box::new(LocomoBenchmark), locomo_competitor_baselines),
+        // BEAM carries no competitor table: no published BEAM figure here is
+        // traceable to a primary source, and `baselines.rs` lists no number
+        // it cannot trace. `beam/beam-100K.jsonl` is produced by
+        // `scripts/convert-beam.py` and not by `scripts/fetch-datasets.sh`,
+        // so `load` fails naming that path wherever nobody has run the
+        // converter.
+        "beam" => (Box::new(BeamBenchmark), smoke_competitor_baselines),
+        _ => return None,
+    })
+}
+
 async fn async_main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
     if args.is_empty() || matches!(args[0].as_str(), "-h" | "--help" | "help") {
@@ -154,7 +192,13 @@ async fn async_main() -> ExitCode {
                 parse_bool_flag(&args[1..], "--full") || parse_bool_flag(&args[1..], "--scale");
             return acceptance_cmd(resolve_endpoint(endpoint_override), full).await;
         }
-        Some(SystemCommand::Soak) => return soak_cmd(resolve_endpoint(endpoint_override)).await,
+        Some(SystemCommand::Soak) => {
+            // Same flag as `acceptance`: `--full` selects the
+            // reference-hardware config rather than the dev-box smoke.
+            let reference =
+                parse_bool_flag(&args[1..], "--full") || parse_bool_flag(&args[1..], "--reference");
+            return soak_cmd(resolve_endpoint(endpoint_override), reference).await;
+        }
         Some(SystemCommand::Matrix) => return matrix_cmd(),
         Some(SystemCommand::NamespaceWide) => {
             return brain_eval::blackbox::namespace_wide::run_namespace_wide(resolve_endpoint(
@@ -172,28 +216,10 @@ async fn async_main() -> ExitCode {
     }
 
     // Resolve the benchmark + its competitor table.
-    let (benchmark, competitors): (Box<dyn Benchmark>, CompetitorBaselines) = match benchmark_name {
-        "smoke" => (Box::new(SmokeBenchmark), smoke_competitor_baselines),
-        "lexical-stress" => (
-            Box::new(LexicalStressBenchmark),
-            lexical_stress_competitor_baselines,
-        ),
-        "paraphrase-stress" => (
-            Box::new(ParaphraseStressBenchmark),
-            paraphrase_stress_competitor_baselines,
-        ),
-        "supersession-stress" => (
-            Box::new(SupersessionStressBenchmark),
-            supersession_stress_competitor_baselines,
-        ),
-        "rule-execution" => (Box::new(RuleExecutionBenchmark), smoke_competitor_baselines),
-        "dmr" => (Box::new(DmrBenchmark), dmr_competitor_baselines),
-        "longmemeval-s" | "longmemeval" | "lme" => {
-            (Box::new(LongMemEvalS), longmemeval_s_competitor_baselines)
-        }
-        "locomo" => (Box::new(LocomoBenchmark), locomo_competitor_baselines),
-        other => {
-            eprintln!("error: unknown benchmark '{other}'");
+    let (benchmark, competitors) = match resolve_benchmark(benchmark_name) {
+        Some(pair) => pair,
+        None => {
+            eprintln!("error: unknown benchmark '{benchmark_name}'");
             print_usage();
             return ExitCode::from(2);
         }
@@ -322,5 +348,31 @@ mod tests {
         assert_eq!(system_command("locomo"), None);
         assert_eq!(system_command("smoke"), None);
         assert_eq!(system_command("meta"), None);
+    }
+
+    #[test]
+    fn every_advertised_benchmark_resolves_to_an_implementation() {
+        use crate::console::{advertised_benchmarks, USAGE};
+
+        // The gap this closes: `beam` was printed under `benchmarks:` and
+        // appeared in no dispatch, so the one command the help text promised
+        // exited 2.
+        for name in advertised_benchmarks(USAGE) {
+            assert!(
+                resolve_benchmark(name).is_some(),
+                "usage advertises benchmark '{name}', which the dispatch does not resolve: \
+                 `brain-eval {name}` exits 2 with \"unknown benchmark\""
+            );
+            // A benchmark name must not also classify as a system command;
+            // system commands are dispatched first and the table is never
+            // reached.
+            assert_eq!(
+                system_command(name),
+                None,
+                "'{name}' is advertised as a benchmark but dispatches as a system command"
+            );
+        }
+        assert!(resolve_benchmark("beam").is_some());
+        assert!(resolve_benchmark("no-such-benchmark").is_none());
     }
 }

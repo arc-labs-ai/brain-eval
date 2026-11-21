@@ -3,6 +3,7 @@
 
 use std::net::SocketAddr;
 use std::process::ExitCode;
+use std::time::Duration;
 
 use brain_eval::bench::core::benchmark::Benchmark;
 use brain_eval::bench::datasets::{
@@ -236,19 +237,75 @@ pub(crate) async fn acceptance_cmd(endpoint: SocketAddr, full: bool) -> ExitCode
     }
 }
 
-/// `brain-eval soak` — sustained workload + drift sampling.
-/// `BRAIN_EVAL_SOAK_SECS` sets the duration (default 5 s smoke).
-pub(crate) async fn soak_cmd(endpoint: SocketAddr) -> ExitCode {
-    let secs: u64 = std::env::var("BRAIN_EVAL_SOAK_SECS")
-        .ok()
-        .and_then(|s| s.parse().ok())
-        .unwrap_or(5);
-    println!("brain-eval :: soak ({secs}s)");
-    println!("  endpoint : {endpoint}");
-    println!();
+/// The `--full` / `BRAIN_EVAL_SOAK_SECS` → [`SoakConfig`] mapping. Split out
+/// so the selection is unit-testable without a live server, as
+/// [`acceptance_config`] is.
+///
+/// The duration override applies to whichever config was selected and
+/// changes nothing else: a shortened reference run keeps the strict
+/// thresholds.
+fn soak_config(reference: bool, secs: Option<u64>) -> SoakConfig {
+    let mut cfg = if reference {
+        SoakConfig::reference_48h()
+    } else {
+        SoakConfig::smoke()
+    };
+    if let Some(secs) = secs {
+        cfg.duration = Duration::from_secs(secs);
+    }
+    cfg
+}
 
-    let mut cfg = SoakConfig::smoke();
-    cfg.duration = std::time::Duration::from_secs(secs);
+/// How many samples a config's duration yields at its sampling interval —
+/// what the drift and leak guards have to compare.
+fn planned_samples(cfg: &SoakConfig) -> u64 {
+    cfg.duration.as_secs() / cfg.sample_every.as_secs().max(1)
+}
+
+/// `brain-eval soak` — sustained workload + drift sampling.
+///
+/// `--full` (alias `--reference`) selects the 48 h reference-hardware
+/// config: the committed recall@1 floor, the ≤10%-over-48h RSS target, and
+/// 5-minute sampling. The default is the dev-box smoke, whose floor and
+/// tolerances are calibrated for a five-second run and gate nothing over a
+/// long one.
+///
+/// `BRAIN_EVAL_SOAK_SECS` overrides the selected config's duration, so the
+/// strict thresholds can be exercised briefly. The drift and leak guards
+/// compare samples against each other and report PASS when a run gave them
+/// too few to compare, so a shortened reference run says on stdout how many
+/// samples it will take and that a pass is not a stability result.
+pub(crate) async fn soak_cmd(endpoint: SocketAddr, reference: bool) -> ExitCode {
+    let secs: Option<u64> = std::env::var("BRAIN_EVAL_SOAK_SECS")
+        .ok()
+        .and_then(|s| s.parse().ok());
+    let cfg = soak_config(reference, secs);
+    let samples = planned_samples(&cfg);
+
+    println!(
+        "brain-eval :: soak ({}s{})",
+        cfg.duration.as_secs(),
+        if reference {
+            ", reference thresholds"
+        } else {
+            ""
+        }
+    );
+    println!("  endpoint : {endpoint}");
+    println!(
+        "  samples  : {samples} at one per {}s",
+        cfg.sample_every.as_secs()
+    );
+    if reference && secs.is_some() {
+        println!(
+            "  note     : this run keeps the reference thresholds over {}s, which takes \
+             {samples} sample(s). The latency-drift and RSS-leak guards compare samples \
+             against each other and report PASS when a run gave them too few, so a pass \
+             here is not a stability result — only the recall@1 floor is fully gated.",
+            cfg.duration.as_secs()
+        );
+    }
+    println!();
 
     match run_soak(endpoint, &cfg).await {
         Ok(report) => {
@@ -351,5 +408,58 @@ mod tests {
         assert!(!cfg.run_storage, "smoke must not run the storage gate");
         assert!(!cfg.run_chaos, "smoke must not run the chaos gate");
         assert_eq!(cfg.scale.ingest_n, 200);
+    }
+
+    #[test]
+    fn the_reference_soak_is_gated_strictly_and_the_smoke_is_not() {
+        let smoke = soak_config(false, None);
+        let reference = soak_config(true, None);
+
+        // The defect this closes: a long soak inherited the smoke's floor and
+        // tolerances, which are calibrated for a five-second run.
+        assert!(
+            reference.recall_floor > smoke.recall_floor,
+            "reference floor {} must be stricter than the smoke's {}",
+            reference.recall_floor,
+            smoke.recall_floor
+        );
+        assert!(
+            reference.max_latency_drift < smoke.max_latency_drift,
+            "reference drift tolerance {} must be tighter than the smoke's {}",
+            reference.max_latency_drift,
+            smoke.max_latency_drift
+        );
+        assert!(
+            reference.max_rss_growth < smoke.max_rss_growth,
+            "reference RSS tolerance {} must be tighter than the smoke's {}",
+            reference.max_rss_growth,
+            smoke.max_rss_growth
+        );
+        assert_eq!(reference.duration, Duration::from_secs(48 * 60 * 60));
+        assert_eq!(smoke.duration, Duration::from_secs(5));
+    }
+
+    #[test]
+    fn the_duration_override_does_not_relax_the_reference_thresholds() {
+        let reference = soak_config(true, None);
+        let shortened = soak_config(true, Some(300));
+
+        assert_eq!(shortened.duration, Duration::from_secs(300));
+        assert_eq!(shortened.recall_floor, reference.recall_floor);
+        assert_eq!(shortened.max_rss_growth, reference.max_rss_growth);
+        assert_eq!(shortened.max_latency_drift, reference.max_latency_drift);
+        assert_eq!(shortened.sample_every, reference.sample_every);
+        // And the override still applies to the smoke.
+        assert_eq!(soak_config(false, Some(7)).duration, Duration::from_secs(7));
+    }
+
+    #[test]
+    fn a_shortened_reference_run_cannot_sample_enough_to_judge_a_trend() {
+        // Why `soak_cmd` prints the sample count and the caveat: 300 s at one
+        // sample per 5 minutes is a single sample, and the drift and leak
+        // guards report PASS when a run gave them too few to compare.
+        assert_eq!(planned_samples(&soak_config(true, Some(300))), 1);
+        assert_eq!(planned_samples(&soak_config(true, None)), 576);
+        assert_eq!(planned_samples(&soak_config(false, None)), 5);
     }
 }

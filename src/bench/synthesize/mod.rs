@@ -15,8 +15,7 @@
 //!     a concise answer from the snippets, or declines when they don't
 //!     contain it. Falls back to the heuristic on a failed call.
 
-#[cfg(feature = "live-llm")]
-mod prompt;
+pub mod prompt;
 
 use brain_db_sdk::wire::types::MemoryResult;
 
@@ -163,7 +162,9 @@ mod tests {
     use super::*;
     use brain_db_sdk::wire::types::{AnswerKindWire, MemoryKindWire, MemoryResult};
 
-    fn mem(text: &str) -> MemoryResult {
+    /// A `MemoryResult` carrying nothing but `text`. Shared with
+    /// [`super::prompt`]'s tests, which render that text into the prompt.
+    pub(super) fn mem(text: &str) -> MemoryResult {
         MemoryResult {
             memory_id: 0,
             text: text.to_owned(),

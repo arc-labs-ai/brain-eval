@@ -217,8 +217,15 @@ pub(crate) fn print_metrics(m: &brain_eval::bench::score::metrics::EvalMetrics) 
 }
 
 pub(crate) fn print_usage() {
-    eprintln!(
-        "usage: brain-eval <benchmark> [--endpoint HOST:PORT]\n\
+    eprintln!("{USAGE}");
+}
+
+/// The usage text, as a constant so the advertised benchmark names can be
+/// checked against the dispatch that has to resolve them. A name printed here
+/// and missing there exits 2 with "unknown benchmark" — the state `beam` was
+/// in.
+pub(crate) const USAGE: &str =
+    "usage: brain-eval <benchmark> [--endpoint HOST:PORT]\n\
          \n\
          benchmarks:\n\
          \x20 smoke           compiled-in Aurora corpus (zero config; Recall@1 canary)\n\
@@ -241,6 +248,12 @@ pub(crate) fn print_usage() {
          \x20                 (1M memories; adds the storage-footprint + chaos gates)\n\
          \x20                 BRAIN_EVAL_RESTART_RECOVERY=1 adds the restart-recovery gate\n\
          \x20 soak            sustained workload + drift sampling (BRAIN_EVAL_SOAK_SECS)\n\
+         \x20                 default is the few-second dev-box smoke; --full (alias\n\
+         \x20                 --reference) selects the 48h reference config — committed\n\
+         \x20                 recall@1 floor, <=10%/48h RSS, 5-minute samples\n\
+         \x20                 BRAIN_EVAL_SOAK_SECS overrides the duration of either, and a\n\
+         \x20                 shortened reference run reports how few samples the drift\n\
+         \x20                 and leak guards got\n\
          \x20 matrix          offline dataset availability, counts, types, and capabilities\n\
          \x20 namespace-wide  cross-space RECALL scope check (namespace-wide hits > space-scoped)\n\
          \x20 summary <file>  recompute metrics from a streamed .partial.jsonl\n\
@@ -260,6 +273,40 @@ pub(crate) fn print_usage() {
          auth (external server only; the docker-boot harness sets these itself):\n\
          \x20    BRAIN_EVAL_ADMIN_SECRET   required to mint data-plane keys via the admin plane\n\
          \x20    BRAIN_EVAL_ADMIN_PORT     admin listener port (default 9092)\n\
-         \x20    BRAIN_EVAL_NAMESPACE      tenant the run writes under (default eval)"
-    );
+         \x20    BRAIN_EVAL_NAMESPACE      tenant the run writes under (default eval)";
+
+/// The benchmark names [`USAGE`] advertises, read out of its `benchmarks:`
+/// block. The block ends at the first blank line, so the system commands
+/// below it are not benchmarks and are not returned.
+#[cfg(test)]
+pub(crate) fn advertised_benchmarks(usage: &str) -> Vec<&str> {
+    usage
+        .lines()
+        .skip_while(|line| line.trim() != "benchmarks:")
+        .skip(1)
+        .take_while(|line| !line.trim().is_empty())
+        .filter_map(|line| line.split_whitespace().next())
+        .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_benchmarks_block_parses_to_the_advertised_names() {
+        // Guards the parser itself: a selector that matched nothing would let
+        // the dispatch cross-check below pass vacuously.
+        let names = advertised_benchmarks(USAGE);
+        assert!(
+            names.len() >= 8,
+            "expected the whole benchmarks block, got {names:?}"
+        );
+        assert!(names.contains(&"smoke"), "{names:?}");
+        assert!(names.contains(&"locomo"), "{names:?}");
+        assert!(names.contains(&"beam"), "{names:?}");
+        // The block stops before the system commands.
+        assert!(!names.contains(&"probe"), "{names:?}");
+        assert!(!names.contains(&"meta-judge"), "{names:?}");
+    }
 }
