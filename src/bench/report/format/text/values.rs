@@ -21,6 +21,33 @@ pub(super) fn missing_repetitions(metric: &MetricStability) -> String {
     )
 }
 
+/// The basis of a figure's spread, carrying the band's own interval wherever
+/// the repetition count supports one.
+///
+/// A band figure supports a claim a range figure does not: the metric is
+/// expected to wander within `mean ± z·stddev` across repetitions, where a
+/// range reports only the two extremes that happened to be drawn. The basis
+/// name alone states neither, so the repetitions that bought the stronger
+/// statistic would buy a reader nothing.
+///
+/// `mean` and `stddev` reach the page only through a band. Below
+/// `MIN_BAND_REPETITIONS` the Bessel-corrected stddev has at most three degrees
+/// of freedom, so printing it beside a two-run range publishes a figure whose
+/// own sampling error is wider than the quantity it appears to bound.
+pub(super) fn spread_basis(metric: &MetricStability) -> String {
+    metric.band.map_or_else(
+        || format!("basis {}", metric.basis.id()),
+        |band| {
+            format!(
+                "basis band {:.4} ±{:.4} (mean ± {}σ)",
+                band.mean,
+                band.z * band.stddev,
+                band.z
+            )
+        },
+    )
+}
+
 pub(super) fn latency(value: Option<u64>) -> String {
     value.map_or_else(|| "unavailable".to_owned(), |value| format!("{value} ms"))
 }

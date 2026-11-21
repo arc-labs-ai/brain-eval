@@ -306,7 +306,8 @@ mod stability_presentation_tests {
         );
         assert!(text.contains("context_recall"), "{text}");
         assert_eq!(
-            text.matches("NO SPREAD").count(),
+            text.matches("NO SPREAD — no repetition produced this figure")
+                .count(),
             1,
             "the ungated families are named by the scope note, not repeated per figure: {text}"
         );
@@ -316,6 +317,104 @@ mod stability_presentation_tests {
                 "{family} must still be named by the scope note: {text}"
             );
         }
+    }
+
+    /// Each benchmark declares, through `Benchmark::signal_metric`, the figure
+    /// it asks to be judged on. The retrieval block names the METRIC; without
+    /// this line a reader cannot tell which of the headline spreads bounds the
+    /// number they are about to quote, or whether it is bounded at all — and a
+    /// run with no LLM judge bounds no context recall, which is the default.
+    #[test]
+    fn the_stability_block_names_the_figure_whose_spread_governs_the_signal_metric() {
+        let mut report = repeated_report();
+        let stability = report.stability.as_mut().expect("the fixture repeats");
+        stability.headline.insert(
+            "context_recall".to_owned(),
+            metric_stability(&[Some(0.71), Some(0.74)], 0.5).expect("two repetitions"),
+        );
+        stability.unbounded.remove("context_recall");
+        stability.signal_figure = Some("context_recall".to_owned());
+        let bounded = render(&report, "signal-figure");
+        assert!(
+            bounded.contains(
+                "signal figure: context_recall bounds the declared signal metric \
+                 (context recall) — observed range over 2 repetitions (min..max), \
+                 NOT a confidence interval"
+            ),
+            "{bounded}"
+        );
+
+        // The fixture's own signal metric is unbounded, which must not read as
+        // bounded by omission.
+        let unbounded = render(&repeated_report(), "signal-figure-unbounded");
+        assert!(
+            unbounded.contains(
+                "signal figure: NO SPREAD — the declared signal metric (context recall) \
+                 is not among the bounded figures below"
+            ),
+            "{unbounded}"
+        );
+    }
+
+    /// At five repetitions a figure carries a real `mean ± 2σ` noise band, and
+    /// that is a different claim from a range of two: the metric is expected to
+    /// wander within the interval, not merely to have been observed at its
+    /// ends. Printed as a bare min..max spread, the repetitions that bought the
+    /// stronger statistic buy a reader nothing.
+    #[test]
+    fn a_band_figure_prints_its_interval_and_a_range_figure_does_not() {
+        let mut report = repeated_report();
+        let stability = report.stability.as_mut().expect("the fixture repeats");
+        stability.headline.insert(
+            "mrr".to_owned(),
+            metric_stability(
+                &[Some(0.60), Some(0.62), Some(0.64), Some(0.66), Some(0.68)],
+                0.5,
+            )
+            .expect("five repetitions"),
+        );
+        let text = render(&report, "band-interval");
+        assert!(
+            text.contains("spread 0.0800  median 0.6400  basis band 0.6400 ±0.0632 (mean ± 2σ)"),
+            "{text}"
+        );
+        // The headline accuracy landed in two of the five repetitions, so it
+        // supports no interval and its line carries the basis name alone.
+        assert!(
+            text.contains("spread 0.0453  median 0.6507  basis range"),
+            "{text}"
+        );
+        assert!(
+            !text.contains("basis range 0."),
+            "a two-observation figure must not print an interval: {text}"
+        );
+    }
+
+    /// The reason a dimension has no spread belongs beside its own row, not in
+    /// the headline list: a bare tag printed among the headline figures reads
+    /// as a headline figure.
+    #[test]
+    fn the_reason_a_dimension_has_no_spread_is_printed_beside_its_own_row_only() {
+        let mut report = repeated_report();
+        report
+            .metrics
+            .per_dimension
+            .extend(super::tests::dimension("multi_hop", None, 0, 0, 0));
+        let stability = report.stability.as_mut().expect("the fixture repeats");
+        stability.unbounded.insert(
+            "multi_hop".to_owned(),
+            "no repetition produced this figure".to_owned(),
+        );
+        let text = render(&report, "dimension-unbounded");
+        assert!(
+            text.contains("    stability: NO SPREAD — no repetition produced this figure"),
+            "{text}"
+        );
+        assert_eq!(
+            text.matches("multi_hop").count(),
+            1,
+            "the tag belongs to the per-dimension table, not the headline list: {text}"
+        );
     }
 
     /// The per-capability table is where a reader meets a capability's

@@ -5,7 +5,7 @@ use std::fs::File;
 use std::io::Write;
 
 use super::scoring::scoring_regime;
-use super::values::{accuracy, latency, missing_repetitions, rate};
+use super::values::{accuracy, latency, missing_repetitions, rate, spread_basis};
 use crate::bench::report::shape::BenchmarkReport;
 use crate::bench::report::stability::{stability_scope_note, UNGATED_FIGURES};
 
@@ -79,23 +79,48 @@ pub(super) fn summary_block(f: &mut File, report: &BenchmarkReport) -> std::io::
                 ci.resamples
             )?;
         }
+        // Which of the figures below is the one the benchmark asks to be
+        // judged on, and what that figure's spread supports. The retrieval
+        // block names the METRIC; without this line a reader quoting the
+        // headline cannot tell which of these spreads bounds it, or whether it
+        // is bounded at all.
+        match stability
+            .signal_figure
+            .as_deref()
+            .and_then(|key| stability.headline.get(key).map(|metric| (key, metric)))
+        {
+            Some((key, metric)) => writeln!(
+                f,
+                "  signal figure: {key} bounds the declared signal metric ({}) — {}",
+                report.meta.signal_metric.label(),
+                metric.spread_statement()
+            )?,
+            None => writeln!(
+                f,
+                "  signal figure: NO SPREAD — the declared signal metric ({}) is not among the bounded figures below",
+                report.meta.signal_metric.label()
+            )?,
+        }
         for (name, metric) in &stability.headline {
             writeln!(
                 f,
-                "  {name:<18}: repetitions {:?}  spread {:.4}  median {:.4}  basis {}{}",
+                "  {name:<18}: repetitions {:?}  spread {:.4}  median {:.4}  {}{}",
                 metric.repetitions,
                 metric.spread,
                 metric.median,
-                metric.basis.id(),
+                spread_basis(metric),
                 missing_repetitions(metric)
             )?;
         }
         // Every published figure carries a spread or the reason it has none,
         // or a figure with neither reads as the steadier number. The
-        // per-capability axes are named beside their own table, and the
-        // families in `UNGATED_FIGURES` are named by the scope note above.
+        // per-capability axes and the dimension tags are named beside their own
+        // tables, and the families in `UNGATED_FIGURES` are named by the scope
+        // note above. A dimension the published run has no row for stays here,
+        // because there is no row for it to sit beside.
         for (figure, reason) in &stability.unbounded {
             if figure.starts_with("per_capability.")
+                || report.metrics.per_dimension.contains_key(figure.as_str())
                 || UNGATED_FIGURES
                     .iter()
                     .any(|(family, _)| *family == figure.as_str())

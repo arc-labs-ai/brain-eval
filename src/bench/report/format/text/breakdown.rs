@@ -7,12 +7,18 @@ use std::fs::File;
 use std::io::Write;
 
 use super::scoring::score_breakdown;
+use super::values::{missing_repetitions, spread_basis};
 use crate::bench::report::shape::BenchmarkReport;
 use crate::bench::score::metrics::DimensionMetrics;
+use crate::bench::score::stats::StabilityReport;
 
 pub(super) fn breakdown_block(f: &mut File, report: &BenchmarkReport) -> std::io::Result<()> {
     let m = &report.metrics;
-    write!(f, "{}", per_dimension_block(&m.per_dimension))?;
+    write!(
+        f,
+        "{}",
+        per_dimension_block(&m.per_dimension, report.stability.as_ref())
+    )?;
 
     write!(
         f,
@@ -81,9 +87,19 @@ pub(crate) fn category_block(
     out
 }
 
-/// Render the per-dimension section, with each mean score's arithmetic
-/// beside it. Empty for a run with no dimension tags.
-pub(crate) fn per_dimension_block(dimensions: &HashMap<String, DimensionMetrics>) -> String {
+/// Render the per-dimension section, with each mean score's arithmetic beside
+/// it and the spread the stability gate bounded it with. Empty for a run with
+/// no dimension tags.
+///
+/// A dimension's spread sits on its own line beneath its row, as the
+/// per-capability table does, so the accuracy figures keep their column and the
+/// parenthetical keeps its place beside the figure it accounts for. The line
+/// names no metric: `DimensionMetrics` carries accuracy only, and naming it
+/// would imply a second figure exists.
+pub(crate) fn per_dimension_block(
+    dimensions: &HashMap<String, DimensionMetrics>,
+    stability: Option<&StabilityReport>,
+) -> String {
     if dimensions.is_empty() {
         return String::new();
     }
@@ -108,6 +124,25 @@ pub(crate) fn per_dimension_block(dimensions: &HashMap<String, DimensionMetrics>
                 .map_or("not covered".to_owned(), |value| format!("{value:.4}")),
             score_breakdown(d.correct, d.partial, d.incorrect, d.graded_count)
         );
+        // Every published figure carries a spread or the reason it has none.
+        // This table is where a reader meets these accuracies, so it is where
+        // their bounds belong; the headline block prints neither.
+        let Some(stability) = stability else {
+            continue;
+        };
+        if let Some(metric) = stability.per_dimension.get(tag.as_str()) {
+            let _ = writeln!(
+                out,
+                "    stability: repetitions {:?}, spread {:.4}, median {:.4}, {}{}",
+                metric.repetitions,
+                metric.spread,
+                metric.median,
+                spread_basis(metric),
+                missing_repetitions(metric)
+            );
+        } else if let Some(reason) = stability.unbounded.get(tag.as_str()) {
+            let _ = writeln!(out, "    stability: NO SPREAD — {reason}");
+        }
     }
     out.push('\n');
     out
@@ -120,6 +155,46 @@ mod tests {
     use super::{category_block, per_dimension_block};
     use crate::bench::report::category::CategoryMetrics;
     use crate::bench::report::format::text::tests::dimension;
+    use crate::bench::score::stats::{metric_stability, StabilityReport};
+
+    /// The gap: this table is published and carried no spread, while the
+    /// headline and per-capability tables both carried one. A dimension that
+    /// moved 25 points between repetitions printed as a bare point estimate
+    /// beside figures that were bounded, with nothing to tell a reader which
+    /// was which.
+    #[test]
+    fn a_dimension_row_carries_its_spread_or_the_reason_it_has_none() {
+        let mut dimensions = dimension("multi_hop", Some(0.4324), 1, 30, 6);
+        dimensions.extend(dimension("other", None, 0, 0, 0));
+        let mut stability = StabilityReport::default();
+        stability.per_dimension.insert(
+            "multi_hop".to_owned(),
+            metric_stability(&[Some(0.4324), Some(0.6824)], 0.5).expect("two repetitions"),
+        );
+        stability.unbounded.insert(
+            "other".to_owned(),
+            "no repetition produced this figure".to_owned(),
+        );
+
+        let block = per_dimension_block(&dimensions, Some(&stability));
+        assert!(
+            block.contains(
+                "    stability: repetitions [0.4324, 0.6824], spread 0.2500, \
+                 median 0.5574, basis range"
+            ),
+            "{block}"
+        );
+        assert!(
+            block.contains("    stability: NO SPREAD — no repetition produced this figure"),
+            "an ungated dimension must say so beside its own row: {block}"
+        );
+        // A single run has nothing to say about spread and must not grow a
+        // line claiming otherwise.
+        assert!(
+            !per_dimension_block(&dimensions, None).contains("stability"),
+            "an unrepeated run has no spread to print"
+        );
+    }
 
     #[test]
     fn category_block_marks_zero_questions_as_not_covered() {
@@ -238,7 +313,7 @@ mod tests {
     /// 0.027, and the 30 partials that make up the rest were invisible.
     #[test]
     fn per_dimension_parenthetical_accounts_for_a_half_credit_score() {
-        let block = per_dimension_block(&dimension("multi_hop", Some(16.0 / 37.0), 1, 30, 6));
+        let block = per_dimension_block(&dimension("multi_hop", Some(16.0 / 37.0), 1, 30, 6), None);
         assert!(block.contains("0.4324"), "{block}");
         assert!(
             block.contains("16.0/37 points: 1 correct, 30 partial at 0.5, 6 incorrect"),
@@ -249,18 +324,18 @@ mod tests {
 
     #[test]
     fn per_dimension_parenthetical_stays_a_fraction_without_partials() {
-        let block = per_dimension_block(&dimension("single_hop", Some(0.8), 8, 0, 2));
+        let block = per_dimension_block(&dimension("single_hop", Some(0.8), 8, 0, 2), None);
         assert!(block.contains("8/10 correct, no partial credit"), "{block}");
     }
 
     #[test]
     fn per_dimension_block_is_absent_without_dimensions() {
-        assert!(per_dimension_block(&HashMap::new()).is_empty());
+        assert!(per_dimension_block(&HashMap::new(), None).is_empty());
     }
 
     #[test]
     fn per_dimension_marks_an_ungraded_dimension_as_not_covered() {
-        let block = per_dimension_block(&dimension("other", None, 0, 0, 0));
+        let block = per_dimension_block(&dimension("other", None, 0, 0, 0), None);
         assert!(block.contains("not covered"), "{block}");
         assert!(block.contains("no graded questions"), "{block}");
         assert!(!block.contains("0.0000"), "{block}");
