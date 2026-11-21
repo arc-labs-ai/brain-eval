@@ -40,8 +40,9 @@
 use std::path::Path;
 
 use crate::bench::core::benchmark::{Benchmark, EvalError};
-use crate::bench::core::instance::{EvalInstance, QuestionType, Session, TurnRecord};
+use crate::bench::core::instance::{EvalInstance, QuestionType, Session};
 use crate::bench::score::metrics::SignalMetric;
+use crate::client::turn::TurnRecord;
 
 /// Compiled-in paraphrase-stress benchmark.
 pub struct ParaphraseStressBenchmark;

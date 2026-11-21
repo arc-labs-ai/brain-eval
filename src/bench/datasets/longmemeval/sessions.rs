@@ -1,7 +1,8 @@
 //! Haystack session ordering: `haystack_dates` decides ingest order, and
 //! positional session ids are assigned after the sort.
 
-use crate::bench::core::instance::{Session, TurnRecord};
+use crate::bench::core::instance::Session;
+use crate::client::turn::TurnRecord;
 
 use super::dates::parse_longmemeval_date;
 use super::wire::LmeTurn;

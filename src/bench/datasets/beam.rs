@@ -40,9 +40,10 @@ use std::path::Path;
 use serde::Deserialize;
 
 use crate::bench::core::benchmark::{Benchmark, EvalError};
-use crate::bench::core::instance::{EvalInstance, QuestionType, Session, TurnRecord};
+use crate::bench::core::instance::{EvalInstance, QuestionType, Session};
 use crate::bench::datasets::locomo::parse_locomo_datetime;
 use crate::bench::score::metrics::SignalMetric;
+use crate::client::turn::TurnRecord;
 
 /// BEAM-100K, normalized to the file-backed JSONL shape.
 pub struct BeamBenchmark;

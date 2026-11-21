@@ -15,10 +15,11 @@ use std::time::Duration;
 
 use brain_eval::client::server::{DockerServerOpts, ServerHandle};
 
-use brain_eval::bench::core::instance::{EvalInstance, QuestionType, Session, TurnRecord};
+use brain_eval::bench::core::instance::{EvalInstance, QuestionType, Session};
 use brain_eval::bench::core::outcome::Verdict;
 use brain_eval::bench::score::judge::judge_answer_heuristic;
 use brain_eval::client::harness::BrainEvalHarness;
+use brain_eval::client::turn::TurnRecord;
 
 /// Three deterministic single-hop fact-retrieval instances. Local to
 /// this integration test — the production library ships no test

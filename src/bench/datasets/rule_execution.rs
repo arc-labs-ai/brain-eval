@@ -9,7 +9,8 @@
 use std::path::Path;
 
 use crate::bench::core::benchmark::{Benchmark, EvalError};
-use crate::bench::core::instance::{EvalInstance, QuestionType, Session, TurnRecord};
+use crate::bench::core::instance::{EvalInstance, QuestionType, Session};
+use crate::client::turn::TurnRecord;
 
 /// Compiled-in rule-execution benchmark.
 pub struct RuleExecutionBenchmark;

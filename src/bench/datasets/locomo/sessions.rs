@@ -3,7 +3,8 @@
 
 use std::collections::BTreeMap;
 
-use crate::bench::core::instance::{Session, TurnRecord};
+use crate::bench::core::instance::Session;
+use crate::client::turn::TurnRecord;
 
 use super::dates::parse_locomo_datetime;
 use super::wire::LocomoTurn;

@@ -9,5 +9,5 @@ pub mod instance;
 pub mod outcome;
 
 pub use benchmark::{Benchmark, EvalError};
-pub use instance::{EvalInstance, QuestionType, Session, TurnRecord};
+pub use instance::{EvalInstance, QuestionType, Session};
 pub use outcome::{JudgeResult, QuestionResult, Verdict};

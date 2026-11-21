@@ -229,7 +229,8 @@ pub fn contamination_report(instances: &[EvalInstance]) -> ContaminationReport {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::bench::core::instance::{EvalInstance, QuestionType, Session, TurnRecord};
+    use crate::bench::core::instance::{EvalInstance, QuestionType, Session};
+    use crate::client::turn::TurnRecord;
 
     fn turn(role: &str, content: &str) -> TurnRecord {
         TurnRecord {

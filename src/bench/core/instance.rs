@@ -2,6 +2,8 @@
 
 use serde::{Deserialize, Serialize};
 
+use crate::client::turn::TurnRecord;
+
 /// A single (question, ground-truth answer, conversation history) triple.
 /// One `EvalInstance` = one row in the benchmark report.
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -37,23 +39,6 @@ pub struct Session {
     pub session_id: String,
     /// Turns in chronological order.
     pub turns: Vec<TurnRecord>,
-}
-
-/// One turn — a single utterance with role + content.
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct TurnRecord {
-    /// `"user"` or `"assistant"`.
-    pub role: String,
-    /// The utterance text.
-    pub content: String,
-    /// The real-world event time of this turn, in unix nanoseconds, when
-    /// the dataset carries an absolute timestamp (e.g. LoCoMo's per-session
-    /// / per-turn date). Passed to the server as structured `occurred_at` so
-    /// the temporal extractor anchors relative dates ("yesterday") to the
-    /// message date rather than the ingest time. `None` when the dataset
-    /// provides no absolute date.
-    #[serde(default)]
-    pub occurred_at_unix_nanos: Option<u64>,
 }
 
 /// Evaluation dimension — used to break down accuracy by question
@@ -98,5 +83,54 @@ impl QuestionType {
             Self::Adversarial => "adversarial",
             Self::Other => "other",
         }
+    }
+}
+
+#[cfg(test)]
+mod serialized_shape_tests {
+    use super::{EvalInstance, QuestionType, Session};
+    use crate::client::turn::TurnRecord;
+
+    /// An `EvalInstance` is written into run artifacts, so its JSON is a
+    /// contract with every artifact already on disk: field names, field order,
+    /// and the snake_case question-type tag. A turn is serialized through
+    /// `Session::turns` regardless of which module declares it, so this is
+    /// also what proves moving `TurnRecord` out of this module changed no
+    /// artifact.
+    #[test]
+    fn eval_instance_json_is_field_for_field_stable() {
+        let instance = EvalInstance {
+            question_id: "q1".to_owned(),
+            question: "where do i live?".to_owned(),
+            answer: "berlin".to_owned(),
+            question_type: QuestionType::KnowledgeUpdate,
+            dataset_category: None,
+            conversation_id: Some("c1".to_owned()),
+            sessions: vec![Session {
+                session_id: "session-0".to_owned(),
+                turns: vec![TurnRecord {
+                    role: "user".to_owned(),
+                    content: "i moved to berlin".to_owned(),
+                    occurred_at_unix_nanos: Some(1_700_000_000_000_000_000),
+                }],
+            }],
+        };
+        let json = serde_json::to_string(&instance).expect("instance serializes");
+        assert_eq!(
+            json,
+            r#"{"question_id":"q1","question":"where do i live?","answer":"berlin","question_type":"knowledge_update","dataset_category":null,"conversation_id":"c1","sessions":[{"session_id":"session-0","turns":[{"role":"user","content":"i moved to berlin","occurred_at_unix_nanos":1700000000000000000}]}]}"#
+        );
+    }
+
+    /// The same bytes read back, so an artifact written by an earlier run
+    /// still loads.
+    #[test]
+    fn eval_instance_json_round_trips() {
+        let json = r#"{"question_id":"q1","question":"where do i live?","answer":"berlin","question_type":"knowledge_update","dataset_category":null,"conversation_id":"c1","sessions":[{"session_id":"session-0","turns":[{"role":"user","content":"i moved to berlin","occurred_at_unix_nanos":1700000000000000000}]}]}"#;
+        let instance: EvalInstance = serde_json::from_str(json).expect("instance deserializes");
+        assert_eq!(instance.question_type, QuestionType::KnowledgeUpdate);
+        let turn = &instance.sessions[0].turns[0];
+        assert_eq!(turn.role, "user");
+        assert_eq!(turn.occurred_at_unix_nanos, Some(1_700_000_000_000_000_000));
     }
 }

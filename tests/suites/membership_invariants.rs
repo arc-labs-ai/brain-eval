@@ -15,9 +15,9 @@
 use std::collections::BTreeSet;
 use std::time::Duration;
 
-use brain_eval::bench::core::instance::TurnRecord;
 use brain_eval::client::harness::BrainEvalHarness;
 use brain_eval::client::server::{DockerServerOpts, ServerHandle};
+use brain_eval::client::turn::TurnRecord;
 
 /// Boot a throwaway server for one test — or attach to the operator's, when
 /// `BRAIN_EVAL_ENDPOINT` is set.

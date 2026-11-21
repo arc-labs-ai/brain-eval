@@ -7,6 +7,7 @@
 
 mod basic_e2e;
 mod durability;
+mod layering;
 mod longmemeval_loader;
 mod membership_invariants;
 mod runner_e2e;
