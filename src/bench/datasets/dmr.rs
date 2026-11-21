@@ -93,10 +93,6 @@ impl Benchmark for DmrBenchmark {
     fn dataset_files(&self, datasets_dir: &Path) -> Vec<std::path::PathBuf> {
         vec![datasets_dir.join("dmr").join("dmr.jsonl")]
     }
-
-    fn requires_synthesis(&self) -> bool {
-        false
-    }
 }
 
 // ---------------------------------------------------------------------------

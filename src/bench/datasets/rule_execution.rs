@@ -207,10 +207,6 @@ impl Benchmark for RuleExecutionBenchmark {
         false
     }
 
-    fn requires_synthesis(&self) -> bool {
-        true
-    }
-
     fn load(&self, _datasets_dir: &Path) -> Result<Vec<EvalInstance>, EvalError> {
         Ok(generate_cases(SEED)
             .into_iter()

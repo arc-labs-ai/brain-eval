@@ -6,6 +6,7 @@
 //! single-threaded `live` profile.
 
 mod basic_e2e;
+mod benchmark_surface;
 mod durability;
 mod layering;
 mod longmemeval_loader;

@@ -245,14 +245,6 @@ fn an_undated_row_keeps_its_source_order() {
         .all(|t| t.occurred_at_unix_nanos.is_none()));
 }
 
-#[test]
-fn requires_synthesis_returns_true() {
-    // LongMemEval expects free-form answers — the loader signals that
-    // the runner should use the LLM synthesizer (once wired). The
-    // heuristic synthesizer still works as a fallback today.
-    assert!(LongMemEvalS.requires_synthesis());
-}
-
 // ---------------------------------------------------------------------------
 // In-tree tempdir helper.
 //

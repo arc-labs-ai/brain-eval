@@ -179,6 +179,8 @@ impl SupersessionStressBenchmark {
 }
 
 impl Benchmark for SupersessionStressBenchmark {
+    /// The answer must be selected by temporal direction (current vs prior),
+    /// not just surfaced, so surfacing a gold substring is not a verdict.
     fn signal_metric(&self) -> SignalMetric {
         SignalMetric::ContextRecall
     }
@@ -196,12 +198,6 @@ impl Benchmark for SupersessionStressBenchmark {
 
     fn requires_datasets_dir(&self) -> bool {
         false
-    }
-
-    /// The answer must be selected by temporal direction (current vs
-    /// prior), not just surfaced — synthesis / judgement is required.
-    fn requires_synthesis(&self) -> bool {
-        true
     }
 
     fn load(&self, _datasets_dir: &Path) -> Result<Vec<EvalInstance>, EvalError> {
@@ -402,10 +398,5 @@ mod tests {
                 );
             }
         }
-    }
-
-    #[test]
-    fn requires_synthesis_is_true() {
-        assert!(SupersessionStressBenchmark.requires_synthesis());
     }
 }

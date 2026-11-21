@@ -103,6 +103,9 @@ use wire::LocomoSample;
 pub struct LocomoBenchmark;
 
 impl Benchmark for LocomoBenchmark {
+    /// LoCoMo expects free-form answers, so no gold string is a verbatim
+    /// substring of the memory that stores it; reliable scoring needs an LLM
+    /// judge and the heuristic judge is a directional signal only.
     fn signal_metric(&self) -> SignalMetric {
         SignalMetric::ContextRecall
     }
@@ -144,12 +147,6 @@ impl Benchmark for LocomoBenchmark {
 
     fn dataset_files(&self, datasets_dir: &Path) -> Vec<std::path::PathBuf> {
         vec![datasets_dir.join("locomo").join("locomo10.json")]
-    }
-
-    /// LoCoMo expects free-form answers; reliable scoring needs an LLM
-    /// judge. The heuristic judge is a directional signal only.
-    fn requires_synthesis(&self) -> bool {
-        true
     }
 }
 

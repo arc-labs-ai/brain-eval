@@ -147,6 +147,8 @@ impl LexicalStressBenchmark {
 }
 
 impl Benchmark for LexicalStressBenchmark {
+    /// Answers are entailed, never quoted, so no gold string is a verbatim
+    /// substring of the memory that stores it.
     fn signal_metric(&self) -> SignalMetric {
         SignalMetric::ContextRecall
     }
@@ -164,12 +166,6 @@ impl Benchmark for LexicalStressBenchmark {
 
     fn requires_datasets_dir(&self) -> bool {
         false
-    }
-
-    /// Answers are entailed, never quoted, so the heuristic top-K
-    /// concatenation would never produce them — synthesis is required.
-    fn requires_synthesis(&self) -> bool {
-        true
     }
 
     fn load(&self, _datasets_dir: &Path) -> Result<Vec<EvalInstance>, EvalError> {
@@ -263,11 +259,6 @@ mod tests {
                 "{qid}: gold answer {gold:?} leaked verbatim into its memory",
             );
         }
-    }
-
-    #[test]
-    fn requires_synthesis_is_true() {
-        assert!(LexicalStressBenchmark.requires_synthesis());
     }
 
     #[test]

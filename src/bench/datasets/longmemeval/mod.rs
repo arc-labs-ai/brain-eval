@@ -174,6 +174,8 @@ use wire::LmeRow;
 pub struct LongMemEvalS;
 
 impl Benchmark for LongMemEvalS {
+    /// LongMemEval expects free-form natural-language answers, so no gold
+    /// string is a verbatim substring of the memory that stores it.
     fn signal_metric(&self) -> SignalMetric {
         SignalMetric::ContextRecall
     }
@@ -210,13 +212,6 @@ impl Benchmark for LongMemEvalS {
 
     fn dataset_files(&self, datasets_dir: &Path) -> Vec<std::path::PathBuf> {
         vec![datasets_dir.join("longmemeval").join("longmemeval_s.json")]
-    }
-
-    /// LongMemEval expects free-form natural-language answers — the
-    /// runner should hand candidate retrievals to a real LLM for
-    /// synthesis. Heuristic mode still works as a directional signal.
-    fn requires_synthesis(&self) -> bool {
-        true
     }
 }
 

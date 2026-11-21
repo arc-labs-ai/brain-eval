@@ -46,8 +46,8 @@
 //!   evidence pointers: 276 of the 320 reach the loader with a non-empty
 //!   `source_chat_ids` and 240 with a reference list, so the per-category
 //!   evidence count that settled LoCoMo's mapping is available to run. See
-//!   [`beam`] for the pointer fields per ability, and for the one date the
-//!   conversion still discards.
+//!   [`beam`] for the pointer fields per ability, and for the session date
+//!   every turn of a session carries.
 //!
 //! Follow-ups: BEAM (1M–10M scale).
 
@@ -146,26 +146,33 @@ mod declaration_tests {
     use crate::bench::score::metrics::SignalMetric;
 
     /// A benchmark may be graded without composing an answer exactly when its
-    /// gold is a verbatim substring of the memory that stores it — which is
-    /// the same condition that makes `SignalMetric::SubstringRecall` the
-    /// figure to read, because under it both the metric and the judge reduce
-    /// to "did the target memory surface?". Every other benchmark's gold is
-    /// prose that has to be composed before a verdict means anything, and
-    /// says so with `requires_synthesis()`.
+    /// gold is a verbatim substring of the memory that stores it, which is
+    /// also the condition that makes `SignalMetric::SubstringRecall` the
+    /// figure to read: under it both the metric and the judge reduce to "did
+    /// the target memory surface?". Every other benchmark's gold is prose
+    /// that has to be composed before a verdict means anything, and its
+    /// `signal_metric()` says so by naming anything else.
     ///
-    /// BEAM declared no synthesis beside `ContextRecall`: free-form
+    /// So the two ids below are closed by that condition rather than by
+    /// taste. `smoke` states as a design rule that each answer is a verbatim
+    /// substring of its target memory and of no other, and `dmr` is
+    /// single-hop fact retrieval. BEAM is the incident this pins: free-form
     /// `ideal_response` prose claiming it could be scored on retrieval alone.
     #[test]
-    fn only_substring_gold_benchmarks_skip_synthesis() {
-        for benchmark in all_benchmarks() {
-            assert_eq!(
-                benchmark.requires_synthesis(),
-                benchmark.signal_metric() != SignalMetric::SubstringRecall,
-                "{}: requires_synthesis() and signal_metric() disagree about whether this \
-                 benchmark's gold can be matched without an answer being composed first",
-                benchmark.id(),
-            );
-        }
+    fn only_substring_gold_benchmarks_read_substring_recall() {
+        let benchmarks = all_benchmarks();
+        let substring_gold: Vec<&str> = benchmarks
+            .iter()
+            .filter(|benchmark| benchmark.signal_metric() == SignalMetric::SubstringRecall)
+            .map(|benchmark| benchmark.id())
+            .collect();
+        assert_eq!(
+            substring_gold,
+            ["smoke", "dmr"],
+            "a benchmark reads SubstringRecall only when every one of its gold strings is a \
+             verbatim substring of the memory that stores it; any other gold has to have an \
+             answer composed before a verdict means anything",
+        );
     }
 
     /// The rule above is only as wide as the registry it reads, so the

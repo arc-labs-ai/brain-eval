@@ -90,13 +90,6 @@ pub trait Benchmark: Send + Sync {
         counts
     }
 
-    /// When `true`, the runner calls an LLM to synthesize the answer
-    /// from retrieved memories instead of concatenating them. Requires
-    /// the `live-llm` feature; defaults to `false`.
-    fn requires_synthesis(&self) -> bool {
-        false
-    }
-
     /// When `true` (the default), the runner refuses to start unless
     /// `BRAIN_EVAL_DATASETS_DIR` is set — file-backed benchmarks need
     /// it to locate their data. Compiled-in benchmarks (the smoke

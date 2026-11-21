@@ -313,6 +313,8 @@ impl ParaphraseStressBenchmark {
 }
 
 impl Benchmark for ParaphraseStressBenchmark {
+    /// Answers are entailed by paraphrase, never quoted, so no gold string is
+    /// a verbatim substring of the memory that stores it.
     fn signal_metric(&self) -> SignalMetric {
         SignalMetric::ContextRecall
     }
@@ -330,12 +332,6 @@ impl Benchmark for ParaphraseStressBenchmark {
 
     fn requires_datasets_dir(&self) -> bool {
         false
-    }
-
-    /// Answers are entailed by paraphrase, never quoted, so synthesis is
-    /// required — the heuristic top-K concatenation can't produce them.
-    fn requires_synthesis(&self) -> bool {
-        true
     }
 
     fn load(&self, _datasets_dir: &Path) -> Result<Vec<EvalInstance>, EvalError> {
@@ -605,10 +601,5 @@ mod tests {
             "31 of the {} distractors draw a name a question is also about",
             distractors.len(),
         );
-    }
-
-    #[test]
-    fn requires_synthesis_is_true() {
-        assert!(ParaphraseStressBenchmark.requires_synthesis());
     }
 }

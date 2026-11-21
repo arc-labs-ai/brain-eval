@@ -128,8 +128,8 @@ use crate::bench::core::outcome::{JudgeResult, SupportGrade, Verdict};
 ///
 /// This does **not** make a heuristic accuracy publishable. Comparable
 /// regime, floor-quality number: [`crate::bench::datasets::locomo`] marks
-/// LoCoMo `requires_synthesis()` precisely because "reliable scoring needs
-/// an LLM judge; the heuristic judge is a directional signal only", and
+/// LoCoMo's `signal_metric()` precisely because "reliable scoring needs an
+/// LLM judge and the heuristic judge is a directional signal only", and
 /// that is still true of the floor. Treat it the way the reports treat
 /// substring recall@k — a diagnostic beside the real number.
 ///
