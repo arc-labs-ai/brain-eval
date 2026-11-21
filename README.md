@@ -450,10 +450,9 @@ BRAIN_EVAL_DATASETS_DIR="$HOME/brain-eval-datasets" cargo run --bin brain-eval -
 The command covers smoke, lexical-stress, paraphrase-stress,
 supersession-stress, rule-execution, DMR, LongMemEval-S, LoCoMo and BEAM-100K.
 A malformed dataset still fails the check so corrupt input is not mistaken for
-an unavailable dataset. `matrix` is the one entry point that falls back to a
-real directory when `BRAIN_EVAL_DATASETS_DIR` is unset, and the entry points
-disagree about what that default is — see [Dataset layout](#dataset-layout)
-before reading an `UNAVAILABLE` row as missing data.
+an unavailable dataset. The command prints the datasets directory it resolved
+above the table, so an `UNAVAILABLE` row can be read against the directory it
+was looked up in.
 
 ### Build
 
@@ -803,7 +802,7 @@ still correct even where it no longer names a file.
 | Variable | Default | Purpose |
 |---|---|---|
 | `BRAIN_EVAL_ENDPOINT` | `127.0.0.1:9090` | Brain-server endpoint. |
-| `BRAIN_EVAL_DATASETS_DIR` | _(entry-point dependent)_ | Root containing `dmr/dmr.jsonl`, etc. There is no single default — see [Dataset layout](#dataset-layout). |
+| `BRAIN_EVAL_DATASETS_DIR` | `$HOME/brain-eval-datasets` | Root containing `dmr/dmr.jsonl`, etc. One resolution for every entry point, each of which prints the directory it used — see [Dataset layout](#dataset-layout). An empty value reads as unset. |
 | `BRAIN_EVAL_MAX_QUESTIONS` | _(unset = all)_ | Smoke-mode cap. |
 | `BRAIN_EVAL_TOP_K` | `100` | `top_k` (max_results) passed to RECALL. Formal leaderboard runs use `100`. Clamped to the server's ceiling of `1000`; a larger value logs a warning and runs at `1000`. The server clamps an over-cap value silently rather than refusing it, so an unclamped request would label `recall@k` / `nDCG@k` with a cut-off that was never applied. `0` means "use the server default". |
 | `BRAIN_EVAL_RETRIEVAL_ONLY` | _(unset = off)_ | Truthy (`1`/`true`) skips answer synthesis and both judges — zero LLM calls per question. Verdicts come back `NotJudged`, accuracy is scored over graded questions only, and the retrieval metrics (recall@k, nDCG@k, MRR) carry the signal. See [Retrieval-only runs](#retrieval-only-runs). |
@@ -846,23 +845,29 @@ still correct even where it no longer names a file.
 
 Every loader expects a file under `$BRAIN_EVAL_DATASETS_DIR/<dataset>/`.
 
-**There is no agreed default for that root, and the three entry points differ.**
-Set `BRAIN_EVAL_DATASETS_DIR` explicitly for every invocation; the behaviours
-when it is unset are:
+**That root has one resolution, shared by every entry point**:
+`BRAIN_EVAL_DATASETS_DIR` when it is set to a non-empty value, else
+`$HOME/brain-eval-datasets` (no leading dot). A dataset benchmark,
+`brain-eval matrix` and `brain-eval probe <benchmark>` all call
+`brain_eval::bench::datasets_dir`, and each prints the directory it resolved
+and whether the variable or the default chose it, because a number is only
+meaningful alongside the corpus it was read from. The only refusal left is an
+unset variable with no absolute home directory to default from, which reports
+`EvalError::DatasetsDirNotSet`.
 
-| Entry point | Unset behaviour |
-|---|---|
-| a dataset benchmark (`dmr`, `longmemeval-s`, `locomo`) | refuses, with no fallback — `error: dataset directory is not configured` from the binary, `EvalError::DatasetsDirNotSet` from `EvalRunner::run` |
-| `brain-eval matrix` | falls back to `$HOME/brain-eval-datasets` (no leading dot), and fails only if the home directory cannot be resolved or is not absolute |
-| `scripts/fetch-datasets.sh` | writes to `$(pwd)/datasets` |
+An empty `BRAIN_EVAL_DATASETS_DIR` reads as unset. It used to resolve relative
+to the working directory, which is how `probe` came to read a different corpus
+than a benchmark run against the same files.
 
-So `fetch-datasets.sh` with no environment set puts the files where neither of
-the other two will look, and `brain-eval matrix` can report a dataset
-`UNAVAILABLE` from a path a benchmark run would never have consulted. **This is
-a defect, not a convention** — one of the three has to give, and nothing in the
-tree says which. (`brain-eval probe <benchmark>` is a fourth: it reads the
-variable with an empty-string default, so an unset variable resolves the
-dataset relative to the working directory.)
+There were four resolutions and two of them disagreed on the same machine: with
+the variable unset, `brain-eval matrix` found the BEAM dataset while
+`brain-eval beam` answered `dataset directory is not configured`. A single
+reader of the variable is pinned by a test, so a second resolution cannot be
+added without failing the build.
+
+`scripts/fetch-datasets.sh` still writes to `$(pwd)/datasets` when the variable
+is unset, which is not where any `brain-eval` command looks. Export
+`BRAIN_EVAL_DATASETS_DIR` before running it, or pass the same value both times.
 
 ### DMR — `dmr/dmr.jsonl`
 

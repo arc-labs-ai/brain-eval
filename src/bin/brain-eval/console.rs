@@ -233,15 +233,19 @@ pub(crate) const USAGE: &str =
          \x20 paraphrase-stress    compiled-in generated no-overlap triples + distractors (anti-overfit)\n\
          \x20 supersession-stress  compiled-in generated OLD->NEW updates (current-vs-prior direction)\n\
          \x20 rule-execution     compiled-in seeded rules + distractors (context execution)\n\
-         \x20 dmr             DMR / MemGPT (needs BRAIN_EVAL_DATASETS_DIR)\n\
-         \x20 longmemeval-s   LongMemEval-S (needs BRAIN_EVAL_DATASETS_DIR)\n\
-         \x20 locomo          LoCoMo (needs BRAIN_EVAL_DATASETS_DIR)\n\
-         \x20 beam            BEAM-100K (needs BRAIN_EVAL_DATASETS_DIR)\n\
+         \x20 dmr             DMR / MemGPT (file-backed)\n\
+         \x20 longmemeval-s   LongMemEval-S (file-backed)\n\
+         \x20 locomo          LoCoMo (file-backed)\n\
+         \x20 beam            BEAM-100K (file-backed)\n\
+         \n\
+         file-backed benchmarks read their dataset from BRAIN_EVAL_DATASETS_DIR,\n\
+         or from ~/brain-eval-datasets when it is unset. Every command resolves it\n\
+         the same way and prints the directory it used.\n\
          \n\
          system commands:\n\
          \x20 probe [bench]   stage-by-stage want-vs-got; self-boots brain:latest in Docker\n\
          \x20                 (no bench = one controlled write+read; bench = smoke|locomo|beam|longmemeval-s|dmr)\n\
-         \x20                 needs BRAIN__LLM__API_KEY; file datasets need BRAIN_EVAL_DATASETS_DIR;\n\
+         \x20                 needs BRAIN__LLM__API_KEY; file datasets resolve as above;\n\
          \x20                 BRAIN_EVAL_MAX_QUESTIONS caps it; --endpoint targets an external server\n\
          \x20 acceptance      v1.0 acceptance suite (latency/throughput/recall/scenarios)\n\
          \x20                 --full (alias --scale) runs the reference-scale config\n\

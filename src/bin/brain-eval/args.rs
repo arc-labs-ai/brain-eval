@@ -1,5 +1,6 @@
-//! Command-line flag parsing, and resolution of the endpoint and dataset
-//! directory from flag, environment, or default.
+//! Command-line flag parsing, and resolution of the endpoint from flag,
+//! environment, or default. The datasets directory is resolved by
+//! [`brain_eval::bench::datasets_dir`], which every entry point shares.
 
 use std::net::SocketAddr;
 
@@ -68,23 +69,6 @@ pub(crate) fn resolve_endpoint(override_: Option<SocketAddr>) -> SocketAddr {
         })
 }
 
-pub(crate) fn resolve_datasets_dir() -> Result<std::path::PathBuf, String> {
-    if let Some(path) = std::env::var_os("BRAIN_EVAL_DATASETS_DIR") {
-        return Ok(std::path::PathBuf::from(path));
-    }
-    default_datasets_dir()
-}
-
-fn default_datasets_dir() -> Result<std::path::PathBuf, String> {
-    let home = std::env::home_dir().ok_or_else(|| {
-        "cannot determine the home directory; set BRAIN_EVAL_DATASETS_DIR".to_owned()
-    })?;
-    if !home.is_absolute() {
-        return Err("the home directory is not absolute; set BRAIN_EVAL_DATASETS_DIR".to_owned());
-    }
-    Ok(home.join("brain-eval-datasets"))
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -93,14 +77,5 @@ mod tests {
     fn full_and_scale_aliases_both_parse() {
         assert!(parse_bool_flag(&["--full".to_string()], "--full"));
         assert!(parse_bool_flag(&["--scale".to_string()], "--scale"));
-    }
-
-    #[test]
-    fn default_datasets_path_is_absolute_and_has_no_tilde_component() {
-        let path = default_datasets_dir().expect("the test environment has a home directory");
-        assert!(path.is_absolute());
-        assert!(!path
-            .components()
-            .any(|component| component == std::path::Component::Normal("~".as_ref())));
     }
 }

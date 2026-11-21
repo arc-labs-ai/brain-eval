@@ -22,7 +22,6 @@
 //! pure wire client and reports the wire-observable stages.
 
 use std::collections::BTreeMap;
-use std::path::Path;
 use std::time::Duration;
 
 use std::collections::HashSet;
@@ -71,13 +70,20 @@ pub async fn run_staged(
     if reuse_space.is_some() {
         println!("  mode     : reads-only (reusing a prior ingest; no write)");
     }
+    // Compiled-in benchmarks (smoke) ignore the datasets dir; file-backed
+    // ones resolve it exactly as a benchmark run does, so a probe and a run
+    // read the same corpus.
+    let datasets_dir = if benchmark.requires_datasets_dir() {
+        let resolved = crate::bench::datasets_dir().map_err(|e| ProbeError::Load(e.to_string()))?;
+        println!("  datasets : {resolved}");
+        resolved.path().to_path_buf()
+    } else {
+        std::path::PathBuf::from(".")
+    };
     println!();
 
-    // Compiled-in benchmarks (smoke) ignore the datasets dir; file-backed
-    // ones would need it, but the staged runner is validated on smoke.
-    let datasets_dir = std::env::var("BRAIN_EVAL_DATASETS_DIR").unwrap_or_default();
     let instances = benchmark
-        .load(Path::new(&datasets_dir))
+        .load(&datasets_dir)
         .map_err(|e| ProbeError::Load(e.to_string()))?;
 
     let groups = group_by_conversation(instances);

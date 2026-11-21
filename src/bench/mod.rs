@@ -26,5 +26,5 @@ pub mod space_manifest;
 pub mod synthesize;
 
 pub use config::{ReporterKind, RunConfig};
-pub use runner::{datasets_dir, EvalRunner};
+pub use runner::{datasets_dir, DatasetsDir, EvalRunner, DATASETS_DIR_VAR};
 pub use synthesize::synthesize_answer;

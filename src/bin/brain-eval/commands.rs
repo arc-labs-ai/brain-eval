@@ -1,5 +1,9 @@
-//! The system subcommands: `matrix`, `probe`, `acceptance`, `soak` and
-//! `summary`.
+//! The system subcommands: `matrix`, `probe`, `acceptance`, `soak`,
+//! `namespace-wide` and `summary`.
+//!
+//! Every suite in `blackbox` returns its report and this module turns that
+//! report into an exit code, so the gate a command enforces is stated in the
+//! binary rather than buried in the suite.
 
 use std::net::SocketAddr;
 use std::process::ExitCode;
@@ -11,21 +15,26 @@ use brain_eval::bench::datasets::{
     smoke::SmokeBenchmark,
 };
 use brain_eval::blackbox::acceptance::{run_acceptance, AcceptanceConfig};
+use brain_eval::blackbox::namespace_wide::run_namespace_wide;
 use brain_eval::blackbox::soak::{run_soak, SoakConfig};
 
-use crate::args::resolve_datasets_dir;
 use crate::console::print_metrics;
 
 /// `brain-eval matrix` — inspect every dataset without a server or ingestion.
+///
+/// An `UNAVAILABLE` row names the path it looked at, so the resolved root is
+/// printed above the table: a row is only evidence of a missing dataset once
+/// the reader knows which directory was consulted.
 pub(crate) fn matrix_cmd() -> ExitCode {
-    let datasets_dir = match resolve_datasets_dir() {
-        Ok(path) => path,
+    let datasets_dir = match brain_eval::bench::datasets_dir() {
+        Ok(resolved) => resolved,
         Err(error) => {
             eprintln!("error: dataset matrix failed: {error}");
             return ExitCode::from(1);
         }
     };
-    match brain_eval::bench::datasets::matrix::inspect(&datasets_dir) {
+    println!("datasets: {datasets_dir}");
+    match brain_eval::bench::datasets::matrix::inspect(datasets_dir.path()) {
         Ok(rows) => {
             print!("{}", brain_eval::bench::datasets::matrix::render(&rows));
             ExitCode::SUCCESS
@@ -53,8 +62,9 @@ pub(crate) fn matrix_cmd() -> ExitCode {
 /// `Some(name)` → staged per-stage run; the report is the deliverable, so
 /// it exits 0 whatever the per-question verdicts. `BRAIN_EVAL_MAX_QUESTIONS`
 /// caps it (the runner ingests a conversation before asking its questions
-/// and stops at the cap). File-backed benchmarks need
-/// `BRAIN_EVAL_DATASETS_DIR`.
+/// and stops at the cap). A file-backed benchmark resolves its datasets
+/// directory exactly as a benchmark run does, so a probe and a run read the
+/// same corpus.
 pub(crate) async fn probe_cmd(
     benchmark: Option<&str>,
     external_endpoint: Option<SocketAddr>,
@@ -233,6 +243,34 @@ pub(crate) async fn acceptance_cmd(endpoint: SocketAddr, full: bool) -> ExitCode
         ExitCode::SUCCESS
     } else {
         eprintln!("acceptance: FAIL — a correctness gate did not pass");
+        ExitCode::from(1)
+    }
+}
+
+/// `brain-eval namespace-wide` — ingest one namespace across several spaces
+/// and compare space-scoped against namespace-wide recall.
+///
+/// The gate is that namespace-wide strictly beats space-scoped: it must unlock
+/// the sibling-space answers the baseline cannot reach. Equal scores exit
+/// non-zero even when every question was answered, because nothing was then
+/// shown to be unlocked.
+pub(crate) async fn namespace_wide_cmd(endpoint: SocketAddr) -> ExitCode {
+    println!("brain-eval :: namespace-wide RECALL scenario");
+    println!("  endpoint  : {endpoint}");
+    println!();
+
+    let report = match run_namespace_wide(endpoint).await {
+        Ok(report) => report,
+        Err(error) => {
+            eprintln!("namespace-wide scenario failed: {error}");
+            return ExitCode::from(1);
+        }
+    };
+    print!("{}", report.to_text());
+
+    if report.passed() {
+        ExitCode::SUCCESS
+    } else {
         ExitCode::from(1)
     }
 }

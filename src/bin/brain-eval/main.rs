@@ -3,7 +3,7 @@
 //! ```text
 //! brain-eval smoke                       # zero-config Recall@1 canary
 //! brain-eval smoke --endpoint 127.0.0.1:9090
-//! brain-eval dmr                         # needs BRAIN_EVAL_DATASETS_DIR
+//! brain-eval dmr                         # file-backed; see BRAIN_EVAL_DATASETS_DIR
 //! brain-eval longmemeval-s
 //! brain-eval locomo
 //! ```
@@ -29,16 +29,19 @@ use brain_eval::bench::datasets::{
     smoke::SmokeBenchmark, supersession_stress::SupersessionStressBenchmark,
 };
 use brain_eval::bench::report::{
-    dmr_competitor_baselines, lexical_stress_competitor_baselines, locomo_competitor_baselines,
-    longmemeval_s_competitor_baselines, paraphrase_stress_competitor_baselines,
-    smoke_competitor_baselines, supersession_stress_competitor_baselines, CompetitorBaselines,
+    beam_competitor_baselines, dmr_competitor_baselines, lexical_stress_competitor_baselines,
+    locomo_competitor_baselines, longmemeval_s_competitor_baselines,
+    paraphrase_stress_competitor_baselines, smoke_competitor_baselines,
+    supersession_stress_competitor_baselines, CompetitorBaselines,
 };
 use brain_eval::bench::{datasets_dir, EvalRunner, RunConfig};
 
 use crate::args::{
     parse_bool_flag, parse_endpoint_flag, parse_only_conversation_flag, resolve_endpoint,
 };
-use crate::commands::{acceptance_cmd, matrix_cmd, probe_cmd, soak_cmd, summary_cmd};
+use crate::commands::{
+    acceptance_cmd, matrix_cmd, namespace_wide_cmd, probe_cmd, soak_cmd, summary_cmd,
+};
 use crate::console::{print_cost_preface, print_summary, print_usage, select_instances};
 use crate::meta_judge::meta_judge_cmd;
 
@@ -142,13 +145,10 @@ fn resolve_benchmark(name: &str) -> Option<(Box<dyn Benchmark>, CompetitorBaseli
             (Box::new(LongMemEvalS), longmemeval_s_competitor_baselines)
         }
         "locomo" => (Box::new(LocomoBenchmark), locomo_competitor_baselines),
-        // BEAM carries no competitor table: no published BEAM figure here is
-        // traceable to a primary source, and `baselines.rs` lists no number
-        // it cannot trace. `beam/beam-100K.jsonl` is produced by
-        // `scripts/convert-beam.py` and not by `scripts/fetch-datasets.sh`,
-        // so `load` fails naming that path wherever nobody has run the
-        // converter.
-        "beam" => (Box::new(BeamBenchmark), smoke_competitor_baselines),
+        // `beam/beam-100K.jsonl` is produced by `scripts/convert-beam.py` and
+        // not by `scripts/fetch-datasets.sh`, so `load` fails naming that
+        // path wherever nobody has run the converter.
+        "beam" => (Box::new(BeamBenchmark), beam_competitor_baselines),
         _ => return None,
     })
 }
@@ -201,10 +201,7 @@ async fn async_main() -> ExitCode {
         }
         Some(SystemCommand::Matrix) => return matrix_cmd(),
         Some(SystemCommand::NamespaceWide) => {
-            return brain_eval::blackbox::namespace_wide::run_namespace_wide(resolve_endpoint(
-                endpoint_override,
-            ))
-            .await
+            return namespace_wide_cmd(resolve_endpoint(endpoint_override)).await
         }
         // Recompute a full report from a streamed partial-results file —
         // recovers metrics from a run that was interrupted mid-flight.
@@ -252,17 +249,22 @@ async fn async_main() -> ExitCode {
         config.verify_memory_list = true;
     }
 
-    let datasets_path = if benchmark.requires_datasets_dir() {
+    let datasets = if benchmark.requires_datasets_dir() {
         match datasets_dir() {
-            Some(path) => path,
-            None => {
-                eprintln!("error: dataset directory is not configured");
+            Ok(resolved) => Some(resolved),
+            Err(error) => {
+                eprintln!("error: {error}");
                 return ExitCode::from(1);
             }
         }
     } else {
-        std::path::PathBuf::from(".")
+        None
     };
+    // Compiled-in benchmarks ignore the path; a placeholder keeps `load`'s
+    // signature uniform.
+    let datasets_path = datasets
+        .as_ref()
+        .map_or_else(|| std::path::PathBuf::from("."), |d| d.path().to_path_buf());
     let loaded_instances = match benchmark.load(&datasets_path) {
         Ok(instances) => instances,
         Err(error) => {
@@ -278,6 +280,11 @@ async fn async_main() -> ExitCode {
         benchmark.id()
     );
     println!("  endpoint : {}", config.endpoint);
+    // Which directory answered, and whether anything selected it — the run
+    // reports its corpus before it reports a number.
+    if let Some(datasets) = &datasets {
+        println!("  datasets : {datasets}");
+    }
     print_cost_preface(loaded_instances.len(), &selected_instances, &config);
     println!();
 
@@ -374,5 +381,27 @@ mod tests {
         }
         assert!(resolve_benchmark("beam").is_some());
         assert!(resolve_benchmark("no-such-benchmark").is_none());
+    }
+
+    /// `beam` was dispatched with `smoke_competitor_baselines`. Both tables
+    /// are empty, so nothing in a report moved — but the two are empty for
+    /// unrelated reasons, and the one the dispatch cited was the wrong one:
+    /// the smoke corpus is Brain's own synthetic canary, while BEAM is a
+    /// published benchmark whose published figures are simply not traceable.
+    /// Every other file-backed dataset names its own table, and that name is
+    /// where the reason lives.
+    #[test]
+    fn beam_dispatches_its_own_competitor_table() {
+        let (_, beam) = resolve_benchmark("beam").expect("beam resolves");
+        assert!(
+            std::ptr::fn_addr_eq(beam, beam_competitor_baselines as CompetitorBaselines),
+            "`beam` must dispatch beam_competitor_baselines"
+        );
+        assert!(
+            !std::ptr::fn_addr_eq(beam, smoke_competitor_baselines as CompetitorBaselines),
+            "`beam` is borrowing the smoke corpus's competitor table, and with it the \
+             rationale that the corpus is Brain's own fixture"
+        );
+        assert!(beam().is_empty(), "no BEAM figure here is traceable");
     }
 }

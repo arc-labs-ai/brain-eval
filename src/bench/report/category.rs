@@ -11,7 +11,10 @@ use crate::bench::core::outcome::QuestionResult;
 pub struct CategoryMetrics {
     /// Dataset-provided category identifier.
     pub category: Option<String>,
-    /// Benchmark-published meaning of the category, when known.
+    /// What the category means in this report: the benchmark-published label
+    /// where the dataset publishes one for an otherwise opaque id, else the
+    /// evaluation dimension(s) its questions were filed under. Empty for a
+    /// declared category this report observed no question for.
     pub meaning: String,
     /// Questions represented in this report for the category.
     pub count: usize,
@@ -23,13 +26,23 @@ pub struct CategoryMetrics {
     pub accuracy: Option<f64>,
 }
 
-/// Aggregate observed dataset-native categories without changing the scoring layer.
+/// Aggregate dataset-native categories without changing the scoring layer.
+///
+/// Every category the loader declared in `declared` gets a row, whether or not
+/// a result carried it. A declared category with no result is a question the
+/// corpus holds and this report does not — the same thing
+/// `TaskCompleteness::missing` counts — so it is published as a `count` of
+/// zero rather than left out, which would make the table silently disagree
+/// with `meta.question_counts.by_dataset_category`.
 #[must_use]
 pub fn aggregate_categories(
     results: &[QuestionResult],
-    _declared: &BTreeMap<String, usize>,
+    declared: &BTreeMap<String, usize>,
 ) -> Option<Vec<CategoryMetrics>> {
     let mut keys = BTreeMap::new();
+    for category in declared.keys() {
+        keys.insert(Some(category.clone()), ());
+    }
     for result in results {
         if let Some(category) = &result.dataset_category {
             keys.insert(Some(category.clone()), ());
@@ -48,23 +61,20 @@ pub fn aggregate_categories(
     Some(
         keys.into_keys()
             .map(|category| {
+                let in_category = |result: &&QuestionResult| {
+                    result.dataset_category.as_ref() == category.as_ref()
+                };
                 let scores: Vec<f64> = results
                     .iter()
-                    .filter(|result| {
-                        result.dataset_category.as_ref() == category.as_ref()
-                            && result.verdict.is_graded()
-                    })
+                    .filter(|result| in_category(result) && result.verdict.is_graded())
                     .map(|result| result.score)
                     .collect();
-                let count = results
-                    .iter()
-                    .filter(|result| result.dataset_category.as_ref() == category.as_ref())
-                    .count();
+                let count = results.iter().filter(in_category).count();
                 let graded_count = scores.len();
                 let correct_count = results
                     .iter()
                     .filter(|result| {
-                        result.dataset_category.as_ref() == category.as_ref()
+                        in_category(result)
                             && result.verdict == crate::bench::core::outcome::Verdict::Correct
                     })
                     .count();
@@ -73,13 +83,23 @@ pub fn aggregate_categories(
                 } else {
                     Some(scores.iter().sum::<f64>() / graded_count as f64)
                 };
+                // The dimensions the loader filed this category's questions
+                // under, deduplicated and ordered so one corpus always
+                // renders one string.
+                let dimensions: Vec<&str> = results
+                    .iter()
+                    .filter(in_category)
+                    .map(|result| result.question_type.tag())
+                    .collect::<std::collections::BTreeSet<_>>()
+                    .into_iter()
+                    .collect();
+                let meaning = match category.as_deref() {
+                    Some(id) => category_meaning(id, &dimensions),
+                    None => "not tagged".to_owned(),
+                };
                 CategoryMetrics {
                     category: category.clone(),
-                    meaning: if category.is_none() {
-                        "not tagged".to_owned()
-                    } else {
-                        category_meaning(category.as_deref().unwrap_or("unknown")).to_owned()
-                    },
+                    meaning,
                     count,
                     graded_count,
                     correct_count,
@@ -90,40 +110,61 @@ pub fn aggregate_categories(
     )
 }
 
-/// Return the benchmark-published meaning for the LoCoMo category number.
+/// What a dataset-native category id means in this report.
 ///
-/// WHY THIS RESTATES THE LOADER. [`crate::bench::datasets::locomo`] maps the
-/// same five ids in its own `map_category`, and for as long as both existed the
-/// two disagreed: this table read 1 as single-hop and 4 as open-domain, while
-/// the loader read 1 as multi-hop and 4 as single-hop. The loader is right —
-/// in `locomo10.json` category 1 cites a mean of 3.13 evidence turns with 97.9%
-/// of its questions citing more than one, and category 4 a mean of 1.07 with
-/// 94.5% citing exactly one. So one report printed the 282 multi-hop questions
-/// under `single-hop` in its per-category table while its per-dimension table,
-/// fed by the loader, had them right.
+/// Three loaders populate `dataset_category`, and they publish it in two
+/// different kinds. LoCoMo publishes bare integers, which say nothing on their
+/// own, so the release's own label for each of the five is spelled out below.
+/// LongMemEval publishes its `question_type` strings and BEAM its ability
+/// labels, and those labels already *are* the names their releases give those
+/// classes — there is nothing further to spell out, and no table for either
+/// exists here. What a report can add for them is which evaluation dimension
+/// the loader filed the category's questions under, which `dimensions` carries
+/// straight from those questions. So a label this crate has never seen still
+/// gets a meaning, and a release that adds or renames a class needs no edit
+/// here.
 ///
-/// The duplicate cannot simply be deleted from here. `map_category` is private
-/// to its module, and it returns a
+/// WHY THE LOCOMO TABLE RESTATES THE LOADER.
+/// [`crate::bench::datasets::locomo`] maps the same five ids in its own
+/// `map_category`, and for as long as both existed the two disagreed: this
+/// table read 1 as single-hop and 4 as open-domain, while the loader read 1 as
+/// multi-hop and 4 as single-hop. The loader is right — in `locomo10.json`
+/// category 1 cites a mean of 3.13 evidence turns with 97.9% of its questions
+/// citing more than one, and category 4 a mean of 1.07 with 94.5% citing
+/// exactly one. So one report printed the 282 multi-hop questions under
+/// `single-hop` in its per-category table while its per-dimension table, fed
+/// by the loader, had them right.
+///
+/// The duplicate cannot be replaced by `dimensions` either. `map_category` is
+/// private to its module, and it returns a
 /// [`QuestionType`](crate::bench::core::instance::QuestionType), which is lossy
 /// in the direction this function needs: LoCoMo's open-domain class and an
-/// unrecognized id both land on `Other`, so a question type does not identify
-/// the published label. `locomo_category_labels_agree_with_the_loader` instead
-/// drives the public loader and fails if either table moves.
+/// unrecognized id both land on `Other`, so category 3's published name does
+/// not survive the trip. `locomo_category_labels_agree_with_the_loader` drives
+/// the public loader and fails if either table moves;
+/// `string_labelled_categories_take_their_meaning_from_the_loader` drives the
+/// other two and fails if a label of theirs ever collides with a LoCoMo id.
 #[must_use]
-pub fn category_meaning(category: &str) -> &'static str {
-    match category {
+pub fn category_meaning(category: &str, dimensions: &[&str]) -> String {
+    locomo_published_label(category).map_or_else(|| dimensions.join(" / "), str::to_owned)
+}
+
+/// The label the LoCoMo release publishes for one of its five category
+/// numbers; `None` for any other id, which no LoCoMo corpus carries.
+fn locomo_published_label(category: &str) -> Option<&'static str> {
+    Some(match category {
         "1" => "multi-hop",
         "2" => "temporal",
         "3" => "open-domain",
         "4" => "single-hop",
         "5" => "adversarial / unanswerable",
-        _ => "unknown",
-    }
+        _ => return None,
+    })
 }
 
 #[cfg(test)]
 mod tests {
-    use super::{aggregate_categories, category_meaning};
+    use super::{aggregate_categories, category_meaning, locomo_published_label};
     use crate::bench::core::benchmark::Benchmark;
     use crate::bench::core::instance::QuestionType;
     use crate::bench::core::outcome::{AnswerKind, QuestionResult, Verdict};
@@ -159,10 +200,43 @@ mod tests {
         }
     }
 
+    /// A category the loader declared and no result carried is a question the
+    /// corpus holds and this report does not — what `TaskCompleteness::missing`
+    /// counts. It gets a row at a count of zero, so the per-category table
+    /// reconciles with `meta.question_counts.by_dataset_category` rather than
+    /// dropping the class and leaving the gap invisible.
     #[test]
-    fn declared_but_unobserved_categories_do_not_produce_a_section() {
-        let declared = BTreeMap::from([(String::from("1"), 2), (String::from("5"), 0)]);
-        assert!(aggregate_categories(&[result(None, Verdict::Correct, 1.0)], &declared).is_none());
+    fn declared_but_unobserved_categories_still_get_a_row() {
+        let declared = BTreeMap::from([(String::from("1"), 2), (String::from("5"), 1)]);
+        let categories = aggregate_categories(&[result(None, Verdict::Correct, 1.0)], &declared)
+            .expect("declared categories produce a section");
+        assert_eq!(
+            categories.len(),
+            3,
+            "two declared ids plus the untagged row"
+        );
+        for id in ["1", "5"] {
+            let row = categories
+                .iter()
+                .find(|category| category.category.as_deref() == Some(id))
+                .unwrap_or_else(|| {
+                    panic!("category {id} was declared and must appear in the table")
+                });
+            assert_eq!(row.count, 0);
+            assert_eq!(row.graded_count, 0);
+            assert_eq!(row.accuracy, None);
+            assert_eq!(row.correct_count, 0);
+        }
+        // A declared LoCoMo id keeps its published label with no question to
+        // read a dimension off.
+        assert_eq!(
+            categories
+                .iter()
+                .find(|category| category.category.as_deref() == Some("1"))
+                .expect("category 1")
+                .meaning,
+            "multi-hop"
+        );
     }
 
     #[test]
@@ -303,8 +377,9 @@ mod tests {
                 .dataset_category
                 .as_deref()
                 .expect("the fixture tags every question");
-            let published = category_meaning(id);
             let tag = instance.question_type.tag();
+            let published = category_meaning(id, &[tag]);
+            let published = published.as_str();
             if id == "3" {
                 // The one id where the two surfaces legitimately differ.
                 // LoCoMo names this class "open-domain"; this crate has no
@@ -328,6 +403,166 @@ mod tests {
                  while the loader files it as {tag:?}",
             );
         }
+    }
+
+    fn typed_result(category: Option<&str>, question_type: QuestionType) -> QuestionResult {
+        QuestionResult {
+            question_type,
+            ..result(category, Verdict::Correct, 1.0)
+        }
+    }
+
+    /// LongMemEval sets `dataset_category` to its raw `question_type` string
+    /// and BEAM to its raw ability label — six labels and ten labels — and
+    /// every one of those rows printed `"unknown"`, because the only table
+    /// here was LoCoMo's five integers.
+    ///
+    /// There is still no table for either. A string label's meaning is the
+    /// evaluation dimension the loader filed that category's questions under,
+    /// read off the questions themselves, so it cannot drift from the loader
+    /// and a label this crate has never seen still gets a meaning. This drives
+    /// both public loaders through the whole aggregation and fails if a label
+    /// loses its meaning, if a meaning stops matching the loader's dimension,
+    /// or if a label ever collides with a LoCoMo category number — the one
+    /// thing that would let the published table hijack a string label.
+    #[test]
+    fn string_labelled_categories_take_their_meaning_from_the_loader() {
+        use crate::bench::datasets::beam::BeamBenchmark;
+        use crate::bench::datasets::longmemeval::LongMemEvalS;
+
+        let root = std::env::temp_dir().join(format!(
+            "brain-eval-string-category-meaning-{}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(root.join("longmemeval")).expect("create longmemeval dir");
+        std::fs::create_dir_all(root.join("beam")).expect("create beam dir");
+
+        // One row per LongMemEval `question_type`, plus the `_abs` row the
+        // release marks only in the question id — its native label stays
+        // `single-session-user` while its dimension is abstention, so that
+        // one label legitimately carries two.
+        let lme_rows = [
+            ("lme-1", "multi-session"),
+            ("lme-2", "temporal-reasoning"),
+            ("lme-3", "knowledge-update"),
+            ("lme-4", "single-session-user"),
+            ("lme-5", "single-session-assistant"),
+            ("lme-6", "single-session-preference"),
+            ("lme-7_abs", "single-session-user"),
+        ]
+        .iter()
+        .map(|(id, question_type)| {
+            serde_json::json!({
+                "question_id": id,
+                "question_type": question_type,
+                "question": "q",
+                "answer": "a",
+                "haystack_dates": ["2023/05/20 (Sat) 02:21"],
+                "haystack_sessions": [[{"role": "user", "content": "turn"}]]
+            })
+        })
+        .collect::<Vec<_>>();
+        std::fs::write(
+            root.join("longmemeval").join("longmemeval_s.json"),
+            serde_json::to_string(&lme_rows).expect("serialize longmemeval fixture"),
+        )
+        .expect("write longmemeval fixture");
+
+        // Every BEAM ability label, plus one the mapping has never seen.
+        let beam_labels = [
+            "abstention",
+            "contradiction_resolution",
+            "knowledge_update",
+            "event_ordering",
+            "temporal_reasoning",
+            "information_extraction",
+            "multi_session_reasoning",
+            "instruction_following",
+            "preference_following",
+            "summarization",
+            "an_ability_added_after_this_crate_was_written",
+        ];
+        std::fs::write(
+            root.join("beam").join("beam-100K.jsonl"),
+            serde_json::to_string(&serde_json::json!({
+                "conversation_id": "c",
+                "sessions": [[{"role": "user", "content": "turn", "time_anchor": "March-15-2024"}]],
+                "questions": beam_labels
+                    .iter()
+                    .map(|label| serde_json::json!({
+                        "category": label,
+                        "question": "q",
+                        "ideal_response": "a"
+                    }))
+                    .collect::<Vec<_>>()
+            }))
+            .expect("serialize beam fixture"),
+        )
+        .expect("write beam fixture");
+
+        let mut instances = LongMemEvalS.load(&root).expect("longmemeval fixture loads");
+        instances.extend(BeamBenchmark.load(&root).expect("beam fixture loads"));
+        let _ = std::fs::remove_dir_all(&root);
+        assert_eq!(
+            instances.len(),
+            lme_rows.len() + beam_labels.len(),
+            "the fixture must exercise every label of both loaders, or the check is partial"
+        );
+
+        let results = instances
+            .iter()
+            .map(|instance| {
+                typed_result(instance.dataset_category.as_deref(), instance.question_type)
+            })
+            .collect::<Vec<_>>();
+        let categories = aggregate_categories(&results, &BTreeMap::new())
+            .expect("both loaders tag every question");
+        let meanings = categories
+            .iter()
+            .filter_map(|category| Some((category.category.as_deref()?, category.meaning.as_str())))
+            .collect::<BTreeMap<_, _>>();
+
+        for (label, expected) in [
+            // LongMemEval.
+            ("multi-session", "multi_hop"),
+            ("temporal-reasoning", "temporal"),
+            ("knowledge-update", "knowledge_update"),
+            ("single-session-user", "abstention / single_hop"),
+            ("single-session-assistant", "single_hop"),
+            ("single-session-preference", "preference"),
+            // BEAM. Its `knowledge_update` and LongMemEval's
+            // `knowledge-update` are different labels of the same dimension
+            // and must stay separate rows.
+            ("abstention", "abstention"),
+            ("contradiction_resolution", "knowledge_update"),
+            ("knowledge_update", "knowledge_update"),
+            ("event_ordering", "temporal"),
+            ("temporal_reasoning", "temporal"),
+            ("information_extraction", "single_hop"),
+            ("multi_session_reasoning", "multi_hop"),
+            ("instruction_following", "context_execution"),
+            ("preference_following", "preference"),
+            ("summarization", "other"),
+            ("an_ability_added_after_this_crate_was_written", "other"),
+        ] {
+            let meaning = meanings
+                .get(label)
+                .unwrap_or_else(|| panic!("a loader emitted {label:?} and no row carries it"));
+            assert_eq!(
+                *meaning, expected,
+                "category {label:?} must report the dimension its loader chose",
+            );
+            assert!(
+                locomo_published_label(label).is_none(),
+                "{label:?} collides with a LoCoMo category number, so the published table \
+                 overrides the dimension its own loader chose",
+            );
+        }
+        assert_eq!(
+            meanings.len(),
+            lme_rows.len() - 1 + beam_labels.len(),
+            "one row per distinct label, with the `_abs` row folded into its own label"
+        );
     }
 
     #[test]
