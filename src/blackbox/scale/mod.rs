@@ -24,6 +24,7 @@ use std::time::Instant;
 
 use brain_db_sdk::{BrainClient, EncodeBuilder, RecallBuilder};
 
+use crate::blackbox::latency::{millis, percentile};
 use crate::client::harness::HarnessError;
 
 pub mod recall;
@@ -210,7 +211,7 @@ pub async fn run_scale(
         let req = EncodeBuilder::new(text.as_str()).build();
         let start = Instant::now();
         client.encode(&req).await?;
-        encode_ms.push(ms(start));
+        encode_ms.push(millis(start.elapsed()));
     }
 
     // --- RECALL latency ----------------------------------------------
@@ -222,7 +223,7 @@ pub async fn run_scale(
             .build();
         let start = Instant::now();
         client.recall(&req).await?;
-        recall_ms.push(ms(start));
+        recall_ms.push(millis(start.elapsed()));
     }
 
     Ok(ScaleReport {
@@ -232,22 +233,6 @@ pub async fn run_scale(
             latency("recall", &mut recall_ms, &targets.recall),
         ],
     })
-}
-
-fn ms(start: Instant) -> f64 {
-    start.elapsed().as_secs_f64() * 1000.0
-}
-
-/// Nearest-rank percentile over a slice (sorts in place).
-fn percentile(samples: &mut [f64], q: f64) -> f64 {
-    if samples.is_empty() {
-        return 0.0;
-    }
-    samples.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
-    let idx = (((samples.len() as f64) * q).ceil() as usize)
-        .saturating_sub(1)
-        .min(samples.len() - 1);
-    samples[idx]
 }
 
 fn latency(verb: &'static str, samples: &mut [f64], target: &VerbTarget) -> LatencyResult {
@@ -264,20 +249,6 @@ fn latency(verb: &'static str, samples: &mut [f64], target: &VerbTarget) -> Late
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn percentile_nearest_rank() {
-        let mut v: Vec<f64> = (1..=100).map(|x| x as f64).collect();
-        assert_eq!(percentile(&mut v, 0.50), 50.0);
-        assert_eq!(percentile(&mut v, 0.99), 99.0);
-        assert_eq!(percentile(&mut v.clone(), 1.0), 100.0);
-    }
-
-    #[test]
-    fn percentile_empty_is_zero() {
-        let mut v: Vec<f64> = vec![];
-        assert_eq!(percentile(&mut v, 0.5), 0.0);
-    }
 
     #[test]
     fn latency_pass_requires_both_p50_and_p99() {

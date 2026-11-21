@@ -9,6 +9,7 @@ use brain_db_sdk::wire::types::{
 use brain_db_sdk::{new_id, BrainClient, BrainError, EncodeBuilder};
 
 use super::ConcurrentConfig;
+use crate::blackbox::marker::{short_hex, unix_nanos_now};
 use crate::blackbox::scale::{Targets, VerbTarget};
 
 /// Built-in `Person` entity type id (seeded `brain:` schema).
@@ -259,23 +260,6 @@ async fn create_entity(client: &BrainClient, name: &str) -> Result<[u8; 16], Bra
         })
         .await?;
     Ok(resp.entity_id)
-}
-
-/// First 12 hex chars of a 16-byte id — a compact, collision-free marker.
-fn short_hex(id: [u8; 16]) -> String {
-    let mut s = String::with_capacity(12);
-    for b in id.iter().take(6) {
-        s.push_str(&format!("{b:02x}"));
-    }
-    s
-}
-
-fn unix_nanos_now() -> u64 {
-    use std::time::{SystemTime, UNIX_EPOCH};
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| u64::try_from(d.as_nanos()).unwrap_or(u64::MAX))
-        .unwrap_or(0)
 }
 
 #[cfg(test)]

@@ -21,7 +21,11 @@
 
 use std::net::SocketAddr;
 
+use brain_db_sdk::new_id;
+use brain_db_sdk::wire::types::EntityCreateRequest;
+
 use super::ScenarioOutcome;
+use crate::client::harness::{BrainEvalHarness, HarnessError};
 
 pub mod entity;
 pub mod entity_merge;
@@ -55,6 +59,26 @@ pub use statement_depth::statement_depth;
 /// at byte zero (see `crates/brain-metadata/src/system_schema/schema.brain`).
 /// Source order in that file pins it: `Person = EntityTypeId(1)`.
 pub(crate) const PERSON_TYPE_ID: u32 = 1;
+
+/// Create a `Person` entity under `canonical`, returning its id.
+///
+/// The seed every scenario that needs a subject, a relation endpoint or a
+/// resolution target starts from. `canonical` carries the run's marker
+/// suffix, so the entity is this run's and no earlier run resolves to it.
+async fn make_person(h: &BrainEvalHarness, canonical: &str) -> Result<[u8; 16], HarnessError> {
+    Ok(h.client()
+        .create_entity(&EntityCreateRequest {
+            session_id: 0,
+            entity_type_id: PERSON_TYPE_ID,
+            canonical_name: canonical.to_string(),
+            aliases: Vec::new(),
+            attributes_blob: Vec::new(),
+            request_id: new_id(),
+            act_as: None,
+        })
+        .await?
+        .entity_id)
+}
 
 /// Run the typed-graph ("E2") functional acceptance scenarios against
 /// `endpoint`. Mirrors [`super::run_core_scenarios`].

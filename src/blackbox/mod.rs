@@ -12,6 +12,9 @@
 //! - [`soak`]       — sustained mixed workload over a long window, sampling
 //!   for error/recall/latency drift.
 
+mod latency;
+mod marker;
+
 pub mod acceptance;
 pub mod namespace_wide;
 pub mod scale;

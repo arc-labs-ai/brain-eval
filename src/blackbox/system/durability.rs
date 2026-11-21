@@ -54,7 +54,10 @@ async fn run_restart_recovery(
     // One space id, reused across the restart so the second connection
     // queries the same shard slice the first wrote to.
     let space_id = brain_db_sdk::new_id();
-    let marker = format!("recovery-marker-{}", super::support::hex16(space_id));
+    let marker = format!(
+        "recovery-marker-{}",
+        crate::blackbox::marker::hex16(space_id)
+    );
 
     {
         let h =
@@ -161,7 +164,7 @@ async fn run_graceful_drain(
         .map_err(|e| format!("first boot: {e}"))?;
 
     let space_id = brain_db_sdk::new_id();
-    let marker = format!("drain-marker-{}", super::support::hex16(space_id));
+    let marker = format!("drain-marker-{}", crate::blackbox::marker::hex16(space_id));
     {
         let h =
             BrainEvalHarness::connect_minted(&server1.key_minter(), server1.endpoint(), space_id)

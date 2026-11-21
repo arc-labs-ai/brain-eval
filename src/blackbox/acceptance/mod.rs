@@ -17,6 +17,7 @@
 
 use std::net::SocketAddr;
 
+use crate::blackbox::marker::hex16;
 use crate::blackbox::scale::{
     run_concurrent_throughput, run_recall_quality, run_scale, ConcurrentConfig, RecallTargets,
     ScaleConfig, ScaleReport, Targets,
@@ -469,15 +470,6 @@ pub async fn run_acceptance(cfg: AcceptanceConfig) -> AcceptanceReport {
     }
 
     AcceptanceReport { gates }
-}
-
-/// Lowercase hex of a 16-byte id.
-fn hex16(id: [u8; 16]) -> String {
-    let mut s = String::with_capacity(32);
-    for b in id {
-        s.push_str(&format!("{b:02x}"));
-    }
-    s
 }
 
 #[cfg(test)]

@@ -6,9 +6,10 @@ use std::time::{Duration, Instant};
 
 use brain_db_sdk::{Auth, BrainClient, BrainError, ClientConfig};
 
-use super::report::{percentile, VerbThroughput};
+use super::report::VerbThroughput;
 use super::verbs::{prepare, run_one, TputVerb, WorkerPlan};
 use super::ConcurrentConfig;
+use crate::blackbox::latency::{millis, percentile};
 use crate::blackbox::scale::Targets;
 
 /// Per-request deadline for the load connections — generous, so a slow op
@@ -147,7 +148,7 @@ async fn worker_loop(
         match run_one(&client, &plan, seq).await {
             Ok(()) => {
                 stat.ops += 1;
-                stat.lat_ms.push(ms(t));
+                stat.lat_ms.push(millis(t.elapsed()));
             }
             Err(e) => stat.record_err(&e),
         }
@@ -169,8 +170,4 @@ async fn connect(endpoint: SocketAddr, token: &str) -> Result<BrainClient, Brain
     let mut config = ClientConfig::new(Auth::Token(token.as_bytes().to_vec()));
     config.request_timeout = Some(REQUEST_TIMEOUT);
     BrainClient::connect_with(endpoint, config).await
-}
-
-fn ms(start: Instant) -> f64 {
-    start.elapsed().as_secs_f64() * 1000.0
 }

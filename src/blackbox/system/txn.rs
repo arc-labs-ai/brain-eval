@@ -6,8 +6,9 @@ use std::net::SocketAddr;
 use brain_db_sdk::wire::types::{ActAs, TxnBeginRequest, TxnCommitRequest};
 use brain_db_sdk::{new_id, EncodeBuilder, RecallBuilder};
 
-use super::support::{any_text_contains, hex16, poll_recall_until};
+use super::support::{any_text_contains, poll_recall_until};
 use super::ScenarioOutcome;
+use crate::blackbox::marker::hex16;
 use crate::client::auth::KeyMinter;
 use crate::client::harness::{BrainEvalHarness, HarnessError};
 

@@ -64,7 +64,7 @@ pub async fn kill_during_write(opts: DockerServerOpts) -> ScenarioOutcome {
 async fn run(opts: DockerServerOpts, _volume: &str) -> Result<ScenarioOutcome, String> {
     // One space id for the whole run → one shard slice on the volume.
     let space_id = new_id();
-    let marker = format!("chaos-{}", super::support::hex16(space_id));
+    let marker = format!("chaos-{}", crate::blackbox::marker::hex16(space_id));
     let mut acked: Vec<(u128, String)> = Vec::new();
     let mut next_index = 0usize;
 

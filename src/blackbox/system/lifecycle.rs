@@ -4,8 +4,9 @@ use std::net::SocketAddr;
 
 use brain_db_sdk::{EncodeBuilder, ForgetBuilder};
 
-use super::support::{any_text_contains, hex16};
+use super::support::any_text_contains;
 use super::ScenarioOutcome;
+use crate::blackbox::marker::hex16;
 use crate::client::harness::{BrainEvalHarness, HarnessError};
 
 /// A memory is recallable after ENCODE and gone after FORGET.

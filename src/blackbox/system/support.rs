@@ -1,6 +1,7 @@
-//! Shared mechanisms the system scenarios drive the server through:
-//! marker naming, the post-commit read poll, and the durable-row read that
-//! answers "did this write survive?" without asking RECALL.
+//! Shared mechanisms the system scenarios drive the server through: the
+//! post-commit read poll, the durable-row read that answers "did this write
+//! survive?" without asking RECALL, and the body excerpt an admin-plane
+//! failure detail carries.
 
 use std::time::Duration;
 
@@ -59,7 +60,7 @@ const MEMORY_LIST_PAGE: u32 = 100;
 /// Both scenarios mint a fresh space per run, so enumerating the space is
 /// exact. Tombstoned rows are enumerated but excluded: a row that came back
 /// as a tombstone is not a survivor.
-pub(crate) async fn durable_active_memory_ids(
+pub(super) async fn durable_active_memory_ids(
     client: &BrainClient,
     marker: &str,
 ) -> Result<std::collections::HashSet<u128>, String> {
@@ -111,13 +112,9 @@ pub(crate) async fn durable_active_memory_ids(
     Ok(present)
 }
 
-/// Lowercase hex of a 16-byte id — a unique, collision-free marker suffix.
-pub(super) fn hex16(id: [u8; 16]) -> String {
-    let mut s = String::with_capacity(32);
-    for b in id {
-        s.push_str(&format!("{b:02x}"));
-    }
-    s
+/// First 200 chars of a body, for error messages.
+pub(super) fn snippet(s: &str) -> String {
+    s.chars().take(200).collect()
 }
 
 #[cfg(test)]
@@ -125,8 +122,14 @@ mod tests {
     use super::*;
 
     #[test]
-    fn hex16_is_32_chars() {
-        assert_eq!(hex16([0xab; 16]).len(), 32);
-        assert_eq!(hex16([0x00; 16]), "0".repeat(32));
+    fn snippet_caps_at_200_chars_without_splitting_one() {
+        assert_eq!(snippet("short body"), "short body");
+        assert_eq!(snippet(&"x".repeat(500)).len(), 200);
+        // Counted in chars, not bytes: a 300-char multi-byte body yields 200
+        // whole chars, never a cut in the middle of one.
+        let wide = "é".repeat(300);
+        let cut = snippet(&wide);
+        assert_eq!(cut.chars().count(), 200);
+        assert_eq!(cut, "é".repeat(200));
     }
 }

@@ -16,8 +16,9 @@ use std::net::SocketAddr;
 
 use brain_db_sdk::EncodeBuilder;
 
-use super::support::hex16;
+use super::support::snippet;
 use super::ScenarioOutcome;
+use crate::blackbox::marker::hex16;
 use crate::client::admin::{AdminClient, AdminError, AdminResponse};
 use crate::client::harness::{BrainEvalHarness, HarnessError};
 
@@ -227,11 +228,6 @@ fn check_report(body: &str, expect_index: Option<&str>) -> Result<(), String> {
         }
     }
     Ok(())
-}
-
-/// First 200 chars of a body, for error messages.
-fn snippet(s: &str) -> String {
-    s.chars().take(200).collect()
 }
 
 #[cfg(test)]

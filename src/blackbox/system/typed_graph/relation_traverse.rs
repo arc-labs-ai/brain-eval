@@ -18,13 +18,12 @@ use std::net::SocketAddr;
 
 use brain_db_sdk::new_id;
 use brain_db_sdk::wire::types::{
-    EntityCreateRequest, EvidenceRefWire, RelationCreateRequest, RelationTraverseRequest,
-    TraversalPathWire,
+    EvidenceRefWire, RelationCreateRequest, RelationTraverseRequest, TraversalPathWire,
 };
 
 use super::super::ScenarioOutcome;
-use super::PERSON_TYPE_ID;
-use crate::blackbox::system::support::hex16;
+use super::make_person;
+use crate::blackbox::marker::{hex16, unix_nanos_now};
 use crate::client::harness::{BrainEvalHarness, HarnessError};
 
 const NAME: &str = "tg_relation_traversal";
@@ -149,27 +148,4 @@ async fn link(
         })
         .await?;
     Ok(())
-}
-
-async fn make_person(h: &BrainEvalHarness, canonical: &str) -> Result<[u8; 16], HarnessError> {
-    Ok(h.client()
-        .create_entity(&EntityCreateRequest {
-            session_id: 0,
-            entity_type_id: PERSON_TYPE_ID,
-            canonical_name: canonical.to_string(),
-            aliases: Vec::new(),
-            attributes_blob: Vec::new(),
-            request_id: new_id(),
-            act_as: None,
-        })
-        .await?
-        .entity_id)
-}
-
-fn unix_nanos_now() -> u64 {
-    use std::time::{SystemTime, UNIX_EPOCH};
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| u64::try_from(d.as_nanos()).unwrap_or(u64::MAX))
-        .unwrap_or(0)
 }

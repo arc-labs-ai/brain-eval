@@ -30,6 +30,8 @@ use brain_db_sdk::wire::types::EncodeRequest;
 use brain_db_sdk::{EncodeBuilder, RecallBuilder};
 use tokio::time::Instant;
 
+use crate::blackbox::latency::{millis, percentile};
+use crate::blackbox::marker::hex16;
 use crate::client::harness::{BrainEvalHarness, HarnessError};
 use crate::client::metrics::PrometheusMetrics;
 
@@ -272,7 +274,7 @@ pub async fn run_soak(endpoint: SocketAddr, cfg: &SoakConfig) -> Result<SoakRepo
             match harness.client().encode(&enc).await {
                 Ok(_) => {
                     encodes += 1;
-                    window_ms.push(elapsed_ms(t));
+                    window_ms.push(millis(t.elapsed()));
                 }
                 Err(_) => errors += 1,
             }
@@ -285,7 +287,7 @@ pub async fn run_soak(endpoint: SocketAddr, cfg: &SoakConfig) -> Result<SoakRepo
             match harness.client().recall(&rec).await {
                 Ok(_) => {
                     recalls += 1;
-                    window_ms.push(elapsed_ms(t));
+                    window_ms.push(millis(t.elapsed()));
                 }
                 Err(_) => errors += 1,
             }
@@ -393,30 +395,6 @@ async fn drift_probe(harness: &BrainEvalHarness, salt: &str, sample: usize, top_
         }
     }
     hit_at_1 as f64 / PROBE as f64
-}
-
-fn elapsed_ms(start: Instant) -> f64 {
-    start.elapsed().as_secs_f64() * 1000.0
-}
-
-/// Nearest-rank percentile (sorts in place). Empty → 0.0.
-fn percentile(samples: &mut [f64], q: f64) -> f64 {
-    if samples.is_empty() {
-        return 0.0;
-    }
-    samples.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
-    let idx = (((samples.len() as f64) * q).ceil() as usize)
-        .saturating_sub(1)
-        .min(samples.len() - 1);
-    samples[idx]
-}
-
-fn hex16(id: [u8; 16]) -> String {
-    let mut s = String::with_capacity(32);
-    for b in id {
-        s.push_str(&format!("{b:02x}"));
-    }
-    s
 }
 
 #[cfg(test)]

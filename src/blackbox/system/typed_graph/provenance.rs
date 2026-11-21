@@ -30,7 +30,7 @@ use brain_db_sdk::wire::types::{
 
 use super::super::ScenarioOutcome;
 use super::PERSON_TYPE_ID;
-use crate::blackbox::system::support::hex16;
+use crate::blackbox::marker::{hex16, unix_nanos_now};
 use crate::client::harness::{BrainEvalHarness, HarnessError};
 
 const NAME: &str = "tg_provenance_versioning";
@@ -139,12 +139,4 @@ async fn run(endpoint: SocketAddr) -> Result<ScenarioOutcome, HarnessError> {
             s.extracted_at_unix_nanos
         ),
     ))
-}
-
-fn unix_nanos_now() -> u64 {
-    use std::time::{SystemTime, UNIX_EPOCH};
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| u64::try_from(d.as_nanos()).unwrap_or(u64::MAX))
-        .unwrap_or(0)
 }

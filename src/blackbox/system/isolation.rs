@@ -8,8 +8,9 @@ use brain_db_sdk::wire::types::{
 };
 use brain_db_sdk::{new_id, EncodeBuilder};
 
-use super::support::{any_text_contains, hex16};
+use super::support::any_text_contains;
 use super::ScenarioOutcome;
+use crate::blackbox::marker::hex16;
 use crate::client::harness::{BrainEvalHarness, HarnessError};
 
 /// One space's memories must not surface in another space's recall.

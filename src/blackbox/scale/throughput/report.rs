@@ -131,18 +131,6 @@ fn yn(b: bool) -> &'static str {
     }
 }
 
-/// Nearest-rank percentile (sorts in place). Empty → 0.0.
-pub(super) fn percentile(samples: &mut [f64], q: f64) -> f64 {
-    if samples.is_empty() {
-        return 0.0;
-    }
-    samples.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
-    let idx = (((samples.len() as f64) * q).ceil() as usize)
-        .saturating_sub(1)
-        .min(samples.len() - 1);
-    samples[idx]
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -164,19 +152,6 @@ mod tests {
                 p99_ms: 5.0,
             },
         }
-    }
-
-    #[test]
-    fn percentile_nearest_rank() {
-        let mut v: Vec<f64> = (1..=100).map(|x| x as f64).collect();
-        assert_eq!(percentile(&mut v, 0.50), 50.0);
-        assert_eq!(percentile(&mut v, 0.99), 99.0);
-    }
-
-    #[test]
-    fn percentile_empty_is_zero() {
-        let mut v: Vec<f64> = vec![];
-        assert_eq!(percentile(&mut v, 0.5), 0.0);
     }
 
     #[test]
