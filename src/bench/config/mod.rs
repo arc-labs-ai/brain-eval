@@ -8,7 +8,7 @@ mod limits;
 mod modes;
 mod provenance;
 
-pub use env::{ENV_ALLOW_UNVERIFIED_SPACES, ENV_STAGE_SUBSCRIBE};
+pub use env::ENV_ALLOW_UNVERIFIED_SPACES;
 pub use estimate::{
     estimate_ingest_minutes, MEASURED_INGEST_THROUGHPUT_MEMORIES_PER_MINUTE,
     MEASURED_SEQUENTIAL_INGEST_RATE_MEMORIES_PER_MINUTE,

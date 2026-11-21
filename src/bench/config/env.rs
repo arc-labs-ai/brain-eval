@@ -6,9 +6,6 @@
 /// [`RunConfig::retrieval_only`]: super::RunConfig::retrieval_only
 pub(super) const ENV_RETRIEVAL_ONLY: &str = "BRAIN_EVAL_RETRIEVAL_ONLY";
 
-/// Controls ingest-time SUBSCRIBE stage completion observation.
-pub const ENV_STAGE_SUBSCRIBE: &str = "BRAIN_EVAL_STAGE_SUBSCRIBE";
-
 /// Escape hatch for reusing an unfingerprinted space manifest. See
 /// [`RunConfig::allow_unverified_spaces`].
 ///
