@@ -16,15 +16,13 @@ pub use estimate::{
 pub use limits::{
     normalize_concurrency, ANSWER_INPUT_BUDGET_TOKENS, ANSWER_OUTPUT_RESERVED_TOKENS,
     ANSWER_SAFETY_RESERVED_TOKENS, ANSWER_WINDOW_TOKENS, DEFAULT_CONCURRENCY, DEFAULT_REPETITIONS,
-    DEFAULT_STABILITY_TOLERANCE, MAX_RECALL_RESULTS,
+    DEFAULT_STABILITY_TOLERANCE,
 };
 pub use modes::{
     parse_arms, parse_ingest_wait, parse_repeat_scope, EvalArm, IngestWaitMode, RepeatScope,
     ReporterKind,
 };
 pub use provenance::{pipeline_code_provenance, PipelineCodeProvenance};
-
-pub(crate) use limits::clamp_top_k;
 
 use std::net::SocketAddr;
 use std::path::PathBuf;
@@ -33,6 +31,7 @@ use crate::client::auth::{
     KeyMinter, Secret, DEFAULT_ADMIN_PORT, DEFAULT_NAMESPACE, ENV_ADMIN_PORT, ENV_ADMIN_SECRET,
     ENV_NAMESPACE,
 };
+use crate::client::limits::clamp_top_k;
 
 use env::{env_flag, ENV_RETRIEVAL_ONLY};
 
@@ -53,9 +52,10 @@ pub struct RunConfig {
     /// turns/conversation) need a wide episodic set for the synthesizer.
     /// Measured on LoCoMo: cap-10 → 0.42 accuracy, cap-50 → 0.75.
     /// Override with `BRAIN_EVAL_TOP_K`, which [`RunConfig::from_env`]
-    /// clamps to [`MAX_RECALL_RESULTS`] — the server clamps an over-cap
-    /// value silently, so an unclamped one here would be a reported number
-    /// the server never honoured.
+    /// clamps to the server's RECALL ceiling
+    /// ([`crate::client::limits::MAX_RECALL_RESULTS`]) — the server clamps an
+    /// over-cap value silently, so an unclamped one here would be a reported
+    /// number the server never honoured.
     pub max_results: u32,
     /// Where to write report files.
     pub output_dir: PathBuf,

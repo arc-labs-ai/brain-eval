@@ -9,6 +9,8 @@
 //! - [`admin`]   — a bare-HTTP client for the operator admin plane
 //!   (audit / rebuild routes the SDK does not surface).
 //! - [`harness`] — a connected client + convenience ENCODE/RECALL helpers.
+//! - [`limits`]  — wire ceilings the server imposes, chiefly the RECALL
+//!   `max_results` cap it clamps to silently.
 //! - [`metrics`] — Prometheus `/metrics` scraping.
 //! - [`server`]  — Docker-managed `brain-server` lifecycle.
 //! - [`turn`]    — [`turn::TurnRecord`], the one conversation turn every
@@ -18,6 +20,7 @@ pub mod admin;
 pub mod auth;
 pub mod drain;
 pub mod harness;
+pub mod limits;
 pub mod metrics;
 pub mod server;
 pub mod turn;
