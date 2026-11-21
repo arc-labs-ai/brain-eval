@@ -22,7 +22,8 @@ use std::net::SocketAddr;
 
 use brain_db_sdk::EncodeBuilder;
 
-use super::{hex16, ScenarioOutcome};
+use super::support::hex16;
+use super::ScenarioOutcome;
 use crate::client::admin::{AdminClient, AdminError};
 use crate::client::harness::{BrainEvalHarness, HarnessError};
 

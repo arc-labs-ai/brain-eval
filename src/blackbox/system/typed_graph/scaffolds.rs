@@ -51,7 +51,8 @@ use brain_db_sdk::wire::types::{
 };
 use brain_db_sdk::{EncodeBuilder, RecallBuilder};
 
-use super::super::{hex16, ScenarioOutcome};
+use super::super::support::hex16;
+use super::super::ScenarioOutcome;
 use super::PERSON_TYPE_ID;
 use crate::client::harness::{BrainEvalHarness, HarnessError};
 

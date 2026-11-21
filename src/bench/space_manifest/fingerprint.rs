@@ -1,0 +1,463 @@
+//! Corpus identity — what an ingest covered, which bytes it wrote, and
+//! whether a recorded corpus is the one a reusing run asked for.
+//!
+//! What the fingerprint deliberately EXCLUDES is as load-bearing as what
+//! it includes: read-path knobs (`max_results`, judge model, arms) must
+//! not enter it, because varying them over one corpus is the entire
+//! purpose of read-only reuse. Only inputs that changed what was WRITTEN
+//! belong here.
+
+use serde::{Deserialize, Serialize};
+
+use super::{CorpusMismatch, SpaceManifest};
+use crate::bench::config::RunConfig;
+use crate::bench::report::shape::DatasetBundle;
+
+/// The knobs that decide WHICH instances an ingest covers.
+///
+/// Grouped because they are one question — "what was in scope?" — and
+/// because each of them, left out, lets a narrower corpus stand in for a
+/// wider one: the manifest resolves, the missing conversations simply score
+/// as retrieval failures.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct CorpusSelector<'a> {
+    /// `question_types` filter, or `None` for every type.
+    pub question_types: Option<&'a [String]>,
+    /// `max_questions` cap, or `None` for every question.
+    pub max_questions: Option<usize>,
+    /// `only_conversation` selector, or `None` for every conversation.
+    pub only_conversation: Option<&'a str>,
+}
+
+/// Identity of the corpus a set of persisted spaces was filled from.
+///
+/// Recorded by the ingesting run, compared by the reusing run
+/// ([`SpaceManifest::verify_for`]). Each field is here because changing it
+/// changes the haystack while leaving the space ids — and therefore every
+/// published number — looking untouched.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CorpusFingerprint {
+    /// Benchmark id (e.g. `locomo`). Benchmarks derive conversation keys
+    /// independently, so two of them can mint the same key for different
+    /// data; without this field a cross-benchmark reuse resolves to a real
+    /// space holding the wrong conversation.
+    pub benchmark: String,
+    /// Tenant namespace the data-plane keys were minted into. A space id is
+    /// only meaningful inside its namespace: reusing a manifest under a
+    /// different one addresses a space that exists but is empty, which
+    /// reads as "retrieval failed" rather than as a configuration error.
+    pub namespace: String,
+    /// SHA-256 over every loaded dataset bundle's path, size and content
+    /// hash. Hashed from the same [`DatasetBundle`] values the report
+    /// publishes in its comparability block, so a mismatch here and a
+    /// changed `sha256` there can never disagree.
+    pub dataset_sha256: String,
+    /// The bundle paths that went into [`Self::dataset_sha256`]. Carried
+    /// only so a mismatch can say WHICH files it is talking about.
+    pub dataset_paths: Vec<String>,
+    /// The instance filter in force during ingest — see
+    /// [`CorpusSelector`]. A filtered ingest reused by an unfiltered run is
+    /// a corpus with holes in it.
+    pub selector: String,
+    /// Instances loaded after filtering. A cheap integrity digit: it moves
+    /// when the dataset grows even if a loader change leaves the file
+    /// hashes alone.
+    pub instance_count: usize,
+    /// `repetitions` the ingest ran with. Above 1 an ingest stores every
+    /// turn once PER repetition — measured: 838 memories for 419 distinct
+    /// turns — and nothing downstream can tell that corpus from a clean
+    /// one. `runner::guard_repetitions` now refuses the combination, but
+    /// corpora persisted before it exists are still on disk.
+    pub ingest_repetitions: usize,
+}
+
+impl CorpusFingerprint {
+    /// Fingerprint the inputs of an ingesting run.
+    ///
+    /// `bundles` are the report's own [`DatasetBundle`] values, so the
+    /// manifest's notion of "this corpus" is byte-identical to the one the
+    /// published report attributes its numbers to.
+    #[must_use]
+    pub fn new(
+        benchmark: impl Into<String>,
+        namespace: impl Into<String>,
+        bundles: &[DatasetBundle],
+        selector: &CorpusSelector<'_>,
+        instance_count: usize,
+        ingest_repetitions: usize,
+    ) -> Self {
+        let mut rows: Vec<String> = bundles
+            .iter()
+            .map(|b| format!("{}|{}|{}", b.path, b.size_bytes, b.sha256))
+            .collect();
+        // Bundle order is loader-dependent and carries no meaning, so sort
+        // before hashing: a reordered `dataset_files` must not read as a
+        // different corpus.
+        rows.sort();
+        let dataset_sha256 = crate::bench::datasets::sha256_hex(rows.join("\n").as_bytes());
+        let mut dataset_paths: Vec<String> = bundles.iter().map(|b| b.path.clone()).collect();
+        dataset_paths.sort();
+        Self {
+            benchmark: benchmark.into(),
+            namespace: namespace.into(),
+            dataset_sha256,
+            dataset_paths,
+            selector: selector_label(selector),
+            instance_count,
+            ingest_repetitions,
+        }
+    }
+
+    /// Fingerprint an ingesting run from its own config.
+    ///
+    /// The form the runner uses. Reading the knobs off [`RunConfig`] rather
+    /// than taking them one by one is deliberate: a knob added to the
+    /// config that shapes an ingest is then one edit away from entering the
+    /// fingerprint, instead of silently staying out of it.
+    #[must_use]
+    pub fn for_run(
+        benchmark: impl Into<String>,
+        config: &RunConfig,
+        bundles: &[DatasetBundle],
+        instance_count: usize,
+    ) -> Self {
+        Self::new(
+            benchmark,
+            config.namespace.clone(),
+            bundles,
+            &CorpusSelector {
+                question_types: config.question_types.as_deref(),
+                max_questions: config.max_questions,
+                only_conversation: config.only_conversation.as_deref(),
+            },
+            instance_count,
+            config.repetitions,
+        )
+    }
+}
+
+impl SpaceManifest {
+    /// Whether this manifest's corpus is the one `want` describes.
+    ///
+    /// The check a read-only run owes its reader: the space ids resolve
+    /// either way, so a mismatch is not an error the store will raise. It
+    /// surfaces only as plausible-looking accuracy taken off the wrong
+    /// haystack.
+    ///
+    /// # Errors
+    ///
+    /// [`CorpusMismatch`] naming the first field that differs, or
+    /// [`CorpusMismatch::Unfingerprinted`] when the manifest records no
+    /// fingerprint at all.
+    pub fn verify_for(&self, want: &CorpusFingerprint) -> Result<(), CorpusMismatch> {
+        let have = self
+            .corpus
+            .as_ref()
+            .ok_or(CorpusMismatch::Unfingerprinted)?;
+        let changed =
+            |field, recorded: &dyn std::fmt::Display, requested: &dyn std::fmt::Display| {
+                CorpusMismatch::Changed {
+                    field,
+                    recorded: recorded.to_string(),
+                    requested: requested.to_string(),
+                }
+            };
+        if have.benchmark != want.benchmark {
+            return Err(changed("benchmark", &have.benchmark, &want.benchmark));
+        }
+        if have.namespace != want.namespace {
+            return Err(changed("namespace", &have.namespace, &want.namespace));
+        }
+        if have.dataset_sha256 != want.dataset_sha256 {
+            return Err(CorpusMismatch::Changed {
+                field: "dataset_sha256",
+                recorded: format!(
+                    "{} over {}",
+                    have.dataset_sha256,
+                    paths_label(&have.dataset_paths)
+                ),
+                requested: format!(
+                    "{} over {}",
+                    want.dataset_sha256,
+                    paths_label(&want.dataset_paths)
+                ),
+            });
+        }
+        if have.selector != want.selector {
+            return Err(changed("selector", &have.selector, &want.selector));
+        }
+        if have.instance_count != want.instance_count {
+            return Err(changed(
+                "instance_count",
+                &have.instance_count,
+                &want.instance_count,
+            ));
+        }
+        if have.ingest_repetitions != want.ingest_repetitions {
+            return Err(changed(
+                "ingest_repetitions",
+                &have.ingest_repetitions,
+                &want.ingest_repetitions,
+            ));
+        }
+        Ok(())
+    }
+}
+
+/// The instance filter as one comparable string. Question types are sorted
+/// because the set, not the order, selects instances.
+fn selector_label(selector: &CorpusSelector<'_>) -> String {
+    let types = match selector.question_types {
+        Some(types) if !types.is_empty() => {
+            let mut sorted: Vec<&str> = types.iter().map(String::as_str).collect();
+            sorted.sort_unstable();
+            sorted.join(",")
+        }
+        _ => "all".to_owned(),
+    };
+    let questions = selector
+        .max_questions
+        .map_or_else(|| "all".to_owned(), |n| n.to_string());
+    let conversation = selector.only_conversation.unwrap_or("all");
+    format!("types={types};questions={questions};conversation={conversation}")
+}
+
+/// Dataset paths for a mismatch message, abbreviated past the first few.
+fn paths_label(paths: &[String]) -> String {
+    match paths.len() {
+        0 => "no dataset files".to_owned(),
+        1..=3 => paths.join(", "),
+        n => format!("{} and {} more file(s)", paths[..3].join(", "), n - 3),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::fixtures::{bundle, fingerprint, manifest};
+    use super::*;
+
+    // ---- corpus identity ----
+
+    #[test]
+    fn the_same_inputs_fingerprint_identically() {
+        assert_eq!(fingerprint(), fingerprint());
+    }
+
+    /// Bundle order is a loader detail, not a corpus difference.
+    #[test]
+    fn bundle_order_does_not_change_the_fingerprint() {
+        let a = CorpusFingerprint::new(
+            "locomo",
+            "eval",
+            &[bundle("one.json", "aa"), bundle("two.json", "bb")],
+            &CorpusSelector::default(),
+            2,
+            1,
+        );
+        let b = CorpusFingerprint::new(
+            "locomo",
+            "eval",
+            &[bundle("two.json", "bb"), bundle("one.json", "aa")],
+            &CorpusSelector::default(),
+            2,
+            1,
+        );
+        assert_eq!(a, b);
+    }
+
+    /// Question-type order is a set, not a sequence.
+    #[test]
+    fn question_type_order_does_not_change_the_fingerprint() {
+        let types_a = ["temporal".to_owned(), "single_hop".to_owned()];
+        let types_b = ["single_hop".to_owned(), "temporal".to_owned()];
+        let label = |types: &[String]| {
+            selector_label(&CorpusSelector {
+                question_types: Some(types),
+                ..CorpusSelector::default()
+            })
+        };
+        assert_eq!(label(&types_a), label(&types_b));
+    }
+
+    /// Every selector dimension has to reach the label, or a narrower
+    /// ingest can stand in for a wider one.
+    #[test]
+    fn each_selector_dimension_changes_the_label() {
+        let base = selector_label(&CorpusSelector::default());
+        let types = ["single_hop".to_owned()];
+        for narrowed in [
+            CorpusSelector {
+                question_types: Some(&types),
+                ..CorpusSelector::default()
+            },
+            CorpusSelector {
+                max_questions: Some(50),
+                ..CorpusSelector::default()
+            },
+            CorpusSelector {
+                only_conversation: Some("conv-26"),
+                ..CorpusSelector::default()
+            },
+        ] {
+            assert_ne!(selector_label(&narrowed), base, "{narrowed:?}");
+        }
+    }
+
+    /// The runner's entry point must produce exactly what the explicit
+    /// constructor does, or the check passes in tests and not in a run.
+    #[test]
+    fn the_config_form_matches_the_explicit_form() {
+        let mut config = RunConfig::default_for("127.0.0.1:9090".parse().unwrap());
+        config.namespace = "eval".to_owned();
+        config.repetitions = 1;
+        let bundles = [bundle("locomo/locomo10.json", "aa")];
+        assert_eq!(
+            CorpusFingerprint::for_run("locomo", &config, &bundles, 199),
+            fingerprint()
+        );
+    }
+
+    /// An ingest of one conversation must not verify against a full run:
+    /// the manifest covers one space and the other 25 questions would score
+    /// as retrieval failures.
+    #[test]
+    fn a_single_conversation_ingest_does_not_verify_against_a_full_run() {
+        let one = CorpusFingerprint::new(
+            "locomo",
+            "eval",
+            &[bundle("locomo/locomo10.json", "aa")],
+            &CorpusSelector {
+                only_conversation: Some("conv-26"),
+                ..CorpusSelector::default()
+            },
+            199,
+            1,
+        );
+        let m = SpaceManifest::new("locomo", "127.0.0.1:9090").with_corpus(one);
+        assert!(matches!(
+            m.verify_for(&fingerprint()).unwrap_err(),
+            CorpusMismatch::Changed {
+                field: "selector",
+                ..
+            }
+        ));
+    }
+
+    #[test]
+    fn a_matching_corpus_verifies() {
+        assert_eq!(manifest().verify_for(&fingerprint()), Ok(()));
+    }
+
+    /// The headline case: same benchmark, same questions, different dataset
+    /// bytes. Every space id still resolves, so only this check can catch it.
+    #[test]
+    fn a_changed_dataset_file_is_refused() {
+        let want = CorpusFingerprint::new(
+            "locomo",
+            "eval",
+            &[bundle("locomo/locomo10.json", "bb")],
+            &CorpusSelector::default(),
+            199,
+            1,
+        );
+        let err = manifest().verify_for(&want).unwrap_err();
+        assert!(
+            matches!(
+                &err,
+                CorpusMismatch::Changed {
+                    field: "dataset_sha256",
+                    ..
+                }
+            ),
+            "{err:?}"
+        );
+        assert!(err.to_string().contains("locomo/locomo10.json"), "{err}");
+    }
+
+    #[test]
+    fn a_different_benchmark_is_refused() {
+        let mut want = fingerprint();
+        want.benchmark = "longmemeval-s".to_owned();
+        assert!(matches!(
+            manifest().verify_for(&want).unwrap_err(),
+            CorpusMismatch::Changed {
+                field: "benchmark",
+                ..
+            }
+        ));
+    }
+
+    #[test]
+    fn a_different_namespace_is_refused() {
+        let mut want = fingerprint();
+        want.namespace = "eval-2".to_owned();
+        assert!(matches!(
+            manifest().verify_for(&want).unwrap_err(),
+            CorpusMismatch::Changed {
+                field: "namespace",
+                ..
+            }
+        ));
+    }
+
+    /// A filtered ingest reused by an unfiltered run: the manifest only
+    /// covers the conversations the filter let through.
+    #[test]
+    fn a_different_question_filter_is_refused() {
+        let filtered = CorpusFingerprint::new(
+            "locomo",
+            "eval",
+            &[bundle("locomo/locomo10.json", "aa")],
+            &CorpusSelector {
+                question_types: Some(&["single_hop".to_owned()]),
+                ..CorpusSelector::default()
+            },
+            32,
+            1,
+        );
+        let m = SpaceManifest::new("locomo", "127.0.0.1:9090").with_corpus(filtered);
+        let err = m.verify_for(&fingerprint()).unwrap_err();
+        assert!(
+            matches!(
+                &err,
+                CorpusMismatch::Changed {
+                    field: "selector",
+                    ..
+                }
+            ),
+            "{err:?}"
+        );
+    }
+
+    #[test]
+    fn a_duplicating_multi_repetition_ingest_is_refused() {
+        let doubled = CorpusFingerprint::new(
+            "locomo",
+            "eval",
+            &[bundle("locomo/locomo10.json", "aa")],
+            &CorpusSelector::default(),
+            199,
+            3,
+        );
+        let m = SpaceManifest::new("locomo", "127.0.0.1:9090").with_corpus(doubled);
+        assert!(matches!(
+            m.verify_for(&fingerprint()).unwrap_err(),
+            CorpusMismatch::Changed {
+                field: "ingest_repetitions",
+                ..
+            }
+        ));
+    }
+
+    /// A manifest from before fingerprinting cannot be waved through: the
+    /// absence of evidence is the defect being fixed.
+    #[test]
+    fn a_legacy_manifest_without_a_fingerprint_is_refused() {
+        let mut m = SpaceManifest::new("locomo", "127.0.0.1:9090");
+        m.record("conv-26", [7u8; 16]);
+        assert_eq!(
+            m.verify_for(&fingerprint()).unwrap_err(),
+            CorpusMismatch::Unfingerprinted
+        );
+    }
+}
