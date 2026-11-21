@@ -9,6 +9,14 @@ use crate::bench::report::format::honesty::ScoringRegime;
 use crate::bench::report::shape::BenchmarkReport;
 use crate::bench::report::stability::{stability_scope_note, UNGATED_FIGURES};
 
+/// The floor on the stability block's label column.
+///
+/// At this width a figure's colon lands in the column the block's own
+/// hand-padded lines use — `accuracy`, `scoring regime` and
+/// `ingestion errors` all print theirs there. A label wider than the floor
+/// raises the column for every line in the block, not for its own line alone.
+const STABILITY_LABEL_FLOOR: usize = 18;
+
 pub(super) fn summary_block(f: &mut File, report: &BenchmarkReport) -> std::io::Result<()> {
     let m = &report.metrics;
     writeln!(f, "Summary")?;
@@ -102,36 +110,63 @@ pub(super) fn summary_block(f: &mut File, report: &BenchmarkReport) -> std::io::
                 report.meta.signal_metric.label()
             )?,
         }
-        for (name, metric) in &stability.headline {
-            writeln!(f, "{}", spread_line(name, stability.scope, metric))?;
-        }
         // Every published figure carries a spread or the reason it has none,
         // or a figure with neither reads as the steadier number. The
         // per-capability axes and the dimension tags are named beside their own
         // tables, and the families in `UNGATED_FIGURES` are named by the scope
         // note above. A dimension the published run has no row for stays here,
         // because there is no row for it to sit beside.
-        for (figure, reason) in &stability.unbounded {
-            if figure.starts_with("per_capability.")
-                || report.metrics.per_dimension.contains_key(figure.as_str())
-                || UNGATED_FIGURES
-                    .iter()
-                    .any(|(family, _)| *family == figure.as_str())
-            {
-                continue;
-            }
-            writeln!(f, "  {figure:<18}: NO SPREAD — {reason}")?;
-        }
+        let prints_unbounded = |figure: &str| {
+            !figure.starts_with("per_capability.")
+                && !report.metrics.per_dimension.contains_key(figure)
+                && !UNGATED_FIGURES.iter().any(|(family, _)| *family == figure)
+        };
         // A dimension the published run has no row for. The gate keys over
         // the UNION of the repetitions' tags, so a tag only a later
         // repetition produced carries a spread with no row of the
         // per-dimension table to sit beneath — and `is_unstable` counts it,
         // so it can refuse the run from a place no reader can see.
-        for (tag, metric) in &stability.per_dimension {
-            if report.metrics.per_dimension.contains_key(tag.as_str()) {
+        let prints_dimension = |tag: &str| !report.metrics.per_dimension.contains_key(tag);
+        // The label column is measured over every label this block prints in
+        // it, floored at `STABILITY_LABEL_FLOOR`: `committed_precision` is 19
+        // characters, so at a declared 18 that one figure's line sat a column
+        // right of every figure beside it.
+        let width = stability
+            .headline
+            .keys()
+            .map(String::as_str)
+            .chain(
+                stability
+                    .unbounded
+                    .keys()
+                    .map(String::as_str)
+                    .filter(|figure| prints_unbounded(figure)),
+            )
+            .chain(
+                stability
+                    .per_dimension
+                    .keys()
+                    .map(String::as_str)
+                    .filter(|tag| prints_dimension(tag)),
+            )
+            .map(|label| label.chars().count())
+            .chain(std::iter::once(STABILITY_LABEL_FLOOR))
+            .max()
+            .unwrap_or(STABILITY_LABEL_FLOOR);
+        for (name, metric) in &stability.headline {
+            writeln!(f, "{}", spread_line(name, stability.scope, metric, width))?;
+        }
+        for (figure, reason) in &stability.unbounded {
+            if !prints_unbounded(figure) {
                 continue;
             }
-            writeln!(f, "{}", spread_line(tag, stability.scope, metric))?;
+            writeln!(f, "  {figure:<width$}: NO SPREAD — {reason}")?;
+        }
+        for (tag, metric) in &stability.per_dimension {
+            if !prints_dimension(tag) {
+                continue;
+            }
+            writeln!(f, "{}", spread_line(tag, stability.scope, metric, width))?;
         }
     }
     writeln!(
@@ -189,12 +224,8 @@ pub(super) fn latency_block(f: &mut File, report: &BenchmarkReport) -> std::io::
         for stage in &report.write_stage_latency {
             writeln!(
                 f,
-                "  {:<16} median {:>8}  p95 {:>8}  failures {:>4}  timeouts {:>4}",
-                stage.stage,
-                stage.median_us,
-                stage.p95_us,
-                stage.failure_count,
-                stage.timeout_count
+                "  {:<16} p50 {:>8}  p95 {:>8}  failures {:>4}  timeouts {:>4}",
+                stage.stage, stage.p50_us, stage.p95_us, stage.failure_count, stage.timeout_count
             )?;
         }
     }

@@ -5,7 +5,7 @@
 //! zero-indexed sorted sample, clamped to the last element. Every figure is
 //! therefore an observed latency, never a value between two of them, and for
 //! an even sample count the `q=0.5` rank is the UPPER of the two middle
-//! observations. [`StageLatencyStats::median_us`] is that p50 order statistic;
+//! observations. [`StageLatencyStats::p50_us`] is that p50 order statistic;
 //! it is not the mean of the two central values and does not match the median
 //! [`super::metric_stability`] computes over repetition values.
 //!
@@ -40,8 +40,8 @@ pub struct StageLatencyStats {
     /// latency. For an even [`Self::samples`] count this is the UPPER of the
     /// two middle observations, not their mean, so it is the order statistic
     /// that sits beside [`Self::p95_us`] rather than an arithmetic median.
-    /// Run reports print it under the heading `median`.
-    pub median_us: u64,
+    /// Run reports print it under the heading `p50`.
+    pub p50_us: u64,
     /// Stage duration at the p95 rank, microseconds — an observed latency.
     pub p95_us: u64,
     /// Failed stage count.
@@ -91,7 +91,7 @@ pub fn aggregate_stage_latency(samples: &[StageLatencySample]) -> Vec<StageLaten
             StageLatencyStats {
                 stage,
                 samples: entries.len(),
-                median_us: latencies[index(0.5)],
+                p50_us: latencies[index(0.5)],
                 p95_us: latencies[index(0.95)],
                 failure_count: entries.iter().filter(|entry| entry.failed).count(),
                 timeout_count: entries.iter().filter(|entry| entry.timed_out).count(),
@@ -128,7 +128,7 @@ mod tests {
         ];
         let stats = aggregate_stage_latency(&samples_a);
         assert_eq!(stats[0].stage, "persist");
-        assert_eq!(stats[0].median_us, 20);
+        assert_eq!(stats[0].p50_us, 20);
         assert_eq!(stats[0].p95_us, 100);
         assert_eq!(stats[0].failure_count, 0);
         assert_eq!(stats[0].timeout_count, 1);
@@ -202,28 +202,28 @@ mod tests {
         }
     }
 
-    /// `median_us` is the p50 order statistic, not an arithmetic median: an
+    /// `p50_us` is the p50 order statistic, not an arithmetic median: an
     /// even sample answers with the upper of the two middle observations.
     #[test]
-    fn median_us_is_the_upper_middle_observation_for_an_even_sample() {
+    fn p50_us_is_the_upper_middle_observation_for_an_even_sample() {
         let stats = aggregate_stage_latency(&stage_samples(&[10, 20, 30, 40]));
         assert_eq!(stats[0].samples, 4);
         assert_eq!(
-            stats[0].median_us, 30,
+            stats[0].p50_us, 30,
             "floor(4*0.5)=2 selects the upper middle observation"
         );
         assert_ne!(
-            stats[0].median_us, 25,
+            stats[0].p50_us, 25,
             "the mean of the two middle values is not an observed latency"
         );
         assert_ne!(
-            stats[0].median_us, 20,
+            stats[0].p50_us, 20,
             "nearest-rank ceil(4*0.5)-1=1 would answer the lower middle"
         );
     }
 
     /// The boundary between the three conventions, from all three sides. A
-    /// change that unified them would move every published `median_us` and
+    /// change that unified them would move every published `p50_us` and
     /// `p95_us`.
     #[test]
     fn the_three_percentile_conventions_disagree_on_one_ladder() {
@@ -232,7 +232,7 @@ mod tests {
         assert_eq!(nearest_rank(&ladder, 1.0), 100, "transcription check");
 
         let stats = aggregate_stage_latency(&stage_samples(&ladder));
-        assert_eq!(stats[0].median_us, 51, "floor(100*0.5)=50 -> ladder[50]");
+        assert_eq!(stats[0].p50_us, 51, "floor(100*0.5)=50 -> ladder[50]");
         assert_eq!(stats[0].p95_us, 96, "floor(100*0.95)=95 -> ladder[95]");
 
         assert_eq!(nearest_rank(&ladder, 0.5), 50);
@@ -242,16 +242,13 @@ mod tests {
 
         // `[1, 2]` at q=0.5: 2 here, 1.5 interpolated, 1 nearest-rank.
         let pair = [1_u64, 2];
-        assert_eq!(
-            aggregate_stage_latency(&stage_samples(&pair))[0].median_us,
-            2
-        );
+        assert_eq!(aggregate_stage_latency(&stage_samples(&pair))[0].p50_us, 2);
         assert!((interpolated(&pair, 0.5) - 1.5).abs() < 1e-9);
         assert_eq!(nearest_rank(&pair, 0.5), 1);
     }
 
     /// The crate's two latency aggregators rank identically. A change to
-    /// either that moved `median_us` off `write_p50_ms` would publish two
+    /// either that moved `p50_us` off `write_p50_ms` would publish two
     /// different p50s for the same durations. Units differ (µs here, ms
     /// there); the ranks must not.
     #[test]
@@ -276,7 +273,7 @@ mod tests {
             let latency = compute_latency_stats(&[], &writes);
             let stage = aggregate_stage_latency(&stage_samples(&durations));
             assert_eq!(
-                Some(stage[0].median_us),
+                Some(stage[0].p50_us),
                 latency.write_p50_ms,
                 "p50 rank differs for {durations:?}"
             );

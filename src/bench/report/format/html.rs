@@ -902,16 +902,12 @@ fn render(report: &BenchmarkReport) -> String {
     h.push_str("</div></section>");
 
     if !report.write_stage_latency.is_empty() {
-        h.push_str("<section class=\"panel\"><h2>Encode stage latency <span class=\"note\">(per-memory trace, µs)</span></h2><div class=\"tbl-wrap\"><table class=\"kv\"><thead><tr><th>stage</th><th>median</th><th>p95</th><th>failures</th><th>timeouts</th></tr></thead><tbody>");
+        h.push_str("<section class=\"panel\"><h2>Encode stage latency <span class=\"note\">(per-memory trace, µs)</span></h2><div class=\"tbl-wrap\"><table class=\"kv\"><thead><tr><th>stage</th><th>p50</th><th>p95</th><th>failures</th><th>timeouts</th></tr></thead><tbody>");
         for stage in &report.write_stage_latency {
             let _ = write!(
                 h,
                 "<tr><th>{}</th><td>{}</td><td>{}</td><td>{}</td><td>{}</td></tr>",
-                stage.stage,
-                stage.median_us,
-                stage.p95_us,
-                stage.failure_count,
-                stage.timeout_count
+                stage.stage, stage.p50_us, stage.p95_us, stage.failure_count, stage.timeout_count
             );
         }
         h.push_str("</tbody></table></div></section>");
@@ -1232,6 +1228,54 @@ mod tests {
     use crate::bench::report::category::CategoryMetrics;
     use crate::bench::report::shape::{BenchmarkMeta, BenchmarkReport};
     use crate::bench::score::metrics::compute_full_metrics;
+    use crate::bench::score::stats::{aggregate_stage_latency, StageLatencySample};
+
+    /// One healthy observation of `stage`.
+    fn stage_sample(stage: &str, latency_us: u64) -> StageLatencySample {
+        StageLatencySample {
+            stage: stage.to_owned(),
+            latency_us,
+            failed: false,
+            timed_out: false,
+        }
+    }
+
+    /// The stage table's first figure is the p50 order statistic
+    /// `aggregate_stage_latency` ranks, never the mean of two middle
+    /// observations. Four durations settle it: the rank answers 30 where a
+    /// median answers 25, so a column headed `median` named a figure the
+    /// aggregator does not compute.
+    #[test]
+    fn the_stage_latency_table_names_the_percentile_it_prints() {
+        let mut report = BenchmarkReport::build(
+            BenchmarkMeta::new("test", "Test", "", "heuristic", 0),
+            compute_full_metrics(&[], &[]),
+            Vec::new(),
+            Vec::new(),
+            Vec::new(),
+        );
+        report.write_stage_latency = aggregate_stage_latency(&[
+            stage_sample("persist", 10),
+            stage_sample("persist", 20),
+            stage_sample("persist", 30),
+            stage_sample("persist", 40),
+        ]);
+        let html = render(&report);
+        assert!(
+            html.contains(
+                "<th>stage</th><th>p50</th><th>p95</th><th>failures</th><th>timeouts</th>"
+            ),
+            "{html}"
+        );
+        assert!(
+            html.contains("<tr><th>persist</th><td>30</td><td>40</td><td>0</td><td>0</td></tr>"),
+            "the row under that heading is the p50 rank: {html}"
+        );
+        assert!(
+            !html.contains("<th>stage</th><th>median</th>"),
+            "the stage column must not claim a median: {html}"
+        );
+    }
 
     #[test]
     fn category_accuracy_and_graded_count_are_consistent() {

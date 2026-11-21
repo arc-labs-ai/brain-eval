@@ -49,6 +49,12 @@ fn score_breakdown(correct: usize, partial: usize, incorrect: usize, graded: usi
 /// The heading over the label column, and the floor on that column's width.
 const CATEGORY_HEADING: &str = "category";
 
+/// The floor on the per-dimension label column.
+///
+/// `QuestionType::tag` reaches 17 characters at `context_execution`, so every
+/// tag in the closed set fits this width and the column only ever widens.
+const DIMENSION_LABEL_FLOOR: usize = 18;
+
 /// The table's label for one category: the dataset's own id, or `untagged`
 /// where the dataset gave none, and what that id means in this report.
 fn category_label(category: &crate::bench::report::category::CategoryMetrics) -> String {
@@ -156,11 +162,20 @@ pub(crate) fn per_dimension_block(
     );
     let mut entries: Vec<(&String, &DimensionMetrics)> = dimensions.iter().collect();
     entries.sort_by(|a, b| a.0.cmp(b.0));
+    // The label column is measured from the tags it holds, floored at
+    // `DIMENSION_LABEL_FLOOR`. A tag wider than its column pushes that row's
+    // accuracy right while every other row's stays put, and the accuracy
+    // column is the only thing holding this table in line.
+    let width = entries
+        .iter()
+        .map(|(tag, _)| tag.chars().count())
+        .chain(std::iter::once(DIMENSION_LABEL_FLOOR))
+        .max()
+        .unwrap_or(DIMENSION_LABEL_FLOOR);
     for (tag, d) in entries {
         let _ = writeln!(
             out,
-            "  {:<18} {}  ({})",
-            tag,
+            "  {tag:<width$} {}  ({})",
             d.accuracy
                 .map_or("not covered".to_owned(), |value| format!("{value:.4}")),
             score_breakdown(d.correct, d.partial, d.incorrect, d.graded_count)
@@ -460,5 +475,44 @@ mod tests {
         assert!(block.contains("not covered"), "{block}");
         assert!(block.contains("no graded questions"), "{block}");
         assert!(!block.contains("0.0000"), "{block}");
+    }
+
+    /// `QuestionType::tag` reaches 17 characters at `context_execution`, one
+    /// short of the width this table declared. A tag past it pushed its own
+    /// row's accuracy right while every other row's stayed put, which is the
+    /// alignment this table rests on.
+    #[test]
+    fn a_wide_dimension_tag_keeps_the_accuracy_column_in_line() {
+        let mut dimensions = dimension("context_execution", Some(0.42), 8, 0, 2);
+        dimensions.extend(dimension(
+            "a_much_longer_dimension_tag",
+            Some(0.80),
+            8,
+            0,
+            2,
+        ));
+        let block = per_dimension_block(&dimensions, None);
+        let columns: Vec<usize> = block
+            .lines()
+            .filter(|line| line.ends_with("(8/10 correct, no partial credit)"))
+            .map(|line| line.find("0.").expect("the row carries an accuracy"))
+            .collect();
+        assert_eq!(columns.len(), 2, "two dimension rows: {block}");
+        assert_eq!(
+            columns[0], columns[1],
+            "both rows' accuracy sits in one column, got {columns:?}: {block}"
+        );
+        assert!(
+            block.contains("a_much_longer_dimension_tag 0.8000"),
+            "the label is printed in full: {block}"
+        );
+
+        // Every real tag fits the floor, so a table of them prints unchanged.
+        let narrow =
+            per_dimension_block(&dimension("context_execution", Some(0.42), 8, 0, 2), None);
+        assert!(
+            narrow.contains("  context_execution  0.4200  (8/10 correct, no partial credit)"),
+            "the floor keeps the column where it was declared: {narrow}"
+        );
     }
 }

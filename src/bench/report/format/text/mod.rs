@@ -294,6 +294,68 @@ mod stability_presentation_tests {
         );
     }
 
+    /// Every line of this block shares one label column, and the figure names
+    /// are not bounded by the width it declared: `committed_precision` is 19
+    /// characters. At a declared 18 that one line's colon sat a column right
+    /// of every figure beside it, which is the alignment the block rests on.
+    ///
+    /// The floor is the other half: with no label past it the colon stays in
+    /// the column the block's hand-padded `accuracy` and `ingestion errors`
+    /// lines put it, which is column 20.
+    #[test]
+    fn the_stability_label_column_holds_every_line_in_one_place() {
+        /// Where each label line in the block puts its colon.
+        fn label_colons(text: &str) -> Vec<usize> {
+            text.lines()
+                .filter(|line| {
+                    line.contains(": repetitions ")
+                        || (line.contains(": NO SPREAD — ") && !line.contains("signal figure"))
+                })
+                .map(|line| line.find(':').expect("a label line carries a colon"))
+                .collect()
+        }
+
+        let mut report = repeated_report();
+        report
+            .stability
+            .as_mut()
+            .expect("the fixture repeats")
+            .headline
+            .insert(
+                "committed_precision".to_owned(),
+                metric_stability(&[Some(0.60), Some(0.64)], 0.5).expect("two repetitions"),
+            );
+        let wide = render(&report, "wide-figure-name");
+        assert!(
+            wide.contains("  committed_precision: repetitions"),
+            "the widest label is printed in full: {wide}"
+        );
+        let columns = label_colons(&wide);
+        assert_eq!(
+            columns.len(),
+            3,
+            "two bounded figures and one unbounded: {wide}"
+        );
+        assert!(
+            columns.iter().all(|column| *column == columns[0]),
+            "a wide figure name moves the whole column, got {columns:?}: {wide}"
+        );
+
+        let narrow = render(&repeated_report(), "narrow-figure-names");
+        let narrow_columns = label_colons(&narrow);
+        assert!(!narrow_columns.is_empty(), "{narrow}");
+        assert!(
+            narrow_columns.iter().all(|column| *column == 20),
+            "the floor keeps the column the fixed labels use, got {narrow_columns:?}: {narrow}"
+        );
+        assert!(
+            narrow
+                .lines()
+                .any(|line| line.starts_with("accuracy  ") && line.find(':') == Some(20)),
+            "the fixed label this floor is measured against: {narrow}"
+        );
+    }
+
     /// A published figure with no spread must carry the reason it has none.
     /// The families the scope note names in aggregate are not repeated here.
     #[test]
@@ -844,5 +906,72 @@ mod write_path_caveat_tests {
         let text = render(&report, "absent");
         assert!(!text.contains("DRAIN"), "{text}");
         assert!(!text.contains("EXTRACTION"), "{text}");
+    }
+}
+
+/// The encode stage latency table, whose figures are the truncating ranks
+/// `aggregate_stage_latency` computes rather than any average.
+#[cfg(test)]
+mod stage_latency_tests {
+    use crate::bench::report::format::Reporter;
+    use crate::bench::report::shape::{BenchmarkMeta, BenchmarkReport};
+    use crate::bench::score::metrics::compute_full_metrics;
+    use crate::bench::score::stats::{aggregate_stage_latency, StageLatencySample};
+
+    /// One healthy observation of `stage`.
+    fn stage_sample(stage: &str, latency_us: u64) -> StageLatencySample {
+        StageLatencySample {
+            stage: stage.to_owned(),
+            latency_us,
+            failed: false,
+            timed_out: false,
+        }
+    }
+
+    /// The first figure of this table is the p50 order statistic, never the
+    /// mean of two middle observations. Four durations settle it: the rank
+    /// answers 30 where a median answers 25, so a column headed `median`
+    /// named a figure the aggregator does not compute.
+    ///
+    /// The row's bytes are pinned whole: `p50` and `p95` are labels of one
+    /// width, so the two figure columns line up with each other.
+    #[test]
+    fn the_stage_table_names_the_percentile_it_prints() {
+        let mut report = BenchmarkReport::build(
+            BenchmarkMeta::new("locomo", "LoCoMo", "", "heuristic", 0),
+            compute_full_metrics(&[], &[]),
+            Vec::new(),
+            Vec::new(),
+            Vec::new(),
+        );
+        report.write_stage_latency = aggregate_stage_latency(&[
+            stage_sample("persist", 10),
+            stage_sample("persist", 20),
+            stage_sample("persist", 30),
+            stage_sample("persist", 40),
+        ]);
+        let out = std::env::temp_dir().join(format!(
+            "brain-eval-text-stage-latency-{}.txt",
+            std::process::id()
+        ));
+        super::TextReporter.write(&report, &out).expect("write");
+        let text = std::fs::read_to_string(&out).expect("read back");
+        let _ = std::fs::remove_file(&out);
+
+        let table = text
+            .split_once("Encode stage latency (per-memory trace, µs)\n")
+            .expect("the stage table renders")
+            .1;
+        let rows: Vec<&str> = table.lines().take(2).collect();
+        assert_eq!(rows[0], "------------------------------------------");
+        assert_eq!(
+            rows[1],
+            "  persist          p50       30  p95       40  failures    0  timeouts    0"
+        );
+        assert!(
+            !rows[1].contains("median"),
+            "the figure is the p50 rank, not a median: {}",
+            rows[1]
+        );
     }
 }

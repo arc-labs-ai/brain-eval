@@ -39,9 +39,17 @@ pub(super) fn stability_verdict(scope: RepeatScope, metric: &MetricStability) ->
 
 /// One headline figure's line: the repetitions behind it, its spread, its
 /// median, the basis that spread rests on, and the gate's verdict on it.
-pub(super) fn spread_line(name: &str, scope: RepeatScope, metric: &MetricStability) -> String {
+///
+/// `width` is the label column the whole block shares, so one wide figure
+/// name moves every line's colon rather than only its own.
+pub(super) fn spread_line(
+    name: &str,
+    scope: RepeatScope,
+    metric: &MetricStability,
+    width: usize,
+) -> String {
     format!(
-        "  {name:<18}: repetitions {:?}  spread {:.4}  median {:.4}  {}{}  {}",
+        "  {name:<width$}: repetitions {:?}  spread {:.4}  median {:.4}  {}{}  {}",
         metric.repetitions,
         metric.spread,
         metric.median,
