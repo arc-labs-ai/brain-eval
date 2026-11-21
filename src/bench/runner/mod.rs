@@ -63,7 +63,7 @@ use crate::bench::score::metrics::{compute_full_metrics, ConversationWriteCounts
 use crate::bench::score::stats::{aggregate_stage_latency, StageLatencySample};
 use crate::bench::space_manifest::{ConversationIngest, CorpusFingerprint, SpaceManifest};
 use crate::bench::synthesize::{synthesize_answer, SynthOutput};
-use crate::client::drain::drain_write_path;
+use crate::client::drain::{drain_write_path_declared, merge_declared_stages, DeclaredStageLedger};
 use crate::client::harness::{BrainEvalHarness, RecallOutcome};
 use crate::client::metrics::PrometheusMetrics;
 use brain_db_sdk::wire::types::WaitMode;
@@ -399,6 +399,11 @@ impl EvalRunner {
         // and server-wide, so the last conversation's plateau is the most
         // complete snapshot for the run.
         let mut last_drain: Option<DrainBarrierStats> = None;
+        // What this run's writes declared outstanding at ENCODE and how much
+        // of it the completion stream reported, accumulated over every
+        // conversation. This is the only evidence keyed to the LSNs this run
+        // wrote; the drain barrier's other inputs are server-wide.
+        let mut declared_stages = Some(DeclaredStageLedger::default());
 
         // What phase 1 (connect + ingest) hands to phase 2 (read back and
         // judge). The connection is deliberately NOT carried: phase 2
@@ -743,6 +748,7 @@ impl EvalRunner {
                     }
                 }
             }
+            declared_stages = merge_declared_stages(declared_stages, o.cw.declared_stages);
             match (o.space_id, o.failure) {
                 (Some(space_id), None) => {
                     if !is_read_only {
@@ -1046,7 +1052,15 @@ impl EvalRunner {
                 // because the metrics endpoint never answered and one that
                 // stopped with the queues full are the same boolean and
                 // different problems, and only the verdict says which.
-                let out = drain_write_path(addr, "all-conversations").await;
+                //
+                // The ledger is what lets the verdict speak about THIS run's
+                // writes: a stage one of them declared and never reported
+                // refuses settlement no matter what the server-wide gauge
+                // says, because an empty queue then means the work was
+                // dropped rather than done.
+                let out =
+                    drain_write_path_declared(addr, "all-conversations", declared_stages.as_ref())
+                        .await;
                 if !out.settled() {
                     println!(
                         "eval: write-path drain did not settle — {} (waited {} ms){}",

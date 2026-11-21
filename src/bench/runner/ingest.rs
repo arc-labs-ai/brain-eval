@@ -8,6 +8,7 @@ use super::provision::is_missing_llm_credential;
 use crate::bench::core::instance::EvalInstance;
 use crate::bench::core::outcome::{AnswerKind, QuestionResult, Verdict};
 use crate::bench::report::run_report::QuestionRecord;
+use crate::client::drain::{merge_declared_stages, DeclaredStageLedger};
 use crate::client::harness::BrainEvalHarness;
 use brain_db_sdk::wire::types::{WaitMode, WireMemoryId};
 
@@ -22,6 +23,11 @@ pub(super) struct IngestAggregate {
     stored_ids: Vec<WireMemoryId>,
     memory_lifecycles: Vec<crate::client::harness::MemoryWriteLifecycle>,
     completion_observation_incomplete: bool,
+    /// What this conversation's writes declared outstanding and how much of
+    /// it the completion stream reported. `None` when any session wrote with
+    /// no subscription open, which is an absence of evidence rather than
+    /// evidence of outstanding work.
+    declared_stages: Option<DeclaredStageLedger>,
     /// Brain refuses all writes in this namespace until its LLM credential is
     /// registered, so the benchmark cannot produce a meaningful result.
     pub(super) missing_llm_credential: bool,
@@ -39,6 +45,7 @@ pub(super) async fn ingest_sessions(
     let mut stored_ids: Vec<WireMemoryId> = Vec::new();
     let mut memory_lifecycles = Vec::new();
     let mut completion_observation_incomplete = false;
+    let mut declared_stages = Some(DeclaredStageLedger::default());
     let mut missing_llm_credential = false;
 
     for session in &inst.sessions {
@@ -46,6 +53,8 @@ pub(super) async fn ingest_sessions(
             Ok(out) => {
                 total_latency_ms = total_latency_ms.saturating_add(out.latency_ms);
                 attempted = attempted.saturating_add(out.attempted);
+                declared_stages =
+                    merge_declared_stages(declared_stages, out.declared_stage_ledger());
                 stored_ids.extend(out.stored_ids);
                 memory_lifecycles.extend(out.memory_lifecycles);
                 completion_observation_incomplete |= out.completion_incomplete;
@@ -74,6 +83,7 @@ pub(super) async fn ingest_sessions(
         stored_ids,
         memory_lifecycles,
         completion_observation_incomplete,
+        declared_stages,
         missing_llm_credential,
     }
 }
@@ -90,10 +100,17 @@ pub(super) struct ConvWrite {
     pub(super) stored_ids: Vec<WireMemoryId>,
     pub(super) memory_lifecycles: Vec<crate::client::harness::MemoryWriteLifecycle>,
     pub(super) completion_observation_incomplete: bool,
+    /// Declared-stage evidence for the write-drain barrier, or `None` when a
+    /// session wrote with no subscription open.
+    pub(super) declared_stages: Option<DeclaredStageLedger>,
 }
 
 impl ConvWrite {
     /// A read-only reconnect performed no write.
+    ///
+    /// Its ledger is empty rather than absent: a conversation that wrote
+    /// nothing declared nothing and missed nothing, so it must not erase
+    /// the event evidence the conversations that did write produced.
     pub(super) fn skipped() -> Self {
         Self {
             latency_ms: 0,
@@ -104,6 +121,7 @@ impl ConvWrite {
             stored_ids: Vec::new(),
             memory_lifecycles: Vec::new(),
             completion_observation_incomplete: false,
+            declared_stages: Some(DeclaredStageLedger::default()),
         }
     }
 
@@ -125,6 +143,7 @@ impl ConvWrite {
             stored_ids: ingest.stored_ids,
             memory_lifecycles: ingest.memory_lifecycles,
             completion_observation_incomplete: ingest.completion_observation_incomplete,
+            declared_stages: ingest.declared_stages,
         }
     }
 }

@@ -7,6 +7,7 @@ use brain_db_sdk::EncodeBuilder;
 use tracing::info;
 
 use crate::bench::core::instance::TurnRecord;
+use crate::client::drain::DeclaredStageLedger;
 
 use super::stages::{
     drain_stage_events, drain_stage_events_until_settled, pending_in_flight,
@@ -68,6 +69,7 @@ impl BrainEvalHarness {
             completion_incomplete = true;
             None
         };
+        let stage_events_subscribed = subscription.is_some();
         let progress_start = Instant::now();
         let total = turns
             .iter()
@@ -169,6 +171,7 @@ impl BrainEvalHarness {
             latency_ms,
             memory_lifecycles,
             completion_incomplete,
+            stage_events_subscribed,
         })
     }
 }
@@ -193,6 +196,38 @@ pub struct IngestOutcome {
     /// Whether completion observation was unavailable or ended before all
     /// pending stages could be reconciled.
     pub completion_incomplete: bool,
+    /// Whether a stage-completion subscription was ever open for this
+    /// ingest. `false` means no event evidence exists either way — see
+    /// [`Self::declared_stage_ledger`].
+    pub stage_events_subscribed: bool,
+}
+
+impl IngestOutcome {
+    /// What this ingest's writes declared outstanding, and how much of it
+    /// the completion stream reported, for the write-drain barrier.
+    ///
+    /// `None` when no subscription was ever open: no stage was observed, so
+    /// the absence of completions is an absence of evidence rather than
+    /// evidence of outstanding work, and the barrier must fall back to the
+    /// metrics path rather than charge the run for a stage nobody was
+    /// listening for.
+    #[must_use]
+    pub fn declared_stage_ledger(&self) -> Option<DeclaredStageLedger> {
+        if !self.stage_events_subscribed {
+            return None;
+        }
+        let mut ledger = DeclaredStageLedger::default();
+        for lifecycle in &self.memory_lifecycles {
+            ledger.record_write(
+                lifecycle.pending_stages.len(),
+                lifecycle.unobserved_pending_stage_count(),
+            );
+        }
+        if self.completion_incomplete {
+            ledger.mark_observation_incomplete();
+        }
+        Some(ledger)
+    }
 }
 
 const PROGRESS_EVERY: u64 = 10;
@@ -236,4 +271,106 @@ fn log_ingest_progress(
         eta_secs,
         "ingest progress"
     );
+}
+
+#[cfg(test)]
+mod declared_stage_ledger_tests {
+    use brain_db_sdk::wire::types::{StageKind, StageOutcome};
+
+    use super::IngestOutcome;
+    use crate::client::harness::{MemoryStageCompletion, MemoryWriteLifecycle};
+
+    fn lifecycle(lsn: u64, declared: &[StageKind], observed: &[StageKind]) -> MemoryWriteLifecycle {
+        MemoryWriteLifecycle {
+            memory_id: u128::from(lsn),
+            lsn,
+            text_sha256: String::new(),
+            issued_at_unix_nanos: 0,
+            returned_at_unix_nanos: 0,
+            pending_stages: declared.to_vec(),
+            total_latency_us: None,
+            stages: Vec::new(),
+            observed_completions: observed
+                .iter()
+                .map(|stage_kind| MemoryStageCompletion {
+                    stage_kind: *stage_kind,
+                    outcome: StageOutcome::Ok,
+                    observed_at_unix_nanos: 1,
+                })
+                .collect(),
+        }
+    }
+
+    fn outcome(
+        lifecycles: Vec<MemoryWriteLifecycle>,
+        subscribed: bool,
+        incomplete: bool,
+    ) -> IngestOutcome {
+        IngestOutcome {
+            stored_ids: Vec::new(),
+            stored_texts: Vec::new(),
+            attempted: u64::try_from(lifecycles.len()).unwrap_or(u64::MAX),
+            deduplicated: 0,
+            latency_ms: 0,
+            memory_lifecycles: lifecycles,
+            completion_incomplete: incomplete,
+            stage_events_subscribed: subscribed,
+        }
+    }
+
+    #[test]
+    fn every_declared_stage_reported_proves_completion() {
+        let out = outcome(
+            vec![
+                lifecycle(1, &[StageKind::Extractor], &[StageKind::Extractor]),
+                lifecycle(
+                    2,
+                    &[StageKind::Extractor, StageKind::Hype],
+                    &[StageKind::Extractor, StageKind::Hype],
+                ),
+            ],
+            true,
+            false,
+        );
+        let ledger = out
+            .declared_stage_ledger()
+            .expect("a subscription was open");
+        assert_eq!(ledger.writes, 2);
+        assert_eq!(ledger.declared, 3);
+        assert_eq!(ledger.unreported, 0);
+        assert!(ledger.proves_completion());
+        assert!(!ledger.has_unreported());
+    }
+
+    #[test]
+    fn a_declared_stage_that_never_reported_refuses_completion() {
+        let out = outcome(
+            vec![lifecycle(
+                1,
+                &[StageKind::Extractor, StageKind::Hype],
+                &[StageKind::Extractor],
+            )],
+            true,
+            true,
+        );
+        let ledger = out
+            .declared_stage_ledger()
+            .expect("a subscription was open");
+        assert_eq!(ledger.unreported, 1);
+        assert!(!ledger.proves_completion());
+        assert!(ledger.has_unreported());
+    }
+
+    /// With no subscription there is no event evidence, and the absence must
+    /// not read as an outstanding stage: the barrier falls back to the
+    /// metrics path instead.
+    #[test]
+    fn an_unsubscribed_ingest_yields_no_ledger() {
+        let out = outcome(
+            vec![lifecycle(1, &[StageKind::Extractor], &[])],
+            false,
+            true,
+        );
+        assert_eq!(out.declared_stage_ledger(), None);
+    }
 }

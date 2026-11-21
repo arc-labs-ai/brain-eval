@@ -1,7 +1,12 @@
 //! The server-reported write lifecycle of one encode, and the SUBSCRIBE
 //! stream the background stage completions arrive on.
+//!
+//! A completion event is keyed by the `lsn` of the write that declared the
+//! stage, so this stream can only ever answer "did the stages THIS write
+//! declared finish?". Work no write declared — the HyPE refresh sweep in
+//! particular — has no LSN to be keyed to and never appears here.
 
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use brain_db_sdk::transport::BrainStream;
 use brain_db_sdk::wire::types::{
@@ -173,12 +178,29 @@ pub(super) async fn drain_stage_events(
     }
 }
 
+/// Wait until every stage the given writes declared has reported, logging
+/// progress from the stream the run is already subscribed to.
+///
+/// This is the long block of an ingest: the encodes are done and what is
+/// left is the server's background derivation, which on a full LoCoMo
+/// conversation runs for tens of minutes. It therefore reports progress on
+/// the same cadence as the encode loop, so a stretch with no output means a
+/// stall rather than merely a wait.
 pub(super) async fn drain_stage_events_until_settled(
     subscription: &mut Option<brain_db_sdk::Subscription<BrainStream>>,
     lifecycles: &mut [MemoryWriteLifecycle],
     incomplete: &mut bool,
 ) {
     const COMPLETION_WAIT: Duration = Duration::from_secs(30);
+    let mut progress = StageProgress::new();
+    let outstanding_at_entry = pending_in_flight(lifecycles);
+    if outstanding_at_entry > 0 {
+        tracing::info!(
+            writes = lifecycles.len(),
+            writes_outstanding = outstanding_at_entry,
+            "waiting for declared stage completions"
+        );
+    }
     while pending_in_flight(lifecycles) > 0 && subscription.is_some() {
         let next = {
             let Some(subscription_ref) = subscription.as_mut() else {
@@ -188,8 +210,17 @@ pub(super) async fn drain_stage_events_until_settled(
         };
         match next {
             Ok(Some(Ok(event))) => {
-                if event.event_type == EventType::StageCompleted {
-                    record_stage_event(lifecycles, &event);
+                if event.event_type == EventType::StageCompleted
+                    && record_stage_event(lifecycles, &event)
+                    && progress.line_due()
+                {
+                    tracing::info!(
+                        completions = progress.observed,
+                        writes = lifecycles.len(),
+                        writes_outstanding = pending_in_flight(lifecycles),
+                        elapsed_secs = progress.elapsed_secs(),
+                        "stage completion progress"
+                    );
                 }
             }
             Ok(Some(Err(error))) => {
@@ -197,7 +228,23 @@ pub(super) async fn drain_stage_events_until_settled(
                 *incomplete = true;
                 *subscription = None;
             }
-            Ok(None) | Err(_) => {
+            Ok(None) => {
+                tracing::warn!(
+                    completions = progress.observed,
+                    writes_outstanding = pending_in_flight(lifecycles),
+                    elapsed_secs = progress.elapsed_secs(),
+                    "stage completion stream closed with declared stages outstanding"
+                );
+                *incomplete = true;
+                *subscription = None;
+            }
+            Err(_) => {
+                tracing::warn!(
+                    completions = progress.observed,
+                    writes_outstanding = pending_in_flight(lifecycles),
+                    waited_secs = COMPLETION_WAIT.as_secs(),
+                    "no stage completion arrived within the wait; declared stages outstanding"
+                );
                 *incomplete = true;
                 *subscription = None;
             }
@@ -205,15 +252,58 @@ pub(super) async fn drain_stage_events_until_settled(
     }
     if pending_in_flight(lifecycles) > 0 {
         *incomplete = true;
+    } else if outstanding_at_entry > 0 {
+        tracing::info!(
+            completions = progress.observed,
+            writes = lifecycles.len(),
+            elapsed_secs = progress.elapsed_secs(),
+            "every declared stage reported a completion"
+        );
     }
 }
 
-fn record_stage_event(lifecycles: &mut [MemoryWriteLifecycle], event: &SubscriptionEvent) {
+/// Completions between progress lines. Matches the encode loop's cadence,
+/// so the two halves of an ingest report at the same register.
+const STAGE_PROGRESS_EVERY: u64 = 10;
+
+/// Counts recorded stage completions and says when a progress line is due.
+struct StageProgress {
+    /// Completions recorded against one of this run's writes.
+    observed: u64,
+    started: Instant,
+}
+
+impl StageProgress {
+    fn new() -> Self {
+        Self {
+            observed: 0,
+            started: Instant::now(),
+        }
+    }
+
+    /// Count one recorded completion, returning whether a progress line is
+    /// due for it.
+    fn line_due(&mut self) -> bool {
+        self.observed += 1;
+        self.observed.is_multiple_of(STAGE_PROGRESS_EVERY)
+    }
+
+    fn elapsed_secs(&self) -> f64 {
+        self.started.elapsed().as_secs_f64()
+    }
+}
+
+/// Record one completion against the write that declared the stage.
+///
+/// Returns whether the event belonged to one of these writes: an event is
+/// keyed to a specific `lsn`, so a completion for any other write — or for
+/// work no write declared — is not this set's business and is dropped.
+fn record_stage_event(lifecycles: &mut [MemoryWriteLifecycle], event: &SubscriptionEvent) -> bool {
     let Some(stage_kind) = event.stage_kind else {
-        return;
+        return false;
     };
     let Some(stage_outcome) = event.stage_outcome else {
-        return;
+        return false;
     };
     if let Some(lifecycle) = lifecycles
         .iter_mut()
@@ -224,7 +314,9 @@ fn record_stage_event(lifecycles: &mut [MemoryWriteLifecycle], event: &Subscript
             outcome: stage_outcome,
             observed_at_unix_nanos: wall_clock_nanos(),
         });
+        return true;
     }
+    false
 }
 
 fn stable_text_hash(text: &str) -> String {
@@ -234,8 +326,89 @@ fn stable_text_hash(text: &str) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::{MemoryStageCompletion, MemoryWriteLifecycle};
-    use brain_db_sdk::wire::types::{StageKind, StageOutcome};
+    use super::{record_stage_event, MemoryStageCompletion, MemoryWriteLifecycle, StageProgress};
+    use brain_db_sdk::wire::types::{
+        EventType, MemoryKindWire, StageKind, StageOutcome, SubscriptionEvent,
+    };
+
+    fn lifecycle(lsn: u64, pending: Vec<StageKind>) -> MemoryWriteLifecycle {
+        MemoryWriteLifecycle {
+            memory_id: 1,
+            lsn,
+            text_sha256: String::new(),
+            issued_at_unix_nanos: 0,
+            returned_at_unix_nanos: 0,
+            pending_stages: pending,
+            total_latency_us: None,
+            stages: Vec::new(),
+            observed_completions: Vec::new(),
+        }
+    }
+
+    fn stage_completed(lsn: u64, stage_kind: StageKind) -> SubscriptionEvent {
+        SubscriptionEvent {
+            event_type: EventType::StageCompleted,
+            memory_id: 1,
+            session_id: 0,
+            text: String::new(),
+            kind: MemoryKindWire::Episodic,
+            salience: 0.0,
+            timestamp_unix_nanos: 0,
+            lsn,
+            graph_payload: None,
+            edge_payload: None,
+            stage_kind: Some(stage_kind),
+            stage_outcome: Some(StageOutcome::Ok),
+            stage_payload: None,
+        }
+    }
+
+    /// An event is keyed to the write that declared the stage. A completion
+    /// for any other LSN — including work no write in this set declared —
+    /// is not evidence about these writes and must not be counted as such.
+    #[test]
+    fn a_completion_for_a_foreign_lsn_is_not_recorded() {
+        let mut lifecycles = vec![lifecycle(7, vec![StageKind::Extractor])];
+        assert!(!record_stage_event(
+            &mut lifecycles,
+            &stage_completed(8, StageKind::Extractor)
+        ));
+        assert!(lifecycles[0].has_unobserved_pending_stage());
+        assert!(record_stage_event(
+            &mut lifecycles,
+            &stage_completed(7, StageKind::Extractor)
+        ));
+        assert!(!lifecycles[0].has_unobserved_pending_stage());
+    }
+
+    /// Progress is reported on the encode loop's cadence, so the derivation
+    /// wait cannot go silent for tens of minutes the way it did on the full
+    /// LoCoMo run.
+    #[test]
+    fn a_progress_line_is_due_every_tenth_completion() {
+        let mut progress = StageProgress::new();
+        for completion in 1..=9u64 {
+            assert!(
+                !progress.line_due(),
+                "a progress line was due at completion {completion}"
+            );
+        }
+        assert!(
+            progress.line_due(),
+            "no progress line was due at the tenth completion"
+        );
+        for completion in 11..=19u64 {
+            assert!(
+                !progress.line_due(),
+                "a progress line was due at completion {completion}"
+            );
+        }
+        assert!(
+            progress.line_due(),
+            "no progress line was due at the twentieth completion"
+        );
+        assert_eq!(progress.observed, 20);
+    }
 
     #[test]
     fn pending_stage_is_in_flight_until_completion_is_observed() {

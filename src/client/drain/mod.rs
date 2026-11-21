@@ -42,6 +42,38 @@
 //! 0.6482 and 0.6734 — a monotone climb over a store that was still
 //! settling. A post-read verdict cannot save the run it belongs to; it can
 //! only disqualify it, which is the point.
+//!
+//! # Two kinds of evidence, answering two different questions
+//!
+//! The wait reads two independent sources, and neither subsumes the other:
+//!
+//! - **The run's own writes.** Every ENCODE acknowledgement names the
+//!   background stages still outstanding for that write, and every
+//!   `StageCompleted` event is keyed to the LSN of the write that declared
+//!   them. A [`DeclaredStageLedger`] of those two facts answers "did the
+//!   stages THESE writes declared finish?" exactly, for exactly those
+//!   writes. It cannot answer anything else, because nothing else has an
+//!   LSN to be keyed to.
+//! - **The server's own counters.** The queue-depth gauge and the extractor
+//!   counters are server-wide and LSN-free, so they are the only evidence
+//!   about work no write asked for. The HyPE refresh sweep is that work: it
+//!   regenerates the question vectors of memories whose declared stages
+//!   completed long ago, under a subscription that has already been
+//!   unsubscribed, which is how three read-only runs over one corpus drifted
+//!   0.6281 → 0.6482 → 0.6734 with a healthy event stream throughout.
+//!
+//! So the ledger decides what the queue-depth proxy and the counter-plateau
+//! guess were standing in for, and nothing more. It can settle a wait
+//! ([`DrainVerdict::StagesCompleted`]) and it can refuse one the metrics
+//! would have settled ([`DrainVerdict::StagesUnreported`]), but the HyPE
+//! quiescence window still gates every settlement — because that window is
+//! the only bound available for a sweep no LSN declared, and
+//! [`DRAIN_HYPE_QUIET_POLLS`] is explicit that a bound is not a proof.
+//! Closing that gap needs a server-side counter of completed sweep passes,
+//! which the server does not expose.
+//!
+//! A caller with no ledger ([`drain_write_path`]) gets the metrics path
+//! alone and the same verdicts it always got.
 
 use std::net::SocketAddr;
 
@@ -49,11 +81,13 @@ use tracing::warn;
 
 use crate::client::metrics::PrometheusMetrics;
 
+mod declared;
 mod gauges;
 mod verdict;
 
 use gauges::busy_label;
 
+pub use declared::{merge_declared_stages, DeclaredStageLedger};
 pub use gauges::{pending_by_worker, pending_write_work, DRAIN_WORKERS};
 pub use verdict::{
     DrainBarrierStats, DrainLimits, DrainNotSettled, DrainOutcome, DrainVerdict,
@@ -89,23 +123,66 @@ pub async fn wait_for_write_flush(metrics_addr: SocketAddr, conv: &str) -> Drain
     drain_write_path(metrics_addr, conv).await.stats
 }
 
-/// Wait for the write pipeline with the production limits, returning the
-/// full [`DrainOutcome`].
+/// Wait for the write pipeline with the production limits and no
+/// declared-stage evidence, returning the full [`DrainOutcome`].
+///
+/// For callers that did not write through a subscribed harness and so have
+/// no [`DeclaredStageLedger`] to offer: the verdict then rests on the
+/// metrics path alone. A caller that does have one wants
+/// [`drain_write_path_declared`], whose verdict can name the run's own
+/// writes instead of a server-wide proxy for them.
 pub async fn drain_write_path(metrics_addr: SocketAddr, conv: &str) -> DrainOutcome {
-    drain_write_path_with(metrics_addr, conv, DrainLimits::DEFAULT).await
+    drain_write_path_with(metrics_addr, conv, DrainLimits::DEFAULT, None).await
+}
+
+/// Wait for the write pipeline with the production limits, deciding from the
+/// completion events this run's own writes declared where it can.
+///
+/// `declared` is `None` when no subscription was ever opened, which is an
+/// absence of evidence rather than evidence of outstanding work — see
+/// [`merge_declared_stages`].
+pub async fn drain_write_path_declared(
+    metrics_addr: SocketAddr,
+    conv: &str,
+    declared: Option<&DeclaredStageLedger>,
+) -> DrainOutcome {
+    drain_write_path_with(metrics_addr, conv, DrainLimits::DEFAULT, declared).await
 }
 
 /// Wait for the write pipeline under an explicit [`DrainLimits`].
 ///
-/// Reads `brain_worker_pending_work` — the scheduler's own queue depth —
-/// and returns once every write-path worker reports an empty queue for
-/// [`DrainLimits::stable_polls`] consecutive polls AND no HyPE question
-/// vector has been written for [`DrainLimits::hype_quiet_polls`] of them.
-/// The second condition is not redundant: the HyPE refresh sweep runs
-/// inside the extractor's own cycle and leaves no queue depth behind, so
-/// queue depth alone reports a corpus settled while its question vectors
-/// are still being regenerated under the read path
-/// ([`DRAIN_HYPE_QUIET_POLLS`]).
+/// Three ways to stop waiting, and the precedence between them is the
+/// design:
+///
+/// 1. A [`DeclaredStageLedger`] that [`DeclaredStageLedger::proves_completion`]
+///    settles as [`DrainVerdict::StagesCompleted`] once the HyPE quiescence
+///    window is satisfied, without consulting the queue gauge at all: the
+///    declared work is proved finished for the exact LSNs this run wrote,
+///    and queued work no write in this run declared is not this run's
+///    barrier.
+/// 2. Otherwise the metrics path decides, exactly as it did before there was
+///    a ledger. It reads `brain_worker_pending_work` — the scheduler's own
+///    queue depth — and settles once every write-path worker reports an
+///    empty queue for [`DrainLimits::stable_polls`] consecutive polls AND no
+///    HyPE question vector has been written for
+///    [`DrainLimits::hype_quiet_polls`] of them. The second condition is not
+///    redundant: the HyPE refresh sweep runs inside the extractor's own
+///    cycle and leaves no queue depth behind, so queue depth alone reports a
+///    corpus settled while its question vectors are still being regenerated
+///    under the read path ([`DRAIN_HYPE_QUIET_POLLS`]).
+/// 3. At the moment the metrics path would settle — and only then — a ledger
+///    that [`DeclaredStageLedger::has_unreported`] turns that settlement
+///    into [`DrainVerdict::StagesUnreported`]. The server going quiet with a
+///    declared stage still unreported is the work being dropped rather than
+///    done, which is the settlement this barrier used to claim and must not.
+///
+/// The ledger overrides a settlement and never pre-empts a give-up: the
+/// report keeps one verdict, and "the queues still held work" or "the
+/// metrics endpoint never answered" each say more about a run than an
+/// unreported stage does, while disqualifying it just as firmly.
+///
+/// The HyPE condition gates every settlement, because the sweep belongs to
+/// no LSN and so lies outside what any ledger can prove.
 ///
 /// This used to infer settlement from `brain_extractor_items_written_total`
 /// going unchanged for 60 s, polled every 5 s, with a 30 s floor. That is a
@@ -128,6 +205,7 @@ pub async fn drain_write_path_with(
     metrics_addr: SocketAddr,
     conv: &str,
     limits: DrainLimits,
+    declared: Option<&DeclaredStageLedger>,
 ) -> DrainOutcome {
     let started = std::time::Instant::now();
     let mut stable: u32 = 0;
@@ -149,6 +227,10 @@ pub async fn drain_write_path_with(
     let mut hype_last: Option<u64> = None;
     let mut hype_quiet: u32 = 0;
     let mut hype_written: u64 = 0;
+    // The ledger is the run's finished writes, so it does not change during
+    // the wait and both readings of it are taken once.
+    let event_proof = declared.is_some_and(DeclaredStageLedger::proves_completion);
+    let declared_unreported = declared.is_some_and(DeclaredStageLedger::has_unreported);
 
     while started.elapsed() < limits.max_wait {
         // A scrape failure is transient: skip the poll without resetting
@@ -196,31 +278,35 @@ pub async fn drain_write_path_with(
             } else {
                 stable = 0;
             }
-            if started.elapsed() >= limits.min_wait
-                && stable >= limits.stable_polls
-                && hype_quiet >= limits.hype_quiet_polls
-            {
-                tracing::info!(
-                    conversation = %conv,
-                    extracted = ex,
-                    statement_rows_embedded = em,
-                    hype_written,
-                    waited_ms = started.elapsed().as_millis() as u64,
-                    "async write pipeline flushed (queue depth + HyPE quiescence)"
-                );
-                return DrainOutcome {
-                    stats: DrainBarrierStats {
-                        extractor_items_written: Some(ex),
-                        statement_rows_embedded: Some(em),
-                        flushed: true,
-                        verdict: Some(DrainVerdict::QueuesEmpty),
-                    },
-                    verdict: DrainVerdict::QueuesEmpty,
-                    waited_ms: started.elapsed().as_millis() as u64,
-                    pending_at_end: Some(0.0),
-                    busy_workers: Vec::new(),
-                    hype_written,
-                };
+        }
+
+        let floor_reached = started.elapsed() >= limits.min_wait;
+        let hype_quiescent = hype_quiet >= limits.hype_quiet_polls;
+        // What ends the wait on this poll, if anything.
+        //
+        // The declared-stage ledger decides at the gate rather than ahead of
+        // it. A stage a write declared and never reported means the queues
+        // going quiet is the work being dropped rather than done, so it
+        // overrides a SETTLEMENT — but it never pre-empts a give-up, because
+        // "the queues still held work" and "the metrics endpoint never
+        // answered" each say more about the run than this does and the
+        // report keeps only one verdict.
+        let mut ending: Option<DrainVerdict> = None;
+
+        if event_proof {
+            // The declared work is proved finished for the exact LSNs this
+            // run wrote, so the queue depth has nothing left to add. HyPE
+            // still does: the sweep belongs to no LSN.
+            if floor_reached && hype_quiescent {
+                ending = Some(DrainVerdict::StagesCompleted);
+            }
+        } else if pending.is_some() {
+            if floor_reached && stable >= limits.stable_polls && hype_quiescent {
+                ending = Some(if declared_unreported {
+                    DrainVerdict::StagesUnreported
+                } else {
+                    DrainVerdict::QueuesEmpty
+                });
             }
         } else {
             // The gauge is absent, not zero. The counter plateau is the only
@@ -236,27 +322,56 @@ pub async fn drain_write_path_with(
                 plateau_last = cur;
             }
             if cur > 0 && plateau_stable >= plateau_polls {
+                ending = Some(if declared_unreported {
+                    DrainVerdict::StagesUnreported
+                } else {
+                    DrainVerdict::CounterPlateau
+                });
+            }
+        }
+
+        if let Some(verdict) = ending {
+            let waited_ms = started.elapsed().as_millis() as u64;
+            if verdict.settled() {
                 tracing::info!(
                     conversation = %conv,
                     extracted = ex,
                     statement_rows_embedded = em,
-                    gauge_seen,
-                    "async write pipeline flushed (counter plateau fallback)"
-                );
-                return DrainOutcome {
-                    stats: DrainBarrierStats {
-                        extractor_items_written: Some(ex),
-                        statement_rows_embedded: Some(em),
-                        flushed: true,
-                        verdict: Some(DrainVerdict::CounterPlateau),
-                    },
-                    verdict: DrainVerdict::CounterPlateau,
-                    waited_ms: started.elapsed().as_millis() as u64,
-                    pending_at_end: None,
-                    busy_workers: Vec::new(),
                     hype_written,
-                };
+                    gauge_seen,
+                    waited_ms,
+                    verdict = verdict.as_str(),
+                    "async write pipeline flushed"
+                );
+            } else {
+                let ledger = declared.copied().unwrap_or_default();
+                warn!(
+                    conversation = %conv,
+                    waited_ms,
+                    writes = ledger.writes,
+                    declared_stages = ledger.declared,
+                    completed_stages = ledger.completed(),
+                    unreported_stages = ledger.unreported,
+                    observation_incomplete = ledger.observation_incomplete,
+                    pending = ?pending,
+                    busy = %busy_label(&busy_workers),
+                    verdict = verdict.as_str(),
+                    "the server went quiet with this run's declared stages outstanding"
+                );
             }
+            return DrainOutcome {
+                stats: DrainBarrierStats {
+                    extractor_items_written: Some(ex),
+                    statement_rows_embedded: Some(em),
+                    flushed: verdict.settled(),
+                    verdict: Some(verdict),
+                },
+                verdict,
+                waited_ms,
+                pending_at_end: pending,
+                busy_workers,
+                hype_written,
+            };
         }
 
         tokio::time::sleep(limits.interval).await;
@@ -318,7 +433,15 @@ mod drain_verdict_tests {
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     use tokio::net::TcpListener;
 
-    use super::{drain_write_path_with, DrainLimits, DrainVerdict};
+    use super::{drain_write_path_with, DeclaredStageLedger, DrainLimits, DrainVerdict};
+
+    /// A ledger for one write that declared `declared` stages and never saw
+    /// `unreported` of them report.
+    fn ledger(declared: usize, unreported: usize) -> DeclaredStageLedger {
+        let mut ledger = DeclaredStageLedger::default();
+        ledger.record_write(declared, unreported);
+        ledger
+    }
 
     /// Exposition text with an empty queue on every write-path worker and
     /// `hype` HyPE question vectors written so far.
@@ -409,7 +532,7 @@ mod drain_verdict_tests {
     #[tokio::test]
     async fn an_empty_queue_settles_and_is_proved() {
         let addr = stub_metrics(vec![idle_body()]).await;
-        let out = drain_write_path_with(addr, "t", fast()).await;
+        let out = drain_write_path_with(addr, "t", fast(), None).await;
         assert_eq!(out.verdict, DrainVerdict::QueuesEmpty);
         assert!(out.stats.flushed);
         assert_eq!(out.stats.verdict, Some(DrainVerdict::QueuesEmpty));
@@ -421,7 +544,7 @@ mod drain_verdict_tests {
     #[tokio::test]
     async fn a_queue_that_never_empties_is_a_refusable_failure() {
         let addr = stub_metrics(vec![busy_body(7)]).await;
-        let out = drain_write_path_with(addr, "t", fast()).await;
+        let out = drain_write_path_with(addr, "t", fast(), None).await;
         assert_eq!(out.verdict, DrainVerdict::QueuesNotEmpty);
         assert!(!out.stats.flushed);
         assert_eq!(out.pending_at_end, Some(7.0));
@@ -442,7 +565,7 @@ mod drain_verdict_tests {
     /// its reader the extractor had been racing.
     #[tokio::test]
     async fn an_unreachable_endpoint_is_never_scraped_not_unsettled() {
-        let out = drain_write_path_with(dead_addr().await, "t", fast()).await;
+        let out = drain_write_path_with(dead_addr().await, "t", fast(), None).await;
         assert_eq!(out.verdict, DrainVerdict::NeverScraped);
         assert!(!out.stats.flushed);
         assert_eq!(
@@ -462,10 +585,10 @@ mod drain_verdict_tests {
     /// admit it could not say which had happened.
     #[tokio::test]
     async fn the_stats_the_report_keeps_name_the_verdict() {
-        let unreachable = drain_write_path_with(dead_addr().await, "t", fast())
+        let unreachable = drain_write_path_with(dead_addr().await, "t", fast(), None)
             .await
             .stats;
-        let busy = drain_write_path_with(stub_metrics(vec![busy_body(7)]).await, "t", fast())
+        let busy = drain_write_path_with(stub_metrics(vec![busy_body(7)]).await, "t", fast(), None)
             .await
             .stats;
 
@@ -494,6 +617,30 @@ mod drain_verdict_tests {
         assert!(!stats.flushed);
     }
 
+    /// The wire names of the two event-path verdicts, which a later
+    /// read-only run reads back out of a `reports/*.run.json` written by the
+    /// ingest it is reusing.
+    #[test]
+    fn the_event_path_verdicts_round_trip_through_a_drain_block() {
+        for (wire, verdict, flushed) in [
+            ("stages_completed", DrainVerdict::StagesCompleted, true),
+            ("stages_unreported", DrainVerdict::StagesUnreported, false),
+        ] {
+            let json = format!(
+                r#"{{"extractor_items_written":5315,"statement_rows_embedded":369,"flushed":{flushed},"verdict":"{wire}"}}"#
+            );
+            let stats: super::DrainBarrierStats =
+                serde_json::from_str(&json).expect("a recorded drain block must parse");
+            assert_eq!(stats.verdict, Some(verdict));
+            assert_eq!(stats.flushed, flushed);
+            assert_eq!(
+                serde_json::to_value(verdict).expect("serialize"),
+                serde_json::Value::String(wire.to_owned()),
+                "the wire name an archived artifact carries"
+            );
+        }
+    }
+
     /// The case queue depth alone cannot see. Every write-path queue is
     /// empty, yet the HyPE refresh sweep keeps regenerating question
     /// vectors inside the extractor's own cycle — which is what made three
@@ -503,7 +650,7 @@ mod drain_verdict_tests {
         let bodies: Vec<String> = (0..200)
             .map(|i| idle_body_with_hype(Some(1200 + i)))
             .collect();
-        let out = drain_write_path_with(stub_metrics(bodies).await, "t", fast()).await;
+        let out = drain_write_path_with(stub_metrics(bodies).await, "t", fast(), None).await;
         assert_eq!(out.verdict, DrainVerdict::HypeStillRefreshing);
         assert!(!out.stats.flushed);
         assert_eq!(out.pending_at_end, Some(0.0), "the queues WERE empty");
@@ -514,7 +661,8 @@ mod drain_verdict_tests {
     /// A sweep that has converged must not keep the wait open.
     #[tokio::test]
     async fn a_quiescent_hype_counter_settles() {
-        let out = drain_write_path_with(stub_metrics(vec![idle_body()]).await, "t", fast()).await;
+        let out =
+            drain_write_path_with(stub_metrics(vec![idle_body()]).await, "t", fast(), None).await;
         assert_eq!(out.verdict, DrainVerdict::QueuesEmpty);
         assert_eq!(out.hype_written, 1200);
     }
@@ -525,15 +673,146 @@ mod drain_verdict_tests {
     #[tokio::test]
     async fn a_server_that_writes_no_hype_does_not_wait_for_it() {
         let addr = stub_metrics(vec![idle_body_with_hype(None)]).await;
-        let out = drain_write_path_with(addr, "t", fast()).await;
+        let out = drain_write_path_with(addr, "t", fast(), None).await;
         assert_eq!(out.verdict, DrainVerdict::QueuesEmpty);
         assert_eq!(out.hype_written, 0);
+    }
+
+    /// `fast()` with a plateau window no wait of this length can reach, so a
+    /// settled verdict on a gauge-less server can only have come from the
+    /// declared-stage ledger.
+    fn no_plateau() -> DrainLimits {
+        DrainLimits {
+            plateau_window: Duration::from_secs(60),
+            ..fast()
+        }
+    }
+
+    /// The event path in place of the plateau guess: every stage the run's
+    /// writes declared reported a completion, so the wait settles on a
+    /// server that publishes no queue-depth gauge at all and never has to
+    /// infer anything from counters standing still.
+    #[tokio::test]
+    async fn declared_stage_completions_settle_without_the_queue_gauge() {
+        let addr = stub_metrics(vec![legacy_body(369)]).await;
+        let out = drain_write_path_with(addr, "t", no_plateau(), Some(&ledger(3, 0))).await;
+        assert_eq!(out.verdict, DrainVerdict::StagesCompleted);
+        assert!(out.stats.flushed);
+        assert_eq!(out.stats.verdict, Some(DrainVerdict::StagesCompleted));
+        assert!(out.settled());
+        assert!(
+            out.proved(),
+            "a completion event for the LSN that declared the stage is proof, not inference"
+        );
+        assert!(
+            out.waited_ms < 300,
+            "waited out the plateau window instead of reading the events: {} ms",
+            out.waited_ms
+        );
+        out.require_settled()
+            .expect("every declared stage reported; the wait must pass");
+    }
+
+    /// Queued work no write in this run declared is not this run's barrier:
+    /// the ledger is keyed to this run's LSNs, and those stages are done.
+    #[tokio::test]
+    async fn declared_stage_completions_settle_past_a_queue_holding_other_work() {
+        let addr = stub_metrics(vec![busy_body(7)]).await;
+        let out = drain_write_path_with(addr, "t", fast(), Some(&ledger(2, 0))).await;
+        assert_eq!(out.verdict, DrainVerdict::StagesCompleted);
+        assert_eq!(
+            out.pending_at_end,
+            Some(7.0),
+            "the queue depth is still recorded, it just does not decide"
+        );
+    }
+
+    /// The give-up the plateau heuristic could not make. Every write-path
+    /// queue is empty and the HyPE counter is quiescent — the exact shape
+    /// that returns `flushed: true` — yet a stage this run's writes declared
+    /// never reported, so the declared derivation is not shown to have
+    /// finished and the barrier must refuse.
+    #[tokio::test]
+    async fn an_unreported_declared_stage_refuses_a_settled_verdict() {
+        let addr = stub_metrics(vec![idle_body()]).await;
+        let out = drain_write_path_with(addr, "t", fast(), Some(&ledger(3, 1))).await;
+        assert_eq!(out.verdict, DrainVerdict::StagesUnreported);
+        assert!(!out.stats.flushed);
+        assert!(!out.settled());
+        assert_eq!(out.pending_at_end, Some(0.0), "the queues WERE empty");
+        // The counters still come back, so a report of this give-up is not
+        // reduced to an unobserved write path.
+        assert_eq!(out.stats.statement_rows_embedded, Some(370));
+        assert!(out.stats.extractor_items_written.is_some());
+        let err = out.require_settled().unwrap_err();
+        assert!(
+            err.to_string().contains("not reported a completion"),
+            "{err}"
+        );
+    }
+
+    /// A completion stream that dropped cannot prove a completion it may
+    /// simply have missed, even with every declared stage apparently
+    /// accounted for.
+    #[tokio::test]
+    async fn a_dropped_completion_stream_refuses_a_settled_verdict() {
+        let mut dropped = ledger(2, 0);
+        dropped.mark_observation_incomplete();
+        let addr = stub_metrics(vec![idle_body()]).await;
+        let out = drain_write_path_with(addr, "t", fast(), Some(&dropped)).await;
+        assert_eq!(out.verdict, DrainVerdict::StagesUnreported);
+        assert!(!out.stats.flushed);
+    }
+
+    /// The ledger overrides a settlement, not a give-up. A queue that never
+    /// empties says something an unreported stage does not, and the report
+    /// keeps one verdict.
+    #[tokio::test]
+    async fn an_unreported_declared_stage_does_not_displace_a_give_up() {
+        let addr = stub_metrics(vec![busy_body(7)]).await;
+        let out = drain_write_path_with(addr, "t", fast(), Some(&ledger(3, 1))).await;
+        assert_eq!(out.verdict, DrainVerdict::QueuesNotEmpty);
+        assert!(!out.stats.flushed);
+        assert_eq!(out.busy_workers, vec![("causal_edge", 7.0)]);
+    }
+
+    /// The HyPE gap the event path cannot close. Every declared stage
+    /// reported, yet the refresh sweep is still regenerating question
+    /// vectors — work no LSN declared, so the completion stream was silent
+    /// about it the whole time. The quiescence window is the only bound
+    /// there is, and it still applies.
+    #[tokio::test]
+    async fn a_refreshing_hype_sweep_blocks_the_event_path_too() {
+        let bodies: Vec<String> = (0..200)
+            .map(|i| idle_body_with_hype(Some(1200 + i)))
+            .collect();
+        let addr = stub_metrics(bodies).await;
+        let out = drain_write_path_with(addr, "t", fast(), Some(&ledger(3, 0))).await;
+        assert_eq!(out.verdict, DrainVerdict::HypeStillRefreshing);
+        assert!(!out.stats.flushed);
+        assert!(!out.settled());
+    }
+
+    /// A ledger with nothing declared is no evidence, and must not settle a
+    /// wait that the metrics alone cannot settle.
+    #[tokio::test]
+    async fn a_ledger_with_nothing_declared_does_not_settle_the_wait() {
+        let addr = stub_metrics(vec![legacy_body(369)]).await;
+        let out = drain_write_path_with(
+            addr,
+            "t",
+            no_plateau(),
+            Some(&DeclaredStageLedger::default()),
+        )
+        .await;
+        assert_eq!(out.verdict, DrainVerdict::CountersStillMoving);
+        assert!(!out.stats.flushed);
     }
 
     #[tokio::test]
     async fn a_server_without_the_gauge_settles_on_the_counter_plateau() {
         let addr = stub_metrics(vec![legacy_body(369)]).await;
-        let out = drain_write_path_with(addr, "t", fast()).await;
+        let out = drain_write_path_with(addr, "t", fast(), None).await;
         assert_eq!(out.verdict, DrainVerdict::CounterPlateau);
         assert_eq!(
             out.stats.verdict,
@@ -548,7 +827,7 @@ mod drain_verdict_tests {
     async fn a_server_without_the_gauge_whose_counters_move_does_not_settle() {
         // Every scrape shows more embedded rows: the pipeline is working.
         let bodies: Vec<String> = (0..200).map(|i| legacy_body(300 + i)).collect();
-        let out = drain_write_path_with(stub_metrics(bodies).await, "t", fast()).await;
+        let out = drain_write_path_with(stub_metrics(bodies).await, "t", fast(), None).await;
         assert_eq!(out.verdict, DrainVerdict::CountersStillMoving);
         assert!(!out.stats.flushed);
     }
@@ -565,7 +844,7 @@ mod drain_verdict_tests {
             max_wait: Duration::from_millis(2000),
             ..fast()
         };
-        let out = drain_write_path_with(stub_metrics(bodies).await, "t", limits).await;
+        let out = drain_write_path_with(stub_metrics(bodies).await, "t", limits, None).await;
         assert_eq!(out.verdict, DrainVerdict::CounterPlateau);
         assert!(
             out.waited_ms < 1000,
@@ -581,7 +860,7 @@ mod drain_verdict_tests {
     async fn a_gauge_that_disappears_while_work_continues_reports_gauge_lost() {
         let mut bodies = vec![busy_body(5)];
         bodies.extend((0..200).map(|i| legacy_body(300 + i)));
-        let out = drain_write_path_with(stub_metrics(bodies).await, "t", fast()).await;
+        let out = drain_write_path_with(stub_metrics(bodies).await, "t", fast(), None).await;
         assert_eq!(out.verdict, DrainVerdict::GaugeLost);
         assert!(!out.stats.flushed);
     }
@@ -595,7 +874,7 @@ mod drain_verdict_tests {
             min_wait: Duration::from_millis(150),
             ..fast()
         };
-        let out = drain_write_path_with(addr, "t", limits).await;
+        let out = drain_write_path_with(addr, "t", limits, None).await;
         assert_eq!(out.verdict, DrainVerdict::QueuesEmpty);
         assert!(out.waited_ms >= 150, "returned after {} ms", out.waited_ms);
     }
