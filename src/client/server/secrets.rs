@@ -17,11 +17,11 @@ pub(super) struct SecretEnvFile {
 }
 
 impl SecretEnvFile {
-    /// Write every `(key, value)` pair as its own line.
-    ///
-    /// Plural because there are now two secrets to forward — the provider key
-    /// and the broker service key — and one file keeps them on the same 0600
-    /// lifetime rather than two paths to clean up.
+    /// Write every `(key, value)` pair as its own line, so however many
+    /// secrets a boot forwards they share one 0600 lifetime rather than
+    /// needing a path cleaned up each. Today that is the broker service key
+    /// alone: a provider key is per-namespace and never enters the
+    /// container.
     pub(super) fn write_many(pairs: &[(String, String)]) -> std::io::Result<Self> {
         use std::io::Write;
 

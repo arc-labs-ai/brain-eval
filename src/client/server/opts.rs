@@ -53,6 +53,25 @@ pub struct DockerServerOpts {
     pub data_volume: Option<String>,
     /// How long to wait for the container's healthcheck to go `healthy`.
     pub health_timeout: Duration,
+    /// **Development only.** Publish a loopback-peered path to the data
+    /// plane and register this namespace's LLM credential through it, so the
+    /// model-backed write stages (`Extractor`, `Hype`) can run.
+    ///
+    /// Brain refuses a plaintext provider key over anything but TLS, mTLS or
+    /// a loopback peer, and a published Docker port is not a loopback peer,
+    /// so a self-booted container has no credential and every write in its
+    /// namespace is refused. See `byok.rs` for what the shim does and
+    /// what it costs.
+    ///
+    /// `false` by default, which is what every suite gets from
+    /// `..DockerServerOpts::default()`: a measured run must not take this
+    /// path, and `brain-eval probe --self-boot` is the only caller that sets
+    /// it.
+    pub dev_credential_shim: bool,
+    /// Host port the development credential shim is published on, bound to
+    /// `127.0.0.1` only. Kept distinct from the other three, and made unique
+    /// by the caller when running boots in parallel.
+    pub dev_credential_shim_port: u16,
 }
 
 impl Default for DockerServerOpts {
@@ -68,9 +87,17 @@ impl Default for DockerServerOpts {
             arena_capacity: "256MiB".to_string(),
             data_volume: None,
             health_timeout: Duration::from_secs(120),
+            dev_credential_shim: false,
+            dev_credential_shim_port: 19093,
         }
     }
 }
+
+/// The port Brain's data plane listens on inside the container. The host
+/// mapping is [`DockerServerOpts::data_port`]; this is the other end of it,
+/// and also what the development credential shim relays to over the
+/// container's loopback.
+pub(super) const CONTAINER_DATA_PORT: u16 = 8080;
 
 /// Where the model volume is mounted inside the container. Chosen to match
 /// Brain's own XDG lookup (`$XDG_DATA_HOME/brain/models/<name>`) so nothing
@@ -120,5 +147,41 @@ mod model_discovery_tests {
             dir.starts_with(&format!("{MODELS_MOUNT}/")),
             "{dir} is not inside {MODELS_MOUNT}"
         );
+    }
+}
+
+#[cfg(test)]
+mod dev_credential_shim_default_tests {
+    use super::DockerServerOpts;
+
+    /// The shim carries a provider key in cleartext over loopback, and every
+    /// suite in the crate builds its options from this `Default` — so this
+    /// one field is the whole reason a measured run cannot take that path.
+    /// Nothing else checks it: flipping it to `true` once left all of the
+    /// crate's other tests passing.
+    #[test]
+    fn the_development_credential_shim_is_off_by_default() {
+        assert!(
+            !DockerServerOpts::default().dev_credential_shim,
+            "the development credential shim must be opt-in: a default of \
+             true puts every self-booting suite on it"
+        );
+    }
+
+    /// The shim publishes a fourth host port. A default colliding with one
+    /// of the other three fails `docker run` for every self-booting caller.
+    #[test]
+    fn the_shim_port_does_not_collide_with_the_other_planes() {
+        let opts = DockerServerOpts::default();
+        for (plane, port) in [
+            ("data", opts.data_port),
+            ("metrics", opts.metrics_port),
+            ("admin", opts.admin_port),
+        ] {
+            assert_ne!(
+                opts.dev_credential_shim_port, port,
+                "the shim port collides with the {plane} plane"
+            );
+        }
     }
 }

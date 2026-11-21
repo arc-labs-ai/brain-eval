@@ -34,11 +34,13 @@ use std::time::Duration;
 
 use brain_db_sdk::wire::types::{
     AnswerKindWire, GraphEnrichment, QueryRequest, QueryTraceRequest, RetrieverSelectionWire,
+    StageKind, StageOutcome, WaitMode,
 };
-use brain_db_sdk::{BrainClient, EncodeBuilder, RecallBuilder};
+use brain_db_sdk::{BrainClient, RecallBuilder};
 
 use crate::client::auth::KeyMinter;
-use crate::client::harness::{BrainEvalHarness, HarnessError};
+use crate::client::harness::{BrainEvalHarness, HarnessError, MemoryWriteLifecycle};
+use crate::client::turn::TurnRecord;
 
 pub mod staged;
 
@@ -103,7 +105,7 @@ pub async fn run_probe(minter: &KeyMinter, endpoint: SocketAddr) -> Result<bool,
 
     let harness =
         BrainEvalHarness::connect_minted(minter, endpoint, brain_db_sdk::new_id()).await?;
-    let write_ok = probe_write(harness.client()).await?;
+    let write_ok = probe_write(&harness).await?;
     let read_ok = probe_read(harness.client()).await?;
     harness.close().await?;
 
@@ -120,15 +122,32 @@ pub async fn run_probe(minter: &KeyMinter, endpoint: SocketAddr) -> Result<bool,
 // WRITE
 // ===========================================================================
 
-async fn probe_write(client: &BrainClient) -> Result<bool, ProbeError> {
+async fn probe_write(harness: &BrainEvalHarness) -> Result<bool, ProbeError> {
+    let client = harness.client();
     println!("═══════════════════ WRITE ═══════════════════");
     println!("  text : \"{WRITE_TEXT}\"");
     println!();
 
-    let resp = client
-        .encode(&EncodeBuilder::new(WRITE_TEXT).build())
+    // Ack mode with the stage-completion stream open across the write: the
+    // model-backed stages run *after* the ack, so their outcomes exist
+    // nowhere else on the wire. `ingest_with_wait` opens the subscription,
+    // issues the ENCODE and blocks until every stage the write declared has
+    // reported.
+    let outcome = harness
+        .ingest_with_wait(
+            &[TurnRecord {
+                role: "user".to_string(),
+                content: WRITE_TEXT.to_string(),
+                occurred_at_unix_nanos: None,
+            }],
+            WaitMode::Ack,
+        )
         .await?;
-    let memory_id = resp.memory_id;
+    let life = outcome
+        .memory_lifecycles
+        .first()
+        .expect("invariant: one user turn yields one write lifecycle");
+    let memory_id = life.memory_id;
     println!("  memory_id = {memory_id}   (grep the stage journal by this id)");
     println!();
 
@@ -145,23 +164,21 @@ async fn probe_write(client: &BrainClient) -> Result<bool, ProbeError> {
     rows.push(StageRow::check(
         "S2 WAL",
         "record fsynced before ack",
-        format!("lsn = {} (ack ⇒ durable)", resp.lsn),
-        resp.lsn > 0,
+        format!("lsn = {} (ack ⇒ durable)", life.lsn),
+        life.lsn > 0,
     ));
+    let was_deduplicated = outcome.deduplicated > 0;
     rows.push(StageRow::check(
         "S3 persist",
         "arena + redb + memory HNSW live, fresh write (not dedup)",
-        format!(
-            "memory_id = {memory_id}, was_deduplicated = {}",
-            resp.was_deduplicated
-        ),
-        memory_id != 0 && !resp.was_deduplicated,
+        format!("memory_id = {memory_id}, was_deduplicated = {was_deduplicated}"),
+        memory_id != 0 && !was_deduplicated,
     ));
     rows.push(StageRow::check(
         "S3b enqueue",
         "extractor stage queued for async processing",
-        format!("pending_stages = {:?}", resp.pending_stages),
-        !resp.pending_stages.is_empty(),
+        format!("pending_stages = {:?}", life.pending_stages),
+        !life.pending_stages.is_empty(),
     ));
 
     // S4–S9 are asynchronous. Poll the graph the write built until it
@@ -175,12 +192,26 @@ async fn probe_write(client: &BrainClient) -> Result<bool, ProbeError> {
     let has_subject = contains_token(&entity_names, EXPECT_SUBJECT_TOKEN);
     let has_employer = contains_token(&entity_names, EXPECT_EMPLOYER);
 
+    // The two model-backed stages, each from its own completion event. Both
+    // need the namespace's provider key, and on `brain:latest` a namespace
+    // without one has the ENCODE itself refused — so reaching these rows at
+    // all means a credential was registered, and what they report is
+    // whether the stages then succeeded. The question count and the
+    // per-tier proposals stay server-side — grep the journal by the
+    // memory_id above for those.
+    let (hype_got, hype_ok) = stage_completion(life, StageKind::Hype);
     rows.push(StageRow::check(
         "S4 HyPE",
-        "≥1 hypothetical question generated (see journal stage=S4_hype)",
-        "count is server-side only — see the stage journal for this memory_id".to_string(),
-        // We can't see HyPE counts on the wire; mark informational.
-        true,
+        "the HyPE stage runs and reports Ok (see journal stage=S4_hype)",
+        hype_got,
+        hype_ok,
+    ));
+    let (extractor_got, extractor_ok) = stage_completion(life, StageKind::Extractor);
+    rows.push(StageRow::check(
+        "S4b extractor",
+        "the extractor stage runs and reports Ok (see journal stage=S5_extract)",
+        extractor_got,
+        extractor_ok,
     ));
     rows.push(StageRow::check(
         "S5–S7 extract",
@@ -214,11 +245,55 @@ async fn probe_write(client: &BrainClient) -> Result<bool, ProbeError> {
 
     render_rows(&rows);
 
-    // Write success = the memory is durable AND the core fact (subject →
-    // employer link) actually landed in the graph. HyPE/resolver detail is
-    // observed in the journal but not gated here.
-    let write_ok = resp.lsn > 0 && memory_id != 0 && has_subject && has_employer && link;
+    // Write success = the memory is durable, both model-backed stages
+    // reported `Ok`, AND the core fact (subject → employer link) actually
+    // landed in the graph. The stages are gated rather than noted: a run
+    // where they never ran produces an empty graph for a reason that has
+    // nothing to do with extraction quality, and a probe that passed them
+    // regardless reported a pipeline it had not exercised.
+    let write_ok = life.lsn > 0
+        && memory_id != 0
+        && hype_ok
+        && extractor_ok
+        && has_subject
+        && has_employer
+        && link;
     Ok(write_ok)
+}
+
+/// What the completion stream said about one stage of this write.
+///
+/// Three outcomes an operator must be able to tell apart. A stage the write
+/// never declared is the dangerous one: nothing is outstanding and nothing
+/// failed, so it reads as success unless it is named — which is how the old
+/// hardcoded `S4 HyPE` pass reported a HyPE stage that had not run. A stage
+/// declared whose completion never arrived is a stall. A stage that reported
+/// anything but `Ok` ran and did not succeed.
+fn stage_completion(life: &MemoryWriteLifecycle, stage: StageKind) -> (String, bool) {
+    if !life.pending_stages.contains(&stage) {
+        return (
+            format!(
+                "the write declared no {stage:?} stage (declared {:?}) — \
+                 a namespace with no registered LLM credential enqueues neither",
+                life.pending_stages
+            ),
+            false,
+        );
+    }
+    match life
+        .observed_completions
+        .iter()
+        .find(|completion| completion.stage_kind == stage)
+    {
+        None => (
+            format!("{stage:?} was declared but no completion arrived"),
+            false,
+        ),
+        Some(completion) => (
+            format!("outcome = {:?}", completion.outcome),
+            matches!(completion.outcome, StageOutcome::Ok),
+        ),
+    }
 }
 
 /// Poll recall (with graph enrichment) until the async extractor produces
@@ -489,5 +564,104 @@ fn plural(n: usize) -> &'static str {
         "y"
     } else {
         "ies"
+    }
+}
+
+#[cfg(test)]
+mod stage_completion_tests {
+    use super::{stage_completion, StageKind, StageOutcome};
+    use crate::client::harness::{MemoryStageCompletion, MemoryWriteLifecycle};
+
+    fn write(
+        declared: &[StageKind],
+        observed: &[(StageKind, StageOutcome)],
+    ) -> MemoryWriteLifecycle {
+        MemoryWriteLifecycle {
+            memory_id: 0xa1,
+            lsn: 1,
+            text_sha256: String::new(),
+            issued_at_unix_nanos: 0,
+            returned_at_unix_nanos: 0,
+            pending_stages: declared.to_vec(),
+            total_latency_us: None,
+            stages: Vec::new(),
+            observed_completions: observed
+                .iter()
+                .map(|(stage_kind, outcome)| MemoryStageCompletion {
+                    stage_kind: *stage_kind,
+                    outcome: *outcome,
+                    observed_at_unix_nanos: 1,
+                })
+                .collect(),
+        }
+    }
+
+    #[test]
+    fn a_stage_that_reported_ok_passes() {
+        let life = write(
+            &[StageKind::Extractor, StageKind::Hype],
+            &[
+                (StageKind::Extractor, StageOutcome::Ok),
+                (StageKind::Hype, StageOutcome::Ok),
+            ],
+        );
+        for stage in [StageKind::Extractor, StageKind::Hype] {
+            let (got, ok) = stage_completion(&life, stage);
+            assert!(ok, "{stage:?} reported Ok and did not pass: {got}");
+            assert!(got.contains("Ok"), "{got}");
+        }
+    }
+
+    /// An absent stage leaves nothing outstanding and nothing failed, which
+    /// is exactly how the row this replaced reported a pass for a HyPE stage
+    /// it had never observed. `brain:latest` refuses the ENCODE outright
+    /// when the namespace has no credential, so this shape belongs to a
+    /// build that admits the write and skips the stages — it is asserted
+    /// rather than observed, because the reading it produces is a false
+    /// pass.
+    #[test]
+    fn a_stage_the_write_never_declared_fails_and_names_the_credential() {
+        let life = write(
+            &[StageKind::AutoEdge],
+            &[(StageKind::AutoEdge, StageOutcome::Ok)],
+        );
+        for stage in [StageKind::Extractor, StageKind::Hype] {
+            let (got, ok) = stage_completion(&life, stage);
+            assert!(!ok, "an undeclared {stage:?} passed: {got}");
+            assert!(got.contains("declared no"), "{got}");
+            assert!(got.contains("LLM credential"), "{got}");
+        }
+    }
+
+    /// A stall and a failure are different diagnoses and must read
+    /// differently.
+    #[test]
+    fn a_declared_stage_with_no_completion_is_distinct_from_one_that_failed() {
+        let stalled = write(&[StageKind::Hype], &[]);
+        let (got, ok) = stage_completion(&stalled, StageKind::Hype);
+        assert!(!ok, "{got}");
+        assert!(got.contains("no completion arrived"), "{got}");
+
+        let failed = write(
+            &[StageKind::Hype],
+            &[(StageKind::Hype, StageOutcome::Failed)],
+        );
+        let (got, ok) = stage_completion(&failed, StageKind::Hype);
+        assert!(!ok, "{got}");
+        assert!(got.contains("Failed"), "{got}");
+    }
+
+    /// `Empty` is the server saying the stage ran and produced nothing. It
+    /// is not success: a HyPE stage that generated no questions, or an
+    /// extractor that proposed nothing, is the failure this probe is for.
+    #[test]
+    fn an_empty_outcome_is_not_a_pass() {
+        let life = write(
+            &[StageKind::Extractor],
+            &[(StageKind::Extractor, StageOutcome::Empty)],
+        );
+        let (got, ok) = stage_completion(&life, StageKind::Extractor);
+        assert!(!ok, "an Empty outcome passed: {got}");
+        assert!(got.contains("Empty"), "{got}");
     }
 }

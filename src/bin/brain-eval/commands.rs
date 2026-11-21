@@ -121,7 +121,13 @@ pub(crate) async fn probe_cmd(
             // plus HyPE question vectors uses <10MB of arena. Keeping it small
             // leaves headroom for the embed + GLiNER models under Docker
             // Desktop's memory ceiling.
-            let opts = DockerServerOpts::default();
+            let opts = DockerServerOpts {
+                // Development only: opens a loopback-peered relay so the
+                // namespace LLM credential can be registered. Without it the
+                // image refuses ENCODE and neither Extractor nor Hype runs.
+                dev_credential_shim: true,
+                ..DockerServerOpts::default()
+            };
             // The image publishes its metrics plane (9091) at 19091 on the host.
             let metrics: SocketAddr = "127.0.0.1:19091"
                 .parse()

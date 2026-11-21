@@ -20,22 +20,28 @@
 //! extraction paths rather than a server with its second tier dark. Rerank is
 //! per-test and off by default — see [`DockerServerOpts::rerank`]. The LLM is
 //! the one external dependency, and a hard one: write-time HyPE is mandatory,
-//! so the server refuses to boot without a provider key. The eval forwards the
-//! single shared credential `BRAIN__LLM__API_KEY` from its own environment
-//! into the container (provider derived from `BRAIN__LLM__MODEL`).
+//! so a namespace with no provider key has every write refused. That key is
+//! per-namespace, not process-wide: it stays in the eval's own environment
+//! and only the model id travels into the container
+//! (`BRAIN__LLM__MODEL`, which is what selects the provider). Registering it
+//! needs a connection Brain judges confidential, which a published port is
+//! not — see `byok.rs` for the development-only shim that gives a self-booted
+//! container one.
 
 use std::net::SocketAddr;
 use std::time::Duration;
 
 use crate::client::auth::{KeyMinter, Secret, DEFAULT_NAMESPACE};
 
+mod byok;
 mod docker;
 mod health;
 mod opts;
 mod secrets;
 
+use byok::shim_publish_arg;
 use docker::run_docker;
-use opts::{EMBED_DIR_ENV, MODELS_MOUNT, RERANK_DIR_ENV, XDG_ENV};
+use opts::{CONTAINER_DATA_PORT, EMBED_DIR_ENV, MODELS_MOUNT, RERANK_DIR_ENV, XDG_ENV};
 use secrets::SecretEnvFile;
 
 pub use docker::remove_volume;
@@ -54,6 +60,37 @@ enum Backing {
     External,
     /// Owns a container; removed on drop / [`ServerHandle::stop`].
     Container { name: String },
+}
+
+/// The container a handle in this state must remove, or `None` when it must
+/// remove nothing.
+///
+/// One decision for all three exit paths — [`ServerHandle::stop`],
+/// [`ServerHandle::stop_graceful`] and `Drop` — because a path that forgot
+/// either half would leak silently: a forgotten `keep` check kills a
+/// container a later reads-only run was told it could reuse, and a forgotten
+/// `External` check runs `docker rm` against an operator's own server.
+fn container_to_remove(keep: bool, backing: &Backing) -> Option<&str> {
+    if keep {
+        return None;
+    }
+    match backing {
+        Backing::Container { name } => Some(name.as_str()),
+        Backing::External => None,
+    }
+}
+
+/// `docker` argv removing a container together with the anonymous volumes
+/// the image's `VOLUME` directive created with it.
+///
+/// `-v` is load-bearing and belongs to every exit path: without it each
+/// booted container left two dangling volumes behind, which is how a day of
+/// suite runs accumulated 61 of them. Named volumes — the persistent data
+/// volume the chaos and restart-recovery scenarios reuse across boots — are
+/// explicitly *not* removed by `docker rm -v` and stay the caller's to clean
+/// up through [`remove_volume`].
+fn remove_argv(name: &str) -> [&str; 3] {
+    ["rm", "-fv", name]
 }
 
 /// A live `brain-server` endpoint plus ownership of whatever backs it.
@@ -122,6 +159,11 @@ pub enum ServerError {
     /// into the container without putting it in the process's argv.
     #[error("failed writing secret env file: {0}")]
     Io(#[from] std::io::Error),
+    /// The development-only credential shim could not make
+    /// `LLM_CREDENTIAL_PUT` reachable, or the credential it registered was
+    /// refused. The container is removed, so the boot is not left half-done.
+    #[error("development credential shim: {0}")]
+    DevCredentialShim(String),
 }
 
 impl ServerHandle {
@@ -190,12 +232,15 @@ impl ServerHandle {
         // Best-effort: remove any stale container with the same name.
         let _ = run_docker(&["rm", "-fv", &opts.container_name]).await;
 
-        let data_map = format!("{}:8080", opts.data_port);
+        let data_map = format!("{}:{CONTAINER_DATA_PORT}", opts.data_port);
         let metrics_map = format!("{}:9091", opts.metrics_port);
         // Publish the admin plane so the host can mint keys. The image binds
         // it to loopback by default; we rebind it to the container's external
         // interface (see admin_addr_env) and map it out here.
         let admin_map = format!("{}:9092", opts.admin_port);
+        // Bound to the host loopback, unlike the three above: this one
+        // carries a provider key. See `byok::shim_publish_arg`.
+        let shim_map = shim_publish_arg(opts.dev_credential_shim_port);
         // The whole model volume mounts at /models; the env vars below point
         // each tier at its subdirectory.
         // Mounted where Brain already looks, not at a bespoke path: the
@@ -214,6 +259,12 @@ impl ServerHandle {
             .map(|v| format!("{v}:/var/lib/brain/data"));
         // Forward the LLM credential configuration into the container.
         //
+        // `BRAIN__LLM__API_KEY` is never forwarded. Brain resolves a
+        // credential per namespace, from one of two places depending on the
+        // build: the broker CI stands up, or the credential store a namespace
+        // registers into over `LLM_CREDENTIAL_PUT`. Neither reads a
+        // process-wide key, and both builds are actively broken by one.
+        //
         // `BRAIN__LLM__API_KEY` alone no longer boots a server, and the whole
         // live tier failed on that for weeks with every one of its 21 tests
         // dying in under half a second:
@@ -229,10 +280,21 @@ impl ServerHandle {
         // `BRAIN__LLM__BROKER__URL` at it and `BRAIN__LLM__BROKER__SERVICE_KEY`
         // is Brain's own identity to it — not a provider key.
         //
-        // `BRAIN__LLM__API_KEY` is deliberately NOT forwarded when a broker is
-        // configured, and that is not an optimisation — forwarding it breaks
-        // the boot.
+        // Withholding the key is not an optimisation — forwarding it breaks
+        // the boot, on both builds and in two different ways.
         //
+        // On the credential-store build the field does not exist, and the
+        // whole config is refused rather than the unknown key ignored:
+        //
+        //     config error: config validation error at /etc/brain/config.toml:
+        //     unknown field `api_key`, expected `model` or `credentials` in
+        //     `llm`
+        //
+        // measured on `brain:latest`, which exits before the healthcheck's
+        // first poll — so an operator who has a key in their shell could not
+        // self-boot at all, while one who had none could.
+        //
+        // On the broker build the field exists and is worse than useless.
         // Brain's own config says of `[llm] api_key`: "Not the serving
         // credential: every namespace resolves its own key through
         // `[llm.broker]`. This one is read only by the shard-wide consumers
@@ -252,25 +314,14 @@ impl ServerHandle {
         // The broker holds the real credential and proxies completions, so
         // the server never needs one of its own.
         //
-        // The service key rides a 0600 temp env-file (see `SecretEnvFile`)
-        // rather than `-e`, so it never lands in this process's argv.
-        let broker_configured = std::env::var("BRAIN__LLM__BROKER__URL")
-            .map(|v| !v.is_empty())
-            .unwrap_or(false);
+        // What does travel is the broker SERVICE key — Brain's identity to
+        // the broker, not a provider key — and it rides a 0600 temp env-file
+        // (see `SecretEnvFile`) rather than `-e`, so it never lands in this
+        // process's argv.
         let mut secret_env: Vec<(String, String)> = Vec::new();
-        let forwarded: &[&str] = if broker_configured {
-            &["BRAIN__LLM__BROKER__SERVICE_KEY"]
-        } else {
-            // No broker: the server will refuse to boot on config validation
-            // regardless, but forward the key so the failure is about the
-            // missing broker rather than a second missing thing.
-            &["BRAIN__LLM__API_KEY", "BRAIN__LLM__BROKER__SERVICE_KEY"]
-        };
-        for key in forwarded {
-            if let Ok(v) = std::env::var(key) {
-                if !v.is_empty() {
-                    secret_env.push(((*key).to_string(), v));
-                }
+        if let Ok(v) = std::env::var("BRAIN__LLM__BROKER__SERVICE_KEY") {
+            if !v.is_empty() {
+                secret_env.push(("BRAIN__LLM__BROKER__SERVICE_KEY".to_string(), v));
             }
         }
         let llm_key_file: Option<SecretEnvFile> = if secret_env.is_empty() {
@@ -333,6 +384,14 @@ impl ServerHandle {
         if let Some(mount) = data_mount.as_deref() {
             args.push("-v");
             args.push(mount);
+        }
+        // The development credential shim's listener has to be published at
+        // `docker run` time — a port cannot be added to a running container
+        // — so the mapping goes in here and the relay behind it is started
+        // once the server is healthy.
+        if opts.dev_credential_shim {
+            args.push("-p");
+            args.push(&shim_map);
         }
         // Measured capability stack: embed + gliner NER load from
         // the mounted volume; every tier stays enabled so the suite tests the
@@ -417,6 +476,18 @@ impl ServerHandle {
             .wait_healthy(&opts.container_name, opts.health_timeout)
             .await?;
         handle.publish_env_credentials(opts.admin_port, opts.metrics_port);
+        // After the healthcheck, because the relay dials the data plane and
+        // the data plane is not listening until the server is up; and before
+        // the handle is returned, because a namespace with no credential has
+        // every write refused and the caller's first act is a write. A
+        // failure here returns while `handle` is still local, so the `Drop`
+        // below removes the container rather than leaving a booted server
+        // with a half-built shim.
+        if opts.dev_credential_shim {
+            handle
+                .start_dev_credential_shim(&opts.container_name, opts.dev_credential_shim_port)
+                .await?;
+        }
         Ok(handle)
     }
 
@@ -487,11 +558,8 @@ impl ServerHandle {
     /// explicitly *not* removed by `docker rm -v`; those stay the caller's
     /// to clean up through [`remove_volume`].
     pub async fn stop(self) {
-        if self.keep {
-            return;
-        }
-        if let Backing::Container { name } = &self.backing {
-            let _ = run_docker(&["rm", "-fv", name]).await;
+        if let Some(name) = container_to_remove(self.keep, &self.backing) {
+            let _ = run_docker(&remove_argv(name)).await;
         }
     }
 
@@ -503,30 +571,74 @@ impl ServerHandle {
     /// subsequent remove is best-effort. A no-op (returns `true`) for external
     /// or kept servers.
     pub async fn stop_graceful(self) -> bool {
-        if self.keep {
+        let Some(name) = container_to_remove(self.keep, &self.backing) else {
             return true;
-        }
-        if let Backing::Container { name } = &self.backing {
-            let stopped = run_docker(&["stop", name]).await.is_ok();
-            let _ = run_docker(&["rm", "-fv", name]).await;
-            return stopped;
-        }
-        true
+        };
+        let stopped = run_docker(&["stop", name]).await.is_ok();
+        let _ = run_docker(&remove_argv(name)).await;
+        stopped
     }
 }
 
 impl Drop for ServerHandle {
     fn drop(&mut self) {
-        if self.keep {
-            return;
-        }
-        if let Backing::Container { name } = &self.backing {
+        if let Some(name) = container_to_remove(self.keep, &self.backing) {
             // Best-effort synchronous cleanup — Drop can't await.
             let _ = std::process::Command::new("docker")
-                .args(["rm", "-fv", name])
+                .args(remove_argv(name))
                 .stdout(std::process::Stdio::null())
                 .stderr(std::process::Stdio::null())
                 .status();
         }
+    }
+}
+
+#[cfg(test)]
+mod teardown_tests {
+    use super::{container_to_remove, remove_argv, Backing};
+
+    fn owned() -> Backing {
+        Backing::Container {
+            name: "brain-eval-server".to_owned(),
+        }
+    }
+
+    /// A handle that owns a container removes it on every exit path.
+    #[test]
+    fn an_owned_container_is_removed() {
+        assert_eq!(
+            container_to_remove(false, &owned()),
+            Some("brain-eval-server")
+        );
+    }
+
+    /// `keep_alive` is the contract a reads-only re-run depends on: the
+    /// container stays up and the caller removes it. A path that dropped
+    /// this check would destroy the ingest the next run was told to reuse.
+    #[test]
+    fn a_kept_container_is_never_removed() {
+        assert_eq!(container_to_remove(true, &owned()), None);
+    }
+
+    /// An external server belongs to the operator. `docker rm` against it
+    /// would be the harness destroying something it did not create.
+    #[test]
+    fn an_external_server_is_never_removed() {
+        assert_eq!(container_to_remove(false, &Backing::External), None);
+        assert_eq!(container_to_remove(true, &Backing::External), None);
+    }
+
+    /// `-v` takes the anonymous volumes with the container. Without it each
+    /// booted container left two behind and a day of suite runs accumulated
+    /// 61, which is invisible until the disk fills — so it is asserted
+    /// rather than trusted to a comment.
+    #[test]
+    fn the_remove_argv_takes_anonymous_volumes_with_it() {
+        let argv = remove_argv("brain-eval-server");
+        assert_eq!(argv, ["rm", "-fv", "brain-eval-server"]);
+        assert!(
+            argv[1].contains('v'),
+            "docker rm without -v leaks the image's anonymous volumes: {argv:?}"
+        );
     }
 }
