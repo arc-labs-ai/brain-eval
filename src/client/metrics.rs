@@ -11,6 +11,7 @@
 //! text before `{` (labels) or the first space. Multiple shard-labeled
 //! lines of the same family are summed by [`PrometheusMetrics::sum`].
 
+use std::collections::BTreeMap;
 use std::net::SocketAddr;
 
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -134,6 +135,37 @@ impl PrometheusMetrics {
         found.then_some(total)
     }
 
+    /// Sum every sample of `family`, grouped by the value of one label.
+    ///
+    /// For a counter the server deliberately keeps low-cardinality on a
+    /// `reason`-style label, the breakdown is the whole value of the metric: a
+    /// scalar total says 65 items were dropped, while the grouping says which
+    /// rule dropped them. Collapsing the label at scrape time threw that away
+    /// and made one real investigation reconstruct it from the graph rows.
+    ///
+    /// Samples whose labels do not carry `label` are grouped under the empty
+    /// string rather than discarded, so a total computed from this map still
+    /// matches [`Self::sum`].
+    #[must_use]
+    pub fn sum_by_label(&self, family: &str, label: &str) -> BTreeMap<String, f64> {
+        let mut out: BTreeMap<String, f64> = BTreeMap::new();
+        let needle = format!("{label}=\"");
+        for s in &self.samples {
+            if s.name != family {
+                continue;
+            }
+            // Match the label name at a boundary, not anywhere in the text.
+            // `labels` holds the raw text after `{`, so a name begins either at
+            // 0 or just after a comma. Without the check, asking for `reason`
+            // also matches a family's `drop_reason="..."` and keys the whole
+            // breakdown off the wrong label — which surfaces as plausible
+            // groups rather than as an error.
+            let key = label_value(&s.labels, &needle).unwrap_or_default();
+            *out.entry(key).or_insert(0.0) += s.value;
+        }
+        out
+    }
+
     /// The first sample of `family` (for scalar, unlabeled gauges).
     #[must_use]
     pub fn get(&self, family: &str) -> Option<f64> {
@@ -165,6 +197,25 @@ impl PrometheusMetrics {
         names.dedup();
         names
     }
+}
+
+/// Value of the label whose `name="` prefix is `needle`, matched only where a
+/// label name may legally begin: at the start of the label text, or directly
+/// after a comma. `None` when the sample carries no such label.
+fn label_value(labels: &str, needle: &str) -> Option<String> {
+    let mut from = 0usize;
+    while let Some(rel) = labels[from..].find(needle) {
+        let at = from + rel;
+        if at == 0 || labels.as_bytes()[at - 1] == b',' {
+            let rest = &labels[at + needle.len()..];
+            return Some(
+                rest.find('"')
+                    .map_or(String::new(), |end| rest[..end].to_owned()),
+            );
+        }
+        from = at + needle.len();
+    }
+    None
 }
 
 #[cfg(test)]
@@ -224,5 +275,26 @@ brain_arena_slots_used{shard=\"0\"} 25
         let a = metrics_addr_from_env("127.0.0.1:9090".parse().unwrap());
         assert_eq!(a.port(), DEFAULT_METRICS_PORT);
         assert_eq!(a.ip().to_string(), "127.0.0.1");
+    }
+
+    /// A label name must match at a boundary. `reason` and `drop_reason` share
+    /// a suffix, and keying a breakdown off whichever appears first in the
+    /// label text yields groups that look plausible and are wrong.
+    #[test]
+    fn a_label_name_does_not_match_inside_a_longer_name() {
+        let m = PrometheusMetrics::parse(
+            "fam{drop_reason=\"wrong\",reason=\"right\"} 3\nfam{drop_reason=\"only\"} 5\n",
+        );
+        let by = m.sum_by_label("fam", "reason");
+        assert_eq!(by.get("right"), Some(&3.0), "{by:?}");
+        assert_eq!(
+            by.get("wrong"),
+            None,
+            "matched inside `drop_reason`: {by:?}"
+        );
+        // The second sample carries no `reason` at all, so it groups under the
+        // empty string and a total over the map still reconciles with `sum`.
+        assert_eq!(by.get(""), Some(&5.0), "{by:?}");
+        assert_eq!(by.values().sum::<f64>(), m.sum("fam").unwrap());
     }
 }
