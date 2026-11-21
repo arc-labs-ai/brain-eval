@@ -19,15 +19,28 @@
 //!   harness has no grader for. Eight abilities at 40 apiece reach the
 //!   loader, and the drop is keyed on every gold field being empty, so a
 //!   release that gives those two abilities a gold recovers them.
-//! - **One `time_anchor` per session, not per turn.** 90 of the release's
-//!   5,732 turns carry one, each the first turn of one of its 90 sessions, so
-//!   5,642 ingested turns get no event time: `expand_into` reads
-//!   `turn.time_anchor` and has no fallback to the session's own anchor, the
-//!   way [`crate::bench::datasets::locomo`] falls back to
-//!   `session_<N>_date_time`. A date the file carries is discarded, and only
-//!   ingest order then orders those turns. `BeamTurn` defaults the field to
-//!   `None`, so a release that drops it would lose the remaining 90 silently
-//!   rather than failing.
+//! - **One `time_anchor` per session, not per turn, and every turn of a
+//!   session takes it.** The key is present on all 5,732 turns of the release
+//!   and carries a value on 90 — one per session, always that session's
+//!   opening turn, and a `user` turn in all 90 cases. Only non-blank `user`
+//!   turns are ingested, so the corpus is 2,866 turns, of which 90 carried an
+//!   event time and 2,776 carried none until `expand_into` gained the fallback
+//!   to the session's own anchor that [`crate::bench::datasets::locomo`] has
+//!   to `session_<N>_date_time`. A turn's own anchor still wins, and an anchor
+//!   that does not parse leaves its turn undated rather than borrowing another
+//!   turn's date. `Month-DD-YYYY` with no clock time is the finest grain the
+//!   release carries, so one midnight-UTC instant per session discards nothing
+//!   the file has: a conversation's anchors are strictly increasing and never
+//!   less than 11 days apart — median 46.5, at most 105, over the release's 70
+//!   inter-session gaps — while order within a session is carried by ingest
+//!   order either way. The date is **not** prefixed into the turn text the way
+//!   LoCoMo prefixes `[date]`: 37.5% of the ingested turns already name an
+//!   explicit month, only 2.4% use relative date language, and BEAM's
+//!   `temporal_reasoning` golds cite dates stated in the prose rather than the
+//!   session's, so a prefix would add a second and more prominent date
+//!   competing with the one the question asks about. `BeamTurn` defaults the
+//!   field to `None`, so a release that drops it leaves every turn undated
+//!   silently rather than failing.
 //! - **The `map_category` mapping is asserted by label name, and the evidence
 //!   the check wants is now in the file.** LoCoMo's multi-hop / single-hop
 //!   pairing read just as plausibly and was backwards; what settled it was
@@ -116,13 +129,6 @@ impl Benchmark for BeamBenchmark {
     fn dataset_files(&self, datasets_dir: &Path) -> Vec<std::path::PathBuf> {
         vec![datasets_dir.join("beam").join("beam-100K.jsonl")]
     }
-
-    /// BEAM's gold is free-form prose — a sentence per question, a paragraph
-    /// for `summarization` — so the heuristic top-K concatenation cannot
-    /// produce it and a heuristic-mode accuracy is directional only.
-    fn requires_synthesis(&self) -> bool {
-        true
-    }
 }
 
 #[derive(Debug, Deserialize)]
@@ -166,6 +172,10 @@ impl BeamRow {
     /// Expand one conversation into one [`EvalInstance`] per question, every
     /// instance sharing that conversation's sessions.
     ///
+    /// Every turn of a session carries that session's event time: its own
+    /// `time_anchor` when it has one, otherwise the first anchor the session
+    /// carries. An anchor that does not parse leaves its turn undated.
+    ///
     /// # Errors
     ///
     /// Fails when a question whose ability is not abstention carries an empty
@@ -179,19 +189,33 @@ impl BeamRow {
             .sessions
             .into_iter()
             .enumerate()
-            .map(|(session_index, turns)| Session {
-                session_id: format!("session-{}", session_index + 1),
-                turns: turns
-                    .into_iter()
-                    .map(|turn| TurnRecord {
-                        role: turn.role,
-                        content: turn.content,
-                        occurred_at_unix_nanos: turn
-                            .time_anchor
-                            .as_deref()
-                            .and_then(parse_beam_time_anchor),
-                    })
-                    .collect(),
+            .map(|(session_index, turns)| {
+                // BEAM dates a conversation at session granularity: one
+                // `time_anchor`, on the session's opening turn. Every turn of
+                // the session is an event of that session, so a turn without
+                // an anchor of its own takes the session's. A blank anchor
+                // counts as absent.
+                let session_anchor = turns
+                    .iter()
+                    .filter_map(|turn| turn.time_anchor.as_deref())
+                    .find(|anchor| !anchor.trim().is_empty())
+                    .map(str::to_owned);
+                Session {
+                    session_id: format!("session-{}", session_index + 1),
+                    turns: turns
+                        .into_iter()
+                        .map(|turn| TurnRecord {
+                            role: turn.role,
+                            content: turn.content,
+                            occurred_at_unix_nanos: turn
+                                .time_anchor
+                                .as_deref()
+                                .filter(|anchor| !anchor.trim().is_empty())
+                                .or(session_anchor.as_deref())
+                                .and_then(parse_beam_time_anchor),
+                        })
+                        .collect(),
+                }
             })
             .collect::<Vec<_>>();
 
@@ -382,6 +406,106 @@ mod tests {
         );
     }
 
+    const MARCH_15_2024: u64 = 1_710_460_800_000_000_000;
+    const APRIL_5_2024: u64 = 1_712_275_200_000_000_000;
+    const MAY_2_2024: u64 = 1_714_608_000_000_000_000;
+
+    /// Every turn of a session carries that session's date, and a turn's own
+    /// anchor wins over it.
+    ///
+    /// This is the release's shape: the `time_anchor` key is present on all
+    /// 5,732 turns and carries a value on 90, one per session at turn index 0.
+    /// Only non-blank `user` turns are ingested, so without the fallback 2,776
+    /// of the 2,866 turns the harness sends reach the server with no
+    /// `occurred_at` at all, and the date the file states for the session they
+    /// belong to is discarded.
+    #[test]
+    fn a_sessions_anchor_dates_every_turn_of_that_session() {
+        let text = serde_json::json!({
+            "conversation_id": "c",
+            "sessions": [
+                [
+                    {"role": "user", "content": "s1t0", "time_anchor": "March-15-2024"},
+                    {"role": "assistant", "content": "s1t1", "time_anchor": null},
+                    {"role": "user", "content": "s1t2"}
+                ],
+                [
+                    {"role": "user", "content": "s2t0", "time_anchor": "April-05-2024"},
+                    {"role": "user", "content": "s2t1", "time_anchor": null},
+                    {"role": "user", "content": "s2t2", "time_anchor": "May-02-2024"}
+                ]
+            ],
+            "questions": [
+                {"category": "temporal_reasoning", "question": "q", "ideal_response": "gold"}
+            ]
+        })
+        .to_string();
+        let instances = expand_all(&text).expect("a dated BEAM conversation loads");
+        let event_times = |session: &Session| {
+            session
+                .turns
+                .iter()
+                .map(|turn| turn.occurred_at_unix_nanos)
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(
+            event_times(&instances[0].sessions[0]),
+            vec![Some(MARCH_15_2024); 3],
+            "a turn with no `time_anchor` of its own must take its session's, \
+             not reach the server undated"
+        );
+        assert_eq!(
+            event_times(&instances[0].sessions[1]),
+            vec![Some(APRIL_5_2024), Some(APRIL_5_2024), Some(MAY_2_2024)],
+            "a turn's own `time_anchor` must win over its session's"
+        );
+    }
+
+    /// An anchor that does not parse leaves its turn undated rather than
+    /// borrowing another turn's date, and a blank anchor counts as absent so
+    /// it cannot shadow the session's real one.
+    #[test]
+    fn an_unparseable_session_anchor_leaves_its_turns_undated() {
+        let text = serde_json::json!({
+            "conversation_id": "c",
+            "sessions": [
+                [
+                    {"role": "user", "content": "s1t0", "time_anchor": "not-a-date"},
+                    {"role": "user", "content": "s1t1", "time_anchor": null}
+                ],
+                [
+                    {"role": "user", "content": "s2t0", "time_anchor": "   "},
+                    {"role": "user", "content": "s2t1", "time_anchor": "March-15-2024"},
+                    {"role": "user", "content": "s2t2", "time_anchor": null}
+                ]
+            ],
+            "questions": [
+                {"category": "temporal_reasoning", "question": "q", "ideal_response": "gold"}
+            ]
+        })
+        .to_string();
+        let instances =
+            expand_all(&text).expect("a malformed anchor degrades, it does not fail the load");
+        assert!(
+            instances[0].sessions[0]
+                .turns
+                .iter()
+                .all(|turn| turn.occurred_at_unix_nanos.is_none()),
+            "a session whose only anchor does not parse must leave every turn \
+             undated, not borrow a date from elsewhere"
+        );
+        assert_eq!(
+            instances[0].sessions[1]
+                .turns
+                .iter()
+                .map(|turn| turn.occurred_at_unix_nanos)
+                .collect::<Vec<_>>(),
+            vec![Some(MARCH_15_2024); 3],
+            "a blank `time_anchor` counts as absent: it must not become the \
+             session's anchor and leave the session undated"
+        );
+    }
+
     /// One question per ability, each with a gold answer except the
     /// abstention probe, whose verdict is the decline and which the judge
     /// grades without one.
@@ -492,14 +616,5 @@ mod tests {
         assert_eq!(instances.len(), 1);
         assert_eq!(instances[0].question_type, QuestionType::Abstention);
         assert!(instances[0].answer.is_empty());
-    }
-
-    /// BEAM's gold is free-form prose, so the heuristic top-K concatenation
-    /// cannot produce it. The rule this follows from is pinned across every
-    /// dataset by `only_substring_gold_benchmarks_skip_synthesis` in
-    /// [`crate::bench::datasets`].
-    #[test]
-    fn requires_synthesis_is_true() {
-        assert!(BeamBenchmark.requires_synthesis());
     }
 }
