@@ -15,14 +15,15 @@ use std::path::Path;
 use super::Reporter;
 use crate::bench::config::RepeatScope;
 use crate::bench::core::outcome::{AnswerKind, Verdict};
-use crate::bench::report::run_report::DrainBarrierStats;
+use crate::bench::report::format::honesty::{
+    drain_caveat, quotation_refusal, Blocker, BlockerDetail, CompetitorComparison, ScoringRegime,
+};
 use crate::bench::report::shape::{BenchmarkReport, CapabilityBracketMetric};
 use crate::bench::report::stability::{
     stability_scope_note, stability_verdict_label, UNGATED_FIGURES,
 };
 use crate::bench::score::metrics::{CapabilityMetrics, DimensionMetrics};
 use crate::bench::score::stats::{MetricStability, SpreadBasis, StabilityReport, StabilityVerdict};
-use crate::client::drain::DrainVerdict;
 
 /// Self-contained single-page HTML summary.
 pub struct HtmlReporter;
@@ -37,7 +38,7 @@ impl Reporter for HtmlReporter {
 }
 
 /// HTML-escape a string for safe interpolation into element text / attributes.
-fn esc(s: &str) -> String {
+pub(super) fn esc(s: &str) -> String {
     let mut out = String::with_capacity(s.len());
     for c in s.chars() {
         match c {
@@ -270,6 +271,17 @@ fn stability_section(h: &mut String, report: &BenchmarkReport, stability: &Stabi
             stability.signal_figure.as_deref() == Some(name.as_str()),
         );
     }
+    // A dimension the published run has no row for. The gate keys over the
+    // UNION of the repetitions' tags, so a tag only a later repetition
+    // produced carries a spread with no row of the per-dimension table to sit
+    // beneath — and `is_unstable` counts it, so it can refuse the run from a
+    // place no reader can see.
+    for (tag, metric) in &stability.per_dimension {
+        if report.metrics.per_dimension.contains_key(tag.as_str()) {
+            continue;
+        }
+        bounded_row(h, tag, metric, stability.scope, false);
+    }
     // Every published figure carries a spread or the reason it has none, or a
     // figure with neither reads as the steadier number. The per-capability
     // axes and the dimension tags are named beside their own tables, and the
@@ -318,173 +330,6 @@ fn cleared(h: &mut String, body_html: &str) {
     let _ = write!(h, "<div class=\"cleared\">{body_html}</div>");
 }
 
-/// What the drain counters are allowed to say, which is less than they look.
-///
-/// Both are cumulative per-process Prometheus counters read absolutely, not
-/// deltas over this run, so neither may be attributed to it. A counter no
-/// scrape ever read is absent rather than zero.
-fn drain_counter_clause(drain: &DrainBarrierStats) -> String {
-    let (Some(items), Some(rows)) = (drain.extractor_items_written, drain.statement_rows_embedded)
-    else {
-        return "No drain counter was observed.".to_owned();
-    };
-    format!(
-        "At the last scrape the server's counters stood at {items} extractor item(s) written \
-         and {rows} statement row(s) embedded — cumulative per-process totals over everything \
-         that server has ingested, not this run's output."
-    )
-}
-
-/// The DRAIN caveat, keyed on WHY the barrier stopped waiting.
-///
-/// Queues that never emptied bound every figure below from underneath. A
-/// metrics endpoint that never answered says nothing about them either way,
-/// and is an address to fix rather than an extractor to wait for.
-fn drain_clause(drain: &DrainBarrierStats) -> String {
-    match drain.verdict {
-        Some(DrainVerdict::NeverScraped) => format!(
-            "the write path was NOT observed at all: {}. Whether the reads below raced \
-             extraction is unknown, and the usual cause is a wrong metrics address rather \
-             than a slow server, so every accuracy figure below is unattested.",
-            DrainVerdict::NeverScraped.as_str()
-        ),
-        Some(verdict) => format!(
-            "the write path was NOT proven settled before the first read: {}. Reads may have \
-             raced extraction, so every accuracy figure below is a floor, not a measurement. {}",
-            verdict.as_str(),
-            drain_counter_clause(drain)
-        ),
-        None => format!(
-            "the write path was NOT proven settled before the first read, and this report \
-             records no reason; reads may have raced extraction, so every accuracy figure \
-             below is a floor, not a measurement. {}",
-            drain_counter_clause(drain)
-        ),
-    }
-}
-
-/// Points earned under the grading scale the scorer uses: correct 1.0,
-/// partial 0.5, incorrect 0.0.
-fn scored_points(correct: usize, partial: usize) -> f64 {
-    correct as f64 + partial as f64 * 0.5
-}
-
-/// Which scoring regime produced the mean score, and whether it refuses the
-/// figure being quoted against a published number.
-///
-/// With no partials the mean score IS the binary correct/graded rate. With
-/// partials it is not, and the only honest thing beside it is the share of the
-/// score they carry plus the binary re-score a leaderboard would read. A
-/// matching REGIME is not a matching JUDGE: the heuristic grader is binary too
-/// and disagreed with the LLM judge on 120 of the 199 answers both have
-/// graded, so its grades are a floor whatever arithmetic produced them.
-///
-/// The text reporter states the same regime in the same words; the two must
-/// agree.
-fn scoring_regime(
-    correct: usize,
-    partial: usize,
-    graded: usize,
-    judge_type: &str,
-) -> (String, bool) {
-    if graded == 0 {
-        return (
-            "not measured — no answer was graded, so no scoring regime applies".to_owned(),
-            false,
-        );
-    }
-    if partial == 0 && judge_type == "heuristic" {
-        return (
-            format!(
-                "binary, heuristically graded — every one of the {graded} graded answers scored 1.0 or 0.0, \
-                 the same regime as published numbers, but the grades are the heuristic judge's, which \
-                 disagreed with the LLM judge on 120 of the 199 answers both have graded. Read this as a \
-                 floor; it is not publishable"
-            ),
-            true,
-        );
-    }
-    if partial == 0 {
-        return (
-            format!(
-                "binary — no partial credits, so every one of the {graded} graded answers scored 1.0 or 0.0 \
-                 and this figure is directly comparable with binary-scored published numbers"
-            ),
-            false,
-        );
-    }
-    let points = scored_points(correct, partial);
-    let partial_points = partial as f64 * 0.5;
-    let share = if points > 0.0 {
-        partial_points / points * 100.0
-    } else {
-        0.0
-    };
-    let binary = correct as f64 / graded as f64;
-    (
-        format!(
-            "PARTIAL CREDIT — {partial} partial answer(s) at 0.5 contribute {partial_points:.1} of the \
-             {points:.1} scored points ({share:.1}% of the figure); re-scored binary (a partial counts \
-             wrong) it reads {binary:.4} ({correct}/{graded}). Do NOT quote the figure above against \
-             binary-scored published numbers"
-        ),
-        true,
-    )
-}
-
-/// The run-level conditions that decide whether our figure may be set beside a
-/// published row, whatever regime graded it.
-///
-/// Each one has its own remedy, which is why they are reported separately
-/// rather than as a single "not comparable": a canary protocol is re-run under
-/// the protocol the verdict names, a run below the publication bar read a
-/// corpus whose write path was never proven settled, and an unstable headline
-/// needs repetitions.
-#[derive(Debug, Clone, Copy)]
-struct ComparabilityGates {
-    /// The protocol conditions permit comparing this run with another.
-    cross_comparable: bool,
-    /// Every task succeeded and the write path was proven settled.
-    publishable: bool,
-    /// No published figure moved further than its tolerance across
-    /// repetitions.
-    stable: bool,
-}
-
-impl ComparabilityGates {
-    /// Read the three gates off an assembled report.
-    fn of(report: &BenchmarkReport) -> Self {
-        Self {
-            cross_comparable: report.is_cross_comparable(),
-            publishable: report.meets_publication_bar(),
-            stable: !report.is_unstable(),
-        }
-    }
-
-    /// The reasons our figure may not be quoted beside the competitor rows,
-    /// each naming the part of this page that details it. Empty only when all
-    /// three gates pass.
-    fn blockers(self) -> Vec<&'static str> {
-        let mut blockers = Vec::new();
-        if !self.cross_comparable {
-            blockers.push(
-                "the protocol is not cross-comparable (the <code>verdict</code> line above names the conditions that failed)",
-            );
-        }
-        if !self.publishable {
-            blockers.push(
-                "the run misses the publication bar (the <code>PUBLICATION</code> line above names which half of it failed)",
-            );
-        }
-        if !self.stable {
-            blockers.push(
-                "a published figure moves further than its tolerance between repetitions (see the stability block above)",
-            );
-        }
-        blockers
-    }
-}
-
 /// The facts that bound every figure on this page, rendered above all of them.
 ///
 /// A canary protocol, a run below the publication bar, a write path never
@@ -516,7 +361,7 @@ fn run_integrity(h: &mut String, report: &BenchmarkReport) {
     }
     if let Some(drain) = report.drain.as_ref() {
         if !drain.flushed {
-            refusal(h, "drain", &esc(&drain_clause(drain)));
+            refusal(h, "drain", &esc(&drain_caveat(drain)));
         }
     }
 
@@ -809,79 +654,56 @@ fn arms_block(h: &mut String, report: &BenchmarkReport) {
     h.push_str("</tbody></table></div>");
 }
 
+/// One run-level blocker as this page renders it: the claim, and the element of
+/// this page that details it, marked up as code the way the page marks up every
+/// other identifier. The text report writes the same claim with the identifier
+/// in backticks, and neither markup may leak into the other.
+fn blocker_clause(blocker: Blocker) -> String {
+    match blocker.detail() {
+        BlockerDetail::Line { line, states } => format!(
+            "{} (the <code>{line}</code> line above {states})",
+            blocker.claim()
+        ),
+        BlockerDetail::Block(block) => format!("{} ({block})", blocker.claim()),
+    }
+}
+
 /// The caveats that have to sit above the competitor rows so the table is not
 /// read as apples-to-apples.
 ///
-/// Two independent things make our figure unquotable beside a published row.
-/// The scoring REGIME is one: a mean over 1.0 / 0.5 / 0.0 is not the binary
-/// rate those rows report. The RUN is the other, and it is the one that fires
-/// in practice — a debug, question-capped, read-scope or unrepeated run is a
-/// canary however its answers were graded.
-///
-/// The question-sampling interval's NUMBERS belong to the stability block,
-/// beside the headline accuracy they bound; the comparable branch points at
-/// them rather than printing a second copy.
+/// The judgement is `CompetitorComparison`'s. What this adds is the page's own
+/// voice for it: a toned tag where the text report writes `WARNING:` inline,
+/// and a quiet note where nothing is refused.
 fn competitor_caveat(h: &mut String, report: &BenchmarkReport) {
     let m = &report.metrics;
-    if m.graded_questions == 0 {
-        h.push_str(
-            "<p class=\"note\">scoring: nothing in this run was graded, so there is no figure of \
-             ours to compare with the rows below.</p>",
-        );
+    let blockers = Blocker::of(report);
+    let comparison = CompetitorComparison::of(
+        m.correct,
+        m.partial,
+        m.graded_questions,
+        !blockers.is_empty(),
+        report
+            .stability
+            .as_ref()
+            .and_then(|stability| stability.accuracy_sampling_ci),
+    );
+    // An ungraded run has no figure of ours, so the gates have nothing to
+    // refuse and must not manufacture a warning about a number that does not
+    // exist.
+    if comparison == CompetitorComparison::NothingGraded {
+        let _ = write!(h, "<p class=\"note\">{}</p>", esc(&comparison.statement()));
         return;
     }
-    let blockers = ComparabilityGates::of(report).blockers();
-    if m.partial == 0 {
-        let mut body = "scoring: our accuracy above is binary (no partial credits), the same \
-                        regime as the rows below"
-            .to_owned();
-        if blockers.is_empty() {
-            body.push_str(" — these are directly comparable");
-            if report
-                .stability
-                .as_ref()
-                .is_some_and(|stability| stability.accuracy_sampling_ci.is_some())
-            {
-                body.push_str(
-                    ", to within the question-sampling CI on our accuracy printed in the \
-                     stability block above; a row inside that interval is not separated from \
-                     our figure",
-                );
-            }
-            body.push('.');
-        } else {
-            body.push_str("; the regime is the only thing this run shares with them.");
+    match comparison.refusal_label() {
+        Some(label) => refusal(h, label, &esc(&comparison.statement())),
+        None => {
+            let _ = write!(h, "<p class=\"note\">{}</p>", esc(&comparison.statement()));
         }
-        let _ = write!(h, "<p class=\"note\">{}</p>", esc(&body));
-    } else {
-        let points = scored_points(m.correct, m.partial);
-        let partial_points = m.partial as f64 * 0.5;
-        let share = if points > 0.0 {
-            partial_points / points * 100.0
-        } else {
-            0.0
-        };
-        let binary = m.correct as f64 / m.graded_questions as f64;
-        refusal(
-            h,
-            "not apples-to-apples",
-            &esc(&format!(
-                "our accuracy above carries partial credit ({} answers at 0.5, {share:.1}% of the \
-                 figure) while the rows below are scored binary; the binary re-score a \
-                 leaderboard would read is {binary:.4} ({}/{}), not the headline.",
-                m.partial, m.correct, m.graded_questions
-            )),
-        );
     }
     if !blockers.is_empty() {
-        refusal(
-            h,
-            "do not quote",
-            &format!(
-                "our figure above must NOT be quoted against the rows below — {}.",
-                blockers.join("; ")
-            ),
-        );
+        let clauses: Vec<String> = blockers.iter().copied().map(blocker_clause).collect();
+        // The clauses carry this page's own markup, so they are written raw.
+        refusal(h, "do not quote", &quotation_refusal(&clauses));
     }
 }
 
@@ -954,7 +776,7 @@ fn render(report: &BenchmarkReport) -> String {
     }
 
     // --- headline stat cards ---------------------------------------------
-    let (regime, regime_refuses) = scoring_regime(
+    let regime = ScoringRegime::of(
         m.correct,
         m.partial,
         m.graded_questions,
@@ -962,8 +784,8 @@ fn render(report: &BenchmarkReport) -> String {
     );
     // The accuracy card is the number that gets screenshotted, so the refusal
     // belongs on the card and not only in the block that explains it.
-    let unquotable = m.graded_questions > 0
-        && (regime_refuses || !ComparabilityGates::of(report).blockers().is_empty());
+    let unquotable =
+        m.graded_questions > 0 && (regime.refuses() || !Blocker::of(report).is_empty());
     h.push_str("<section class=\"cards\">");
     stat_card(
         &mut h,
@@ -1036,10 +858,14 @@ fn render(report: &BenchmarkReport) -> String {
     // What the mean score above actually is. A mean over 1.0 / 0.5 / 0.0 is
     // not the binary rate a leaderboard publishes, and the heuristic judge is
     // binary without being the same grader.
-    if regime_refuses {
-        refusal(&mut h, "scoring", &esc(&regime));
+    if regime.refuses() {
+        refusal(&mut h, "scoring", &esc(&regime.statement()));
     } else {
-        let _ = write!(h, "<p class=\"note\">scoring regime: {}</p>", esc(&regime));
+        let _ = write!(
+            h,
+            "<p class=\"note\">scoring regime: {}</p>",
+            esc(&regime.statement())
+        );
     }
 
     // --- latency + tokens -------------------------------------------------
@@ -1059,13 +885,15 @@ fn render(report: &BenchmarkReport) -> String {
         latency(m.latency.read_p95_ms),
         latency(m.latency.read_mean_ms)
     );
+    h.push_str("</tbody></table>");
+    // A `<p>` inside `<tbody>` is foster-parented out of the table by every
+    // browser, which renders these two notes ABOVE the figures they annotate.
     let _ = write!(h, "<p class=\"note\">write quality — store rate {} · dedup rate {} · committed precision {} </p>",
         rate(m.write_quality.store_rate), rate(m.write_quality.dedup_rate), rate(m.answer_shape.committed_precision));
     let _ = write!(h, "<p class=\"note\">answer shape — single {} (acc {}) · many {} (acc {}) · abstained {} (acc {})</p>",
         m.answer_shape.single, rate(m.answer_shape.single_accuracy),
         m.answer_shape.many, rate(m.answer_shape.many_accuracy),
         m.answer_shape.abstained, rate(m.answer_shape.abstained_accuracy));
-    h.push_str("</tbody></table>");
     let _ = write!(
         h,
         "<p class=\"note\">tokens — write avg {:.1} · read avg {:.1} · total {}</p>",
@@ -1901,6 +1729,30 @@ mod stability_presentation_tests {
         let html = render(&report);
         assert!(html.contains("Competitor comparison"), "{html}");
         assert!(!html.contains("question-sampling"), "{html}");
+    }
+
+    /// A `<p>` inside `<tbody>` is foster-parented out of the table by every
+    /// browser, so the two notes written beneath the latency rows rendered
+    /// above the table instead of below it. They annotate the figures in it,
+    /// which is where they have to appear.
+    #[test]
+    fn the_latency_notes_sit_outside_the_table_they_annotate() {
+        let html = render(&repeated_report());
+        let panel = html
+            .split_once("<h2>Latency &amp; tokens</h2>")
+            .expect("the latency panel renders")
+            .1
+            .split_once("</table>")
+            .expect("the latency table closes")
+            .0;
+        assert!(
+            !panel.contains("<p "),
+            "no paragraph may sit inside the table: {panel}"
+        );
+        assert!(
+            html.contains("</tbody></table><p class=\"note\">write quality"),
+            "{html}"
+        );
     }
 }
 

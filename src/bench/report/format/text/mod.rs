@@ -13,7 +13,6 @@ mod comparability;
 mod competitors;
 mod meta;
 mod retrieval;
-mod scoring;
 mod summary;
 mod values;
 
@@ -317,6 +316,132 @@ mod stability_presentation_tests {
                 "{family} must still be named by the scope note: {text}"
             );
         }
+    }
+
+    /// Every figure that carries a spread carries the gate's verdict on it, on
+    /// all three surfaces that print one.
+    ///
+    /// The HTML page has given every bounded figure a verdict column since it
+    /// grew one. Here the refusal reached a reader only through the run-level
+    /// blocker beside the competitor rows, which points at this block without
+    /// naming the figure — and a spread cannot answer it either, because a
+    /// single observation is refused whatever its spread.
+    #[test]
+    fn every_bounded_figure_carries_the_gates_verdict_on_it() {
+        let mut report = repeated_report();
+        report.metrics.per_dimension.extend(super::tests::dimension(
+            "multi_hop",
+            Some(0.4324),
+            1,
+            30,
+            6,
+        ));
+        let fact_recall = report
+            .metrics
+            .per_capability
+            .iter_mut()
+            .find(|c| c.capability == Capability::FactRecall)
+            .expect("every axis is reported");
+        fact_recall.coverage = CapabilityCoverage::Covered;
+        fact_recall.count = 10;
+        fact_recall.graded_count = 10;
+        fact_recall.accuracy = Some(0.7);
+
+        let stability = report.stability.as_mut().expect("the fixture repeats");
+        stability.per_dimension.insert(
+            "multi_hop".to_owned(),
+            metric_stability(&[Some(0.4324), Some(0.6824)], 0.5).expect("two repetitions"),
+        );
+        let mut figures = BTreeMap::new();
+        figures.insert(
+            "accuracy".to_owned(),
+            metric_stability(&[Some(0.7), Some(0.65)], 0.5).expect("two repetitions"),
+        );
+        stability
+            .per_capability
+            .insert("fact_recall".to_owned(), figures);
+
+        let text = render(&report, "per-figure-verdict");
+        // Every spread in the fixture is inside the 0.5 tolerance, so the gate
+        // passes all three figures — and a cleared gate has to say so, or a
+        // reader cannot tell it from a gate that was never rendered.
+        assert_eq!(
+            text.matches("verdict stable — full ingest + read repetitions")
+                .count(),
+            3,
+            "the headline figure, the dimension and the capability axis each carry a \
+             verdict: {text}"
+        );
+        assert!(
+            text.contains("basis range (3 of 5 repetitions produced no value)  verdict stable"),
+            "the verdict follows the basis on the headline line: {text}"
+        );
+        assert!(
+            text.contains("median 0.5574, basis range, verdict stable"),
+            "and follows it on the per-dimension line: {text}"
+        );
+        assert!(
+            text.contains("median 0.6750, basis range, verdict stable"),
+            "and on the per-capability line: {text}"
+        );
+
+        // A figure the gate REFUSED is the case the run-level blocker beside
+        // the competitor rows sends a reader here to find, and the one the
+        // block could not answer.
+        report
+            .stability
+            .as_mut()
+            .expect("the fixture repeats")
+            .headline
+            .insert(
+                "accuracy".to_owned(),
+                metric_stability(&[Some(0.9), Some(0.1)], 0.05).expect("two repetitions"),
+            );
+        let refused = render(&report, "per-figure-verdict-refused");
+        assert!(
+            refused.contains(
+                "verdict UNSTABLE or UNREPEATED — full ingest + read repetitions; do not quote"
+            ),
+            "a refused figure must name itself: {refused}"
+        );
+        assert!(
+            refused.contains("accuracy          : repetitions [0.9, 0.1]"),
+            "beside the figure it refused: {refused}"
+        );
+    }
+
+    /// A dimension the published run has no row for still reaches the page.
+    ///
+    /// `add_dimensions` keys the gate over the UNION of the repetitions' tags,
+    /// so a tag only a later repetition produced carries a spread that the
+    /// per-dimension table has no row for. `is_unstable` counts it, so it can
+    /// refuse the whole run from a place no reader could see.
+    #[test]
+    fn a_dimension_the_published_run_lacks_still_prints_its_spread() {
+        let mut report = repeated_report();
+        assert!(
+            report.metrics.per_dimension.is_empty(),
+            "the fixture's published run must have no dimension rows"
+        );
+        report
+            .stability
+            .as_mut()
+            .expect("the fixture repeats")
+            .per_dimension
+            .insert(
+                "knowledge_update".to_owned(),
+                metric_stability(&[None, Some(0.42)], 0.5).expect("one repetition produced it"),
+            );
+        assert!(
+            report.is_unstable(),
+            "a single observation is refused, which is what makes this visible"
+        );
+        let text = render(&report, "orphan-dimension");
+        assert!(
+            text.contains("knowledge_update"),
+            "a figure that refuses the run must be named: {text}"
+        );
+        assert!(text.contains("verdict UNSTABLE or UNREPEATED"), "{text}");
     }
 
     /// Each benchmark declares, through `Benchmark::signal_metric`, the figure

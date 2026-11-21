@@ -4,8 +4,8 @@
 use std::fs::File;
 use std::io::Write;
 
-use super::scoring::scoring_regime;
-use super::values::{accuracy, latency, missing_repetitions, rate, spread_basis};
+use super::values::{accuracy, latency, rate, spread_line};
+use crate::bench::report::format::honesty::ScoringRegime;
 use crate::bench::report::shape::BenchmarkReport;
 use crate::bench::report::stability::{stability_scope_note, UNGATED_FIGURES};
 
@@ -41,12 +41,13 @@ pub(super) fn summary_block(f: &mut File, report: &BenchmarkReport) -> std::io::
         writeln!(
             f,
             "  scoring regime    : {}",
-            scoring_regime(
+            ScoringRegime::of(
                 m.correct,
                 m.partial,
                 m.graded_questions,
                 &report.meta.judge_type
             )
+            .statement()
         )?;
     }
     if let Some(stability) = &report.stability {
@@ -102,15 +103,7 @@ pub(super) fn summary_block(f: &mut File, report: &BenchmarkReport) -> std::io::
             )?,
         }
         for (name, metric) in &stability.headline {
-            writeln!(
-                f,
-                "  {name:<18}: repetitions {:?}  spread {:.4}  median {:.4}  {}{}",
-                metric.repetitions,
-                metric.spread,
-                metric.median,
-                spread_basis(metric),
-                missing_repetitions(metric)
-            )?;
+            writeln!(f, "{}", spread_line(name, stability.scope, metric))?;
         }
         // Every published figure carries a spread or the reason it has none,
         // or a figure with neither reads as the steadier number. The
@@ -128,6 +121,17 @@ pub(super) fn summary_block(f: &mut File, report: &BenchmarkReport) -> std::io::
                 continue;
             }
             writeln!(f, "  {figure:<18}: NO SPREAD — {reason}")?;
+        }
+        // A dimension the published run has no row for. The gate keys over
+        // the UNION of the repetitions' tags, so a tag only a later
+        // repetition produced carries a spread with no row of the
+        // per-dimension table to sit beneath — and `is_unstable` counts it,
+        // so it can refuse the run from a place no reader can see.
+        for (tag, metric) in &stability.per_dimension {
+            if report.metrics.per_dimension.contains_key(tag.as_str()) {
+                continue;
+            }
+            writeln!(f, "{}", spread_line(tag, stability.scope, metric))?;
         }
     }
     writeln!(

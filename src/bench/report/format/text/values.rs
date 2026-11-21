@@ -1,7 +1,9 @@
 //! Formatting for the optional figures: a value the run did not measure
 //! prints as its own absence rather than as a zero.
 
-use crate::bench::score::stats::MetricStability;
+use crate::bench::config::RepeatScope;
+use crate::bench::report::stability::stability_verdict_label;
+use crate::bench::score::stats::{MetricStability, StabilityVerdict};
 
 /// The repetitions that produced no value for one figure, for a line that
 /// prints that figure's spread.
@@ -18,6 +20,34 @@ pub(super) fn missing_repetitions(metric: &MetricStability) -> String {
         " ({} of {} repetitions produced no value)",
         metric.missing,
         metric.samples() + metric.missing
+    )
+}
+
+/// The gate's verdict on one figure, and the source of variance that verdict
+/// bounds.
+///
+/// Every line that carries a spread carries this too. A spread alone does not
+/// say whether the gate passed — a single observation is refused whatever its
+/// spread, because nothing was repeated — and the run-level refusal beside the
+/// competitor rows sends a reader to this block without naming the figure.
+pub(super) fn stability_verdict(scope: RepeatScope, metric: &MetricStability) -> String {
+    format!(
+        "verdict {}",
+        stability_verdict_label(scope, metric.verdict == StabilityVerdict::Stable)
+    )
+}
+
+/// One headline figure's line: the repetitions behind it, its spread, its
+/// median, the basis that spread rests on, and the gate's verdict on it.
+pub(super) fn spread_line(name: &str, scope: RepeatScope, metric: &MetricStability) -> String {
+    format!(
+        "  {name:<18}: repetitions {:?}  spread {:.4}  median {:.4}  {}{}  {}",
+        metric.repetitions,
+        metric.spread,
+        metric.median,
+        spread_basis(metric),
+        missing_repetitions(metric),
+        stability_verdict(scope, metric)
     )
 }
 

@@ -31,8 +31,8 @@ use brain_eval::bench::datasets::{
 use brain_eval::bench::report::{
     beam_competitor_baselines, dmr_competitor_baselines, lexical_stress_competitor_baselines,
     locomo_competitor_baselines, longmemeval_s_competitor_baselines,
-    paraphrase_stress_competitor_baselines, smoke_competitor_baselines,
-    supersession_stress_competitor_baselines, CompetitorBaselines,
+    paraphrase_stress_competitor_baselines, rule_execution_competitor_baselines,
+    smoke_competitor_baselines, supersession_stress_competitor_baselines, CompetitorBaselines,
 };
 use brain_eval::bench::{datasets_dir, EvalRunner, RunConfig};
 
@@ -139,7 +139,10 @@ fn resolve_benchmark(name: &str) -> Option<(Box<dyn Benchmark>, CompetitorBaseli
             Box::new(SupersessionStressBenchmark),
             supersession_stress_competitor_baselines,
         ),
-        "rule-execution" => (Box::new(RuleExecutionBenchmark), smoke_competitor_baselines),
+        "rule-execution" => (
+            Box::new(RuleExecutionBenchmark),
+            rule_execution_competitor_baselines,
+        ),
         "dmr" => (Box::new(DmrBenchmark), dmr_competitor_baselines),
         "longmemeval-s" | "longmemeval" | "lme" => {
             (Box::new(LongMemEvalS), longmemeval_s_competitor_baselines)
@@ -403,5 +406,30 @@ mod tests {
              rationale that the corpus is Brain's own fixture"
         );
         assert!(beam().is_empty(), "no BEAM figure here is traceable");
+    }
+
+    /// `rule-execution` was dispatched with `smoke_competitor_baselines` too.
+    /// Both tables are empty, so nothing in a report moved — but the smoke
+    /// table's doc names the smoke corpus, and rule-execution is a different
+    /// fixture with a different reason for having no published number.
+    #[test]
+    fn rule_execution_dispatches_its_own_competitor_table() {
+        let (_, rules) = resolve_benchmark("rule-execution").expect("rule-execution resolves");
+        assert!(
+            std::ptr::fn_addr_eq(
+                rules,
+                rule_execution_competitor_baselines as CompetitorBaselines
+            ),
+            "`rule-execution` must dispatch rule_execution_competitor_baselines"
+        );
+        assert!(
+            !std::ptr::fn_addr_eq(rules, smoke_competitor_baselines as CompetitorBaselines),
+            "`rule-execution` is borrowing the smoke corpus's competitor table, and with it \
+             the rationale that the corpus is Brain's own smoke fixture"
+        );
+        assert!(
+            rules().is_empty(),
+            "a compiled-in fixture has no published number"
+        );
     }
 }

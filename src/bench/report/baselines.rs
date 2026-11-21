@@ -43,6 +43,16 @@ pub fn supersession_stress_competitor_baselines() -> Vec<CompetitorRow> {
     Vec::new()
 }
 
+/// The rule-execution set is compiled in, not loaded: each row states an
+/// operative rule, adds same-topic memories that do not carry its value, and
+/// asks for the result of applying it. Brain's own construction, and the only
+/// benchmark here whose answers are true by construction — so there is no
+/// published number for it to be compared against.
+#[must_use]
+pub fn rule_execution_competitor_baselines() -> Vec<CompetitorRow> {
+    Vec::new()
+}
+
 /// BEAM-100K is a published benchmark with no competitor table here, and the
 /// reason is not the one the synthetic fixtures above carry: the dataset is
 /// external, but no figure published against it is traceable to a primary

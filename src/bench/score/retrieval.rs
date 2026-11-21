@@ -418,7 +418,6 @@ mod tests {
             include_str!("../report/format/text/competitors.rs"),
             include_str!("../report/format/text/meta.rs"),
             include_str!("../report/format/text/retrieval.rs"),
-            include_str!("../report/format/text/scoring.rs"),
             include_str!("../report/format/text/summary.rs"),
             include_str!("../report/format/text/values.rs"),
         );

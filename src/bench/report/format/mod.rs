@@ -1,11 +1,18 @@
 //! Pluggable reporters: write a [`crate::bench::report::shape::BenchmarkReport`]
 //! to disk in one of several formats. Currently JSON, text, and a
 //! self-contained HTML page.
+//!
+//! The private `honesty` module holds the judgement every reporter has to
+//! state — the scoring
+//! regime, the run-level gates, the drain caveat and the competitor
+//! comparison — as facts rather than as prose, so two reporters cannot reach
+//! two verdicts about one run.
 
 use std::path::Path;
 
 use crate::bench::report::shape::BenchmarkReport;
 
+mod honesty;
 pub mod html;
 pub mod json;
 pub mod run_json;

@@ -4,11 +4,8 @@
 use std::fs::File;
 use std::io::Write;
 
-use crate::bench::report::run_report::DrainBarrierStats;
+use crate::bench::report::format::honesty::drain_caveat;
 use crate::bench::report::shape::BenchmarkReport;
-// Not re-exported beside `DrainBarrierStats`, so it comes from the barrier's
-// own module.
-use crate::client::drain::DrainVerdict;
 
 pub(super) fn comparability_block(f: &mut File, report: &BenchmarkReport) -> std::io::Result<()> {
     writeln!(f, "Comparability")?;
@@ -130,7 +127,7 @@ pub(super) fn comparability_block(f: &mut File, report: &BenchmarkReport) -> std
     // expected case and need no line.
     if let Some(drain) = report.drain.as_ref() {
         if !drain.flushed {
-            writeln!(f, "DRAIN        : {}", drain_clause(drain))?;
+            writeln!(f, "DRAIN        : {}", drain_caveat(drain))?;
         }
     }
     if let Some(extraction) = report.extraction.as_ref() {
@@ -181,68 +178,4 @@ pub(super) fn comparability_block(f: &mut File, report: &BenchmarkReport) -> std
     writeln!(f, "verdict     : {}", report.comparability.verdict)?;
     writeln!(f)?;
     Ok(())
-}
-
-/// The DRAIN caveat, keyed on WHY the barrier stopped waiting.
-///
-/// Every give-up used to print one sentence, because `flushed: false` was
-/// the whole of what reached here, and the conclusions differ: queues that
-/// never emptied bound the figures below from underneath, while a metrics
-/// endpoint that never answered says nothing about them at all. The second
-/// is an address to fix, not an extractor to wait for, and the line must
-/// not send its reader after the wrong one —
-/// [`DrainBarrierStats::verdict`](crate::client::drain::DrainBarrierStats::verdict)
-/// is what tells them apart.
-fn drain_clause(drain: &DrainBarrierStats) -> String {
-    match drain.verdict {
-        // No scrape succeeded, so the pipeline was not observed slow — it
-        // was not observed. "A floor, not a measurement" would be a claim
-        // this run cannot make either way.
-        Some(DrainVerdict::NeverScraped) => format!(
-            "the write path was NOT observed at all: {}. Whether the reads below raced \
-             extraction is unknown, and the usual cause is a wrong metrics address rather \
-             than a slow server, so every accuracy figure below is unattested.",
-            DrainVerdict::NeverScraped.as_str()
-        ),
-        // The remaining give-ups each observed the pipeline still working,
-        // which is what makes the figures below a lower bound.
-        Some(verdict) => format!(
-            "the write path was NOT proven settled before the first read: {}. Reads may have \
-             raced extraction, so every accuracy figure below is a floor, not a measurement. {}",
-            verdict.as_str(),
-            drain_counter_clause(drain)
-        ),
-        // An archived report from before the verdict was recorded.
-        None => format!(
-            "the write path was NOT proven settled before the first read, and this report \
-             records no reason; reads may have raced extraction, so every accuracy figure \
-             below is a floor, not a measurement. {}",
-            drain_counter_clause(drain)
-        ),
-    }
-}
-
-/// What the drain counters are allowed to say, which is less than they look.
-///
-/// Both fields are cumulative per-process Prometheus counters read
-/// absolutely, not deltas over this run: two archived runs of the same corpus
-/// report 5527 and 5315 extractor items — it went DOWN, so those were
-/// separate server processes. Attributing either figure to this run would
-/// manufacture a per-run measurement out of a server-lifetime total.
-///
-/// A counter no scrape ever read is now `None` rather than `0`, so there is
-/// no longer an ambiguous zero to explain away: the only caller that can
-/// reach the unobserved arm is a verdict-less archived report, since
-/// [`DrainVerdict::NeverScraped`] is handled above and every other verdict
-/// implies a scrape succeeded.
-fn drain_counter_clause(drain: &DrainBarrierStats) -> String {
-    let (Some(items), Some(rows)) = (drain.extractor_items_written, drain.statement_rows_embedded)
-    else {
-        return "No drain counter was observed.".to_owned();
-    };
-    format!(
-        "At the last scrape the server's counters stood at {items} extractor item(s) written \
-         and {rows} statement row(s) embedded — cumulative per-process totals over everything \
-         that server has ingested, not this run's output."
-    )
 }

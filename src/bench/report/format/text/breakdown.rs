@@ -6,8 +6,8 @@ use std::fmt::Write as FmtWrite;
 use std::fs::File;
 use std::io::Write;
 
-use super::scoring::score_breakdown;
-use super::values::{missing_repetitions, spread_basis};
+use super::values::{missing_repetitions, spread_basis, stability_verdict};
+use crate::bench::report::format::honesty::scored_points;
 use crate::bench::report::shape::BenchmarkReport;
 use crate::bench::score::metrics::DimensionMetrics;
 use crate::bench::score::stats::StabilityReport;
@@ -28,6 +28,37 @@ pub(super) fn breakdown_block(f: &mut File, report: &BenchmarkReport) -> std::io
     Ok(())
 }
 
+/// How a mean score was earned, for the parenthetical beside it.
+///
+/// A half-credit score cannot be produced by a correct/total fraction, so
+/// printing one there invites the reader to conclude the report is wrong.
+/// This spells the arithmetic out instead.
+fn score_breakdown(correct: usize, partial: usize, incorrect: usize, graded: usize) -> String {
+    if graded == 0 {
+        return "no graded questions".to_owned();
+    }
+    if partial == 0 {
+        return format!("{correct}/{graded} correct, no partial credit");
+    }
+    format!(
+        "{:.1}/{graded} points: {correct} correct, {partial} partial at 0.5, {incorrect} incorrect",
+        scored_points(correct, partial)
+    )
+}
+
+/// The heading over the label column, and the floor on that column's width.
+const CATEGORY_HEADING: &str = "category";
+
+/// The table's label for one category: the dataset's own id, or `untagged`
+/// where the dataset gave none, and what that id means in this report.
+fn category_label(category: &crate::bench::report::category::CategoryMetrics) -> String {
+    format!(
+        "{}  {}",
+        category.category.as_deref().unwrap_or("untagged"),
+        category.meaning
+    )
+}
+
 /// Render the dataset-native category section, or nothing for an untagged
 /// benchmark.
 ///
@@ -42,31 +73,41 @@ pub(crate) fn category_block(
     let Some(categories) = categories else {
         return String::new();
     };
+    // The label column is measured from the rows, not declared. A category id
+    // reaches this table unaltered and so does whatever the loader filed its
+    // questions under: `single-session-user  abstention / single_hop` is 44
+    // characters, and BEAM passes an ability label this crate has never seen
+    // straight through, so no declared width can hold. A label wider than its
+    // column pushes that row's numbers right and the table stops lining up.
+    let labels: Vec<String> = categories.iter().map(category_label).collect();
+    let width = labels
+        .iter()
+        .map(|label| label.chars().count())
+        .chain(std::iter::once(CATEGORY_HEADING.chars().count()))
+        .max()
+        .unwrap_or_else(|| CATEGORY_HEADING.chars().count());
     let mut out = String::new();
     let _ = writeln!(out, "Per-category accuracy");
     let _ = writeln!(out, "---------------------");
+    // `questions` is 9 characters, so its column is declared at 9: a heading
+    // wider than its own column pushes the headings after it right of the
+    // figures they sit over.
     let _ = writeln!(
         out,
-        "  {:<34} {:>7} {:>10} {:>7}",
-        "category", "questions", "accuracy", "graded"
+        "  {CATEGORY_HEADING:<width$} {:>9} {:>10} {:>7}",
+        "questions", "accuracy", "graded"
     );
-    for category in categories {
-        let label = format!(
-            "{}  {}",
-            category.category.as_deref().unwrap_or("untagged"),
-            category.meaning
-        );
+    for (label, category) in labels.iter().zip(categories) {
         if category.graded_count == 0 {
             let _ = writeln!(
                 out,
-                "  {:<34} {:>7} {:>10} {:>7}",
-                label, category.count, "not covered", category.graded_count
+                "  {label:<width$} {:>9} {:>10} {:>7}",
+                category.count, "not covered", category.graded_count
             );
         } else {
             let _ = writeln!(
                 out,
-                "  {:<34} {:>7} {:>10.4} {:>7}",
-                label,
+                "  {label:<width$} {:>9} {:>10.4} {:>7}",
                 category.count,
                 category.accuracy.expect("graded category has accuracy"),
                 category.graded_count
@@ -133,12 +174,13 @@ pub(crate) fn per_dimension_block(
         if let Some(metric) = stability.per_dimension.get(tag.as_str()) {
             let _ = writeln!(
                 out,
-                "    stability: repetitions {:?}, spread {:.4}, median {:.4}, {}{}",
+                "    stability: repetitions {:?}, spread {:.4}, median {:.4}, {}{}, {}",
                 metric.repetitions,
                 metric.spread,
                 metric.median,
                 spread_basis(metric),
-                missing_repetitions(metric)
+                missing_repetitions(metric),
+                stability_verdict(stability.scope, metric)
             );
         } else if let Some(reason) = stability.unbounded.get(tag.as_str()) {
             let _ = writeln!(out, "    stability: NO SPREAD — {reason}");
@@ -215,6 +257,85 @@ mod tests {
     #[test]
     fn category_block_is_absent_for_untagged_benchmarks() {
         assert!(category_block(None, 0).is_empty());
+    }
+
+    /// One category, with a label of a given width.
+    fn labelled(id: &str, meaning: &str) -> CategoryMetrics {
+        CategoryMetrics {
+            category: Some(id.to_owned()),
+            meaning: meaning.to_owned(),
+            count: 30,
+            graded_count: 30,
+            correct_count: 15,
+            accuracy: Some(0.5),
+        }
+    }
+
+    /// The rows of the table, header first: every one is the same width, so
+    /// the numeric columns line up down the page.
+    fn table_rows(block: &str) -> Vec<usize> {
+        let lines: Vec<&str> = block.lines().collect();
+        let header = lines
+            .iter()
+            .position(|line| line.contains("questions"))
+            .expect("the table has a header row");
+        lines[header..]
+            .iter()
+            .take_while(|line| !line.starts_with("  untagged:") && !line.starts_with("  protocol:"))
+            .map(|line| line.chars().count())
+            .collect()
+    }
+
+    /// A dataset-native label is printed unaltered, and the widest real one —
+    /// LongMemEval's `single-session-user  abstention / single_hop`, 44
+    /// characters — is wider than any column this crate could declare. At a
+    /// declared 34 that row's numbers were pushed right while every other
+    /// row's stayed put, which is the alignment the whole renderer rests on.
+    ///
+    /// The header row counts: a heading wider than its own column moves the
+    /// headings after it off the figures they sit over, which is how the
+    /// 9-character `questions` in a 7-wide column was found.
+    #[test]
+    fn a_wide_category_label_keeps_the_numeric_columns_in_line() {
+        let wide = vec![
+            labelled("single-session-user", "abstention / single_hop"),
+            labelled("1", "multi-hop"),
+        ];
+        let block = category_block(Some(wide.as_slice()), 0);
+        assert!(
+            block.contains("single-session-user  abstention / single_hop"),
+            "the label is printed in full: {block}"
+        );
+        let rows = table_rows(&block);
+        assert_eq!(rows.len(), 3, "a header and two category rows: {block}");
+        assert!(
+            rows.iter().all(|row| *row == rows[0]),
+            "every row of the table is one width, got {rows:?}: {block}"
+        );
+    }
+
+    /// Measured, not declared: a table of narrow labels is narrower than a
+    /// table holding a wide one. A fixed width would make the two identical.
+    #[test]
+    fn the_label_column_is_measured_from_the_rows_it_holds() {
+        let narrow = category_block(Some(&[labelled("1", "multi-hop")]), 0);
+        let wide = category_block(
+            Some(&[labelled("single-session-user", "abstention / single_hop")]),
+            0,
+        );
+        let narrow_rows = table_rows(&narrow);
+        let wide_rows = table_rows(&wide);
+        assert!(
+            narrow_rows[0] < wide_rows[0],
+            "a narrow table must be narrower: {narrow_rows:?} vs {wide_rows:?}"
+        );
+        // The heading is the floor, so a table of labels shorter than
+        // `category` does not shrink below it.
+        let tiny = category_block(Some(&[labelled("1", "x")]), 0);
+        assert!(
+            table_rows(&tiny)[0] >= "  category".chars().count(),
+            "the heading is the floor: {tiny}"
+        );
     }
 
     #[test]

@@ -10,7 +10,7 @@ use std::fmt::Write as FmtWrite;
 use std::fs::File;
 use std::io::Write;
 
-use super::values::{format_ndcg, missing_repetitions, spread_basis};
+use super::values::{format_ndcg, missing_repetitions, spread_basis, stability_verdict};
 use crate::bench::capability::Capability;
 use crate::bench::report::shape::BenchmarkReport;
 
@@ -70,12 +70,13 @@ pub(super) fn capability_section(f: &mut File, report: &BenchmarkReport) -> std:
                 for (name, metric) in metrics {
                     writeln!(
                         f,
-                        "    stability {name}: repetitions {:?}, spread {:.4}, median {:.4}, {}{}",
+                        "    stability {name}: repetitions {:?}, spread {:.4}, median {:.4}, {}{}, {}",
                         metric.repetitions,
                         metric.spread,
                         metric.median,
                         spread_basis(metric),
-                        missing_repetitions(metric)
+                        missing_repetitions(metric),
+                        stability_verdict(stability.scope, metric)
                     )?;
                 }
             }
