@@ -6,8 +6,8 @@ use brain_db_sdk::wire::types::{SubscribeRequest, SubscriptionFilter, WaitMode, 
 use brain_db_sdk::EncodeBuilder;
 use tracing::info;
 
-use crate::bench::core::instance::TurnRecord;
 use crate::client::drain::DeclaredStageLedger;
+use crate::client::turn::TurnRecord;
 
 use super::stages::{
     drain_stage_events, drain_stage_events_until_settled, pending_in_flight,

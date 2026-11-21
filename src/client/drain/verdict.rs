@@ -178,11 +178,11 @@ impl Default for DrainLimits {
 pub enum DrainVerdict {
     /// Proved: every background stage that every write in this run declared
     /// outstanding at ENCODE reported a completion on SUBSCRIBE, matched by
-    /// the LSN of the write that declared it, and no HyPE question vector
-    /// was written for [`DrainLimits::hype_quiet_polls`].
+    /// the `memory_id` of the write that declared it, and no HyPE question
+    /// vector was written for [`DrainLimits::hype_quiet_polls`].
     ///
     /// This proves the declared work for THOSE writes finished. It does not
-    /// prove the server is idle, and it says nothing about work no LSN
+    /// prove the server is idle, and it says nothing about work no write
     /// declared — the HyPE refresh sweep in particular, which is bounded
     /// here only by the same quiescence window every other settled verdict
     /// uses ([`DRAIN_HYPE_QUIET_POLLS`]: a bound, not a proof).

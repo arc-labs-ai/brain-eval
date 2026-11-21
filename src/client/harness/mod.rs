@@ -32,7 +32,9 @@ mod stages;
 
 pub use ingest::IngestOutcome;
 pub use recall::RecallOutcome;
-pub use stages::{MemoryStageCompletion, MemoryWriteLifecycle, MemoryWriteStage};
+pub use stages::{
+    MemoryStageCompletion, MemoryWriteLifecycle, MemoryWriteStage, ENV_STAGE_SUBSCRIBE,
+};
 
 /// Errors surfaced by the harness.
 #[derive(Debug, thiserror::Error)]

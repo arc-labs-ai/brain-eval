@@ -9,7 +9,11 @@ use brain_db_sdk::wire::types::{StageKind, StageOutcome};
 pub struct MemoryLifecycle {
     /// Decimal memory id returned by ENCODE.
     pub memory_id: String,
-    /// Log sequence number used to correlate subscription events.
+    /// Log sequence number ENCODE assigned this write; `0` for a
+    /// deduplication hit. Provenance only — subscription events are
+    /// joined on `memory_id`, because a `StageCompleted` event carries
+    /// the WAL position of the stage notification record rather than of
+    /// the encode.
     #[serde(default)]
     pub lsn: u64,
     /// Stable hash of the submitted text.

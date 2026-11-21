@@ -3,16 +3,16 @@
 //!
 //! An ENCODE acknowledgement carries `pending_stages`: the background stages
 //! still outstanding for THAT write. A `StageCompleted` event on SUBSCRIBE
-//! is keyed by the `lsn` of the write that declared them. So this evidence
-//! answers one question exactly — did the stages these writes declared
-//! finish? — and it cannot answer any other.
+//! names the `memory_id` whose stage finished. So this evidence answers one
+//! question exactly — did the stages these writes declared finish? — and it
+//! cannot answer any other.
 //!
 //! What falls outside it is work no write asked for. The HyPE refresh sweep
 //! revisits already-encoded memories round-robin and regenerates their
 //! question vectors when the typed-graph neighbourhood changes, including
-//! memories whose declared stages completed long ago: no LSN is waiting on
-//! that work, so the event stream is silent about it even while it changes
-//! what a read returns. Three read-only runs over one "static" 419-memory
+//! memories whose declared stages completed long ago: the sweep publishes no
+//! completion event, so the event stream is silent about it even while it
+//! changes what a read returns. Three read-only runs over one "static" 419-memory
 //! corpus drifted 0.6281 → 0.6482 → 0.6734 with the event stream healthy
 //! throughout. That gap is why
 //! [`DRAIN_HYPE_QUIET_POLLS`](super::DRAIN_HYPE_QUIET_POLLS) still gates
@@ -80,7 +80,7 @@ impl DeclaredStageLedger {
     }
 
     /// Whether every background stage every write declared reported a
-    /// completion, for the exact LSNs those writes were given.
+    /// completion, for the exact memories those writes created.
     ///
     /// Requires at least one declared stage: a run that declared nothing has
     /// not proved its derivation finished, it has produced no evidence, and

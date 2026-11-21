@@ -49,14 +49,15 @@
 //!
 //! - **The run's own writes.** Every ENCODE acknowledgement names the
 //!   background stages still outstanding for that write, and every
-//!   `StageCompleted` event is keyed to the LSN of the write that declared
-//!   them. A [`DeclaredStageLedger`] of those two facts answers "did the
-//!   stages THESE writes declared finish?" exactly, for exactly those
-//!   writes. It cannot answer anything else, because nothing else has an
-//!   LSN to be keyed to.
+//!   `StageCompleted` event names the `memory_id` whose stage finished. A
+//!   [`DeclaredStageLedger`] of those two facts answers "did the stages
+//!   THESE writes declared finish?" exactly, for exactly those writes. It
+//!   cannot answer anything else, because nothing else declares a stage
+//!   against a memory this run wrote.
 //! - **The server's own counters.** The queue-depth gauge and the extractor
-//!   counters are server-wide and LSN-free, so they are the only evidence
-//!   about work no write asked for. The HyPE refresh sweep is that work: it
+//!   counters are server-wide and name no memory, so they are the only
+//!   evidence about work no write asked for. The HyPE refresh sweep is that
+//!   work: it
 //!   regenerates the question vectors of memories whose declared stages
 //!   completed long ago, under a subscription that has already been
 //!   unsubscribed, which is how three read-only runs over one corpus drifted
@@ -67,7 +68,7 @@
 //! ([`DrainVerdict::StagesCompleted`]) and it can refuse one the metrics
 //! would have settled ([`DrainVerdict::StagesUnreported`]), but the HyPE
 //! quiescence window still gates every settlement — because that window is
-//! the only bound available for a sweep no LSN declared, and
+//! the only bound available for a sweep no write declared, and
 //! [`DRAIN_HYPE_QUIET_POLLS`] is explicit that a bound is not a proof.
 //! Closing that gap needs a server-side counter of completed sweep passes,
 //! which the server does not expose.
@@ -157,8 +158,8 @@ pub async fn drain_write_path_declared(
 /// 1. A [`DeclaredStageLedger`] that [`DeclaredStageLedger::proves_completion`]
 ///    settles as [`DrainVerdict::StagesCompleted`] once the HyPE quiescence
 ///    window is satisfied, without consulting the queue gauge at all: the
-///    declared work is proved finished for the exact LSNs this run wrote,
-///    and queued work no write in this run declared is not this run's
+///    declared work is proved finished for the exact memories this run
+///    wrote, and queued work no write in this run declared is not this run's
 ///    barrier.
 /// 2. Otherwise the metrics path decides, exactly as it did before there was
 ///    a ledger. It reads `brain_worker_pending_work` — the scheduler's own
@@ -182,7 +183,8 @@ pub async fn drain_write_path_declared(
 /// unreported stage does, while disqualifying it just as firmly.
 ///
 /// The HyPE condition gates every settlement, because the sweep belongs to
-/// no LSN and so lies outside what any ledger can prove.
+/// no write and publishes no completion event, so it lies outside what any
+/// ledger can prove.
 ///
 /// This used to infer settlement from `brain_extractor_items_written_total`
 /// going unchanged for 60 s, polled every 5 s, with a 30 s floor. That is a
@@ -294,9 +296,9 @@ pub async fn drain_write_path_with(
         let mut ending: Option<DrainVerdict> = None;
 
         if event_proof {
-            // The declared work is proved finished for the exact LSNs this
-            // run wrote, so the queue depth has nothing left to add. HyPE
-            // still does: the sweep belongs to no LSN.
+            // The declared work is proved finished for the exact memories
+            // this run wrote, so the queue depth has nothing left to add.
+            // HyPE still does: the sweep belongs to no write.
             if floor_reached && hype_quiescent {
                 ending = Some(DrainVerdict::StagesCompleted);
             }
@@ -702,7 +704,7 @@ mod drain_verdict_tests {
         assert!(out.settled());
         assert!(
             out.proved(),
-            "a completion event for the LSN that declared the stage is proof, not inference"
+            "a completion event for the memory that declared the stage is proof, not inference"
         );
         assert!(
             out.waited_ms < 300,
@@ -714,7 +716,7 @@ mod drain_verdict_tests {
     }
 
     /// Queued work no write in this run declared is not this run's barrier:
-    /// the ledger is keyed to this run's LSNs, and those stages are done.
+    /// the ledger is keyed to this run's memories, and those stages are done.
     #[tokio::test]
     async fn declared_stage_completions_settle_past_a_queue_holding_other_work() {
         let addr = stub_metrics(vec![busy_body(7)]).await;
@@ -778,7 +780,7 @@ mod drain_verdict_tests {
 
     /// The HyPE gap the event path cannot close. Every declared stage
     /// reported, yet the refresh sweep is still regenerating question
-    /// vectors — work no LSN declared, so the completion stream was silent
+    /// vectors — work no write declared, so the completion stream was silent
     /// about it the whole time. The quiescence window is the only bound
     /// there is, and it still applies.
     #[tokio::test]

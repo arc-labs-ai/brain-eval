@@ -1,10 +1,18 @@
 //! The server-reported write lifecycle of one encode, and the SUBSCRIBE
 //! stream the background stage completions arrive on.
 //!
-//! A completion event is keyed by the `lsn` of the write that declared the
-//! stage, so this stream can only ever answer "did the stages THIS write
-//! declared finish?". Work no write declared — the HyPE refresh sweep in
-//! particular — has no LSN to be keyed to and never appears here.
+//! A completion event names the `memory_id` whose stage finished, so this
+//! stream can only ever answer "did the stages THIS write declared finish?".
+//! Work no write declared — the HyPE refresh sweep in particular — publishes
+//! no completion event and never appears here.
+//!
+//! [`MemoryWriteLifecycle::lsn`] is not that key. The event's own `lsn` is
+//! the WAL position of the stage notification record, stamped when the event
+//! is published, so it is never the encode's own position: measured on
+//! `brain-server/0.4.3`, one encode at `lsn` 1 declaring four stages drew
+//! completions at `lsn` 2, 3, 4 and 5, every one of them carrying that
+//! encode's `memory_id`. A join on `lsn` therefore matches nothing, on every
+//! run.
 
 use std::time::{Duration, Instant};
 
@@ -19,9 +27,12 @@ use super::wall_clock_nanos;
 /// Client-visible lifecycle for one encode, including the server's ordered stage timeline.
 #[derive(Debug, Clone)]
 pub struct MemoryWriteLifecycle {
-    /// Memory id returned by ENCODE, including a deduplication hit's existing id.
+    /// Memory id returned by ENCODE, including a deduplication hit's existing
+    /// id. The key a stage completion is joined on.
     pub memory_id: WireMemoryId,
-    /// Log sequence number used to correlate asynchronous stage events.
+    /// Log sequence number ENCODE assigned this write — its own WAL position,
+    /// and `0` for a deduplication hit, which wrote no record. Provenance for
+    /// a report; not the key stage completions are joined on.
     pub lsn: u64,
     /// Stable SHA-256 of the submitted text, not the text itself.
     pub text_sha256: String,
@@ -123,8 +134,13 @@ impl MemoryWriteLifecycle {
     }
 }
 
+/// Turns ingest-time SUBSCRIBE stage-completion observation off. Anything
+/// but an explicit negative leaves it on, including an unset variable: a run
+/// that is not told otherwise observes its own writes.
+pub const ENV_STAGE_SUBSCRIBE: &str = "BRAIN_EVAL_STAGE_SUBSCRIBE";
+
 pub(super) fn stage_subscription_enabled() -> bool {
-    match std::env::var(crate::bench::config::ENV_STAGE_SUBSCRIBE) {
+    match std::env::var(ENV_STAGE_SUBSCRIBE) {
         Ok(value) => !matches!(
             value.trim().to_ascii_lowercase().as_str(),
             "0" | "false" | "no" | "off"
@@ -295,9 +311,14 @@ impl StageProgress {
 
 /// Record one completion against the write that declared the stage.
 ///
-/// Returns whether the event belonged to one of these writes: an event is
-/// keyed to a specific `lsn`, so a completion for any other write — or for
-/// work no write declared — is not this set's business and is dropped.
+/// Returns whether the event belonged to one of these writes: an event names
+/// the `memory_id` whose stage finished, so a completion for any other
+/// memory — or for work no write declared — is not this set's business and is
+/// dropped.
+///
+/// A deduplication hit reports the existing memory's id and declares no
+/// stages of its own, so several writes in one set can carry one id; the
+/// completion is recorded against the first of them.
 fn record_stage_event(lifecycles: &mut [MemoryWriteLifecycle], event: &SubscriptionEvent) -> bool {
     let Some(stage_kind) = event.stage_kind else {
         return false;
@@ -307,7 +328,7 @@ fn record_stage_event(lifecycles: &mut [MemoryWriteLifecycle], event: &Subscript
     };
     if let Some(lifecycle) = lifecycles
         .iter_mut()
-        .find(|lifecycle| lifecycle.lsn == event.lsn)
+        .find(|lifecycle| lifecycle.memory_id == event.memory_id)
     {
         lifecycle.observed_completions.push(MemoryStageCompletion {
             stage_kind,
@@ -328,12 +349,16 @@ fn stable_text_hash(text: &str) -> String {
 mod tests {
     use super::{record_stage_event, MemoryStageCompletion, MemoryWriteLifecycle, StageProgress};
     use brain_db_sdk::wire::types::{
-        EventType, MemoryKindWire, StageKind, StageOutcome, SubscriptionEvent,
+        EventType, MemoryKindWire, StageKind, StageOutcome, SubscriptionEvent, WireMemoryId,
     };
 
-    fn lifecycle(lsn: u64, pending: Vec<StageKind>) -> MemoryWriteLifecycle {
+    fn lifecycle(
+        memory_id: WireMemoryId,
+        lsn: u64,
+        pending: Vec<StageKind>,
+    ) -> MemoryWriteLifecycle {
         MemoryWriteLifecycle {
-            memory_id: 1,
+            memory_id,
             lsn,
             text_sha256: String::new(),
             issued_at_unix_nanos: 0,
@@ -345,10 +370,14 @@ mod tests {
         }
     }
 
-    fn stage_completed(lsn: u64, stage_kind: StageKind) -> SubscriptionEvent {
+    fn stage_completed(
+        memory_id: WireMemoryId,
+        lsn: u64,
+        stage_kind: StageKind,
+    ) -> SubscriptionEvent {
         SubscriptionEvent {
             event_type: EventType::StageCompleted,
-            memory_id: 1,
+            memory_id,
             session_id: 0,
             text: String::new(),
             kind: MemoryKindWire::Episodic,
@@ -363,21 +392,52 @@ mod tests {
         }
     }
 
-    /// An event is keyed to the write that declared the stage. A completion
-    /// for any other LSN — including work no write in this set declared —
-    /// is not evidence about these writes and must not be counted as such.
+    /// An event names the memory whose stage finished. A completion for any
+    /// other memory — including work no write in this set declared — is not
+    /// evidence about these writes and must not be counted as such.
+    ///
+    /// Every real completion arrives with an `lsn` the write does not carry,
+    /// because that `lsn` is the notification record's own WAL position:
+    /// measured on `brain-server/0.4.3`, an encode at `lsn` 1 drew its four
+    /// completions at `lsn` 2, 3, 4 and 5. So the matching event here is
+    /// given a foreign `lsn` deliberately — an `lsn` join recorded nothing
+    /// on any run.
     #[test]
-    fn a_completion_for_a_foreign_lsn_is_not_recorded() {
-        let mut lifecycles = vec![lifecycle(7, vec![StageKind::Extractor])];
-        assert!(!record_stage_event(
-            &mut lifecycles,
-            &stage_completed(8, StageKind::Extractor)
-        ));
+    fn a_completion_is_recorded_by_memory_id_not_by_lsn() {
+        let mut lifecycles = vec![lifecycle(0xa1, 1, vec![StageKind::Extractor])];
+        assert!(
+            !record_stage_event(
+                &mut lifecycles,
+                &stage_completed(0xb2, 2, StageKind::Extractor)
+            ),
+            "a completion for another memory was recorded against this write"
+        );
         assert!(lifecycles[0].has_unobserved_pending_stage());
+        assert!(
+            record_stage_event(
+                &mut lifecycles,
+                &stage_completed(0xa1, 2, StageKind::Extractor)
+            ),
+            "this write's own completion was dropped"
+        );
+        assert!(!lifecycles[0].has_unobserved_pending_stage());
+    }
+
+    /// A deduplication hit reports the existing memory's id and declares no
+    /// stages of its own, so two writes in one set can carry one id. The
+    /// completion belongs to the write that declared the stage.
+    #[test]
+    fn a_completion_for_a_deduplicated_id_lands_on_the_declaring_write() {
+        let mut lifecycles = vec![
+            lifecycle(0xa1, 1, vec![StageKind::Extractor]),
+            lifecycle(0xa1, 0, Vec::new()),
+        ];
         assert!(record_stage_event(
             &mut lifecycles,
-            &stage_completed(7, StageKind::Extractor)
+            &stage_completed(0xa1, 2, StageKind::Extractor)
         ));
+        assert_eq!(lifecycles[0].observed_completions.len(), 1);
+        assert!(lifecycles[1].observed_completions.is_empty());
         assert!(!lifecycles[0].has_unobserved_pending_stage());
     }
 
