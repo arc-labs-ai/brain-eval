@@ -21,7 +21,18 @@ fn session_index(label: &str) -> Option<u64> {
     rest.parse().ok()
 }
 
-pub(super) fn build_sessions(conversation: BTreeMap<String, serde_json::Value>) -> Vec<Session> {
+/// Partition a `conversation` object into its sessions, in chronological
+/// order, with every turn flattened, attributed and date-stamped.
+///
+/// Every `session_<N>` the conversation carries is returned, or none is.
+///
+/// # Errors
+///
+/// Fails when a `session_<N>` value is not an array of turns, naming that
+/// session.
+pub(super) fn build_sessions(
+    conversation: BTreeMap<String, serde_json::Value>,
+) -> Result<Vec<Session>, String> {
     // The conversation map interleaves `session_<N>` turn arrays with
     // scalar metadata: `speaker_a/b` and, crucially, the per-session
     // timestamp at `session_<N>_date_time`. Split the two so we can
@@ -92,39 +103,44 @@ pub(super) fn build_sessions(conversation: BTreeMap<String, serde_json::Value>) 
 
     // Build sessions once per sample; every QA in this sample
     // re-uses them via shared `conversation_id`.
-    session_arrays
-        .into_iter()
-        .filter_map(|(_, label, value)| {
-            let turns: Vec<LocomoTurn> = serde_json::from_value(value).ok()?;
-            let session_date = session_dates.get(&label).cloned();
-            Some(Session {
-                turns: turns
-                    .into_iter()
-                    .map(|t| {
-                        // Prefer a per-turn timestamp; fall back to the
-                        // session's. Map every speaker to a `user` turn
-                        // (both sides contribute facts) and prefix the
-                        // speaker name to preserve attribution.
-                        let when = t.date_time.as_deref().or(session_date.as_deref());
-                        let content = match when {
-                            Some(date) => format!("[{date}] {}: {}", t.speaker, t.text),
-                            None => format!("{}: {}", t.speaker, t.text),
-                        };
-                        // Also pass the date as a structured event time so
-                        // the server anchors relative dates in the utterance
-                        // ("yesterday") to the message date, not ingest time.
-                        let occurred_at_unix_nanos = when.and_then(parse_locomo_datetime);
-                        TurnRecord {
-                            role: "user".to_owned(),
-                            content,
-                            occurred_at_unix_nanos,
-                        }
-                    })
-                    .collect(),
-                session_id: label,
-            })
-        })
-        .collect()
+    let mut sessions = Vec::with_capacity(session_arrays.len());
+    for (_, label, value) in session_arrays {
+        // A session that does not deserialize fails the load. This is the
+        // only point where the ingested corpus could fall short of the file,
+        // and silently: a session left out takes its turns out of every QA in
+        // the sample, and the shorter conversation scores lower with nothing
+        // in the run to distinguish that from a model result.
+        let turns: Vec<LocomoTurn> = serde_json::from_value(value)
+            .map_err(|e| format!("session `{label}` is not an array of turns: {e}"))?;
+        let session_date = session_dates.get(&label).cloned();
+        sessions.push(Session {
+            turns: turns
+                .into_iter()
+                .map(|t| {
+                    // Prefer a per-turn timestamp; fall back to the
+                    // session's. Map every speaker to a `user` turn
+                    // (both sides contribute facts) and prefix the
+                    // speaker name to preserve attribution.
+                    let when = t.date_time.as_deref().or(session_date.as_deref());
+                    let content = match when {
+                        Some(date) => format!("[{date}] {}: {}", t.speaker, t.text),
+                        None => format!("{}: {}", t.speaker, t.text),
+                    };
+                    // Also pass the date as a structured event time so
+                    // the server anchors relative dates in the utterance
+                    // ("yesterday") to the message date, not ingest time.
+                    let occurred_at_unix_nanos = when.and_then(parse_locomo_datetime);
+                    TurnRecord {
+                        role: "user".to_owned(),
+                        content,
+                        occurred_at_unix_nanos,
+                    }
+                })
+                .collect(),
+            session_id: label,
+        });
+    }
+    Ok(sessions)
 }
 
 #[cfg(test)]
@@ -166,11 +182,17 @@ mod tests {
         ]"#
     }
 
+    fn one_sample(text: &str) -> LocomoSample {
+        let mut samples: Vec<LocomoSample> = serde_json::from_str(text).expect("parse");
+        assert_eq!(samples.len(), 1, "fixture must carry exactly one sample");
+        samples.pop().expect("one sample")
+    }
+
     fn session_labels(text: &str) -> Vec<String> {
         let samples: Vec<LocomoSample> = serde_json::from_str(text).expect("parse");
         let mut out = Vec::new();
         for s in samples {
-            s.expand_into(&mut out);
+            s.expand_into(&mut out).expect("expand");
         }
         out[0]
             .sessions
@@ -225,7 +247,7 @@ mod tests {
             serde_json::from_str(twelve_session_text()).expect("parse");
         let mut out = Vec::new();
         for s in samples {
-            s.expand_into(&mut out);
+            s.expand_into(&mut out).expect("expand");
         }
         let session_2 = out[0]
             .sessions
@@ -234,6 +256,70 @@ mod tests {
             .expect("session_2");
         let texts: Vec<&str> = session_2.turns.iter().map(|t| t.content.as_str()).collect();
         assert_eq!(texts, vec!["Alice: first", "Bob: second", "Alice: third"]);
+    }
+
+    /// A `session_<N>` whose value is not an array of turns fails the load
+    /// instead of being skipped.
+    ///
+    /// Skipping it is the one way the ingested corpus could end up shorter
+    /// than the file with nothing in the run saying so: the turns disappear
+    /// from every QA in the sample, accuracy drops, and the drop is
+    /// indistinguishable from a model result. The failure must name the
+    /// session so the operator can find it in the file.
+    #[test]
+    fn a_session_that_is_not_an_array_of_turns_fails_the_load() {
+        let text = r#"[
+            {
+                "sample_id": "sample-0",
+                "conversation": {
+                    "speaker_a": "Alice",
+                    "speaker_b": "Bob",
+                    "session_1": [{"speaker": "Alice", "text": "s1"}],
+                    "session_2": {"speaker": "Alice", "text": "not an array"}
+                },
+                "qa": [{"question": "q", "answer": "a", "category": 1}]
+            }
+        ]"#;
+        let sample = one_sample(text);
+        let mut out = Vec::new();
+        let reason = sample.expand_into(&mut out).expect_err(
+            "a `session_<N>` that is not an array of turns must fail the load, \
+             not vanish from the corpus",
+        );
+        assert!(
+            reason.contains("session_2"),
+            "the failure must name the session that could not be read: {reason}"
+        );
+        assert!(
+            out.is_empty(),
+            "a sample that failed to load must contribute no instances; \
+             got {} from a corpus that is short by one session",
+            out.len()
+        );
+    }
+
+    /// A turn missing `text` is the same refusal: the array parses, its
+    /// elements do not.
+    #[test]
+    fn a_turn_missing_a_required_field_fails_the_load() {
+        let text = r#"[
+            {
+                "sample_id": "sample-0",
+                "conversation": {
+                    "session_1": [{"speaker": "Alice"}]
+                },
+                "qa": [{"question": "q", "answer": "a", "category": 1}]
+            }
+        ]"#;
+        let sample = one_sample(text);
+        let mut out = Vec::new();
+        let reason = sample
+            .expand_into(&mut out)
+            .expect_err("a turn without `text` must fail the load");
+        assert!(
+            reason.contains("session_1"),
+            "the failure must name the session: {reason}"
+        );
     }
 
     #[test]

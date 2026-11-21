@@ -2,9 +2,10 @@
 //! entry point that turns a `Vec<QuestionResult>` into an
 //! `EvalMetrics`.
 //!
-//! This file owns the **aggregate accuracy + token + write-quality**
-//! computation. Latency and retrieval-quality stats live in their own
-//! sibling files ([`crate::bench::score::latency`], [`crate::bench::score::retrieval`])
+//! This directory owns the **aggregate accuracy + token + write-quality**
+//! computation, one mechanism per submodule, assembled here. Latency and
+//! retrieval-quality stats live in their own sibling files
+//! ([`crate::bench::score::latency`], [`crate::bench::score::retrieval`])
 //! because they grow on different cadences.
 
 use std::collections::HashMap;

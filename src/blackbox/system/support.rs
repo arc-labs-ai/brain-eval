@@ -39,9 +39,8 @@ pub(super) async fn poll_recall_until(
     Ok(hits)
 }
 
-/// Lowercase hex of a 16-byte id — a unique, collision-free marker suffix.
 /// MEMORY_LIST page size. The server validates this to `1..=100`.
-pub(crate) const MEMORY_LIST_PAGE: u32 = 100;
+const MEMORY_LIST_PAGE: u32 = 100;
 
 /// Ids of the ACTIVE memories whose text contains `marker`, read straight
 /// off the durable rows via MEMORY_LIST.
@@ -112,6 +111,7 @@ pub(crate) async fn durable_active_memory_ids(
     Ok(present)
 }
 
+/// Lowercase hex of a 16-byte id — a unique, collision-free marker suffix.
 pub(super) fn hex16(id: [u8; 16]) -> String {
     let mut s = String::with_capacity(32);
     for b in id {

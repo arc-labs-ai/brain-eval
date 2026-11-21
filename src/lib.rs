@@ -20,7 +20,7 @@
 //! | [`client`]    | Shared adapter layer: connects to and drives a `brain-server` (auth, harness, metrics, the Docker-managed server handle). Used by both surfaces below. |
 //! | [`mod@bench`] | Surface (A): per-question dataset benchmarking — datasets, scoring, reporting, run orchestration. |
 //! | [`blackbox`]  | Surface (B): whole-server black-box suites — scale/load, durability + chaos scenarios, the v1.0 acceptance gate, long-running soak. |
-//! | [`llm`] (feature `live-llm`) | Shared LLM HTTP client backing the `live-llm` judge + answer synthesis. |
+//! | [`llm`]      | Shared LLM HTTP client, compiled unconditionally: the runner and the server lifecycle resolve the configured model and its provider whether or not the `live-llm` feature is on. The feature gates the judge and answer synthesis. |
 //!
 //! ## Quick start
 //!

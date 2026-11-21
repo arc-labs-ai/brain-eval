@@ -17,12 +17,12 @@
 //! GLiNER classifier both resolve without any path being pinned. The
 //! classifier therefore loads whenever the volume carries the model, and
 //! degrades quietly when it does not — the suite exercises the real read +
-//! extraction paths rather than a server with its second tier dark. Rerank
-//! stays off deliberately; nothing here measures it. The LLM is the one external dependency, and a
-//! hard one: write-time HyPE is mandatory, so the server refuses to boot
-//! without a provider key. The eval forwards the single shared credential
-//! `BRAIN__LLM__API_KEY` from its own environment into the container
-//! (provider derived from `BRAIN__LLM__MODEL`).
+//! extraction paths rather than a server with its second tier dark. Rerank is
+//! per-test and off by default — see [`DockerServerOpts::rerank`]. The LLM is
+//! the one external dependency, and a hard one: write-time HyPE is mandatory,
+//! so the server refuses to boot without a provider key. The eval forwards the
+//! single shared credential `BRAIN__LLM__API_KEY` from its own environment
+//! into the container (provider derived from `BRAIN__LLM__MODEL`).
 
 use std::net::SocketAddr;
 use std::time::Duration;
@@ -346,36 +346,7 @@ impl ServerHandle {
             XDG_ENV,
             "-e",
             EMBED_DIR_ENV,
-            // Rerank stays OFF. Brain treats an enabled-but-unloadable
-            // capability as a hard shard-spawn failure, so pointing at a
-            // cross-encoder the host may not have turns every self-booting
-            // live test into a 180s health-check timeout whose message says
-            // only "did not become healthy" — the one failure mode that
-            // costs three minutes to learn nothing. The suite does not
-            // measure rerank, so enabling it bought nothing and risked that.
             "-e",
-            // Rerank ON, and the baseline is why.
-            //
-            // `tests/baselines/recall_quality.txt` was blessed *with the
-            // cross-encoder on* — its own header says so: "With the
-            // cross-encoder reranker on, recall@1 over the near-duplicate
-            // probe texts swings ~0.84-0.96 (recall@K stays 1.0)." Booting
-            // with rerank off measured a different system than the baseline
-            // describes, so `regression_live` compared apples to oranges and
-            // failed permanently: recall@1 0.100 against a 0.97 floor. The
-            // probes are near-duplicates by design, which is exactly the case
-            // embedding similarity cannot separate and a cross-encoder can.
-            //
-            // This was previously off for a good reason: Brain treats an
-            // enabled-but-unloadable capability as a hard shard-spawn
-            // failure, and a missing model turned every self-booting live
-            // test into a 180s "did not become healthy" timeout that said
-            // nothing. That reason is gone — `wait_healthy` now detects the
-            // exited container and reports its log, so the same mistake
-            // surfaces in well under a second with the server's own words.
-            //
-            // The model ships in the same `brain-models` volume already
-            // mounted for the embedder, so nothing new has to be provisioned.
             &rerank_env,
             // The GLiNER classifier path is still NOT pinned, and now it
             // does not need to be. Brain treats a configured-but-unloadable

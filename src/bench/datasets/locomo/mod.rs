@@ -118,6 +118,9 @@ impl Benchmark for LocomoBenchmark {
         "https://arxiv.org/abs/2402.17753"
     }
 
+    /// The loaded corpus is the whole file: a sample whose conversation
+    /// cannot be read in full fails the load, naming the file, the sample and
+    /// the session, so no run measures fewer sessions than the file holds.
     fn load(&self, datasets_dir: &Path) -> Result<Vec<EvalInstance>, EvalError> {
         let path = datasets_dir.join("locomo").join("locomo10.json");
         let bytes = crate::bench::datasets::read_dataset_file(&path)?;
@@ -129,7 +132,12 @@ impl Benchmark for LocomoBenchmark {
 
         let mut out = Vec::new();
         for sample in samples {
-            sample.expand_into(&mut out);
+            sample
+                .expand_into(&mut out)
+                .map_err(|reason| EvalError::ParseError {
+                    path: path.display().to_string(),
+                    reason,
+                })?;
         }
         Ok(out)
     }
@@ -264,5 +272,61 @@ mod tests {
         let tmp = std::env::temp_dir().join("definitely-not-there-locomo");
         let err = LocomoBenchmark.load(&tmp).unwrap_err();
         assert!(matches!(err, EvalError::DatasetNotFound { .. }));
+    }
+
+    /// A `session_<N>` the loader cannot read fails the load, and the error
+    /// names both the file and the session.
+    ///
+    /// The alternative the loader used to take was to skip it, which is the
+    /// only way the ingested corpus could come out shorter than the file with
+    /// nothing in the run saying so — and a short corpus scores lower in a way
+    /// no figure in the report separates from a model result.
+    #[test]
+    fn a_malformed_session_fails_the_load_and_names_it() {
+        // The pid keeps two concurrent `cargo test` invocations apart: a
+        // fixed path lets one run delete the dataset the other is loading,
+        // and the loser reports a parse error it never wrote.
+        let root =
+            std::env::temp_dir().join(format!("brain-eval-locomo-corrupt-{}", std::process::id()));
+        std::fs::create_dir_all(root.join("locomo")).expect("create test dataset dir");
+        let path = root.join("locomo/locomo10.json");
+        std::fs::write(
+            &path,
+            br#"[
+              {
+                "sample_id": "sample-0",
+                "conversation": {
+                  "session_1": [{"speaker": "Alice", "text": "s1"}],
+                  "session_2": {"speaker": "Alice", "text": "not an array"}
+                },
+                "qa": [{"question": "q", "answer": "a", "category": 1}]
+              }
+            ]"#,
+        )
+        .expect("write dataset with one unreadable session");
+
+        let err = LocomoBenchmark.load(&root).expect_err(
+            "a session that is not an array of turns must fail the load, \
+             not shorten the corpus silently",
+        );
+        let _ = std::fs::remove_file(&path);
+        let _ = std::fs::remove_dir(root.join("locomo"));
+        let _ = std::fs::remove_dir(&root);
+
+        let EvalError::ParseError { path, reason } = err else {
+            panic!("expected a parse error naming the file, got {err}");
+        };
+        assert!(
+            path.ends_with("locomo10.json"),
+            "the error must name the dataset file: {path}"
+        );
+        assert!(
+            reason.contains("session_2"),
+            "the error must name the session that could not be read: {reason}"
+        );
+        assert!(
+            reason.contains("sample-0"),
+            "the error must name the sample the session belongs to: {reason}"
+        );
     }
 }

@@ -71,9 +71,20 @@ fn default_sample_id() -> String {
 }
 
 impl LocomoSample {
-    pub(super) fn expand_into(self, out: &mut Vec<EvalInstance>) {
+    /// Expand this sample into one [`EvalInstance`] per QA pair, all sharing
+    /// the sample's conversation.
+    ///
+    /// A sample expands whole or not at all: nothing is pushed to `out` when
+    /// its conversation cannot be read.
+    ///
+    /// # Errors
+    ///
+    /// Returns the reason the conversation could not be read, prefixed with
+    /// the sample id.
+    pub(super) fn expand_into(self, out: &mut Vec<EvalInstance>) -> Result<(), String> {
         let conv_id = self.sample_id.clone();
-        let sessions = build_sessions(self.conversation);
+        let sessions = build_sessions(self.conversation)
+            .map_err(|reason| format!("sample `{conv_id}`: {reason}"))?;
 
         for (idx, qa) in self.qa.into_iter().enumerate() {
             let question_id = format!("{}-{idx:04}", self.sample_id);
@@ -111,6 +122,7 @@ impl LocomoSample {
                 sessions: sessions.clone(),
             });
         }
+        Ok(())
     }
 }
 
@@ -147,7 +159,7 @@ mod tests {
         let samples: Vec<LocomoSample> = serde_json::from_str(sample_text()).expect("parse");
         let mut out = Vec::new();
         for s in samples {
-            s.expand_into(&mut out);
+            s.expand_into(&mut out).expect("expand");
         }
         assert_eq!(out.len(), 2);
         // Category 1 is LoCoMo's MULTI-hop set, not single-hop.
@@ -179,7 +191,7 @@ mod tests {
         let samples: Vec<LocomoSample> = serde_json::from_str(text).expect("parse");
         let mut out = Vec::new();
         for s in samples {
-            s.expand_into(&mut out);
+            s.expand_into(&mut out).expect("expand");
         }
         assert_eq!(out.len(), 1);
         assert_eq!(out[0].question_type, QuestionType::Adversarial);
@@ -204,7 +216,7 @@ mod tests {
         let samples: Vec<LocomoSample> = serde_json::from_str(text).expect("parse");
         let mut out = Vec::new();
         for s in samples {
-            s.expand_into(&mut out);
+            s.expand_into(&mut out).expect("expand");
         }
         assert_eq!(out[0].question_type, QuestionType::SingleHop);
         assert_eq!(out[0].answer, "bowls, cup");
@@ -215,7 +227,7 @@ mod tests {
         let samples: Vec<LocomoSample> = serde_json::from_str(sample_text()).expect("parse");
         let mut out = Vec::new();
         for s in samples {
-            s.expand_into(&mut out);
+            s.expand_into(&mut out).expect("expand");
         }
         // session_1 turn carries a per-turn date.
         let first_turn = &out[0].sessions[0].turns[0];
@@ -234,7 +246,7 @@ mod tests {
         let samples: Vec<LocomoSample> = serde_json::from_str(sample_text()).expect("parse");
         let mut out = Vec::new();
         for s in samples {
-            s.expand_into(&mut out);
+            s.expand_into(&mut out).expect("expand");
         }
         assert_eq!(out[0].sessions.len(), 2);
     }
@@ -244,7 +256,7 @@ mod tests {
         let samples: Vec<LocomoSample> = serde_json::from_str(sample_text()).expect("parse");
         let mut out = Vec::new();
         for s in samples {
-            s.expand_into(&mut out);
+            s.expand_into(&mut out).expect("expand");
         }
         // session_1 turn has a per-turn `date_time` of "2024-01-01"; that ISO
         // form isn't the "D Month, YYYY" LoCoMo shape, so it stays `None` —
@@ -271,7 +283,7 @@ mod tests {
         let samples: Vec<LocomoSample> = serde_json::from_str(text).expect("parse");
         let mut out = Vec::new();
         for s in samples {
-            s.expand_into(&mut out);
+            s.expand_into(&mut out).expect("expand");
         }
         let turn = &out[0].sessions[0].turns[0];
         assert_eq!(turn.occurred_at_unix_nanos, Some(1_683_504_000_000_000_000));
