@@ -2,324 +2,39 @@
 //! reporter selection. Also the env-var parser so an operator can
 //! drive a run from a shell.
 
+mod env;
+mod estimate;
+mod limits;
+mod modes;
+mod provenance;
+
+pub use env::{ENV_ALLOW_UNVERIFIED_SPACES, ENV_STAGE_SUBSCRIBE};
+pub use estimate::{
+    estimate_ingest_minutes, MEASURED_INGEST_THROUGHPUT_MEMORIES_PER_MINUTE,
+    MEASURED_SEQUENTIAL_INGEST_RATE_MEMORIES_PER_MINUTE,
+};
+pub use limits::{
+    normalize_concurrency, ANSWER_INPUT_BUDGET_TOKENS, ANSWER_OUTPUT_RESERVED_TOKENS,
+    ANSWER_SAFETY_RESERVED_TOKENS, ANSWER_WINDOW_TOKENS, DEFAULT_CONCURRENCY, DEFAULT_REPETITIONS,
+    DEFAULT_STABILITY_TOLERANCE, MAX_RECALL_RESULTS,
+};
+pub use modes::{
+    parse_arms, parse_ingest_wait, parse_repeat_scope, EvalArm, IngestWaitMode, RepeatScope,
+    ReporterKind,
+};
+pub use provenance::{pipeline_code_provenance, PipelineCodeProvenance};
+
+pub(crate) use limits::clamp_top_k;
+
 use std::net::SocketAddr;
 use std::path::PathBuf;
-use std::process::Command;
-
-use serde::{Deserialize, Serialize};
 
 use crate::client::auth::{
     KeyMinter, Secret, DEFAULT_ADMIN_PORT, DEFAULT_NAMESPACE, ENV_ADMIN_PORT, ENV_ADMIN_SECRET,
     ENV_NAMESPACE,
 };
 
-/// Output format selector.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum ReporterKind {
-    /// Machine-readable JSON.
-    Json,
-    /// ASCII-table text summary.
-    Text,
-    /// Self-contained HTML page (all CSS inlined, no external requests).
-    Html,
-}
-
-/// Completion policy for benchmark ENCODE requests.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
-#[serde(rename_all = "snake_case")]
-pub enum IngestWaitMode {
-    /// Wait for embedding and index insertion before acknowledging the write.
-    #[default]
-    Derived,
-    /// Return after the durable write acknowledgement, before derivation.
-    Ack,
-}
-
-impl IngestWaitMode {
-    /// Stable identifier recorded in benchmark reports.
-    #[must_use]
-    pub const fn id(self) -> &'static str {
-        match self {
-            Self::Derived => "derived",
-            Self::Ack => "ack",
-        }
-    }
-}
-
-/// Parse `BRAIN_EVAL_INGEST_WAIT`; invalid or unset values preserve the
-/// correctness-first derived default.
-#[must_use]
-pub fn parse_ingest_wait(value: Option<&str>) -> IngestWaitMode {
-    match value.map(|v| v.trim().to_ascii_lowercase()).as_deref() {
-        Some("ack") => IngestWaitMode::Ack,
-        _ => IngestWaitMode::Derived,
-    }
-}
-
-/// Opt into retrieval-only runs. See [`RunConfig::retrieval_only`].
-const ENV_RETRIEVAL_ONLY: &str = "BRAIN_EVAL_RETRIEVAL_ONLY";
-
-/// Controls ingest-time SUBSCRIBE stage completion observation.
-pub const ENV_STAGE_SUBSCRIBE: &str = "BRAIN_EVAL_STAGE_SUBSCRIBE";
-
-/// Escape hatch for reusing an unfingerprinted space manifest. See
-/// [`RunConfig::allow_unverified_spaces`].
-pub const ENV_ALLOW_UNVERIFIED_SPACES: &str = "BRAIN_EVAL_ALLOW_UNVERIFIED_SPACES";
-
-/// Whether `var` is set to an affirmative value.
-///
-/// Absent, empty, and anything unrecognised all read as off: a safety
-/// default must not be disabled by a typo.
-fn env_flag(var: &str) -> bool {
-    matches!(
-        std::env::var(var)
-            .unwrap_or_default()
-            .trim()
-            .to_ascii_lowercase()
-            .as_str(),
-        "1" | "true" | "yes" | "on"
-    )
-}
-
-/// Retrieval control arm used to bracket the measured system.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum EvalArm {
-    /// The normal benchmark retrieval path.
-    Measured,
-    /// No retrieved memories; establishes the no-memory floor.
-    None,
-    /// Gold-evidence retrieval; establishes the answer-model ceiling.
-    Oracle,
-    /// Retrieval of another instance's evidence; proves the metric responds
-    /// to irrelevant context rather than rewarding answer-model priors.
-    Shuffled,
-}
-
-impl EvalArm {
-    /// Return the arm's stable string identifier, used in report JSON and accepted in `BRAIN_EVAL_ARMS`.
-    #[must_use]
-    pub const fn id(self) -> &'static str {
-        match self {
-            Self::Measured => "measured",
-            Self::None => "none",
-            Self::Oracle => "oracle",
-            Self::Shuffled => "shuffled",
-        }
-    }
-}
-
-/// Parse `BRAIN_EVAL_ARMS`. An unset or empty value selects the existing
-/// measured path; an explicit list selects exactly those arms.
-#[must_use]
-pub fn parse_arms(value: Option<&str>) -> Vec<EvalArm> {
-    let mut arms = Vec::new();
-    if let Some(value) = value {
-        for token in value.split(',').map(|s| s.trim().to_ascii_lowercase()) {
-            let arm = match token.as_str() {
-                "none" => Some(EvalArm::None),
-                "oracle" => Some(EvalArm::Oracle),
-                "shuffled" => Some(EvalArm::Shuffled),
-                "measured" | "real" => Some(EvalArm::Measured),
-                _ => None,
-            };
-            if let Some(arm) = arm {
-                if !arms.contains(&arm) {
-                    arms.push(arm);
-                }
-            }
-        }
-    }
-    if arms.is_empty() {
-        arms.push(EvalArm::Measured);
-    }
-    arms
-}
-
-/// Server-side ceiling on RECALL `max_results`, mirroring brain-db's
-/// `MAX_RECALL_RESULTS`.
-///
-/// The server CLAMPS an over-cap `max_results` to this value rather than
-/// refusing the request — the refusal (`TopKOutOfRange`) was deleted. A
-/// clamp is invisible to the client, so a harness that asked for more than
-/// the ceiling would label its metrics with a `k` the server never served
-/// and record that `k` in the run report. [`RunConfig::from_env`] clamps
-/// here instead, so the configured cap is always the one actually honoured.
-pub const MAX_RECALL_RESULTS: u32 = 1000;
-
-/// Answer-model context window used by formal runs.
-pub const ANSWER_WINDOW_TOKENS: u32 = 128_000;
-/// Tokens reserved for the answer model's own output, so they cannot be spent
-/// on retrieved context.
-pub const ANSWER_OUTPUT_RESERVED_TOKENS: u32 = 8_192;
-/// Headroom kept back so a tokenizer disagreement cannot overflow the window.
-pub const ANSWER_SAFETY_RESERVED_TOKENS: u32 = 2_048;
-/// Tokens left for retrieved candidates after output and safety reservations.
-pub const ANSWER_INPUT_BUDGET_TOKENS: u32 =
-    ANSWER_WINDOW_TOKENS - ANSWER_OUTPUT_RESERVED_TOKENS - ANSWER_SAFETY_RESERVED_TOKENS;
-
-/// Git identity of the code that produced a report.
-#[derive(Debug, Clone, Serialize, Deserialize, Default)]
-pub struct PipelineCodeProvenance {
-    /// Commit checked out when the run started, or an explicit unknown value.
-    pub git_commit: String,
-    /// Whether tracked or untracked working-tree changes were present.
-    pub dirty: bool,
-}
-
-/// Read the repository identity without making the run depend on build-time
-/// environment variables.
-#[must_use]
-pub fn pipeline_code_provenance() -> PipelineCodeProvenance {
-    let commit = Command::new("git")
-        .current_dir(env!("CARGO_MANIFEST_DIR"))
-        .args(["rev-parse", "HEAD"])
-        .output()
-        .ok()
-        .filter(|output| output.status.success())
-        .map(|output| String::from_utf8_lossy(&output.stdout).trim().to_owned())
-        .filter(|value| !value.is_empty())
-        .unwrap_or_else(|| "unknown".to_owned());
-    let status = Command::new("git")
-        .current_dir(env!("CARGO_MANIFEST_DIR"))
-        .args(["status", "--porcelain"])
-        .output()
-        .ok()
-        .map_or_else(
-            || None,
-            |output| {
-                if output.status.success() {
-                    Some(output.stdout)
-                } else {
-                    None
-                }
-            },
-        );
-    pipeline_code_provenance_from_status(commit, status.as_deref())
-}
-
-fn pipeline_code_provenance_from_status(
-    commit: String,
-    status: Option<&[u8]>,
-) -> PipelineCodeProvenance {
-    PipelineCodeProvenance {
-        git_commit: commit,
-        dirty: status.is_none_or(|bytes| !bytes.is_empty()),
-    }
-}
-
-#[cfg(test)]
-mod provenance_tests {
-    use super::pipeline_code_provenance_from_status;
-
-    #[test]
-    fn dirty_working_tree_is_recorded_as_dirty() {
-        let provenance =
-            pipeline_code_provenance_from_status("abc".to_owned(), Some(b" M src/lib.rs"));
-        assert!(provenance.dirty);
-    }
-}
-
-/// Default number of repetitions used by the stability gate.
-///
-/// Three is enough to SEE the spread and not enough to bound it. Measured on
-/// LoCoMo (`reports/conv26-llmjudge{,2,3}`), three read-only repetitions over
-/// one persisted corpus scored 0.6281 / 0.6482 / 0.6734 — a 0.045 spread with
-/// nothing an operator chose differing between them. A figure built from three
-/// observations therefore reports an observed range, not an interval; see
-/// [`crate::bench::score::stats::MIN_BAND_REPETITIONS`] for the count an
-/// interval needs and why. Three is the default anyway because it is the
-/// cheapest count that cannot report a spread of zero by construction.
-pub const DEFAULT_REPETITIONS: usize = 3;
-
-/// Default permitted movement between identical repetitions.
-///
-/// Zero: the gate's question is "did repeating the identical protocol
-/// reproduce the identical number", and any non-zero tolerance answers a
-/// different, weaker question that the operator has to choose deliberately.
-pub const DEFAULT_STABILITY_TOLERANCE: f64 = 0.0;
-
-/// Whether repeated stability observations reuse one corpus or rebuild it.
-///
-/// The distinction is the whole value of the figure, not a performance knob.
-/// [`Self::Read`] holds the corpus fixed and varies only retrieval and
-/// scoring, so it bounds READ variance; [`Self::Full`] re-ingests per
-/// repetition, so it also bounds the corpus the extractors happened to build.
-/// On LoCoMo the read-only spread alone is 0.045 accuracy, which is already
-/// wider than most retrieval changes worth making — so a `Read`-scope band is
-/// useful, but it is a floor on the real spread and must never be quoted as
-/// reproducibility. Only [`Self::Full`] bounds that.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
-#[serde(rename_all = "snake_case")]
-pub enum RepeatScope {
-    /// Repeat reads over one ingested corpus.
-    #[default]
-    Read,
-    /// Repeat ingest and reads, including corpus-building variance.
-    Full,
-}
-
-impl RepeatScope {
-    /// Stable identifier recorded in benchmark reports.
-    #[must_use]
-    pub const fn id(self) -> &'static str {
-        match self {
-            Self::Read => "read",
-            Self::Full => "full",
-        }
-    }
-
-    /// Heading that identifies exactly what the stability gate bounds.
-    ///
-    /// The per-figure verdict wording lives with the report assembly, in
-    /// `crate::bench::report::stability::stability_verdict_label`. There was a
-    /// second copy of it here that no renderer called and whose Read/stable
-    /// arm read "stable — read repetitions only" where the live one reads "do
-    /// not quote as reproducible": two verdicts for one state, one of them
-    /// quotable. Keep one.
-    #[must_use]
-    pub const fn stability_heading(self) -> &'static str {
-        match self {
-            Self::Read => "Stability gate (read repetitions over a single ingest)",
-            Self::Full => "Stability gate (full ingest and read repetitions)",
-        }
-    }
-}
-
-/// Parse `BRAIN_EVAL_REPEAT_SCOPE`; invalid or unset values preserve the
-/// read-only repetition default.
-#[must_use]
-pub fn parse_repeat_scope(value: Option<&str>) -> RepeatScope {
-    match value.map(|v| v.trim().to_ascii_lowercase()).as_deref() {
-        Some("full") => RepeatScope::Full,
-        _ => RepeatScope::Read,
-    }
-}
-
-/// Clamp a requested RECALL cap to [`MAX_RECALL_RESULTS`], warning when it
-/// has to.
-///
-/// Warn rather than fail: the run is still valid, just at a smaller cap than
-/// asked for. Silence would be the bug — the server clamps without saying so,
-/// which is precisely what makes an unclamped request a wrong *reported*
-/// number rather than an error.
-///
-/// Crate-visible because the scale recall probe
-/// (`crate::blackbox::scale::recall`) applies the same clamp to the `top_k`
-/// it labels its metrics with. Two implementations of one ceiling would be
-/// free to drift.
-pub(crate) fn clamp_top_k(requested: u32) -> u32 {
-    if requested > MAX_RECALL_RESULTS {
-        tracing::warn!(
-            requested,
-            ceiling = MAX_RECALL_RESULTS,
-            "BRAIN_EVAL_TOP_K exceeds the server's RECALL ceiling; clamping \
-             (the server would clamp silently)"
-        );
-        return MAX_RECALL_RESULTS;
-    }
-    requested
-}
+use env::{env_flag, ENV_RETRIEVAL_ONLY};
 
 /// Runtime configuration for [`crate::bench::EvalRunner::run`].
 #[derive(Debug, Clone)]
@@ -475,65 +190,6 @@ pub struct RunConfig {
     /// the two are not interchangeable.
     /// `BRAIN_EVAL_REPEAT_SCOPE`.
     pub repeat_scope: RepeatScope,
-}
-
-/// Conversations in flight when nothing is configured.
-///
-/// Chosen to overlap latency without becoming a load test of the server the
-/// eval is supposed to be measuring: a benchmark that saturates the box
-/// reports its own queueing delay as Brain's latency. Raise it for a
-/// dedicated host; set `1` to go back to strict sequence.
-pub const DEFAULT_CONCURRENCY: usize = 8;
-
-/// Observed aggregate derivation ceiling, in memories per minute, on the
-/// engine used for the benchmark estimate. This came from the measured
-/// full-run ceiling of approximately 33 memories/minute, so it is an
-/// estimate rather than a server guarantee.
-pub const MEASURED_INGEST_THROUGHPUT_MEMORIES_PER_MINUTE: f64 = 33.0;
-
-/// Observed per-conversation derivation rate, in memories per minute, when a
-/// conversation is running alone. This came from the approximately 3.3
-/// memories/minute sequential tail observed in the four-hour LoCoMo run.
-pub const MEASURED_SEQUENTIAL_INGEST_RATE_MEMORIES_PER_MINUTE: f64 = 3.3;
-
-/// Estimate ingest time while accounting for the final conversations that
-/// remain after the concurrency slots have filled. The selected conversations
-/// are treated as equal-sized because only their aggregate turn count is
-/// available to the preflight; a missing or empty workload has no estimate.
-#[must_use]
-pub fn estimate_ingest_minutes(
-    memories: usize,
-    conversations: usize,
-    concurrency: usize,
-) -> Option<f64> {
-    if memories == 0 || conversations == 0 || concurrency == 0 {
-        return None;
-    }
-
-    let average_memories = memories as f64 / conversations as f64;
-    let mut remaining = conversations;
-    let mut minutes = 0.0;
-    while remaining > 0 {
-        let active = remaining.min(concurrency);
-        let throughput = (active as f64 * MEASURED_SEQUENTIAL_INGEST_RATE_MEMORIES_PER_MINUTE)
-            .min(MEASURED_INGEST_THROUGHPUT_MEMORIES_PER_MINUTE);
-        minutes += average_memories * active as f64 / throughput;
-        remaining -= active;
-    }
-    Some(minutes)
-}
-
-/// Clamp a configured concurrency into the usable range.
-///
-/// `0` is meaningless (no work would ever run) and is treated as "unset" →
-/// the default, rather than hanging or silently doing nothing.
-#[must_use]
-pub fn normalize_concurrency(requested: usize) -> usize {
-    if requested == 0 {
-        DEFAULT_CONCURRENCY
-    } else {
-        requested
-    }
 }
 
 impl RunConfig {
@@ -785,81 +441,11 @@ impl RunConfig {
 #[cfg(test)]
 mod tests {
     use super::RunConfig;
-    use super::{
-        clamp_top_k, parse_arms, parse_ingest_wait, parse_repeat_scope, EvalArm, IngestWaitMode,
-        RepeatScope, MAX_RECALL_RESULTS,
-    };
-
-    #[test]
-    fn ingest_estimate_models_the_concurrency_tail() {
-        let with_tail = super::estimate_ingest_minutes(1_000, 10, 8)
-            .expect("non-empty workload has an estimate");
-        let without_tail = super::estimate_ingest_minutes(1_000, 10, 10)
-            .expect("non-empty workload has an estimate");
-        assert!(with_tail > without_tail);
-    }
-
-    #[test]
-    fn ingest_estimate_is_unavailable_without_turns_or_conversations() {
-        assert_eq!(super::estimate_ingest_minutes(0, 10, 8), None);
-        assert_eq!(super::estimate_ingest_minutes(100, 0, 8), None);
-    }
-
-    #[test]
-    fn arm_selection_always_keeps_measured_first_and_deduplicates() {
-        assert_eq!(
-            parse_arms(Some("oracle,none,oracle,shuffled")),
-            vec![EvalArm::Oracle, EvalArm::None, EvalArm::Shuffled]
-        );
-        assert_eq!(parse_arms(None), vec![EvalArm::Measured]);
-    }
-
-    #[test]
-    fn an_over_cap_top_k_is_clamped_to_the_ceiling() {
-        // The server clamps instead of refusing (`TopKOutOfRange` was
-        // deleted), so an unclamped value would reach the run report as a
-        // `k` that was never served.
-        assert_eq!(clamp_top_k(MAX_RECALL_RESULTS + 1), MAX_RECALL_RESULTS);
-        assert_eq!(clamp_top_k(50_000), MAX_RECALL_RESULTS);
-    }
-
-    #[test]
-    fn a_within_cap_top_k_is_passed_through_unchanged() {
-        assert_eq!(clamp_top_k(0), 0);
-        assert_eq!(clamp_top_k(50), 50);
-        assert_eq!(clamp_top_k(MAX_RECALL_RESULTS), MAX_RECALL_RESULTS);
-    }
 
     #[test]
     fn default_top_k_is_the_formal_leaderboard_cap() {
         let endpoint = "127.0.0.1:8080".parse().expect("endpoint");
         assert_eq!(RunConfig::default_for(endpoint).max_results, 100);
-    }
-
-    #[test]
-    fn ingest_wait_defaults_to_derived_and_accepts_ack() {
-        assert_eq!(parse_ingest_wait(None), IngestWaitMode::Derived);
-        assert_eq!(parse_ingest_wait(Some("derived")), IngestWaitMode::Derived);
-        assert_eq!(parse_ingest_wait(Some(" ack ")), IngestWaitMode::Ack);
-        assert_eq!(parse_ingest_wait(Some("unknown")), IngestWaitMode::Derived);
-    }
-
-    #[test]
-    fn repeat_scope_defaults_to_read_and_accepts_full() {
-        assert_eq!(parse_repeat_scope(None), RepeatScope::Read);
-        assert_eq!(parse_repeat_scope(Some(" read ")), RepeatScope::Read);
-        assert_eq!(parse_repeat_scope(Some("FULL")), RepeatScope::Full);
-        assert_eq!(parse_repeat_scope(Some("unknown")), RepeatScope::Read);
-    }
-
-    #[test]
-    fn repeat_scope_heading_states_what_is_covered() {
-        assert!(RepeatScope::Read
-            .stability_heading()
-            .contains("single ingest"));
-        assert!(RepeatScope::Full
-            .stability_heading()
-            .contains("full ingest"));
     }
 
     /// The default run repeats, so an operator who changes nothing still gets

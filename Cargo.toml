@@ -66,7 +66,7 @@ tracing = "0.1"
 # The binary installs this at startup so tracing:: calls actually reach
 # stderr instead of being silently dropped by the default no-op
 # dispatcher. RUST_LOG-controlled (defaults to "info" — see
-# src/bin/brain-eval.rs::init_tracing).
+# src/bin/brain-eval/main.rs::init_tracing).
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 
 # Pins the judge prompt into the report: BenchmarkMeta records the
