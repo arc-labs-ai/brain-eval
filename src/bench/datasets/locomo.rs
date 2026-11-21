@@ -8,9 +8,16 @@
 //!
 //! Each LoCoMo *sample* is a single long conversation between two
 //! speakers, broken into multiple sessions, paired with many QA
-//! pairs that share that conversation as their haystack. The
-//! canonical `locomo10.json` ships 10 samples × ~150 QA each =
-//! ~1540 questions.
+//! pairs that share that conversation as their haystack. Counted off
+//! the canonical `locomo10.json`, it ships 10 samples — 19 to 32
+//! sessions and 105 to 260 QA pairs each — for **1,986** questions in
+//! total, split by category 1 → 282, 2 → 321, 3 → 96, 4 → 841,
+//! 5 → 446.
+//!
+//! A count of ~1,540 for the same file is 1,986 − 446: the total after
+//! dropping every category-5 question. That subtraction is the exclusion
+//! the honest-scoring note below argues against, so 1,986 is the
+//! denominator this crate reports against.
 //!
 //! We expand one sample into many [`EvalInstance`]s sharing the
 //! same `conversation_id` so [`crate::bench::runner::EvalRunner`] ingests
@@ -196,13 +203,17 @@ fn default_sample_id() -> String {
     "sample-0".to_owned()
 }
 
-/// `true` for a `session_<N>` turn-array key (all-digit suffix), not the
-/// `session_<N>_date_time` scalar or the `speaker_*` metadata.
-fn is_session_label(label: &str) -> bool {
-    match label.strip_prefix("session_") {
-        Some(rest) => !rest.is_empty() && rest.bytes().all(|b| b.is_ascii_digit()),
-        None => false,
+/// The numeric suffix of a `session_<N>` turn-array key, which is both the
+/// test for such a key and its chronological position.
+///
+/// `None` for the `session_<N>_date_time` scalar, the `speaker_*` metadata and
+/// anything else whose suffix is not all digits.
+fn session_index(label: &str) -> Option<u64> {
+    let rest = label.strip_prefix("session_")?;
+    if rest.is_empty() || !rest.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
     }
+    rest.parse().ok()
 }
 
 impl LocomoSample {
@@ -215,24 +226,73 @@ impl LocomoSample {
         // stamp each turn with its session date — LoCoMo's temporal
         // questions ("When did X happen?") need an absolute date in the
         // ingested text, or the conversation only says "yesterday".
-        let mut session_arrays: Vec<(String, serde_json::Value)> = Vec::new();
+        let mut session_arrays: Vec<(u64, String, serde_json::Value)> = Vec::new();
         let mut session_dates: BTreeMap<String, String> = BTreeMap::new();
         for (label, value) in self.conversation {
             if let Some(session) = label.strip_suffix("_date_time") {
                 if let serde_json::Value::String(date) = value {
                     session_dates.insert(session.to_owned(), date);
                 }
-            } else if is_session_label(&label) {
-                session_arrays.push((label, value));
+            } else if let Some(index) = session_index(&label) {
+                session_arrays.push((index, label, value));
             }
             // else: speaker_a / speaker_b and any other scalar metadata.
         }
+
+        // Put the sessions in chronological order, which is the order of the
+        // numeric suffix. `conversation` is a BTreeMap, so its own iteration
+        // order is lexicographic over the labels: `session_10` sorts before
+        // `session_2`, leaving every session but the first in the wrong slot
+        // (18 of 19 in locomo10.json's smallest sample, 31 of 32 in its
+        // largest). That the numeric order is the chronological one is checked
+        // against the file: all 10 samples carry a `session_<N>_date_time` for
+        // every session, and those dates are non-decreasing in numeric order
+        // but not in lexicographic order.
+        //
+        // The per-turn `occurred_at_unix_nanos` set below does not cover for
+        // this. On the server a memory row carries ingest time
+        // (`created_at_unix_nanos`) and client event time
+        // (`occurred_at_unix_nanos`) as two separate fields, both in unix
+        // nanos; the space-timeline index is keyed on `created_at_unix_nanos`
+        // alone — the `occurred_at` axis has no memory index at all — and the
+        // temporal-edge worker range-scans that index to choose each new
+        // memory's predecessor for its `FollowedBy` narrative edge. So ingest
+        // order alone decides which memory is offered as a predecessor,
+        // however accurate the event times are.
+        //
+        // Be precise about the size of that, because "every session in the
+        // wrong slot" is not the same as "every link wrong". Lexicographic
+        // order is a set of ascending runs (1, then 10..19, then 2..9), so
+        // adjacency survives *inside* a run and breaks only where one restarts:
+        // 2 of 18 links in the 19-session sample (`session_1 -> session_10` and
+        // `session_19 -> session_2`), 6 of 31 in the 32-session one. Few, but
+        // each one chains two turns that are weeks apart in the conversation.
+        //
+        // The larger distortion is not fixable here and is worth knowing when
+        // reading a temporal score: a benchmark ingest delivers the whole
+        // conversation in one burst, so every consecutive pair lands inside the
+        // worker's window (`DEFAULT_WINDOW_SECONDS`, 30 minutes) and the window
+        // never falls where a real session gap of days or weeks does — those
+        // gaps are absent from the chain in any ingest order. Clearing the
+        // window only makes a pair a candidate, though: the worker drops it
+        // unless the two memories' cosine clears its topical gate
+        // (`DEFAULT_TEMPORAL_EDGE_TOPICAL_THRESHOLD`, 0.4), so the result is
+        // topical fragments, not one continuous narrative. Ingest order decides
+        // which pairs are candidates; the cosine gate decides which candidates
+        // become edges.
+        //
+        // The worker's third gate, same-session (`DEFAULT_CROSS_SESSION` is
+        // false), neither bites nor protects these session boundaries:
+        // `Session::session_id` is diagnostic only, and the harness encodes
+        // every turn of every session through the SDK's default session 0, so
+        // the whole conversation arrives as one server-side session.
+        session_arrays.sort_by_key(|&(index, _, _)| index);
 
         // Build sessions once per sample; every QA in this sample
         // re-uses them via shared `conversation_id`.
         let sessions: Vec<Session> = session_arrays
             .into_iter()
-            .filter_map(|(label, value)| {
+            .filter_map(|(_, label, value)| {
                 let turns: Vec<LocomoTurn> = serde_json::from_value(value).ok()?;
                 let session_date = session_dates.get(&label).cloned();
                 Some(Session {
@@ -527,19 +587,231 @@ mod tests {
         assert_eq!(out[0].answer, "bowls, cup");
     }
 
-    #[test]
-    fn sessions_are_lexicographic() {
-        let samples: Vec<LocomoSample> = serde_json::from_str(sample_text()).expect("parse");
+    /// Twelve sessions, listed in scrambled source order, with a two-digit
+    /// label among them. Used by the ordering tests; nine or fewer sessions
+    /// cannot exercise them, because up to `session_9` the lexicographic and
+    /// numeric orders coincide.
+    fn twelve_session_text() -> &'static str {
+        r#"[
+            {
+                "sample_id": "sample-0",
+                "conversation": {
+                    "speaker_a": "Alice",
+                    "speaker_b": "Bob",
+                    "session_7":  [{"speaker": "Alice", "text": "s7"}],
+                    "session_12": [{"speaker": "Alice", "text": "s12"}],
+                    "session_1":  [{"speaker": "Alice", "text": "s1"}],
+                    "session_3":  [{"speaker": "Alice", "text": "s3"}],
+                    "session_10": [{"speaker": "Alice", "text": "s10"}],
+                    "session_2":  [
+                        {"speaker": "Alice", "text": "first"},
+                        {"speaker": "Bob",   "text": "second"},
+                        {"speaker": "Alice", "text": "third"}
+                    ],
+                    "session_11_date_time": "1:56 pm on 8 May, 2023",
+                    "session_11": [{"speaker": "Alice", "text": "s11"}],
+                    "session_5":  [{"speaker": "Alice", "text": "s5"}],
+                    "session_4":  [{"speaker": "Alice", "text": "s4"}],
+                    "session_9":  [{"speaker": "Alice", "text": "s9"}],
+                    "session_6":  [{"speaker": "Alice", "text": "s6"}],
+                    "session_8":  [{"speaker": "Alice", "text": "s8"}]
+                },
+                "qa": [{"question": "q", "answer": "a", "category": 1}]
+            }
+        ]"#
+    }
+
+    fn session_labels(text: &str) -> Vec<String> {
+        let samples: Vec<LocomoSample> = serde_json::from_str(text).expect("parse");
         let mut out = Vec::new();
         for s in samples {
             s.expand_into(&mut out);
         }
-        let labels: Vec<&str> = out[0]
+        out[0]
             .sessions
             .iter()
-            .map(|s| s.session_id.as_str())
-            .collect();
-        assert_eq!(labels, vec!["session_1", "session_2"]);
+            .map(|s| s.session_id.clone())
+            .collect()
+    }
+
+    /// Sessions are ingested in conversation order — the order of the numeric
+    /// suffix — not in the lexicographic order of the label.
+    ///
+    /// This replaces a two-session test that asserted the lexicographic order
+    /// and so could never fail: below `session_10` the two orders are the same.
+    /// The fixture therefore carries twelve sessions, where a `BTreeMap`'s own
+    /// order starts `session_1, session_10, session_11, session_12, session_2`.
+    ///
+    /// Order here is load-bearing because it is *ingest* order. On the server
+    /// the space-timeline index is keyed on `created_at`, and the temporal-edge
+    /// worker walks that index to pick each new memory's `FollowedBy`
+    /// predecessor — so the sequence we push these sessions in is the narrative
+    /// chain the server builds, whatever per-turn event times we also send.
+    #[test]
+    fn sessions_are_ordered_by_numeric_suffix() {
+        let labels = session_labels(twelve_session_text());
+        assert_eq!(
+            labels,
+            vec![
+                "session_1",
+                "session_2",
+                "session_3",
+                "session_4",
+                "session_5",
+                "session_6",
+                "session_7",
+                "session_8",
+                "session_9",
+                "session_10",
+                "session_11",
+                "session_12",
+            ],
+            "sessions must be in numeric order; \
+             `session_11_date_time` must not become a thirteenth session"
+        );
+    }
+
+    /// Ordering the sessions must not reorder the turns inside one: the numeric
+    /// suffix sets the position of the session, and the array sets the position
+    /// of each turn within it.
+    #[test]
+    fn turn_order_within_a_session_is_preserved() {
+        let samples: Vec<LocomoSample> =
+            serde_json::from_str(twelve_session_text()).expect("parse");
+        let mut out = Vec::new();
+        for s in samples {
+            s.expand_into(&mut out);
+        }
+        let session_2 = out[0]
+            .sessions
+            .iter()
+            .find(|s| s.session_id == "session_2")
+            .expect("session_2");
+        let texts: Vec<&str> = session_2.turns.iter().map(|t| t.content.as_str()).collect();
+        assert_eq!(texts, vec!["Alice: first", "Bob: second", "Alice: third"]);
+    }
+
+    #[test]
+    fn session_index_rejects_non_session_keys() {
+        assert_eq!(session_index("session_1"), Some(1));
+        assert_eq!(session_index("session_32"), Some(32));
+        // The per-session timestamp scalar and the speaker metadata share the
+        // map with the turn arrays and must not be read as sessions.
+        assert_eq!(session_index("session_2_date_time"), None);
+        assert_eq!(session_index("speaker_a"), None);
+        assert_eq!(session_index("session_"), None);
+        assert_eq!(session_index("session_2a"), None);
+        assert_eq!(session_index("conversation"), None);
+    }
+
+    /// This module's own doc comment, flattened to one line with
+    /// digit-grouping commas removed so `1,986` reads as a single number.
+    fn module_doc_comment() -> String {
+        let prose = include_str!("locomo.rs")
+            .lines()
+            .take_while(|line| line.starts_with("//!"))
+            .map(|line| line.trim_start_matches("//!").trim())
+            .collect::<Vec<_>>()
+            .join(" ");
+        let chars: Vec<char> = prose.chars().collect();
+        chars
+            .iter()
+            .enumerate()
+            .filter(|&(i, &c)| {
+                c != ','
+                    || i == 0
+                    || !chars[i - 1].is_ascii_digit()
+                    || !chars.get(i + 1).is_some_and(|next| next.is_ascii_digit())
+            })
+            .map(|(_, &c)| c)
+            .collect()
+    }
+
+    /// Every run of digits in `text`, in order of appearance.
+    fn integers(text: &str) -> Vec<u32> {
+        text.split(|c: char| !c.is_ascii_digit())
+            .filter_map(|run| run.parse().ok())
+            .collect()
+    }
+
+    /// `text` up to its first sentence or clause break — the numbers being
+    /// read belong to one clause each, and the doc comment continues with
+    /// unrelated figures (evidence-turn means, competitor scores).
+    fn clause(text: &str) -> &str {
+        text.split(['.', ':']).next().unwrap_or(text)
+    }
+
+    /// The question counts in this module's docs, read back out of the doc
+    /// comment and pinned against each other.
+    ///
+    /// The figures themselves are right against `locomo10.json`; the
+    /// arithmetic between them in the prose is what went wrong — the docs
+    /// quoted ~1,540 as the size of the file, while 1,540 is the file minus
+    /// the 446 category-5 questions, the exclusion the honest-scoring note
+    /// rejects. Reading the numbers out of the source is what makes that
+    /// failure reachable: the same assertions over consts declared in the test
+    /// body pin the test against itself and pass whatever the docs say.
+    ///
+    /// Hermetic on purpose. The claim under test is the prose's internal
+    /// arithmetic, not the dataset — no test in this crate opens a dataset
+    /// file, because the datasets are a cache download neither CI nor a fresh
+    /// checkout has, and this crate has no `#[ignore]` convention to hang a
+    /// conditional read on.
+    #[test]
+    fn locomo10_question_counts_in_docs_are_consistent() {
+        let docs = module_doc_comment();
+
+        // "... for **1,986** questions in total, split by category
+        //  1 -> 282, 2 -> 321, 3 -> 96, 4 -> 841, 5 -> 446."
+        let (before_total, split) = docs
+            .split_once("questions in total")
+            .expect("the docs must state a question total");
+        let total = *integers(before_total)
+            .last()
+            .expect("the stated total must be a number");
+        let listed = integers(clause(split));
+        assert_eq!(
+            listed.len(),
+            10,
+            "the per-category split must read as five `<category> -> <count>` pairs: {listed:?}"
+        );
+        let ids: Vec<u32> = listed.iter().step_by(2).copied().collect();
+        let counts: Vec<u32> = listed.iter().skip(1).step_by(2).copied().collect();
+        assert_eq!(
+            ids,
+            vec![1, 2, 3, 4, 5],
+            "the split must label categories 1..=5 in order"
+        );
+        assert_eq!(
+            counts.iter().sum::<u32>(),
+            total,
+            "the per-category counts must sum to the total the docs quote"
+        );
+
+        // "A count of ~1,540 for the same file is 1,986 - 446: ..."
+        let (_, subtraction) = docs
+            .split_once("A count of ~")
+            .expect("the docs must account for the ~1,540 figure");
+        let subtraction = integers(clause(subtraction));
+        assert_eq!(
+            subtraction.len(),
+            3,
+            "the ~1,540 clause must read as `<excluded> ... is <total> - <category 5>`: \
+             {subtraction:?}"
+        );
+        assert_eq!(
+            subtraction[1], total,
+            "the subtraction must start from the total stated above"
+        );
+        assert_eq!(
+            subtraction[2], counts[4],
+            "the subtraction must remove the stated category-5 count"
+        );
+        assert_eq!(
+            total - counts[4],
+            subtraction[0],
+            "~1,540 is the total minus category 5, not the size of the file"
+        );
     }
 
     #[test]
