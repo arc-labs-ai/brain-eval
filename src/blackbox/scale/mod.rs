@@ -1,14 +1,19 @@
 //! Performance & scale pillar.
 //!
 //! Drives a load through a running `brain-server` over the SDK and
-//! measures the per-verb latency distribution and sustained throughput,
-//! checking each against the warm-shard targets the substrate commits to.
+//! measures the per-verb latency distribution, checking it against the
+//! warm-shard targets the substrate commits to.
 //!
 //! Pipeline:
 //! 1. [`LoadGenerator`] ingests N synthetic, structured memories.
 //! 2. Latency probes time M individual ENCODE / RECALL ops → p50/p99.
-//! 3. Throughput probes measure sustained ops/s over a window.
-//! 4. [`ScaleReport`] collects everything with a pass/fail per metric.
+//! 3. [`ScaleReport`] collects everything with a pass/fail per metric.
+//!
+//! Sustained throughput is **not** measured here. A sequential probe can
+//! only ever report `1 / mean_latency`, which restates the latency it
+//! already reports and cannot observe group commit at all; the achievable
+//! ops/s per shard comes from the concurrent probe in
+//! [`throughput`].
 //!
 //! The absolute numbers are only meaningful on quiet reference hardware;
 //! under an emulated dev container they're a smoke signal (the harness,
@@ -76,27 +81,6 @@ impl LatencyResult {
     }
 }
 
-/// Sustained-throughput outcome for one verb, in ops/second.
-#[derive(Debug, Clone)]
-pub struct ThroughputResult {
-    /// The verb measured (`encode` / `recall`).
-    pub verb: &'static str,
-    /// Number of ops in the measured window.
-    pub ops: usize,
-    /// Measured sustained ops/second.
-    pub ops_per_sec: f64,
-    /// Target ops/second floor.
-    pub target_ops_per_sec: f64,
-}
-
-impl ThroughputResult {
-    /// True iff measured throughput met or exceeded the floor.
-    #[must_use]
-    pub fn pass(&self) -> bool {
-        self.ops_per_sec >= self.target_ops_per_sec
-    }
-}
-
 /// The full result of a scale run.
 #[derive(Debug, Clone)]
 pub struct ScaleReport {
@@ -104,16 +88,13 @@ pub struct ScaleReport {
     pub ingested: usize,
     /// Per-verb latency results.
     pub latency: Vec<LatencyResult>,
-    /// Per-verb throughput results.
-    pub throughput: Vec<ThroughputResult>,
 }
 
 impl ScaleReport {
-    /// True iff every latency + throughput metric met its target.
+    /// True iff every latency metric met its target.
     #[must_use]
     pub fn all_pass(&self) -> bool {
         self.latency.iter().all(LatencyResult::pass)
-            && self.throughput.iter().all(ThroughputResult::pass)
     }
 
     /// Human-readable summary.
@@ -135,17 +116,6 @@ impl ScaleReport {
                 l.target_p99_ms,
                 verdict(l.pass()),
                 l.samples,
-            ));
-        }
-        s.push_str("throughput (ops/s):\n");
-        for t in &self.throughput {
-            s.push_str(&format!(
-                "  {:<8} {:>10.1} (≥ {:>7.1})  [{}]  ops={}\n",
-                t.verb,
-                t.ops_per_sec,
-                t.target_ops_per_sec,
-                verdict(t.pass()),
-                t.ops,
             ));
         }
         s.push_str(&format!("overall: {}\n", verdict(self.all_pass())));
@@ -214,8 +184,8 @@ impl LoadGenerator {
     }
 }
 
-/// Ingest `cfg.ingest_n` memories, then probe ENCODE + RECALL latency and
-/// throughput against `targets`. The client must already be connected.
+/// Ingest `cfg.ingest_n` memories, then probe ENCODE + RECALL latency
+/// against `targets`. The client must already be connected.
 pub async fn run_scale(
     client: &BrainClient,
     cfg: &ScaleConfig,
@@ -255,27 +225,12 @@ pub async fn run_scale(
         recall_ms.push(ms(start));
     }
 
-    // --- throughput (sustained, sequential) --------------------------
-    let encode_tput = throughput(
-        "encode",
-        cfg.probe_n,
-        targets.encode_ops_per_sec,
-        &encode_ms,
-    );
-    let recall_tput = throughput(
-        "recall",
-        cfg.probe_n,
-        targets.recall_ops_per_sec,
-        &recall_ms,
-    );
-
     Ok(ScaleReport {
         ingested,
         latency: vec![
             latency("encode", &mut encode_ms, &targets.encode),
             latency("recall", &mut recall_ms, &targets.recall),
         ],
-        throughput: vec![encode_tput, recall_tput],
     })
 }
 
@@ -303,26 +258,6 @@ fn latency(verb: &'static str, samples: &mut [f64], target: &VerbTarget) -> Late
         p99_ms: percentile(samples, 0.99),
         target_p50_ms: target.p50_ms,
         target_p99_ms: target.p99_ms,
-    }
-}
-
-fn throughput(
-    verb: &'static str,
-    ops: usize,
-    target_ops_per_sec: f64,
-    sample_ms: &[f64],
-) -> ThroughputResult {
-    let total_ms: f64 = sample_ms.iter().sum();
-    let ops_per_sec = if total_ms > 0.0 {
-        (ops as f64) * 1000.0 / total_ms
-    } else {
-        0.0
-    };
-    ThroughputResult {
-        verb,
-        ops,
-        ops_per_sec,
-        target_ops_per_sec,
     }
 }
 
@@ -366,11 +301,29 @@ mod tests {
         assert!(LoadGenerator::cue(0).contains("billing"));
     }
 
+    /// The scale report gates latency only. A sequential ops/s figure is
+    /// `1 / mean_latency` by construction — it restates the latency already
+    /// reported and cannot observe group commit — so the sustained-ops/s
+    /// number belongs to the concurrent probe and must not reappear here
+    /// under a second, disagreeing floor.
     #[test]
-    fn throughput_pass_requires_meeting_floor() {
-        let fast = throughput("encode", 100, 100.0, &[1.0; 100]); // 100 ops in 100ms = 1000/s
-        assert!(fast.pass());
-        let slow = throughput("encode", 10, 1000.0, &[100.0; 10]); // 10 ops in 1000ms = 10/s
-        assert!(!slow.pass());
+    fn report_text_gates_latency_only() {
+        let mut encode = vec![1.0, 2.0, 3.0];
+        let mut recall = vec![1.0, 2.0, 3.0];
+        let targets = Targets::default();
+        let report = ScaleReport {
+            ingested: 200,
+            latency: vec![
+                latency("encode", &mut encode, &targets.encode),
+                latency("recall", &mut recall, &targets.recall),
+            ],
+        };
+        let text = report.to_text();
+        assert!(text.contains("latency (ms):"), "{text}");
+        assert!(
+            !text.contains("ops/s"),
+            "the sequential probe must not report a throughput floor:\n{text}"
+        );
+        assert!(report.all_pass());
     }
 }

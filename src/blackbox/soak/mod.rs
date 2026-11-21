@@ -12,11 +12,12 @@
 //!   when a `metrics_endpoint` is configured) must not grow beyond a
 //!   tolerance across the run (spec resource target: ≤ ~10% over 48 h).
 //!
-//! The full gate is a 48 h run on reference hardware; the same harness runs
-//! for seconds on a dev box as a smoke. The trend guards only engage once
-//! there are enough samples, and the smoke's tolerances are deliberately
-//! loose — the smoke proves the harness + sampling work, not the absolute
-//! numbers.
+//! The full gate is a 48 h run on reference hardware
+//! ([`SoakConfig::reference_48h`]); the same harness runs for seconds on a
+//! dev box as a smoke ([`SoakConfig::smoke`]). The trend guards only engage
+//! once there are enough samples, and the smoke's tolerances are
+//! deliberately loose — the smoke proves the harness + sampling work, not
+//! the absolute numbers.
 //!
 //! Disk growth is not asserted here: it is observed at scale by the
 //! storage-footprint gate ([`crate::blackbox::system::storage_footprint`]) via the
@@ -25,6 +26,7 @@
 use std::net::SocketAddr;
 use std::time::Duration;
 
+use brain_db_sdk::wire::types::EncodeRequest;
 use brain_db_sdk::{EncodeBuilder, RecallBuilder};
 use tokio::time::Instant;
 
@@ -75,6 +77,31 @@ impl SoakConfig {
             metrics_endpoint: None,
             max_rss_growth: 2.0,
             max_latency_drift: 8.0,
+        }
+    }
+
+    /// The 48 h reference-hardware soak — the full stability/resource gate.
+    ///
+    /// Every threshold carries its spec meaning here, where the smoke's do
+    /// not: recall@1 holds the committed 0.97 floor at every sample,
+    /// per-window p99 may not double over the run, and RSS may not grow past
+    /// 10% (the resource target of ≤ ~10% over 48 h). Sampling every 5
+    /// minutes yields 576 samples, far past the trend guards' minimum.
+    ///
+    /// The leak guard needs a metrics plane to scrape: without
+    /// [`with_metrics`](Self::with_metrics) RSS is never sampled and
+    /// `max_rss_growth` gates nothing.
+    #[must_use]
+    pub fn reference_48h() -> Self {
+        Self {
+            duration: Duration::from_secs(48 * 60 * 60),
+            sample_every: Duration::from_secs(5 * 60),
+            batch: 100,
+            top_k: 10,
+            recall_floor: 0.97,
+            metrics_endpoint: None,
+            max_rss_growth: 1.10,
+            max_latency_drift: 2.0,
         }
     }
 
@@ -265,7 +292,7 @@ pub async fn run_soak(endpoint: SocketAddr, cfg: &SoakConfig) -> Result<SoakRepo
         }
 
         if Instant::now() >= next_sample {
-            let recall_at_1 = drift_probe(&harness, &salt, cfg.top_k).await;
+            let recall_at_1 = drift_probe(&harness, &salt, samples.len(), cfg.top_k).await;
             let p99_ms = percentile(&mut window_ms, 0.99);
             window_ms.clear();
             let rss_bytes = match cfg.metrics_endpoint {
@@ -301,29 +328,56 @@ pub async fn run_soak(endpoint: SocketAddr, cfg: &SoakConfig) -> Result<SoakRepo
     })
 }
 
-/// Encode a small known-answer set and measure recall@1 right now — the
-/// drift signal at one sample point.
-async fn drift_probe(harness: &BrainEvalHarness, salt: &str, top_k: u32) -> f64 {
-    const PROBE: usize = 10;
-    const DRIFT_TOPICS: &[&str] = &[
-        "billing", "search", "auth", "ingest", "planner", "indexer", "embedder", "gateway",
-        "cache", "router",
-    ];
-    let tag = format!("{salt}drift");
+/// Marker words the drift references are written around, so each reference
+/// carries ordinary prose a retrieval has to discriminate within.
+const DRIFT_TOPICS: &[&str] = &[
+    "billing", "search", "auth", "ingest", "planner", "indexer", "embedder", "gateway", "cache",
+    "router",
+];
+
+/// Known-answer markers encoded and queried at one sample point.
+const PROBE: usize = 10;
+
+/// The marker for probe item `i` of sample `sample`, salted by the
+/// connection's space id so reruns don't collide.
+///
+/// The sample ordinal is part of the marker because text ENCODE dedupes on
+/// `(space_id, session_id, BLAKE3(text))`: a marker set reused across
+/// samples writes nothing after the first sample, so every later sample
+/// would score the memories written in the run's first second instead of
+/// measuring recall under the load accumulated since.
+fn drift_needle(salt: &str, sample: usize, i: usize) -> String {
+    format!("zd{salt}drift{sample:06}{i:04}xz")
+}
+
+/// The ENCODE one drift reference is written with.
+///
+/// `wait_derived` is required, not an optimisation: ENCODE acks on the
+/// durable WAL sync before async derivation (embed + index insert) runs, so
+/// a plain encode followed immediately by its own recall races the indexer
+/// and scores 0 for a memory that is in fact stored — the drift signal then
+/// reports index lag as quality loss.
+fn drift_encode(salt: &str, sample: usize, i: usize) -> EncodeRequest {
+    let needle = drift_needle(salt, sample, i);
+    let text = format!(
+        "Drift reference {i} for topic {}: the unique marker is {needle}, set amid ordinary prose so retrieval must discriminate.",
+        DRIFT_TOPICS[i % DRIFT_TOPICS.len()]
+    );
+    EncodeBuilder::new(text.as_str()).wait_derived().build()
+}
+
+/// Encode a fresh known-answer set and measure recall@1 over it — the drift
+/// signal at sample `sample`.
+async fn drift_probe(harness: &BrainEvalHarness, salt: &str, sample: usize, top_k: u32) -> f64 {
     for i in 0..PROBE {
-        let needle = format!("zd{tag}{i:04}xz");
-        let text = format!(
-            "Drift reference {i} for topic {}: the unique marker is {needle}, set amid ordinary prose so retrieval must discriminate.",
-            DRIFT_TOPICS[i % DRIFT_TOPICS.len()]
-        );
-        let enc = EncodeBuilder::new(text.as_str()).build();
+        let enc = drift_encode(salt, sample, i);
         if harness.client().encode(&enc).await.is_err() {
             return 0.0;
         }
     }
     let mut hit_at_1 = 0usize;
     for i in 0..PROBE {
-        let needle = format!("zd{tag}{i:04}xz");
+        let needle = drift_needle(salt, sample, i);
         let req = RecallBuilder::new(needle.as_str())
             .max_results(top_k)
             .include_text(true)
@@ -471,5 +525,84 @@ mod tests {
     #[test]
     fn empty_samples_is_not_healthy() {
         assert!(!report(vec![]).healthy());
+    }
+
+    /// Text ENCODE dedupes on `BLAKE3(text)`, so a marker set shared across
+    /// samples makes every sample after the first a no-op write and scores
+    /// the run's opening memories forever. Every sample must therefore
+    /// produce its own markers.
+    #[test]
+    fn drift_markers_are_fresh_at_every_sample() {
+        let salt = "ab".repeat(16);
+        let mut seen = std::collections::HashSet::new();
+        for sample in 0..4 {
+            for i in 0..PROBE {
+                assert!(
+                    seen.insert(drift_needle(&salt, sample, i)),
+                    "sample {sample} item {i} reuses an earlier marker: the probe \
+                     would re-encode deduplicated text and measure nothing"
+                );
+            }
+        }
+        assert_eq!(seen.len(), 4 * PROBE);
+    }
+
+    /// The whole probe text, not just the marker, has to differ per sample —
+    /// dedup keys on the encoded text, so an unchanged body still dedupes.
+    #[test]
+    fn drift_encode_text_differs_across_samples() {
+        let salt = "cd".repeat(16);
+        let first = drift_encode(&salt, 0, 3);
+        let second = drift_encode(&salt, 1, 3);
+        assert_ne!(
+            first.text, second.text,
+            "identical probe text across samples is deduplicated, not written"
+        );
+    }
+
+    /// ENCODE acks before derivation, so the probe's own immediate recall
+    /// races the indexer unless the write waits for derivation.
+    #[test]
+    fn drift_encode_waits_for_derivation() {
+        use brain_db_sdk::wire::types::WaitMode;
+        let req = drift_encode(&"ef".repeat(16), 0, 0);
+        assert_eq!(
+            req.wait,
+            WaitMode::Derived,
+            "an Ack-only drift encode is recalled before it is indexed, so the \
+             drift signal measures index lag instead of recall quality"
+        );
+    }
+
+    /// The reference soak is the gate the module documents; its thresholds
+    /// must be the spec's, not the smoke's loose ones.
+    #[test]
+    fn reference_48h_is_long_and_strictly_gated() {
+        let r = SoakConfig::reference_48h();
+        let s = SoakConfig::smoke();
+
+        assert_eq!(r.duration, Duration::from_secs(48 * 60 * 60));
+        // Enough samples for the trend guards to engage at all.
+        let samples = r.duration.as_secs() / r.sample_every.as_secs();
+        assert!(
+            samples >= MIN_TREND_SAMPLES as u64,
+            "{samples} samples cannot engage the trend guards"
+        );
+
+        // recall@1 holds the committed floor, not the smoke's 0.5.
+        assert!(
+            r.recall_floor >= 0.97,
+            "a two-day gate must hold the committed recall@1 floor, got {}",
+            r.recall_floor
+        );
+        // The ≤ ~10% over-48h resource target.
+        assert!(
+            r.max_rss_growth <= 1.10,
+            "RSS growth gate is not the 10% target"
+        );
+        // Strictly tighter than the smoke on every tolerance.
+        assert!(r.recall_floor > s.recall_floor);
+        assert!(r.max_rss_growth < s.max_rss_growth);
+        assert!(r.max_latency_drift < s.max_latency_drift);
     }
 }

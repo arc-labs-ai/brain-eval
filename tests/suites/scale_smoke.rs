@@ -9,10 +9,11 @@
 //!   cargo test --test scale_smoke -- --ignored --nocapture
 //! ```
 //!
-//! It exercises the load generator, the latency/throughput probes, and the
-//! report math against a real server. It asserts the report is *well-
-//! formed* — NOT that the thresholds pass, since an emulated dev container
-//! is far slower than the reference hardware the targets assume.
+//! It exercises the load generator, the latency probes, and the report math
+//! against a real server. It asserts the report is *well-formed* — NOT that
+//! the thresholds pass, since an emulated dev container is far slower than
+//! the reference hardware the targets assume. Sustained ops/s is the
+//! concurrent probe's measurement, covered by `throughput_live`.
 
 #![cfg(not(miri))]
 
@@ -71,13 +72,9 @@ async fn scale_smoke_produces_a_well_formed_report() {
 
     assert_eq!(report.ingested, cfg.ingest_n, "all memories should ingest");
     assert_eq!(report.latency.len(), 2, "encode + recall latency");
-    assert_eq!(report.throughput.len(), 2, "encode + recall throughput");
     for l in &report.latency {
         assert_eq!(l.samples, cfg.probe_n);
         assert!(l.p50_ms >= 0.0 && l.p99_ms >= l.p50_ms, "p99 >= p50 >= 0");
-    }
-    for t in &report.throughput {
-        assert!(t.ops_per_sec > 0.0, "throughput must be positive");
     }
 
     harness.close().await.expect("clean close");

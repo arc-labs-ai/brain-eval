@@ -19,7 +19,7 @@ use std::net::SocketAddr;
 
 use crate::blackbox::scale::{
     run_concurrent_throughput, run_recall_quality, run_scale, ConcurrentConfig, RecallTargets,
-    ScaleConfig, Targets,
+    ScaleConfig, ScaleReport, Targets,
 };
 use crate::blackbox::system::{
     kill_during_write, restart_recovery, run_admin_scenarios, run_core_scenarios,
@@ -126,10 +126,47 @@ pub struct AcceptanceConfig {
     pub storage_max_bytes_per_memory: Option<f64>,
 }
 
+/// Boot opts for a gate that owns its own server: a unique container name,
+/// a unique port triple, and a named data volume.
+///
+/// `restart_recovery`, `kill_during_write` and `storage_footprint` all
+/// refuse opts with no `data_volume` — they kill and re-boot a container and
+/// have nothing to read back without one. Every config that can reach those
+/// gates must therefore name a volume for each; `DockerServerOpts::default`
+/// carries `data_volume: None` and makes the gate fail on arrival.
+fn gate_opts(
+    name: &str,
+    data_port: u16,
+    metrics_port: u16,
+    admin_port: u16,
+    volume: &str,
+    arena_capacity: &str,
+) -> DockerServerOpts {
+    DockerServerOpts {
+        container_name: name.to_string(),
+        data_port,
+        metrics_port,
+        admin_port,
+        data_volume: Some(volume.to_string()),
+        arena_capacity: arena_capacity.to_string(),
+        ..DockerServerOpts::default()
+    }
+}
+
 impl AcceptanceConfig {
     /// A small, fast configuration for a dev-box smoke of the orchestrator.
+    ///
+    /// The three server-owning gates are off by default but fully
+    /// configured, so turning one on — `BRAIN_EVAL_RESTART_RECOVERY=1` turns
+    /// on restart-recovery — runs it rather than failing a correctness gate
+    /// on a missing volume. Ports and container names are distinct from
+    /// [`full_scale`](Self::full_scale)'s so a smoke and a reference run can
+    /// share a box.
     #[must_use]
     pub fn smoke(endpoint: SocketAddr) -> Self {
+        // The dev-box default arena; the smoke gates write hundreds of
+        // memories, not a million.
+        let arena = DockerServerOpts::default().arena_capacity;
         Self {
             endpoint,
             scale: ScaleConfig {
@@ -141,11 +178,32 @@ impl AcceptanceConfig {
             recall_n: 100,
             recall_top_k: 10,
             run_restart_recovery: false,
-            recovery_opts: DockerServerOpts::default(),
+            recovery_opts: gate_opts(
+                "brain-acc-smoke-recovery",
+                28085,
+                29095,
+                29195,
+                "brain-acc-smoke-recovery-data",
+                &arena,
+            ),
             run_chaos: false,
-            chaos_opts: DockerServerOpts::default(),
+            chaos_opts: gate_opts(
+                "brain-acc-smoke-chaos",
+                28086,
+                29096,
+                29196,
+                "brain-acc-smoke-chaos-data",
+                &arena,
+            ),
             run_storage: false,
-            storage_opts: DockerServerOpts::default(),
+            storage_opts: gate_opts(
+                "brain-acc-smoke-storage",
+                28087,
+                29097,
+                29197,
+                "brain-acc-smoke-storage-data",
+                &arena,
+            ),
             storage_n: 2_000,
             storage_max_bytes_per_memory: None,
         }
@@ -158,18 +216,8 @@ impl AcceptanceConfig {
     /// heavy for an emulated dev container.
     #[must_use]
     pub fn full_scale(endpoint: SocketAddr) -> Self {
-        let volume_opts = |name: &str, data_port, metrics_port, admin_port, vol: &str| {
-            DockerServerOpts {
-                container_name: name.to_string(),
-                data_port,
-                metrics_port,
-                admin_port,
-                data_volume: Some(vol.to_string()),
-                // 1M slots × 1600 B ≈ 1.6 GiB of arena; size with headroom.
-                arena_capacity: "2GiB".to_string(),
-                ..DockerServerOpts::default()
-            }
-        };
+        // 1M slots × 1600 B ≈ 1.6 GiB of arena; size with headroom.
+        const ARENA: &str = "2GiB";
         Self {
             endpoint,
             scale: ScaleConfig {
@@ -181,28 +229,31 @@ impl AcceptanceConfig {
             recall_n: 10_000,
             recall_top_k: 10,
             run_restart_recovery: true,
-            recovery_opts: volume_opts(
+            recovery_opts: gate_opts(
                 "brain-acc-recovery",
                 28080,
                 29091,
                 29191,
                 "brain-acc-recovery-data",
+                ARENA,
             ),
             run_chaos: true,
-            chaos_opts: volume_opts(
+            chaos_opts: gate_opts(
                 "brain-acc-chaos",
                 28081,
                 29092,
                 29192,
                 "brain-acc-chaos-data",
+                ARENA,
             ),
             run_storage: true,
-            storage_opts: volume_opts(
+            storage_opts: gate_opts(
                 "brain-acc-storage",
                 28082,
                 29093,
                 29193,
                 "brain-acc-storage-data",
+                ARENA,
             ),
             storage_n: 1_000_000,
             // Spec disk budget: ~8-10 GB per shard at 1M ⇒ ≤ ~10 KiB/memory.
@@ -211,38 +262,38 @@ impl AcceptanceConfig {
     }
 }
 
+/// The gates a scale run contributes: one per-verb latency gate.
+///
+/// Sustained ops/s is reported once, by the concurrent probe's `tput:*`
+/// gates. The sequential probe contributes no throughput gate: its figure
+/// is `1 / mean_latency` by construction, so it restated the latency gates
+/// beside it under a floor that disagreed with the concurrent one for the
+/// same verb.
+fn scale_gates(report: &ScaleReport) -> Vec<Gate> {
+    report
+        .latency
+        .iter()
+        .map(|l| Gate {
+            name: format!("latency:{}", l.verb),
+            perf: true,
+            passed: l.pass(),
+            detail: format!(
+                "p50 {:.3}ms (≤{:.0}) p99 {:.3}ms (≤{:.0})",
+                l.p50_ms, l.target_p50_ms, l.p99_ms, l.target_p99_ms
+            ),
+        })
+        .collect()
+}
+
 /// Run the acceptance suite and return the gated report.
 pub async fn run_acceptance(cfg: AcceptanceConfig) -> AcceptanceReport {
     let mut gates = Vec::new();
 
-    // --- scale: latency + throughput (perf gates) --------------------
+    // --- scale: per-verb latency (perf gates) ------------------------
     match BrainEvalHarness::connect(cfg.endpoint).await {
         Ok(harness) => {
             match run_scale(harness.client(), &cfg.scale, &Targets::default()).await {
-                Ok(report) => {
-                    for l in &report.latency {
-                        gates.push(Gate {
-                            name: format!("latency:{}", l.verb),
-                            perf: true,
-                            passed: l.pass(),
-                            detail: format!(
-                                "p50 {:.3}ms (≤{:.0}) p99 {:.3}ms (≤{:.0})",
-                                l.p50_ms, l.target_p50_ms, l.p99_ms, l.target_p99_ms
-                            ),
-                        });
-                    }
-                    for t in &report.throughput {
-                        gates.push(Gate {
-                            name: format!("throughput:{}", t.verb),
-                            perf: true,
-                            passed: t.pass(),
-                            detail: format!(
-                                "{:.1} ops/s (≥{:.0})",
-                                t.ops_per_sec, t.target_ops_per_sec
-                            ),
-                        });
-                    }
-                }
+                Ok(report) => gates.extend(scale_gates(&report)),
                 Err(e) => gates.push(Gate {
                     name: "scale".into(),
                     perf: true,
@@ -462,5 +513,104 @@ mod tests {
         };
         assert!(r.all_pass());
         assert!(r.correctness_pass());
+    }
+
+    /// A reader of the report must see one throughput gate per verb. The
+    /// sequential probe's figure is `1 / mean_latency`, and its floors
+    /// disagreed with the concurrent probe's for the same verb (encode 100
+    /// vs 5000 ops/s), so the scale run contributes latency gates only.
+    #[test]
+    fn scale_contributes_latency_gates_only() {
+        use crate::blackbox::scale::LatencyResult;
+        let report = ScaleReport {
+            ingested: 200,
+            latency: vec![
+                LatencyResult {
+                    verb: "encode",
+                    samples: 50,
+                    p50_ms: 1.0,
+                    p99_ms: 2.0,
+                    target_p50_ms: 12.0,
+                    target_p99_ms: 25.0,
+                },
+                LatencyResult {
+                    verb: "recall",
+                    samples: 50,
+                    p50_ms: 1.0,
+                    p99_ms: 2.0,
+                    target_p50_ms: 10.0,
+                    target_p99_ms: 50.0,
+                },
+            ],
+        };
+        let names: Vec<String> = scale_gates(&report).into_iter().map(|g| g.name).collect();
+        assert_eq!(names, ["latency:encode", "latency:recall"]);
+        assert!(
+            !names.iter().any(|n| n.starts_with("throughput:")),
+            "the sequential probe must not emit a throughput gate: {names:?}"
+        );
+    }
+
+    /// `restart_recovery`, `kill_during_write` and `storage_footprint` all
+    /// refuse opts without a `data_volume`, and they are correctness gates —
+    /// so a config whose opts carry none turns the switch that enables a
+    /// gate into a guaranteed `correctness_pass() == false`.
+    #[test]
+    fn every_server_owning_gate_has_a_volume_in_both_configs() {
+        let ep = "127.0.0.1:18080".parse().expect("endpoint literal parses");
+        for (label, cfg) in [
+            ("smoke", AcceptanceConfig::smoke(ep)),
+            ("full_scale", AcceptanceConfig::full_scale(ep)),
+        ] {
+            for (gate_name, opts) in [
+                ("restart_recovery", &cfg.recovery_opts),
+                ("kill_during_write", &cfg.chaos_opts),
+                ("storage_footprint", &cfg.storage_opts),
+            ] {
+                assert!(
+                    opts.data_volume.is_some(),
+                    "{label}'s {gate_name} opts carry no data_volume: the gate \
+                     can only fail, and it is a correctness gate"
+                );
+            }
+        }
+    }
+
+    /// The three gates each boot their own container concurrently with the
+    /// run's own server, so names, ports and volumes must not collide —
+    /// within a config or between the two configs.
+    #[test]
+    fn gate_servers_do_not_collide() {
+        let ep = "127.0.0.1:18080".parse().expect("endpoint literal parses");
+        let smoke = AcceptanceConfig::smoke(ep);
+        let full = AcceptanceConfig::full_scale(ep);
+        let mut names = std::collections::HashSet::new();
+        let mut ports = std::collections::HashSet::new();
+        let mut volumes = std::collections::HashSet::new();
+        for cfg in [&smoke, &full] {
+            for opts in [&cfg.recovery_opts, &cfg.chaos_opts, &cfg.storage_opts] {
+                assert!(
+                    names.insert(opts.container_name.clone()),
+                    "duplicate container name {}",
+                    opts.container_name
+                );
+                for port in [opts.data_port, opts.metrics_port, opts.admin_port] {
+                    assert!(ports.insert(port), "duplicate host port {port}");
+                }
+                let volume = opts
+                    .data_volume
+                    .clone()
+                    .expect("every gate's opts name a volume");
+                assert!(volumes.insert(volume.clone()), "duplicate volume {volume}");
+            }
+        }
+        // The default server's own ports are not stolen by a gate.
+        let default = DockerServerOpts::default();
+        for port in [default.data_port, default.metrics_port, default.admin_port] {
+            assert!(
+                !ports.contains(&port),
+                "gate port {port} collides with the default server"
+            );
+        }
     }
 }
