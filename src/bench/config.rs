@@ -62,6 +62,25 @@ const ENV_RETRIEVAL_ONLY: &str = "BRAIN_EVAL_RETRIEVAL_ONLY";
 /// Controls ingest-time SUBSCRIBE stage completion observation.
 pub const ENV_STAGE_SUBSCRIBE: &str = "BRAIN_EVAL_STAGE_SUBSCRIBE";
 
+/// Escape hatch for reusing an unfingerprinted space manifest. See
+/// [`RunConfig::allow_unverified_spaces`].
+pub const ENV_ALLOW_UNVERIFIED_SPACES: &str = "BRAIN_EVAL_ALLOW_UNVERIFIED_SPACES";
+
+/// Whether `var` is set to an affirmative value.
+///
+/// Absent, empty, and anything unrecognised all read as off: a safety
+/// default must not be disabled by a typo.
+fn env_flag(var: &str) -> bool {
+    matches!(
+        std::env::var(var)
+            .unwrap_or_default()
+            .trim()
+            .to_ascii_lowercase()
+            .as_str(),
+        "1" | "true" | "yes" | "on"
+    )
+}
+
 /// Retrieval control arm used to bracket the measured system.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -201,13 +220,35 @@ mod provenance_tests {
     }
 }
 
-/// Default number of read-phase repetitions used by the stability gate.
+/// Default number of repetitions used by the stability gate.
+///
+/// Three is enough to SEE the spread and not enough to bound it. Measured on
+/// LoCoMo (`reports/conv26-llmjudge{,2,3}`), three read-only repetitions over
+/// one persisted corpus scored 0.6281 / 0.6482 / 0.6734 — a 0.045 spread with
+/// nothing an operator chose differing between them. A figure built from three
+/// observations therefore reports an observed range, not an interval; see
+/// [`crate::bench::score::stats::MIN_BAND_REPETITIONS`] for the count an
+/// interval needs and why. Three is the default anyway because it is the
+/// cheapest count that cannot report a spread of zero by construction.
 pub const DEFAULT_REPETITIONS: usize = 3;
 
-/// Default permitted movement between identical read-phase repetitions.
+/// Default permitted movement between identical repetitions.
+///
+/// Zero: the gate's question is "did repeating the identical protocol
+/// reproduce the identical number", and any non-zero tolerance answers a
+/// different, weaker question that the operator has to choose deliberately.
 pub const DEFAULT_STABILITY_TOLERANCE: f64 = 0.0;
 
 /// Whether repeated stability observations reuse one corpus or rebuild it.
+///
+/// The distinction is the whole value of the figure, not a performance knob.
+/// [`Self::Read`] holds the corpus fixed and varies only retrieval and
+/// scoring, so it bounds READ variance; [`Self::Full`] re-ingests per
+/// repetition, so it also bounds the corpus the extractors happened to build.
+/// On LoCoMo the read-only spread alone is 0.045 accuracy, which is already
+/// wider than most retrieval changes worth making — so a `Read`-scope band is
+/// useful, but it is a floor on the real spread and must never be quoted as
+/// reproducibility. Only [`Self::Full`] bounds that.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
 #[serde(rename_all = "snake_case")]
 pub enum RepeatScope {
@@ -228,20 +269,14 @@ impl RepeatScope {
         }
     }
 
-    /// Human-readable scope statement used beside every stability verdict.
-    #[must_use]
-    pub const fn verdict_label(self, stable: bool) -> &'static str {
-        match (self, stable) {
-            (Self::Read, true) => "stable — read repetitions only; ingest variance NOT covered",
-            (Self::Read, false) => {
-                "UNSTABLE — read repetitions; ingest variance NOT covered; do not quote"
-            }
-            (Self::Full, true) => "stable — full ingest + read repetitions",
-            (Self::Full, false) => "UNSTABLE — full ingest + read repetitions; do not quote",
-        }
-    }
-
     /// Heading that identifies exactly what the stability gate bounds.
+    ///
+    /// The per-figure verdict wording lives with the report assembly, in
+    /// `crate::bench::report::stability::stability_verdict_label`. There was a
+    /// second copy of it here that no renderer called and whose Read/stable
+    /// arm read "stable — read repetitions only" where the live one reads "do
+    /// not quote as reproducible": two verdicts for one state, one of them
+    /// quotable. Keep one.
     #[must_use]
     pub const fn stability_heading(self) -> &'static str {
         match self {
@@ -326,6 +361,23 @@ pub struct RunConfig {
     /// store — read-path iteration with no write cost.
     /// `BRAIN_EVAL_READ_ONLY_SPACES`.
     pub read_only_spaces: Option<PathBuf>,
+    /// Reuse a space manifest that carries NO corpus fingerprint.
+    /// `BRAIN_EVAL_ALLOW_UNVERIFIED_SPACES`, default off.
+    ///
+    /// Every manifest written before
+    /// [`CorpusFingerprint`](crate::bench::space_manifest::CorpusFingerprint)
+    /// existed is in this state, and its space ids resolve perfectly: the
+    /// questions come from the dataset on disk now, the haystack came from
+    /// whatever an earlier process wrote then, and nothing in the file
+    /// relates the two. A read-only run over such a manifest publishes a
+    /// freshly computed `DatasetBundle.sha256` as though the answers came
+    /// off those bytes.
+    ///
+    /// So the default is refusal, and this knob is an explicit, logged
+    /// override for the operator who KNOWS the corpus is right — not a
+    /// convenience. It cannot waive a fingerprint that is present and
+    /// DIFFERENT; only the absence of one.
+    pub allow_unverified_spaces: bool,
     /// Tenant namespace minted data-plane keys bind to. `BRAIN_EVAL_NAMESPACE`,
     /// default `eval`.
     pub namespace: String,
@@ -388,15 +440,39 @@ pub struct RunConfig {
     /// ENCODE completion policy. `derived` waits for indexing before reads;
     /// `ack` is the throughput-oriented opt-out.
     pub ingest_wait: IngestWaitMode,
-    /// Number of read-phase repetitions. `1` preserves the historical
-    /// single-run behaviour; larger values reuse the ingested spaces.
+    /// Number of repetitions the stability gate observes.
     /// `BRAIN_EVAL_REPETITIONS`.
+    ///
+    /// `1` produces NO stability report at all — one draw, published as if it
+    /// were a measurement, which is the failure
+    /// [`DEFAULT_REPETITIONS`] exists to avoid. Above `1` the runner takes its
+    /// stability branch, which OWNS [`Self::persist_spaces`] and
+    /// [`Self::read_only_spaces`]: under [`RepeatScope::Read`] it ingests once
+    /// and reads back `repetitions - 1` more times; under
+    /// [`RepeatScope::Full`] it ingests fresh every time.
+    ///
+    /// What each scope does with the two space fields, because they are not
+    /// symmetric (`guard_repetitions` in `crate::bench::runner`):
+    ///
+    /// - `Read` honours both. A caller-supplied [`Self::read_only_spaces`]
+    ///   means no repetition ingests anything — the cheapest stability
+    ///   measurement there is, and the one that produced the measured 0.045
+    ///   LoCoMo spread. A caller-supplied [`Self::persist_spaces`] has the
+    ///   first repetition ingest to that path and the rest read it. With
+    ///   neither, the branch uses a private manifest under the output dir.
+    /// - `Full` refuses both, because every repetition must ingest fresh: a
+    ///   read-only manifest would make the scope a lie, and a persist path
+    ///   would have each repetition overwrite the last.
+    ///
+    /// The refusal is therefore about `Full`, not about repetition.
     pub repetitions: usize,
     /// Maximum spread permitted before a figure is labelled unstable.
-    /// `BRAIN_EVAL_STABILITY_TOLERANCE`.
+    /// `BRAIN_EVAL_STABILITY_TOLERANCE`. Defaults to
+    /// [`DEFAULT_STABILITY_TOLERANCE`].
     pub stability_tolerance: f64,
     /// Stability repetition scope. `read` bounds reads over one ingest;
-    /// `full` includes ingest-induced variance.
+    /// `full` includes ingest-induced variance. See [`RepeatScope`] for why
+    /// the two are not interchangeable.
     /// `BRAIN_EVAL_REPEAT_SCOPE`.
     pub repeat_scope: RepeatScope,
 }
@@ -496,6 +572,7 @@ impl RunConfig {
             question_types: None,
             persist_spaces: None,
             read_only_spaces: None,
+            allow_unverified_spaces: env_flag(ENV_ALLOW_UNVERIFIED_SPACES),
             namespace: DEFAULT_NAMESPACE.to_string(),
             admin_secret,
             admin_port,
@@ -593,6 +670,7 @@ impl RunConfig {
             .ok()
             .filter(|s| !s.is_empty())
             .map(PathBuf::from);
+        let allow_unverified_spaces = env_flag(ENV_ALLOW_UNVERIFIED_SPACES);
 
         let namespace =
             std::env::var(ENV_NAMESPACE).unwrap_or_else(|_| DEFAULT_NAMESPACE.to_string());
@@ -653,6 +731,7 @@ impl RunConfig {
             question_types,
             persist_spaces,
             read_only_spaces,
+            allow_unverified_spaces,
             namespace,
             admin_secret,
             admin_port,
@@ -774,15 +853,24 @@ mod tests {
     }
 
     #[test]
-    fn repeat_scope_verdict_wording_states_what_is_covered() {
-        assert!(RepeatScope::Read
-            .verdict_label(true)
-            .contains("ingest variance NOT covered"));
-        assert!(RepeatScope::Full
-            .verdict_label(true)
-            .contains("full ingest + read repetitions"));
+    fn repeat_scope_heading_states_what_is_covered() {
         assert!(RepeatScope::Read
             .stability_heading()
             .contains("single ingest"));
+        assert!(RepeatScope::Full
+            .stability_heading()
+            .contains("full ingest"));
+    }
+
+    /// The default run repeats, so an operator who changes nothing still gets
+    /// a spread rather than one draw presented as a measurement.
+    #[test]
+    fn the_default_run_is_repeated() {
+        let endpoint = "127.0.0.1:8080".parse().expect("endpoint");
+        let config = RunConfig::default_for(endpoint);
+        assert!(
+            config.repetitions > 1,
+            "a single-draw default is the bug this gate exists for"
+        );
     }
 }
