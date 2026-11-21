@@ -1,0 +1,251 @@
+//! Partition of a LoCoMo `conversation` object into sessions, their
+//! chronological order, and the flattening of each session's turns.
+
+use std::collections::BTreeMap;
+
+use crate::bench::core::instance::{Session, TurnRecord};
+
+use super::dates::parse_locomo_datetime;
+use super::wire::LocomoTurn;
+
+/// The numeric suffix of a `session_<N>` turn-array key, which is both the
+/// test for such a key and its chronological position.
+///
+/// `None` for the `session_<N>_date_time` scalar, the `speaker_*` metadata and
+/// anything else whose suffix is not all digits.
+fn session_index(label: &str) -> Option<u64> {
+    let rest = label.strip_prefix("session_")?;
+    if rest.is_empty() || !rest.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    rest.parse().ok()
+}
+
+pub(super) fn build_sessions(conversation: BTreeMap<String, serde_json::Value>) -> Vec<Session> {
+    // The conversation map interleaves `session_<N>` turn arrays with
+    // scalar metadata: `speaker_a/b` and, crucially, the per-session
+    // timestamp at `session_<N>_date_time`. Split the two so we can
+    // stamp each turn with its session date — LoCoMo's temporal
+    // questions ("When did X happen?") need an absolute date in the
+    // ingested text, or the conversation only says "yesterday".
+    let mut session_arrays: Vec<(u64, String, serde_json::Value)> = Vec::new();
+    let mut session_dates: BTreeMap<String, String> = BTreeMap::new();
+    for (label, value) in conversation {
+        if let Some(session) = label.strip_suffix("_date_time") {
+            if let serde_json::Value::String(date) = value {
+                session_dates.insert(session.to_owned(), date);
+            }
+        } else if let Some(index) = session_index(&label) {
+            session_arrays.push((index, label, value));
+        }
+        // else: speaker_a / speaker_b and any other scalar metadata.
+    }
+
+    // Put the sessions in chronological order, which is the order of the
+    // numeric suffix. `conversation` is a BTreeMap, so its own iteration
+    // order is lexicographic over the labels: `session_10` sorts before
+    // `session_2`, leaving every session but the first in the wrong slot
+    // (18 of 19 in locomo10.json's smallest sample, 31 of 32 in its
+    // largest). That the numeric order is the chronological one is checked
+    // against the file: all 10 samples carry a `session_<N>_date_time` for
+    // every session, and those dates are non-decreasing in numeric order
+    // but not in lexicographic order.
+    //
+    // The per-turn `occurred_at_unix_nanos` set below does not cover for
+    // this. On the server a memory row carries ingest time
+    // (`created_at_unix_nanos`) and client event time
+    // (`occurred_at_unix_nanos`) as two separate fields, both in unix
+    // nanos; the space-timeline index is keyed on `created_at_unix_nanos`
+    // alone — the `occurred_at` axis has no memory index at all — and the
+    // temporal-edge worker range-scans that index to choose each new
+    // memory's predecessor for its `FollowedBy` narrative edge. So ingest
+    // order alone decides which memory is offered as a predecessor,
+    // however accurate the event times are.
+    //
+    // Be precise about the size of that, because "every session in the
+    // wrong slot" is not the same as "every link wrong". Lexicographic
+    // order is a set of ascending runs (1, then 10..19, then 2..9), so
+    // adjacency survives *inside* a run and breaks only where one restarts:
+    // 2 of 18 links in the 19-session sample (`session_1 -> session_10` and
+    // `session_19 -> session_2`), 6 of 31 in the 32-session one. Few, but
+    // each one chains two turns that are weeks apart in the conversation.
+    //
+    // The larger distortion is not fixable here and is worth knowing when
+    // reading a temporal score: a benchmark ingest delivers the whole
+    // conversation in one burst, so every consecutive pair lands inside the
+    // worker's window (`DEFAULT_WINDOW_SECONDS`, 30 minutes) and the window
+    // never falls where a real session gap of days or weeks does — those
+    // gaps are absent from the chain in any ingest order. Clearing the
+    // window only makes a pair a candidate, though: the worker drops it
+    // unless the two memories' cosine clears its topical gate
+    // (`DEFAULT_TEMPORAL_EDGE_TOPICAL_THRESHOLD`, 0.4), so the result is
+    // topical fragments, not one continuous narrative. Ingest order decides
+    // which pairs are candidates; the cosine gate decides which candidates
+    // become edges.
+    //
+    // The worker's third gate, same-session (`DEFAULT_CROSS_SESSION` is
+    // false), neither bites nor protects these session boundaries:
+    // `Session::session_id` is diagnostic only, and the harness encodes
+    // every turn of every session through the SDK's default session 0, so
+    // the whole conversation arrives as one server-side session.
+    session_arrays.sort_by_key(|&(index, _, _)| index);
+
+    // Build sessions once per sample; every QA in this sample
+    // re-uses them via shared `conversation_id`.
+    session_arrays
+        .into_iter()
+        .filter_map(|(_, label, value)| {
+            let turns: Vec<LocomoTurn> = serde_json::from_value(value).ok()?;
+            let session_date = session_dates.get(&label).cloned();
+            Some(Session {
+                turns: turns
+                    .into_iter()
+                    .map(|t| {
+                        // Prefer a per-turn timestamp; fall back to the
+                        // session's. Map every speaker to a `user` turn
+                        // (both sides contribute facts) and prefix the
+                        // speaker name to preserve attribution.
+                        let when = t.date_time.as_deref().or(session_date.as_deref());
+                        let content = match when {
+                            Some(date) => format!("[{date}] {}: {}", t.speaker, t.text),
+                            None => format!("{}: {}", t.speaker, t.text),
+                        };
+                        // Also pass the date as a structured event time so
+                        // the server anchors relative dates in the utterance
+                        // ("yesterday") to the message date, not ingest time.
+                        let occurred_at_unix_nanos = when.and_then(parse_locomo_datetime);
+                        TurnRecord {
+                            role: "user".to_owned(),
+                            content,
+                            occurred_at_unix_nanos,
+                        }
+                    })
+                    .collect(),
+                session_id: label,
+            })
+        })
+        .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::bench::datasets::locomo::wire::LocomoSample;
+
+    /// Twelve sessions, listed in scrambled source order, with a two-digit
+    /// label among them. Used by the ordering tests; nine or fewer sessions
+    /// cannot exercise them, because up to `session_9` the lexicographic and
+    /// numeric orders coincide.
+    fn twelve_session_text() -> &'static str {
+        r#"[
+            {
+                "sample_id": "sample-0",
+                "conversation": {
+                    "speaker_a": "Alice",
+                    "speaker_b": "Bob",
+                    "session_7":  [{"speaker": "Alice", "text": "s7"}],
+                    "session_12": [{"speaker": "Alice", "text": "s12"}],
+                    "session_1":  [{"speaker": "Alice", "text": "s1"}],
+                    "session_3":  [{"speaker": "Alice", "text": "s3"}],
+                    "session_10": [{"speaker": "Alice", "text": "s10"}],
+                    "session_2":  [
+                        {"speaker": "Alice", "text": "first"},
+                        {"speaker": "Bob",   "text": "second"},
+                        {"speaker": "Alice", "text": "third"}
+                    ],
+                    "session_11_date_time": "1:56 pm on 8 May, 2023",
+                    "session_11": [{"speaker": "Alice", "text": "s11"}],
+                    "session_5":  [{"speaker": "Alice", "text": "s5"}],
+                    "session_4":  [{"speaker": "Alice", "text": "s4"}],
+                    "session_9":  [{"speaker": "Alice", "text": "s9"}],
+                    "session_6":  [{"speaker": "Alice", "text": "s6"}],
+                    "session_8":  [{"speaker": "Alice", "text": "s8"}]
+                },
+                "qa": [{"question": "q", "answer": "a", "category": 1}]
+            }
+        ]"#
+    }
+
+    fn session_labels(text: &str) -> Vec<String> {
+        let samples: Vec<LocomoSample> = serde_json::from_str(text).expect("parse");
+        let mut out = Vec::new();
+        for s in samples {
+            s.expand_into(&mut out);
+        }
+        out[0]
+            .sessions
+            .iter()
+            .map(|s| s.session_id.clone())
+            .collect()
+    }
+
+    /// Sessions are ingested in conversation order — the order of the numeric
+    /// suffix — not in the lexicographic order of the label.
+    ///
+    /// This replaces a two-session test that asserted the lexicographic order
+    /// and so could never fail: below `session_10` the two orders are the same.
+    /// The fixture therefore carries twelve sessions, where a `BTreeMap`'s own
+    /// order starts `session_1, session_10, session_11, session_12, session_2`.
+    ///
+    /// Order here is load-bearing because it is *ingest* order. On the server
+    /// the space-timeline index is keyed on `created_at`, and the temporal-edge
+    /// worker walks that index to pick each new memory's `FollowedBy`
+    /// predecessor — so the sequence we push these sessions in is the narrative
+    /// chain the server builds, whatever per-turn event times we also send.
+    #[test]
+    fn sessions_are_ordered_by_numeric_suffix() {
+        let labels = session_labels(twelve_session_text());
+        assert_eq!(
+            labels,
+            vec![
+                "session_1",
+                "session_2",
+                "session_3",
+                "session_4",
+                "session_5",
+                "session_6",
+                "session_7",
+                "session_8",
+                "session_9",
+                "session_10",
+                "session_11",
+                "session_12",
+            ],
+            "sessions must be in numeric order; \
+             `session_11_date_time` must not become a thirteenth session"
+        );
+    }
+
+    /// Ordering the sessions must not reorder the turns inside one: the numeric
+    /// suffix sets the position of the session, and the array sets the position
+    /// of each turn within it.
+    #[test]
+    fn turn_order_within_a_session_is_preserved() {
+        let samples: Vec<LocomoSample> =
+            serde_json::from_str(twelve_session_text()).expect("parse");
+        let mut out = Vec::new();
+        for s in samples {
+            s.expand_into(&mut out);
+        }
+        let session_2 = out[0]
+            .sessions
+            .iter()
+            .find(|s| s.session_id == "session_2")
+            .expect("session_2");
+        let texts: Vec<&str> = session_2.turns.iter().map(|t| t.content.as_str()).collect();
+        assert_eq!(texts, vec!["Alice: first", "Bob: second", "Alice: third"]);
+    }
+
+    #[test]
+    fn session_index_rejects_non_session_keys() {
+        assert_eq!(session_index("session_1"), Some(1));
+        assert_eq!(session_index("session_32"), Some(32));
+        // The per-session timestamp scalar and the speaker metadata share the
+        // map with the turn arrays and must not be read as sessions.
+        assert_eq!(session_index("session_2_date_time"), None);
+        assert_eq!(session_index("speaker_a"), None);
+        assert_eq!(session_index("session_"), None);
+        assert_eq!(session_index("session_2a"), None);
+        assert_eq!(session_index("conversation"), None);
+    }
+}

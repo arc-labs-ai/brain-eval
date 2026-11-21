@@ -1,6 +1,6 @@
 //! Dataset implementations.
 //!
-//! One file per dataset.
+//! One module per dataset.
 //!
 //! | Module | Benchmark | Year | Questions | Notes |
 //! |---|---|---|---|---|
