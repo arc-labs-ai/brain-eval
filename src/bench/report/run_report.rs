@@ -17,6 +17,7 @@
 //! shape keeps deserializing as fields are added.
 
 use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
 
 use brain_db_sdk::wire::types::{
     GraphEnrichment, MemoryResult, QueryTraceResponse, RetrieverNameWire, StageKind, StageOutcome,
@@ -509,8 +510,38 @@ pub struct ExtractionHealth {
     pub tier_ran_llm: u64,
     /// Tier runs that failed (any tier).
     pub tier_failed: u64,
-    /// Candidates dropped (apply-skip + generic drops + schema filter).
+    /// Candidates dropped: the sum of three unrelated families —
+    /// `apply_dropped_total` (an extracted item the apply pass refused to
+    /// persist, keyed by `reason`), `drops_total` (a memory shed at
+    /// encode-side enqueue because the extractor channel was full), and
+    /// `schema_filtered_total`.
+    ///
+    /// The third term is **always zero today**: the server defines
+    /// `inc_schema_filtered` but calls it from nothing but its own tests, so
+    /// no production path increments it. It stays in the sum so that wiring it
+    /// up server-side starts counting without a change here, and is named
+    /// explicitly because the previous one-line doc read as though all three
+    /// contributed.
+    ///
+    /// A non-zero `dropped` beside `tier_failed: 0` is not a contradiction:
+    /// a drop is downstream of the tiers. All three tiers ran clean and
+    /// emitted candidates, and the apply pass then refused some of them. It
+    /// is a filter decision, not a failure — which is why [`Self::dropped_by_reason`]
+    /// matters more than this total.
     pub dropped: u64,
+    /// `apply_dropped_total` broken out by the server's `reason` label.
+    ///
+    /// The scalar above cannot distinguish a corpus the schema rejects from
+    /// one a new normalisation rule prunes. Two July 2026 runs of the same
+    /// 419-turn conversation reported 15 and 65 dropped, and establishing
+    /// that the difference was a new clause-object gate (not
+    /// nondeterminism, not a cumulative counter) took a forensic
+    /// reconstruction from the stored graph rows. The reasons were on the
+    /// metric the whole time and the scrape discarded them.
+    ///
+    /// Empty when the family is absent.
+    #[serde(default)]
+    pub dropped_by_reason: BTreeMap<String, u64>,
     /// Entity rows persisted.
     pub entities: u64,
     /// Statement rows persisted.
@@ -543,7 +574,16 @@ impl ExtractionHealth {
             + m.sum("brain_extractor_drops_total").unwrap_or(0.0)
             + m.sum("brain_extractor_schema_filtered_total")
                 .unwrap_or(0.0)) as u64;
+        // Keep the `reason` label the scalar above collapses. Only the
+        // apply-dropped family carries one; the other two terms are a single
+        // unlabeled line each, so there is nothing to break out for them.
+        let dropped_by_reason = m
+            .sum_by_label("brain_extractor_apply_dropped_total", "reason")
+            .into_iter()
+            .map(|(reason, count)| (reason, count as u64))
+            .collect();
         Self {
+            dropped_by_reason,
             tier_ran_pattern: ran("pattern"),
             tier_ran_classifier: ran("classifier"),
             tier_ran_llm: ran("llm"),
@@ -893,6 +933,7 @@ brain_extractor_items_written_total{shard=\"0\",item_kind=\"relation\"} 1
                 read_latency_ms: 3,
                 tokens_write: 0,
                 tokens_read: 0,
+                synth_tokens: None,
                 memories_retrieved: 1,
                 retrieved_memory_contents: vec!["Alice works at Acme".to_owned()],
                 judge_reasoning: String::new(),

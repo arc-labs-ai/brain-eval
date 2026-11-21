@@ -11,6 +11,7 @@ use serde::{Deserialize, Serialize};
 use crate::bench::config::{EvalArm, IngestWaitMode, PipelineCodeProvenance, RepeatScope};
 use crate::bench::core::outcome::QuestionResult;
 use crate::bench::report::category::{aggregate_categories, CategoryMetrics};
+use crate::bench::report::run_report::{DrainBarrierStats, ExtractionHealth};
 use crate::bench::score::judge_prompt::{
     judge_prompt_sha256, JUDGE_PROMPT_VERSION, JUDGE_TEMPERATURE,
 };
@@ -50,6 +51,38 @@ pub struct BenchmarkReport {
     pub write_stage_latency: Vec<StageLatencyStats>,
     /// The protocol fields needed to judge whether this run is comparable.
     pub comparability: Comparability,
+    /// Whether the write path was proven settled before any read ran.
+    ///
+    /// Promoted here from [`crate::bench::report::run_report::WriteReport`]
+    /// because it bounds what every accuracy figure in this struct means: a
+    /// read issued while extraction was still draining saw part of the
+    /// corpus, so the accuracy is a floor rather than a measurement. A
+    /// summary that omits it leaves the one caveat that matters in a sidecar
+    /// file nobody opens.
+    ///
+    /// `None` means no wait was attempted: a run that did no ingest, or one
+    /// configured with no metrics address to scrape.
+    ///
+    /// `Some` does not imply the counters inside were observed — but the type
+    /// now says which. The two counters are `Option`, `None` until a scrape
+    /// succeeds, and `verdict` names the reason the wait ended, so a
+    /// configured-but-unreachable endpoint reads as `NeverScraped` with no
+    /// counters rather than as `flushed: false` beside two zeros. Read the
+    /// verdict, not the numbers: an absent count and a count of zero were
+    /// indistinguishable until that field existed, and prose in the text
+    /// report was the only thing separating them.
+    ///
+    /// `verdict` is itself `Option` for one reason: artifacts written before
+    /// it existed deserialise with it absent, and that must read as "not
+    /// recorded" rather than fail the parse.
+    pub drain: Option<DrainBarrierStats>,
+    /// What the extractor tiers did with the ingested corpus.
+    ///
+    /// Promoted for the same reason as [`Self::drain`]: `dropped` and
+    /// `tier_failed` say how much of the corpus never became retrievable
+    /// graph, which caps recall independently of the read path. `None` on a
+    /// read-only run.
+    pub extraction: Option<ExtractionHealth>,
 }
 
 impl BenchmarkReport {
@@ -102,6 +135,10 @@ impl BenchmarkReport {
             stability: None,
             write_stage_latency: Vec::new(),
             comparability,
+            // Both are filled by the runner after `build`, from the values it
+            // already collected for the run-report sidecar.
+            drain: None,
+            extraction: None,
         }
     }
 
@@ -111,6 +148,54 @@ impl BenchmarkReport {
         self.stability
             .as_ref()
             .is_some_and(StabilityReport::is_unstable)
+    }
+
+    /// Whether this run's protocol permits its figures being set beside
+    /// another run's.
+    ///
+    /// The decision form of [`Comparability::verdict`], which states the same
+    /// conditions as prose for a reader. A renderer deciding whether to warn
+    /// reads this; what it prints is the verdict.
+    ///
+    /// Answered from [`Self::meta`] rather than from [`Self::comparability`]:
+    /// two of the conditions — the question cap and the count of answers that
+    /// fell back to the heuristic judge — are recorded only on the metadata,
+    /// so the comparability block cannot reach the same verdict it carries.
+    #[must_use]
+    pub fn is_cross_comparable(&self) -> bool {
+        is_cross_comparable(ComparabilityInputs::from_meta(&self.meta))
+    }
+
+    /// Whether this run may be published and set beside another.
+    ///
+    /// [`TaskCompleteness::meets_publication_bar`] answers only "did every
+    /// task run": it is derived from the question ids, before the runner
+    /// assigns [`Self::drain`], so it cannot see the write path. An unsettled
+    /// drain is the other half of the bar. A barrier that found the
+    /// write-path queues non-empty for its whole cap is evidence about the
+    /// reads even though it ran after them — queue depth only falls once
+    /// writing stops, so the queues were non-empty while the questions were
+    /// being answered, and every accuracy figure is a floor. A floor is not
+    /// comparable with a measurement.
+    ///
+    /// Both July 2026 ingest runs were in that state and cleared the old
+    /// bar, while the read-only runs taken off that corpus carry no drain at
+    /// all — which is why the unsettled ingest left no trace in the figures
+    /// people quoted.
+    #[must_use]
+    pub fn meets_publication_bar(&self) -> bool {
+        self.meta.task_completeness.meets_publication_bar && self.drain_settled()
+    }
+
+    /// `false` only when a drain verdict exists and says the write path was
+    /// not settled.
+    ///
+    /// A run that did no ingest carries `None` and is not charged for a write
+    /// it never made; what bounds such a run is the corpus manifest's own
+    /// caveats ([`BenchmarkMeta::corpus_caveats`]), not this flag.
+    #[must_use]
+    pub fn drain_settled(&self) -> bool {
+        self.drain.as_ref().is_none_or(|drain| drain.flushed)
     }
 }
 
@@ -216,6 +301,32 @@ pub struct BenchmarkMeta {
     /// is NOT fully LLM-judged even when `judge_type` says `llm:...`.
     #[serde(default)]
     pub judge_heuristic_fallbacks: usize,
+    /// Provider-reported tokens the judge spent grading this run — verdict
+    /// and support calls together.
+    ///
+    /// Run-level, not per question, and not divisible into one: neither
+    /// grading entry point hands its usage back to the caller, so the only
+    /// honest granularity is the whole run. `None` when the figure would be a
+    /// floor rather than the bill — no call reported usage, or at least one
+    /// call's cost is unknown — which is the rule
+    /// `LlmJudge::judge_token_total` applies at the source. The runner fills
+    /// it from there.
+    ///
+    /// Harness spend, not store spend: it never belongs in the token figures
+    /// under [`crate::bench::score::metrics::TokenStats`], which are what
+    /// Brain itself cost.
+    #[serde(default)]
+    pub judge_token_total: Option<u64>,
+    /// What the corpus this run read was built by, when the run did not build
+    /// it — `SpaceManifest::reuse_caveats`, carried here so a read-only run
+    /// states the caveats of an ingest it never performed.
+    ///
+    /// Empty on a run that did its own ingest (its own `drain` and
+    /// `extraction` bound it instead) and on one with no manifest. The runner
+    /// fills it; until it does, a read-only report simply says nothing here,
+    /// which is the same gap, not a claim.
+    #[serde(default)]
+    pub corpus_caveats: Vec<String>,
     /// Run start time, as Unix nanos. Reports format this for humans.
     pub run_started_unix_nanos: u128,
     /// How many instances were loaded.
@@ -429,6 +540,7 @@ mod comparability_evidence_tests {
             read_latency_ms: 0,
             tokens_write: 0,
             tokens_read: 0,
+            synth_tokens: None,
             memories_retrieved: 0,
             retrieved_memory_contents: Vec::new(),
             judge_reasoning: String::new(),
@@ -517,6 +629,8 @@ impl BenchmarkMeta {
             judge_prompt_sha256: judge_prompt_sha256(),
             judge_temperature: JUDGE_TEMPERATURE,
             judge_heuristic_fallbacks: 0,
+            judge_token_total: None,
+            corpus_caveats: Vec::new(),
             run_started_unix_nanos,
             instance_count,
             max_questions: None,
@@ -651,27 +765,9 @@ impl Comparability {
             .full_instance_count
             .filter(|full| *full > 0)
             .map(|full| meta.instance_count as f64 / full as f64);
-        let comparable = is_cross_comparable(ComparabilityInputs {
-            judge_type: &meta.judge_type,
-            judge_heuristic_fallbacks: meta.judge_heuristic_fallbacks,
-            retrieval_only: meta.retrieval_only,
-            build_profile: &meta.build_profile,
-            ingest_wait: meta.ingest_wait,
-            max_questions: meta.max_questions,
-            repeat_scope: meta.repeat_scope,
-        });
-        let verdict = comparability_verdict(
-            comparable,
-            ComparabilityInputs {
-                judge_type: &meta.judge_type,
-                judge_heuristic_fallbacks: meta.judge_heuristic_fallbacks,
-                retrieval_only: meta.retrieval_only,
-                build_profile: &meta.build_profile,
-                ingest_wait: meta.ingest_wait,
-                max_questions: meta.max_questions,
-                repeat_scope: meta.repeat_scope,
-            },
-        );
+        let inputs = ComparabilityInputs::from_meta(meta);
+        let comparable = is_cross_comparable(inputs);
+        let verdict = comparability_verdict(comparable, inputs);
         Self {
             dataset_id: meta.benchmark_id.clone(),
             instance_count: meta.instance_count,
@@ -694,6 +790,7 @@ impl Comparability {
     }
 }
 
+#[derive(Clone, Copy)]
 struct ComparabilityInputs<'a> {
     judge_type: &'a str,
     judge_heuristic_fallbacks: usize,
@@ -702,6 +799,24 @@ struct ComparabilityInputs<'a> {
     ingest_wait: IngestWaitMode,
     max_questions: Option<usize>,
     repeat_scope: RepeatScope,
+    repetitions: usize,
+}
+
+impl<'a> ComparabilityInputs<'a> {
+    /// The protocol conditions of a run, read off its metadata. Every
+    /// condition the comparability gate weighs is recorded there.
+    fn from_meta(meta: &'a BenchmarkMeta) -> Self {
+        Self {
+            judge_type: &meta.judge_type,
+            judge_heuristic_fallbacks: meta.judge_heuristic_fallbacks,
+            retrieval_only: meta.retrieval_only,
+            build_profile: &meta.build_profile,
+            ingest_wait: meta.ingest_wait,
+            max_questions: meta.max_questions,
+            repeat_scope: meta.repeat_scope,
+            repetitions: meta.repetitions,
+        }
+    }
 }
 
 fn is_cross_comparable(input: ComparabilityInputs<'_>) -> bool {
@@ -712,6 +827,12 @@ fn is_cross_comparable(input: ComparabilityInputs<'_>) -> bool {
         && input.ingest_wait == IngestWaitMode::Derived
         && input.max_questions.is_none()
         && input.repeat_scope == RepeatScope::Full
+        // The scope is what the operator ASKED for; the count is what was
+        // run. `BRAIN_EVAL_REPEAT_SCOPE=full BRAIN_EVAL_REPETITIONS=1`
+        // satisfies the scope and produces no stability block at all, so
+        // without this the verdict claimed "full repeat scope" over a single
+        // unrepeated observation.
+        && input.repetitions > 1
 }
 
 fn comparability_verdict(comparable: bool, input: ComparabilityInputs<'_>) -> String {
@@ -738,6 +859,9 @@ fn comparability_verdict(comparable: bool, input: ComparabilityInputs<'_>) -> St
     if input.repeat_scope != RepeatScope::Full {
         reasons.push("read-scope");
     }
+    if input.repeat_scope == RepeatScope::Full && input.repetitions < 2 {
+        reasons.push("unrepeated");
+    }
     format!(
         "canary: {}; not cross-comparable and must not be quoted against published numbers",
         reasons.join(", ")
@@ -746,8 +870,12 @@ fn comparability_verdict(comparable: bool, input: ComparabilityInputs<'_>) -> St
 
 #[cfg(test)]
 mod comparability_tests {
-    use super::{comparability_verdict, is_cross_comparable, ComparabilityInputs};
+    use super::{
+        comparability_verdict, is_cross_comparable, BenchmarkMeta, BenchmarkReport,
+        ComparabilityInputs,
+    };
     use crate::bench::config::{IngestWaitMode, RepeatScope};
+    use crate::bench::score::metrics::compute_full_metrics;
 
     fn comparable() -> ComparabilityInputs<'static> {
         ComparabilityInputs {
@@ -758,12 +886,29 @@ mod comparability_tests {
             ingest_wait: IngestWaitMode::Derived,
             max_questions: None,
             repeat_scope: RepeatScope::Full,
+            repetitions: 3,
         }
     }
 
     #[test]
     fn comparable_baseline_passes() {
         assert!(is_cross_comparable(comparable()));
+    }
+
+    /// Full scope is a request, not evidence. One repetition under it bounds
+    /// nothing, and the run carries no stability block to check.
+    #[test]
+    fn full_scope_with_one_repetition_is_a_canary() {
+        let mut input = comparable();
+        input.repetitions = 1;
+        assert!(!is_cross_comparable(input));
+        let verdict = comparability_verdict(false, {
+            let mut input = comparable();
+            input.repetitions = 1;
+            input
+        });
+        assert!(verdict.contains("unrepeated"), "{verdict}");
+        assert!(!verdict.contains("read-scope"), "{verdict}");
     }
 
     #[test]
@@ -806,6 +951,41 @@ mod comparability_tests {
         let mut input = comparable();
         input.ingest_wait = IngestWaitMode::Ack;
         assert!(!is_cross_comparable(input));
+    }
+
+    /// The report-level gate has to read the metadata: the question cap is
+    /// recorded only there, so a comparability block alone cannot reach the
+    /// verdict it carries.
+    #[test]
+    fn report_level_gate_sees_a_question_cap() {
+        let mut meta = BenchmarkMeta::new("test", "Test", "", "llm:openai:model@v1", 1);
+        meta.build_profile = "release".to_owned();
+        meta.repeat_scope = RepeatScope::Full;
+        meta.repetitions = 3;
+        let report = BenchmarkReport::build(
+            meta.clone(),
+            compute_full_metrics(&[], &[]),
+            Vec::new(),
+            Vec::new(),
+            Vec::new(),
+        );
+        assert!(report.is_cross_comparable());
+        assert!(report.comparability.verdict.starts_with("cross-comparable"));
+
+        meta.max_questions = Some(10);
+        let capped = BenchmarkReport::build(
+            meta,
+            compute_full_metrics(&[], &[]),
+            Vec::new(),
+            Vec::new(),
+            Vec::new(),
+        );
+        assert!(!capped.is_cross_comparable());
+        assert!(
+            capped.comparability.verdict.contains("question-capped"),
+            "{}",
+            capped.comparability.verdict
+        );
     }
 
     #[test]
