@@ -1,0 +1,165 @@
+//! The headline summary: accuracy and its scoring regime, stability spreads,
+//! latency, write quality, answer shape, and the token ledgers.
+
+use std::fs::File;
+use std::io::Write;
+
+use super::scoring::scoring_regime;
+use super::values::{accuracy, latency, rate};
+use crate::bench::report::shape::BenchmarkReport;
+use crate::bench::report::stability::stability_scope_note;
+
+pub(super) fn summary_block(f: &mut File, report: &BenchmarkReport) -> std::io::Result<()> {
+    let m = &report.metrics;
+    writeln!(f, "Summary")?;
+    writeln!(f, "-------")?;
+    let all_ingests_failed = report.meta.task_completeness.ingest_failed_conversations > 0
+        && report.meta.task_completeness.failed == report.meta.instance_count;
+    if all_ingests_failed {
+        writeln!(
+            f,
+            "accuracy            : UNAVAILABLE — every conversation ingest failed; no score was produced (cause: {})",
+            report.meta.task_completeness.ingest_failure_cause.as_deref().unwrap_or("unknown ingest failure")
+        )?;
+    } else {
+        writeln!(
+            f,
+            "accuracy            : {} ({}/{} graded; {} total questions; {} partial, {} incorrect)",
+            m.accuracy
+                .map_or("not covered".to_owned(), |value| format!("{value:.4}")),
+            m.correct,
+            m.graded_questions,
+            m.total_questions,
+            m.partial,
+            m.incorrect
+        )?;
+        // The headline is a mean score over a 1.0 / 0.5 / 0.0 scale, so
+        // the same number means two different things depending on
+        // whether any answer took half credit. Say which one produced
+        // it rather than leaving a reader to divide correct by graded
+        // and wonder why it disagrees.
+        writeln!(
+            f,
+            "  scoring regime    : {}",
+            scoring_regime(
+                m.correct,
+                m.partial,
+                m.graded_questions,
+                &report.meta.judge_type
+            )
+        )?;
+    }
+    if let Some(stability) = &report.stability {
+        writeln!(f, "{}", stability.scope.stability_heading())?;
+        writeln!(
+            f,
+            "  scope: {}",
+            // `StabilityReport::repetitions` is the count of reports that
+            // were actually merged. `Comparability::repetitions` is the
+            // published sub-run's own metadata, which reads `1` on a
+            // read-scope stability run — printing it would announce one
+            // repetition directly above three-value spreads.
+            stability_scope_note(stability.scope, stability.repetitions)
+        )?;
+        for (name, metric) in &stability.headline {
+            writeln!(
+                f,
+                "  {name:<18}: repetitions {:?}  spread {:.4}  median {:.4}",
+                metric.repetitions, metric.spread, metric.median,
+            )?;
+        }
+    }
+    writeln!(
+        f,
+        "ingestion errors    : {}    retrieval errors : {}",
+        m.ingestion_errors, m.retrieval_errors
+    )?;
+    writeln!(f)?;
+    Ok(())
+}
+
+pub(super) fn latency_block(f: &mut File, report: &BenchmarkReport) -> std::io::Result<()> {
+    let m = &report.metrics;
+    writeln!(f, "Latency (ms)")?;
+    writeln!(
+        f,
+        "  write  : p50 {}  p95 {}  mean {}",
+        latency(m.latency.write_p50_ms),
+        latency(m.latency.write_p95_ms),
+        latency(m.latency.write_mean_ms)
+    )?;
+    writeln!(
+        f,
+        "  read   : p50 {}  p95 {}  mean {}",
+        latency(m.latency.read_p50_ms),
+        latency(m.latency.read_p95_ms),
+        latency(m.latency.read_mean_ms)
+    )?;
+    writeln!(
+        f,
+        "write quality      : store rate {}  dedup rate {}",
+        rate(m.write_quality.store_rate),
+        rate(m.write_quality.dedup_rate)
+    )?;
+    writeln!(
+        f,
+        "answer shape       : single {} (acc {})  many {} (acc {})  abstained {} (acc {})",
+        m.answer_shape.single,
+        accuracy(m.answer_shape.single_accuracy),
+        m.answer_shape.many,
+        accuracy(m.answer_shape.many_accuracy),
+        m.answer_shape.abstained,
+        accuracy(m.answer_shape.abstained_accuracy)
+    )?;
+    writeln!(
+        f,
+        "committed precision: {} ({} committed answers)",
+        accuracy(m.answer_shape.committed_precision),
+        m.answer_shape.committed
+    )?;
+    if !report.write_stage_latency.is_empty() {
+        writeln!(f)?;
+        writeln!(f, "Encode stage latency (per-memory trace, µs)")?;
+        writeln!(f, "------------------------------------------")?;
+        for stage in &report.write_stage_latency {
+            writeln!(
+                f,
+                "  {:<16} median {:>8}  p95 {:>8}  failures {:>4}  timeouts {:>4}",
+                stage.stage,
+                stage.median_us,
+                stage.p95_us,
+                stage.failure_count,
+                stage.timeout_count
+            )?;
+        }
+    }
+    Ok(())
+}
+
+pub(super) fn tokens_block(f: &mut File, report: &BenchmarkReport) -> std::io::Result<()> {
+    let m = &report.metrics;
+    writeln!(f)?;
+    // `unavailable` beside a figure is not noise: each of these is gated
+    // on its own evidence, so one side reading `unavailable` while the
+    // other carries a number is the expected shape while the plumbing
+    // lands one side at a time.
+    writeln!(
+        f,
+        "Tokens   : write_avg {:.1}  read_avg {:.1}  total {}",
+        m.tokens.write_avg, m.tokens.read_avg, m.tokens.grand_total
+    )?;
+    // Ours, not Brain's, and on its own line so it cannot be read as part
+    // of the store's cost above.
+    writeln!(
+        f,
+        "Harness  : synthesis avg {:.1}  synthesis total {}  judging total {}",
+        m.tokens.synth_avg,
+        m.tokens.synth_total,
+        report
+            .meta
+            .judge_token_total
+            .map_or_else(|| "unavailable".to_owned(), |total| total.to_string())
+    )?;
+    writeln!(f)?;
+    Ok(())
+}

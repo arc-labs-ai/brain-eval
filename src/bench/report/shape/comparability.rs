@@ -1,0 +1,309 @@
+//! The protocol block two runs are compared through, and the verdict that
+//! names the conditions a run failed.
+
+use serde::{Deserialize, Serialize};
+
+use crate::bench::config::{IngestWaitMode, RepeatScope};
+use crate::bench::score::metrics::SignalMetric;
+
+use super::meta::{default_signal_metric, BenchmarkMeta};
+
+/// The protocol and execution fields required to compare two runs.
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+#[serde(default)]
+pub struct Comparability {
+    /// Dataset / benchmark identifier.
+    pub dataset_id: String,
+    /// Number of evaluated instances.
+    pub instance_count: usize,
+    /// Full loaded benchmark size, when the loader supplied it.
+    pub full_instance_count: Option<usize>,
+    /// Evaluated fraction of the full benchmark, when known.
+    pub coverage_fraction: Option<f64>,
+    /// Judge protocol and model.
+    pub judge_type: String,
+    /// Whether answer judging was skipped.
+    pub retrieval_only: bool,
+    /// Judge model, or the heuristic label.
+    pub judge_model: String,
+    /// `debug` or `release`.
+    pub build_profile: String,
+    /// ENCODE completion policy.
+    pub ingest_wait: IngestWaitMode,
+    /// Concurrent conversations in flight.
+    pub concurrency: usize,
+    /// RECALL cap used as top-k.
+    pub top_k: u32,
+    /// Retrieval metric declared as the benchmark's primary signal.
+    #[serde(default = "default_signal_metric")]
+    pub signal_metric: SignalMetric,
+    /// Repeat scope.
+    pub repeat_scope: RepeatScope,
+    /// Number of times the run was repeated under this scope.
+    pub repetitions: usize,
+    /// Plain-language comparability verdict.
+    pub verdict: String,
+    /// Plain-language limit on what can be compared with the public leaderboard.
+    pub leaderboard_limit: String,
+    /// Known protocol mismatches with external leaderboard runs.
+    #[serde(default)]
+    pub compliance_notes: Vec<String>,
+}
+
+impl Comparability {
+    /// Build the comparable-run block from the stable metadata.
+    #[must_use]
+    pub fn from_meta(meta: &BenchmarkMeta) -> Self {
+        let coverage_fraction = meta
+            .full_instance_count
+            .filter(|full| *full > 0)
+            .map(|full| meta.instance_count as f64 / full as f64);
+        let inputs = ComparabilityInputs::from_meta(meta);
+        let comparable = is_cross_comparable(inputs);
+        let verdict = comparability_verdict(comparable, inputs);
+        Self {
+            dataset_id: meta.benchmark_id.clone(),
+            instance_count: meta.instance_count,
+            full_instance_count: meta.full_instance_count,
+            coverage_fraction,
+            judge_type: meta.judge_type.clone(),
+            retrieval_only: meta.retrieval_only,
+            judge_model: meta.judge_model.clone(),
+            build_profile: meta.build_profile.clone(),
+            ingest_wait: meta.ingest_wait,
+            concurrency: meta.concurrency,
+            top_k: meta.top_k,
+            signal_metric: meta.signal_metric,
+            repeat_scope: meta.repeat_scope,
+            repetitions: meta.repetitions,
+            verdict,
+            leaderboard_limit: "The leaderboard's Overall weighting, denominator rules, judge settings, rubric, and capability derivation are undisclosed. Per-dataset metrics can be compared only under a stated protocol; overall and per-capability figures here are our aggregation, not a leaderboard-comparable score.".to_owned(),
+            compliance_notes: vec!["Open-source leaderboard runs mandate text-embedding-v4; this stack uses local bge-small-en-v1.5 embeddings.".to_owned()],
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+pub(super) struct ComparabilityInputs<'a> {
+    judge_type: &'a str,
+    judge_heuristic_fallbacks: usize,
+    retrieval_only: bool,
+    build_profile: &'a str,
+    ingest_wait: IngestWaitMode,
+    max_questions: Option<usize>,
+    repeat_scope: RepeatScope,
+    repetitions: usize,
+}
+
+impl<'a> ComparabilityInputs<'a> {
+    /// The protocol conditions of a run, read off its metadata. Every
+    /// condition the comparability gate weighs is recorded there.
+    pub(super) fn from_meta(meta: &'a BenchmarkMeta) -> Self {
+        Self {
+            judge_type: &meta.judge_type,
+            judge_heuristic_fallbacks: meta.judge_heuristic_fallbacks,
+            retrieval_only: meta.retrieval_only,
+            build_profile: &meta.build_profile,
+            ingest_wait: meta.ingest_wait,
+            max_questions: meta.max_questions,
+            repeat_scope: meta.repeat_scope,
+            repetitions: meta.repetitions,
+        }
+    }
+}
+
+pub(super) fn is_cross_comparable(input: ComparabilityInputs<'_>) -> bool {
+    !input.retrieval_only
+        && input.judge_type.starts_with("llm:")
+        && input.judge_heuristic_fallbacks == 0
+        && input.build_profile == "release"
+        && input.ingest_wait == IngestWaitMode::Derived
+        && input.max_questions.is_none()
+        && input.repeat_scope == RepeatScope::Full
+        // The scope is what the operator ASKED for; the count is what was
+        // run. `BRAIN_EVAL_REPEAT_SCOPE=full BRAIN_EVAL_REPETITIONS=1`
+        // satisfies the scope and produces no stability block at all, so
+        // without this the verdict claimed "full repeat scope" over a single
+        // unrepeated observation.
+        && input.repetitions > 1
+}
+
+fn comparability_verdict(comparable: bool, input: ComparabilityInputs<'_>) -> String {
+    if comparable {
+        return "cross-comparable: LLM judge, release build, derived ingest, uncapped benchmark, and full repeat scope".to_owned();
+    }
+
+    let mut reasons = Vec::new();
+    if input.retrieval_only {
+        reasons.push("retrieval-only");
+    }
+    if input.judge_type == "heuristic" || input.judge_heuristic_fallbacks > 0 {
+        reasons.push("heuristic judge");
+    }
+    if input.max_questions.is_some() {
+        reasons.push("question-capped");
+    }
+    if input.build_profile != "release" {
+        reasons.push("debug build");
+    }
+    if input.ingest_wait != IngestWaitMode::Derived {
+        reasons.push("ack ingest");
+    }
+    if input.repeat_scope != RepeatScope::Full {
+        reasons.push("read-scope");
+    }
+    if input.repeat_scope == RepeatScope::Full && input.repetitions < 2 {
+        reasons.push("unrepeated");
+    }
+    format!(
+        "canary: {}; not cross-comparable and must not be quoted against published numbers",
+        reasons.join(", ")
+    )
+}
+
+#[cfg(test)]
+mod comparability_tests {
+    use super::{
+        comparability_verdict, is_cross_comparable, BenchmarkMeta, Comparability,
+        ComparabilityInputs,
+    };
+    use crate::bench::config::{IngestWaitMode, RepeatScope};
+    use crate::bench::report::shape::BenchmarkReport;
+    use crate::bench::score::metrics::compute_full_metrics;
+
+    fn comparable() -> ComparabilityInputs<'static> {
+        ComparabilityInputs {
+            judge_type: "llm:openai:model@v1",
+            judge_heuristic_fallbacks: 0,
+            retrieval_only: false,
+            build_profile: "release",
+            ingest_wait: IngestWaitMode::Derived,
+            max_questions: None,
+            repeat_scope: RepeatScope::Full,
+            repetitions: 3,
+        }
+    }
+
+    #[test]
+    fn comparable_baseline_passes() {
+        assert!(is_cross_comparable(comparable()));
+    }
+
+    /// Full scope is a request, not evidence. One repetition under it bounds
+    /// nothing, and the run carries no stability block to check.
+    #[test]
+    fn full_scope_with_one_repetition_is_a_canary() {
+        let mut input = comparable();
+        input.repetitions = 1;
+        assert!(!is_cross_comparable(input));
+        let verdict = comparability_verdict(false, {
+            let mut input = comparable();
+            input.repetitions = 1;
+            input
+        });
+        assert!(verdict.contains("unrepeated"), "{verdict}");
+        assert!(!verdict.contains("read-scope"), "{verdict}");
+    }
+
+    #[test]
+    fn heuristic_judge_is_a_canary() {
+        let mut input = comparable();
+        input.judge_type = "heuristic";
+        assert!(!is_cross_comparable(input));
+    }
+
+    #[test]
+    fn retrieval_only_is_a_canary() {
+        let mut input = comparable();
+        input.retrieval_only = true;
+        assert!(!is_cross_comparable(input));
+    }
+
+    #[test]
+    fn capped_questions_are_a_canary() {
+        let mut input = comparable();
+        input.max_questions = Some(10);
+        assert!(!is_cross_comparable(input));
+    }
+
+    #[test]
+    fn read_scope_is_a_canary() {
+        let mut input = comparable();
+        input.repeat_scope = RepeatScope::Read;
+        assert!(!is_cross_comparable(input));
+    }
+
+    #[test]
+    fn debug_build_is_a_canary() {
+        let mut input = comparable();
+        input.build_profile = "debug";
+        assert!(!is_cross_comparable(input));
+    }
+
+    #[test]
+    fn ack_ingest_is_a_canary() {
+        let mut input = comparable();
+        input.ingest_wait = IngestWaitMode::Ack;
+        assert!(!is_cross_comparable(input));
+    }
+
+    /// The report-level gate has to read the metadata: the question cap is
+    /// recorded only there, so a comparability block alone cannot reach the
+    /// verdict it carries.
+    #[test]
+    fn report_level_gate_sees_a_question_cap() {
+        let mut meta = BenchmarkMeta::new("test", "Test", "", "llm:openai:model@v1", 1);
+        meta.build_profile = "release".to_owned();
+        meta.repeat_scope = RepeatScope::Full;
+        meta.repetitions = 3;
+        let report = BenchmarkReport::build(
+            meta.clone(),
+            compute_full_metrics(&[], &[]),
+            Vec::new(),
+            Vec::new(),
+            Vec::new(),
+        );
+        assert!(report.is_cross_comparable());
+        assert!(report.comparability.verdict.starts_with("cross-comparable"));
+
+        meta.max_questions = Some(10);
+        let capped = BenchmarkReport::build(
+            meta,
+            compute_full_metrics(&[], &[]),
+            Vec::new(),
+            Vec::new(),
+            Vec::new(),
+        );
+        assert!(!capped.is_cross_comparable());
+        assert!(
+            capped.comparability.verdict.contains("question-capped"),
+            "{}",
+            capped.comparability.verdict
+        );
+    }
+
+    #[test]
+    fn canary_verdict_names_only_the_conditions_present() {
+        let mut input = comparable();
+        input.retrieval_only = true;
+        input.max_questions = Some(10);
+        input.build_profile = "debug";
+
+        let verdict = comparability_verdict(false, input);
+
+        assert_eq!(
+            verdict,
+            "canary: retrieval-only, question-capped, debug build; not cross-comparable and must not be quoted against published numbers"
+        );
+        assert!(!verdict.contains("heuristic"));
+        assert!(!verdict.contains("ack ingest"));
+        assert!(!verdict.contains("read-scope"));
+    }
+
+    #[test]
+    fn comparability_records_the_applied_top_k() {
+        let meta =
+            BenchmarkMeta::new("test", "Test", "", "heuristic", 0).with_repeat_and_top_k(1, 100);
+        assert_eq!(Comparability::from_meta(&meta).top_k, 100);
+    }
+}
