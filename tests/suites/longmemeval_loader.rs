@@ -279,7 +279,14 @@ mod tempdir {
                 .duration_since(UNIX_EPOCH)
                 .map_or(0, |d| d.as_nanos());
             let suffix = COUNTER.fetch_add(1, Ordering::Relaxed);
-            let path = std::env::temp_dir().join(format!("{prefix}-{nanos}-{suffix}"));
+            // The process id is load-bearing: `COUNTER` is per-process and so
+            // starts at 0 in every one of them, and nextest runs each test in
+            // its own process. Without the pid, two tests entering this
+            // function in the same nanosecond build the same path,
+            // `create_dir_all` succeeds for both, and the first to finish
+            // deletes the other's fixture while it is still being read.
+            let pid = std::process::id();
+            let path = std::env::temp_dir().join(format!("{prefix}-{pid}-{nanos}-{suffix}"));
             std::fs::create_dir_all(&path)?;
             Ok(Self { path })
         }

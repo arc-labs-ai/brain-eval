@@ -12,7 +12,7 @@
 //! | [`dmr`]          | DMR (MemGPT)   | 2023 | 500? | Single-hop fact retrieval; simplest shape. **Count unverified** — see below. |
 //! | [`longmemeval`]  | LongMemEval-S  | 2025 | 500   | Multi-session, multi-dimension; heuristic-judge is directional, LLM judge for honest numbers. |
 //! | [`locomo`]       | LoCoMo         | 2024 | 1,986 | Multi-hop, temporal, adversarial; samples expand to many instances. |
-//! | [`beam`]         | BEAM-100K      | 2025 | 400? | 20 shared conversations; ten balanced memory abilities. **Count unverified** — see below. |
+//! | [`beam`]         | BEAM-100K      | 2025 | 400  | 20 shared conversations, 20 questions each; ten abilities at 40 questions apiece. Counted off the converted file. |
 //!
 //! ## Where these counts come from
 //!
@@ -33,11 +33,13 @@
 //!   `fetch-datasets.sh` asks for a manual conversion, and no `dmr/dmr.jsonl`
 //!   exists in the local dataset cache. The 500 is the figure the MemGPT paper
 //!   reports, not one measured off a file here.
-//! - **BEAM-100K — unverified.** Likewise manual: `scripts/convert-beam.py`
-//!   turns a parquet release into `beam/beam-100K.jsonl`, and no such file
-//!   exists locally. The 400 (and the 20 conversations) are the shape of the
-//!   *inline fixture* in [`beam`]'s own tests, which that test generates
-//!   itself — not a measurement of BEAM.
+//! - **BEAM-100K — counted, but its category mapping cannot be checked.**
+//!   Conversion is manual: `scripts/convert-beam.py` turns a parquet release
+//!   into `beam/beam-100K.jsonl`. The 400 is counted off that file, not off a
+//!   fixture. What stays unverified is which ability label means which
+//!   [`crate::bench::core::instance::QuestionType`]: BEAM ships no evidence
+//!   pointers, so the per-category evidence count that settled LoCoMo's
+//!   mapping is unavailable for this dataset.
 //!
 //! Follow-ups: BEAM (1M–10M scale).
 

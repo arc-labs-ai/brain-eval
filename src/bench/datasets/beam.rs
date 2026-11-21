@@ -5,29 +5,27 @@
 //! conversation keeps that conversation's id so the runner ingests the
 //! haystack once and asks all of its questions against it.
 //!
-//! ## Nothing here is verified against BEAM
+//! ## What is measured, and the one thing that cannot be
 //!
 //! BEAM ships as parquet and `scripts/fetch-datasets.sh` cannot fetch it;
-//! `scripts/convert-beam.py` must be pointed at a source by hand. No
-//! `beam/beam-100K.jsonl` exists in the local dataset cache, so every claim
-//! below is read off the converter script, not off data:
+//! `scripts/convert-beam.py` must be pointed at a source by hand. A converted
+//! `beam/beam-100K.jsonl` does exist, and the shape below is counted off it:
 //!
-//! - **The "20 conversations / 400 questions" figure is the fixture's, not
-//!   BEAM's.** `inline_fixture` in this module's tests synthesizes 20
-//!   conversations of 20 questions each, and the test then asserts 400. That
-//!   is a statement about the fixture the test just built, so it cannot tell
-//!   us BEAM's size. Treat the count in [`crate::bench::datasets`]'s table as
-//!   unverified until someone runs the converter.
-//! - **The `map_category` mapping is asserted, not checked.** Each of the
-//!   ten labels is mapped on the strength of its name. LoCoMo's multi-hop /
-//!   single-hop pairing read just as plausibly and was backwards, and the
-//!   check that settled it (evidence counts per category) needs the file. Do
-//!   that before publishing a per-dimension BEAM number.
-//! - **`time_anchor` may not exist.** `convert-beam.py` copies each turn
-//!   through verbatim apart from stripping the `index` marker, so a
-//!   `time_anchor` field reaches us only if BEAM's own turns carry one.
-//!   `BeamTurn` defaults it to `None`, so a release without it silently
-//!   loses every event time rather than failing.
+//! - **20 conversations, 400 questions, exactly 20 per conversation.** The
+//!   ten ability labels are present at exactly 40 questions each, so the
+//!   release is balanced as its name claims.
+//! - **Every turn carries `time_anchor`** — all 5,732 of them — so each
+//!   ingested turn gets an event time. `BeamTurn` still defaults the field to
+//!   `None`, which means a future release that drops it would lose every
+//!   event time silently rather than failing.
+//! - **The `map_category` mapping is asserted by label name, and no amount of
+//!   reading this file can settle it.** LoCoMo's multi-hop / single-hop
+//!   pairing read just as plausibly and was backwards; what settled it was
+//!   counting evidence turns per category. A BEAM question carries
+//!   `category`, `question`, `ideal_response` and `difficulty` and **no
+//!   evidence pointers at all**, so that check is unavailable here — not
+//!   merely undone. Any per-dimension BEAM number rests on the label names
+//!   being what they say.
 //! - **A null `ideal_response` becomes an empty grading target.** The
 //!   converter writes `entry.get("ideal_response")`, i.e. `null` when absent,
 //!   and `scalar_to_string` turns that into `""`. The judge reads an empty
