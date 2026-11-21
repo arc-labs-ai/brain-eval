@@ -1,0 +1,562 @@
+//! Turning a run's per-question results into its reports: instance ordering,
+//! per-arm metrics and capability brackets, the write lifecycle the report
+//! publishes, derivation completeness, and the files a run leaves behind.
+
+use std::collections::BTreeMap;
+use std::path::Path;
+
+use tracing::warn;
+
+use super::EvalRunner;
+use crate::bench::config::ReporterKind;
+use crate::bench::core::benchmark::Benchmark;
+use crate::bench::core::instance::EvalInstance;
+use crate::bench::core::outcome::QuestionResult;
+use crate::bench::report::format::{
+    html::HtmlReporter, json::JsonReporter, run_json::JsonRunReporter, text::TextReporter, Reporter,
+};
+use crate::bench::report::run_report::{
+    ConversationWrite, MemoryLifecycle, MemoryLifecycleStage, RunReport,
+};
+use crate::bench::report::shape::{
+    BenchmarkReport, CapabilityBracketMetric, DatasetBundle, QuestionCounts,
+};
+use crate::bench::score::metrics::{compute_full_metrics, ConversationWriteCounts};
+use brain_db_sdk::wire::types::{StageKind, StageOutcome};
+
+impl EvalRunner {
+    pub(super) fn write_reports(
+        &self,
+        report: &BenchmarkReport,
+        run_report: &RunReport,
+    ) -> std::io::Result<()> {
+        std::fs::create_dir_all(&self.config.output_dir)?;
+        let stem = format!(
+            "{}-{}",
+            report.meta.benchmark_id, report.meta.run_started_unix_nanos
+        );
+        for kind in &self.config.reporters {
+            let path = match kind {
+                ReporterKind::Json => self.config.output_dir.join(format!("{stem}.json")),
+                ReporterKind::Text => self.config.output_dir.join(format!("{stem}.txt")),
+                ReporterKind::Html => self.config.output_dir.join(format!("{stem}.html")),
+            };
+            let result: std::io::Result<()> = match kind {
+                ReporterKind::Json => JsonReporter.write(report, &path),
+                ReporterKind::Text => TextReporter.write(report, &path),
+                ReporterKind::Html => HtmlReporter.write(report, &path),
+            };
+            if let Err(ref e) = result {
+                warn!(reporter = ?kind, error = %e, "reporter failed");
+            }
+        }
+
+        // The exhaustive run report is always written (independent of the
+        // configured summary reporters) — it is the lossless artifact.
+        let run_path = self.config.output_dir.join(format!("{stem}.run.json"));
+        if let Err(ref e) = JsonRunReporter.write(run_report, &run_path) {
+            warn!(error = %e, "run-report write failed");
+        }
+        Ok(())
+    }
+}
+
+pub(super) fn memory_lifecycle_report(
+    lifecycle: &crate::client::harness::MemoryWriteLifecycle,
+) -> MemoryLifecycle {
+    let synchronous_latency_us = lifecycle
+        .stages
+        .iter()
+        .filter(|stage| {
+            matches!(
+                stage.name.as_str(),
+                "validate" | "embed" | "reserve" | "persist"
+            )
+        })
+        .map(|stage| stage.latency_us)
+        .sum();
+    let async_latency_us = lifecycle
+        .stages
+        .iter()
+        .filter(|stage| {
+            !matches!(
+                stage.name.as_str(),
+                "validate" | "embed" | "reserve" | "persist"
+            )
+        })
+        .map(|stage| stage.latency_us)
+        .sum();
+    // The server reports durations, not stage clock times. These timestamps are
+    // client-side composition from issue time plus synchronous stage duration.
+    MemoryLifecycle {
+        memory_id: lifecycle.memory_id.to_string(),
+        lsn: lifecycle.lsn,
+        text_sha256: lifecycle.text_sha256.clone(),
+        issued_at_unix_nanos: lifecycle.issued_at_unix_nanos,
+        returned_at_unix_nanos: lifecycle.returned_at_unix_nanos,
+        pending_stages: lifecycle.pending_stages.clone(),
+        observed_completions: lifecycle
+            .observed_completions
+            .iter()
+            .map(
+                |completion| crate::bench::report::run_report::ObservedStageCompletion {
+                    stage_kind: completion.stage_kind,
+                    outcome: completion.outcome,
+                    observed_at_unix_nanos: completion.observed_at_unix_nanos,
+                },
+            )
+            .collect(),
+        fully_written_at_unix_nanos: (!lifecycle.has_unobserved_pending_stage()).then(|| {
+            lifecycle
+                .observed_completions
+                .iter()
+                .map(|c| c.observed_at_unix_nanos)
+                .max()
+                .unwrap_or(lifecycle.returned_at_unix_nanos)
+        }),
+        total_latency_us: lifecycle.total_latency_us,
+        synchronous_latency_us,
+        async_latency_us,
+        estimated_async_started_at_unix_nanos: lifecycle
+            .issued_at_unix_nanos
+            .saturating_add(u128::from(synchronous_latency_us) * 1_000),
+        stages: lifecycle
+            .stages
+            .iter()
+            .map(|stage| MemoryLifecycleStage {
+                name: stage.name.clone(),
+                status: stage.status.clone(),
+                latency_us: stage.latency_us,
+            })
+            .collect(),
+    }
+}
+
+#[derive(Debug, Default, PartialEq, Eq)]
+pub(super) struct IncompleteDerivationCounts {
+    pub(super) failed: usize,
+    pub(super) timed_out: usize,
+    pub(super) unobserved: usize,
+}
+
+impl IncompleteDerivationCounts {
+    pub(super) fn total(&self) -> usize {
+        self.failed + self.unobserved
+    }
+}
+
+pub(super) fn incomplete_derivation_counts(
+    conversations: &[ConversationWrite],
+) -> IncompleteDerivationCounts {
+    let mut counts = IncompleteDerivationCounts::default();
+    for lifecycle in conversations.iter().flat_map(|conversation| {
+        conversation.memory_lifecycles.iter().filter(|lifecycle| {
+            conversation
+                .stored_memory_ids
+                .iter()
+                .any(|id| id == &lifecycle.memory_id)
+        })
+    }) {
+        let completion_timed_out = lifecycle.observed_completions.iter().any(|completion| {
+            completion.stage_kind == StageKind::Hype
+                && format!("{:?}", completion.outcome).eq_ignore_ascii_case("timeout")
+        });
+        let failed = lifecycle.observed_completions.iter().any(|completion| {
+            completion.stage_kind == StageKind::Hype
+                && completion.outcome != StageOutcome::Ok
+                && !format!("{:?}", completion.outcome).eq_ignore_ascii_case("timeout")
+        }) || lifecycle
+            .stages
+            .iter()
+            .any(|stage| stage.name.eq_ignore_ascii_case("hype") && stage.status == "failed");
+        let timed_out = lifecycle
+            .stages
+            .iter()
+            .any(|stage| stage.name.eq_ignore_ascii_case("hype") && stage.status == "timeout")
+            || completion_timed_out;
+        let unobserved = lifecycle.pending_stages.iter().any(|stage| {
+            *stage == StageKind::Hype
+                && !lifecycle
+                    .observed_completions
+                    .iter()
+                    .any(|completion| completion.stage_kind == StageKind::Hype)
+        });
+        if failed {
+            counts.failed += 1;
+        } else if timed_out {
+            counts.timed_out += 1;
+        } else if unobserved {
+            counts.unobserved += 1;
+        }
+    }
+    counts
+}
+
+#[cfg(test)]
+mod incomplete_derivation_tests {
+    use super::{incomplete_derivation_counts, ConversationWrite, MemoryLifecycle};
+    use brain_db_sdk::wire::types::StageKind;
+
+    #[test]
+    fn pending_unobserved_hype_is_incomplete_and_distinguished() {
+        let conversations = [ConversationWrite {
+            conversation_id: "conversation".to_owned(),
+            space_id: "space".to_owned(),
+            write_latency_ms: 0,
+            attempted: 1,
+            stored: 1,
+            deduplicated: 0,
+            stored_memory_ids: vec!["memory".to_owned()],
+            memory_extractions: Vec::new(),
+            extraction_capture_complete: false,
+            extraction_capture_error: None,
+            memory_lifecycles: vec![MemoryLifecycle {
+                memory_id: "memory".to_owned(),
+                lsn: 1,
+                text_sha256: String::new(),
+                issued_at_unix_nanos: 0,
+                returned_at_unix_nanos: 0,
+                pending_stages: vec![StageKind::Hype],
+                observed_completions: Vec::new(),
+                fully_written_at_unix_nanos: None,
+                synchronous_latency_us: 0,
+                async_latency_us: 0,
+                estimated_async_started_at_unix_nanos: 0,
+                total_latency_us: None,
+                stages: Vec::new(),
+            }],
+            completion_observation_incomplete: true,
+            pending_stage_count: 1,
+            unobserved_pending_stage_count: 1,
+            ingest_failed: false,
+        }];
+        assert_eq!(
+            incomplete_derivation_counts(&conversations),
+            super::IncompleteDerivationCounts {
+                failed: 0,
+                timed_out: 0,
+                unobserved: 1,
+            }
+        );
+    }
+
+    #[test]
+    fn timeout_only_hype_is_reported_without_blocking_publication() {
+        let conversations = [ConversationWrite {
+            conversation_id: "conversation".to_owned(),
+            space_id: "space".to_owned(),
+            write_latency_ms: 0,
+            attempted: 1,
+            stored: 1,
+            deduplicated: 0,
+            stored_memory_ids: vec!["memory".to_owned()],
+            memory_extractions: Vec::new(),
+            extraction_capture_complete: false,
+            extraction_capture_error: None,
+            memory_lifecycles: vec![MemoryLifecycle {
+                memory_id: "memory".to_owned(),
+                lsn: 1,
+                text_sha256: String::new(),
+                issued_at_unix_nanos: 0,
+                returned_at_unix_nanos: 0,
+                pending_stages: Vec::new(),
+                observed_completions: Vec::new(),
+                fully_written_at_unix_nanos: None,
+                synchronous_latency_us: 0,
+                async_latency_us: 0,
+                estimated_async_started_at_unix_nanos: 0,
+                total_latency_us: None,
+                stages: vec![super::MemoryLifecycleStage {
+                    name: "hype".to_owned(),
+                    status: "timeout".to_owned(),
+                    latency_us: 0,
+                }],
+            }],
+            completion_observation_incomplete: false,
+            pending_stage_count: 0,
+            unobserved_pending_stage_count: 0,
+            ingest_failed: false,
+        }];
+        let counts = incomplete_derivation_counts(&conversations);
+        assert_eq!(counts.timed_out, 1);
+        assert_eq!(counts.total(), 0);
+    }
+}
+
+fn bracket_retrieval_value(
+    metrics: &crate::bench::score::metrics::CapabilityMetrics,
+) -> Option<f64> {
+    metrics
+        .retrieval
+        .as_ref()
+        .map(|retrieval| retrieval.recall_at_1)
+}
+
+pub(super) fn metrics_for_arm(
+    arm_results: &[QuestionResult],
+    conversation_writes: &[ConversationWriteCounts],
+) -> crate::bench::score::metrics::EvalMetrics {
+    compute_full_metrics(arm_results, conversation_writes)
+}
+
+pub(super) fn bracket_value(
+    metrics: &crate::bench::score::metrics::CapabilityMetrics,
+    retrieval_only: bool,
+) -> Option<f64> {
+    if retrieval_only {
+        bracket_retrieval_value(metrics)
+    } else if metrics.graded_count > 0 {
+        metrics.accuracy
+    } else {
+        None
+    }
+}
+
+pub(super) fn bracket_metric(
+    metrics: &crate::bench::score::metrics::CapabilityMetrics,
+    retrieval_only: bool,
+) -> Option<CapabilityBracketMetric> {
+    if retrieval_only {
+        bracket_retrieval_value(metrics).map(|_| CapabilityBracketMetric::RetrievalRecallAt1)
+    } else if metrics.graded_count > 0 {
+        Some(CapabilityBracketMetric::Accuracy)
+    } else {
+        None
+    }
+}
+
+/// Put concurrently-produced results back into instance order.
+///
+/// `buffer_unordered` yields groups as they finish, so without this the
+/// report's question order would depend on which recall happened to return
+/// first — two runs of the same benchmark would produce different files and
+/// stop being diffable. The instance index is captured before the work is
+/// dispatched, so ordering is restored exactly, independent of scheduling.
+///
+/// Sorting is stable, so questions within one group keep their emitted
+/// order even if two shared an index (they cannot, but the guarantee costs
+/// nothing and makes the function total).
+pub(super) fn restore_instance_order<T>(merged: &mut [T], index_of: impl Fn(&T) -> usize) {
+    merged.sort_by_key(index_of);
+}
+
+pub(super) fn question_counts(
+    instances: &[EvalInstance],
+    benchmark: &dyn Benchmark,
+) -> QuestionCounts {
+    let mut by_question_type = BTreeMap::new();
+    for instance in instances {
+        *by_question_type
+            .entry(instance.question_type.tag().to_owned())
+            .or_insert(0) += 1;
+    }
+    QuestionCounts {
+        total_instances: instances.len(),
+        by_question_type,
+        by_dataset_category: benchmark.category_counts(instances),
+    }
+}
+
+pub(super) fn dataset_bundles(
+    benchmark: &dyn Benchmark,
+    datasets_dir: &Path,
+    instances: &[EvalInstance],
+) -> Vec<DatasetBundle> {
+    let files = benchmark.dataset_files(datasets_dir);
+    if files.is_empty() {
+        let bytes = serde_json::to_vec(instances).unwrap_or_default();
+        return vec![DatasetBundle {
+            path: format!("generated:{}", benchmark.id()),
+            size_bytes: bytes.len() as u64,
+            sha256: crate::bench::datasets::sha256_hex(&bytes),
+        }];
+    }
+    files
+        .into_iter()
+        .filter_map(|path| {
+            let bytes = std::fs::read(&path).ok()?;
+            Some(DatasetBundle {
+                path: path.display().to_string(),
+                size_bytes: bytes.len() as u64,
+                sha256: crate::bench::datasets::sha256_hex(&bytes),
+            })
+        })
+        .collect()
+}
+
+#[cfg(test)]
+mod arm_tests {
+    use super::{bracket_metric, bracket_retrieval_value, metrics_for_arm};
+    use crate::bench::capability::Capability;
+    use crate::bench::core::instance::QuestionType;
+    use crate::bench::core::outcome::{AnswerKind, QuestionResult, Verdict};
+    use crate::bench::report::shape::{measured_at_or_below_floor, CapabilityBracketMetric};
+    use crate::bench::runner::read::shuffled_index;
+    use crate::bench::score::metrics::{CapabilityCoverage, CapabilityMetrics};
+    use crate::bench::score::retrieval::RetrievalStats;
+
+    fn retrieval_question() -> QuestionResult {
+        QuestionResult {
+            question_id: "q".into(),
+            question_type: QuestionType::SingleHop,
+            dataset_category: None,
+            question: "Where?".into(),
+            ground_truth: "Berlin".into(),
+            system_answer: String::new(),
+            answer_kind: AnswerKind::Single,
+            verdict: Verdict::NotJudged,
+            score: 0.0,
+            write_latency_ms: 0,
+            read_latency_ms: 0,
+            tokens_write: 0,
+            tokens_read: 0,
+            synth_tokens: None,
+            memories_retrieved: 1,
+            retrieved_memory_contents: vec!["Berlin".into()],
+            judge_reasoning: String::new(),
+            context_supported: None,
+            context_support_reasoning: String::new(),
+            ingestion_failed: false,
+            retrieval_failed: false,
+            write_attempted: 0,
+            write_stored: 0,
+            write_deduplicated: 0,
+        }
+    }
+
+    #[test]
+    fn shuffled_pairing_is_deterministic_and_non_self() {
+        assert_eq!(
+            (0..4).map(|i| shuffled_index(i, 4)).collect::<Vec<_>>(),
+            vec![Some(1), Some(2), Some(3), Some(0)]
+        );
+        assert_eq!(shuffled_index(0, 1), None);
+    }
+
+    #[test]
+    fn retrieval_only_brackets_do_not_warn_on_unjudged_accuracy() {
+        let metrics = CapabilityMetrics {
+            capability: Capability::FactRecall,
+            coverage: CapabilityCoverage::Covered,
+            count: 1,
+            graded_count: 0,
+            accuracy: None,
+            context_recall: None,
+            retrieval: Some(RetrievalStats {
+                recall_at_1: 1.0,
+                ..RetrievalStats::default()
+            }),
+            low_confidence: true,
+        };
+        assert_eq!(
+            bracket_metric(&metrics, true),
+            Some(CapabilityBracketMetric::RetrievalRecallAt1)
+        );
+        assert_eq!(bracket_retrieval_value(&metrics), Some(1.0));
+        assert!(!measured_at_or_below_floor(1.0, 0.0));
+    }
+
+    #[test]
+    fn unavailable_retrieval_metric_produces_no_bracket_or_floor_warning() {
+        let metrics = CapabilityMetrics {
+            capability: Capability::TemporalReasoning,
+            coverage: CapabilityCoverage::Covered,
+            count: 1,
+            graded_count: 0,
+            accuracy: None,
+            context_recall: None,
+            retrieval: None,
+            low_confidence: true,
+        };
+        assert_eq!(bracket_metric(&metrics, true), None);
+        assert_eq!(bracket_retrieval_value(&metrics), None);
+        assert!(!bracket_retrieval_value(&metrics)
+            .zip(Some(0.0))
+            .is_some_and(|(value, floor)| measured_at_or_below_floor(value, floor)));
+    }
+
+    #[test]
+    fn measured_arm_retrieval_survives_other_arm_aggregation() {
+        let measured = retrieval_question();
+        let none = QuestionResult {
+            retrieved_memory_contents: Vec::new(),
+            memories_retrieved: 0,
+            ..retrieval_question()
+        };
+        let one_arm = metrics_for_arm(std::slice::from_ref(&measured), &[]);
+        let four_arms = metrics_for_arm(&[measured.clone(), none.clone(), none.clone()], &[]);
+        let one_retrieval = one_arm.per_capability[0].retrieval.as_ref();
+        let four_retrieval = four_arms.per_capability[0].retrieval.as_ref();
+        assert_eq!(
+            four_retrieval.map(|r| r.recall_at_1),
+            one_retrieval.map(|r| r.recall_at_1)
+        );
+        assert_eq!(
+            four_retrieval.map(|r| r.recall_at_5),
+            one_retrieval.map(|r| r.recall_at_5)
+        );
+        assert_eq!(
+            four_retrieval.map(|r| r.ndcg_at_5),
+            one_retrieval.map(|r| r.ndcg_at_5)
+        );
+        assert_eq!(four_retrieval.map(|r| r.mrr), one_retrieval.map(|r| r.mrr));
+    }
+}
+
+#[cfg(test)]
+mod ordering_tests {
+    use super::restore_instance_order;
+
+    /// The determinism guarantee behind running conversations concurrently.
+    ///
+    /// `buffer_unordered` yields whichever group finishes first, so results
+    /// arrive shuffled. If the report simply appended them, two runs of the
+    /// same benchmark would order their questions differently and stop
+    /// being diffable — the comparison a benchmark exists for.
+    #[test]
+    fn completion_order_does_not_survive_into_the_report() {
+        // Groups finished 3rd, 1st, 2nd.
+        let mut merged = vec![(7usize, "h"), (0, "a"), (3, "d")];
+        restore_instance_order(&mut merged, |(i, _)| *i);
+        assert_eq!(merged, vec![(0, "a"), (3, "d"), (7, "h")]);
+    }
+
+    #[test]
+    fn any_completion_permutation_yields_the_same_order() {
+        let canonical: Vec<(usize, u32)> = (0..8).map(|i| (i, i as u32 * 10)).collect();
+        // Every rotation stands in for a different scheduling outcome.
+        for rot in 0..canonical.len() {
+            let mut shuffled = canonical.clone();
+            shuffled.rotate_left(rot);
+            restore_instance_order(&mut shuffled, |(i, _)| *i);
+            assert_eq!(shuffled, canonical, "rotation {rot} must normalise");
+        }
+    }
+
+    #[test]
+    fn an_empty_run_is_not_a_special_case() {
+        let mut merged: Vec<(usize, ())> = Vec::new();
+        restore_instance_order(&mut merged, |(i, _)| *i);
+        assert!(merged.is_empty());
+    }
+
+    #[test]
+    fn ordering_is_by_instance_index_not_by_group() {
+        // Two conversations interleave in instance order: a report grouped
+        // by conversation would read 0,2,4,1,3,5 and silently reorder the
+        // benchmark's own question sequence.
+        let mut merged = vec![
+            (1usize, "convB-q0"),
+            (3, "convB-q1"),
+            (5, "convB-q2"),
+            (0, "convA-q0"),
+            (2, "convA-q1"),
+            (4, "convA-q2"),
+        ];
+        restore_instance_order(&mut merged, |(i, _)| *i);
+        assert_eq!(
+            merged.iter().map(|(i, _)| *i).collect::<Vec<_>>(),
+            vec![0, 1, 2, 3, 4, 5]
+        );
+    }
+}
