@@ -5,35 +5,64 @@
 //! conversation keeps that conversation's id so the runner ingests the
 //! haystack once and asks all of its questions against it.
 //!
-//! ## What is measured, and the one thing that cannot be
+//! ## What is measured, and what the conversion loses
 //!
 //! BEAM ships as parquet and `scripts/fetch-datasets.sh` cannot fetch it;
 //! `scripts/convert-beam.py` must be pointed at a source by hand. A converted
 //! `beam/beam-100K.jsonl` does exist, and the shape below is counted off it:
 //!
-//! - **20 conversations, 400 questions, exactly 20 per conversation.** The
-//!   ten ability labels are present at exactly 40 questions each, so the
-//!   release is balanced as its name claims.
-//! - **Every turn carries `time_anchor`** — all 5,732 of them — so each
-//!   ingested turn gets an event time. `BeamTurn` still defaults the field to
-//!   `None`, which means a future release that drops it would lose every
-//!   event time silently rather than failing.
-//! - **The `map_category` mapping is asserted by label name, and no amount of
-//!   reading this file can settle it.** LoCoMo's multi-hop / single-hop
+//! - **20 conversations and 320 graded questions, 16 per conversation.** The
+//!   release carries 400 at exactly 40 per ability across ten abilities, so
+//!   it is balanced as its name claims; `scripts/convert-beam.py` drops the
+//!   80 `instruction_following` and `preference_following` questions, which
+//!   ship a `rubric` and compliance indicators instead of a gold string this
+//!   harness has no grader for. Eight abilities at 40 apiece reach the
+//!   loader, and the drop is keyed on every gold field being empty, so a
+//!   release that gives those two abilities a gold recovers them.
+//! - **One `time_anchor` per session, not per turn.** 90 of the release's
+//!   5,732 turns carry one, each the first turn of one of its 90 sessions, so
+//!   5,642 ingested turns get no event time: `expand_into` reads
+//!   `turn.time_anchor` and has no fallback to the session's own anchor, the
+//!   way [`crate::bench::datasets::locomo`] falls back to
+//!   `session_<N>_date_time`. A date the file carries is discarded, and only
+//!   ingest order then orders those turns. `BeamTurn` defaults the field to
+//!   `None`, so a release that drops it would lose the remaining 90 silently
+//!   rather than failing.
+//! - **The `map_category` mapping is asserted by label name, and the evidence
+//!   the check wants is now in the file.** LoCoMo's multi-hop / single-hop
 //!   pairing read just as plausibly and was backwards; what settled it was
-//!   counting evidence turns per category. A BEAM question carries
-//!   `category`, `question`, `ideal_response` and `difficulty` and **no
-//!   evidence pointers at all**, so that check is unavailable here — not
-//!   merely undone. Any per-dimension BEAM number rests on the label names
-//!   being what they say.
-//! - **A null `ideal_response` becomes an empty grading target.** The
-//!   converter writes `entry.get("ideal_response")`, i.e. `null` when absent,
-//!   and `scalar_to_string` turns that into `""`. The judge reads an empty
-//!   ground truth as an abstention question, so such a row would silently be
-//!   graded as "correct only if the system refuses" whatever its category
-//!   says. Whether BEAM actually has null responses is unknown; this is
-//!   flagged rather than papered over, because guessing a grading target is
-//!   how a benchmark stops meaning anything.
+//!   counting evidence turns per category. The release carries
+//!   `source_chat_ids` on 360 of its 400 questions, non-empty on 355, with
+//!   `abstention` carrying `plan_reference` instead; a reference list on 240
+//!   — `conversation_references` on 200 and `conversation_reference` on 40 —
+//!   and `conversation_sessions` on 36 `summarization` questions. The
+//!   conversion keeps all of them, so of the 320 graded questions 276 reach
+//!   the loader with a non-empty `source_chat_ids` and 240 with a reference
+//!   list, and the per-category evidence count is available to run. Until it
+//!   is run, any per-dimension BEAM number rests on the label names being
+//!   what they say.
+//! - **A question with no grading target fails the load.** The conversion
+//!   once read `entry.get("ideal_response")` alone, which in the release only
+//!   the 40 `abstention` entries use, so 360 of 400 questions loaded with an
+//!   empty `ideal_response`. An empty ground truth is graded under the
+//!   judge's abstention rule — correct only if the system refuses — whatever
+//!   the ability label says, so those 360 scored as refusal tests and bounded
+//!   BEAM accuracy at 40 of 400. The conversion now resolves the gold across
+//!   `answer` (200 questions), `ideal_answer` (`contradiction_resolution`,
+//!   40), `ideal_summary` (`summarization`, 40) and `ideal_response`
+//!   (`abstention`, 40), and the file on disk carries no empty one.
+//!   `expand_into` refuses one anyway, as the guard that stops a later
+//!   conversion grading a prose question as a refusal.
+//! - **Reconverting changes the corpus fingerprint.** The file's content hash
+//!   is now `2a5d709e…`, and its loaded count 320 where it was 400. Both feed
+//!   [`crate::bench::space_manifest::CorpusFingerprint`] — the hash through
+//!   `dataset_sha256`, which digests every loaded bundle's path, size and
+//!   content hash, and the count as `instance_count` — so a BEAM space
+//!   manifest persisted before the reconversion is refused by
+//!   [`crate::bench::space_manifest::SpaceManifest::verify_for`], naming
+//!   whichever of the two it reaches first, and the corpus has to be
+//!   re-ingested. That is the fingerprint doing its job, not a fault to work
+//!   around.
 
 use std::path::Path;
 
@@ -73,14 +102,26 @@ impl Benchmark for BeamBenchmark {
             reason: format!("non-UTF-8: {e}"),
         })?;
         let rows: Vec<BeamRow> = crate::bench::datasets::parse_jsonl(text, &path)?;
-        Ok(rows
-            .into_iter()
-            .flat_map(BeamRow::into_eval_instances)
-            .collect())
+        let mut out = Vec::new();
+        for row in rows {
+            row.expand_into(&mut out)
+                .map_err(|reason| EvalError::ParseError {
+                    path: path.display().to_string(),
+                    reason,
+                })?;
+        }
+        Ok(out)
     }
 
     fn dataset_files(&self, datasets_dir: &Path) -> Vec<std::path::PathBuf> {
         vec![datasets_dir.join("beam").join("beam-100K.jsonl")]
+    }
+
+    /// BEAM's gold is free-form prose — a sentence per question, a paragraph
+    /// for `summarization` — so the heuristic top-K concatenation cannot
+    /// produce it and a heuristic-mode accuracy is directional only.
+    fn requires_synthesis(&self) -> bool {
+        true
     }
 }
 
@@ -122,7 +163,17 @@ where
 }
 
 impl BeamRow {
-    fn into_eval_instances(self) -> Vec<EvalInstance> {
+    /// Expand one conversation into one [`EvalInstance`] per question, every
+    /// instance sharing that conversation's sessions.
+    ///
+    /// # Errors
+    ///
+    /// Fails when a question whose ability is not abstention carries an empty
+    /// `ideal_response`, naming the question and its ability. Such a question
+    /// has no grading target, and an empty ground truth is graded as a
+    /// refusal test — so a run would report a verdict for it that says
+    /// nothing about the ability the label names.
+    fn expand_into(self, out: &mut Vec<EvalInstance>) -> Result<(), String> {
         let conversation_id = self.conversation_id.clone();
         let sessions = self
             .sessions
@@ -144,19 +195,31 @@ impl BeamRow {
             })
             .collect::<Vec<_>>();
 
-        self.questions
-            .into_iter()
-            .enumerate()
-            .map(|(question_index, question)| EvalInstance {
-                question_id: format!("{}-{question_index:03}", conversation_id),
+        for (question_index, question) in self.questions.into_iter().enumerate() {
+            let question_id = format!("{conversation_id}-{question_index:03}");
+            let question_type = map_category(&question.category);
+            if question.ideal_response.trim().is_empty()
+                && question_type != QuestionType::Abstention
+            {
+                return Err(format!(
+                    "question `{question_id}` (ability `{}`) has an empty `ideal_response` \
+                     and so no grading target; only BEAM's `abstention` entries carry that \
+                     key, and the other nine abilities keep their gold under `answer`, \
+                     `ideal_answer` or `ideal_summary`",
+                    question.category,
+                ));
+            }
+            out.push(EvalInstance {
+                question_id,
                 question: question.question,
                 answer: question.ideal_response,
-                question_type: map_category(&question.category),
+                question_type,
                 dataset_category: Some(question.category),
                 conversation_id: Some(conversation_id.clone()),
                 sessions: sessions.clone(),
-            })
-            .collect()
+            });
+        }
+        Ok(())
     }
 }
 
@@ -252,7 +315,19 @@ mod tests {
             .join("\n")
     }
 
-    /// Exercises `into_eval_instances` over a BEAM-shaped fixture.
+    /// Expand every row of a fixture, or report the first refusal.
+    fn expand_all(text: &str) -> Result<Vec<EvalInstance>, String> {
+        let rows: Vec<BeamRow> =
+            crate::bench::datasets::parse_jsonl(text, Path::new("beam-fixture.jsonl"))
+                .expect("parse fixture");
+        let mut out = Vec::new();
+        for row in rows {
+            row.expand_into(&mut out)?;
+        }
+        Ok(out)
+    }
+
+    /// Exercises `expand_into` over a BEAM-shaped fixture.
     ///
     /// The numbers below (400 instances, 20 conversations, 5,732 turns) are
     /// properties of `inline_fixture`, which this test generates itself — they
@@ -263,13 +338,7 @@ mod tests {
     /// row.
     #[test]
     fn inline_fixture_has_expected_beam_shape_and_shared_ids() {
-        let rows: Vec<BeamRow> =
-            crate::bench::datasets::parse_jsonl(&inline_fixture(), Path::new("beam-fixture.jsonl"))
-                .expect("parse fixture");
-        let instances = rows
-            .into_iter()
-            .flat_map(BeamRow::into_eval_instances)
-            .collect::<Vec<_>>();
+        let instances = expand_all(&inline_fixture()).expect("every fixture question has a gold");
         assert_eq!(instances.len(), 400);
         let conversation_ids = instances
             .iter()
@@ -313,14 +382,30 @@ mod tests {
         );
     }
 
-    #[test]
-    fn all_beam_categories_keep_their_raw_label_and_mapping() {
-        let row: BeamRow = serde_json::from_str(&serde_json::json!({
+    /// One question per ability, each with a gold answer except the
+    /// abstention probe, whose verdict is the decline and which the judge
+    /// grades without one.
+    fn one_question_per_category() -> String {
+        serde_json::json!({
             "conversation_id": "c",
             "sessions": [],
-            "questions": CATEGORIES.iter().map(|category| serde_json::json!({"category": category, "question": "q", "ideal_response": null})).collect::<Vec<_>>()
-        }).to_string()).expect("parse categories");
-        let instances = row.into_eval_instances();
+            "questions": CATEGORIES.iter().map(|category| serde_json::json!({
+                "category": category,
+                "question": "q",
+                "ideal_response": if *category == "abstention" {
+                    serde_json::Value::Null
+                } else {
+                    serde_json::Value::String("gold".to_owned())
+                },
+            })).collect::<Vec<_>>()
+        })
+        .to_string()
+    }
+
+    #[test]
+    fn all_beam_categories_keep_their_raw_label_and_mapping() {
+        let instances = expand_all(&one_question_per_category())
+            .expect("one question per ability, each with the gold its ability needs");
         let expected = [
             QuestionType::Abstention,
             QuestionType::KnowledgeUpdate,
@@ -352,9 +437,69 @@ mod tests {
 
     #[test]
     fn unknown_category_is_retained_as_other() {
-        let row: BeamRow = serde_json::from_str(r#"{"conversation_id":"c","questions":[{"category":"new_ability","question":"q","ideal_response":null}]}"#).expect("parse");
-        let instance = row.into_eval_instances().pop().expect("instance");
+        let mut instances = expand_all(
+            r#"{"conversation_id":"c","questions":[{"category":"new_ability","question":"q","ideal_response":"gold"}]}"#,
+        )
+        .expect("an unknown ability with a gold answer still loads");
+        let instance = instances.pop().expect("instance");
         assert_eq!(instance.question_type, QuestionType::Other);
         assert_eq!(instance.dataset_category.as_deref(), Some("new_ability"));
+    }
+
+    /// A question with no grading target fails the load, naming the question
+    /// and its ability.
+    ///
+    /// This is the shape `scripts/convert-beam.py` produces for 360 of
+    /// BEAM-100K's 400 questions: it reads `ideal_response`, which in the
+    /// release only the 40 `abstention` entries carry. An empty ground truth
+    /// takes the judge's abstention branch — correct only if the system
+    /// refuses — so every one of those 360 would have been graded as a
+    /// refusal test under a label saying it was a temporal, multi-hop or
+    /// summarization probe, and BEAM accuracy could not have exceeded
+    /// 40/400 for reasons that have nothing to do with the system under test.
+    #[test]
+    fn a_question_without_a_gold_answer_fails_the_load() {
+        for (category, gold) in [
+            ("temporal_reasoning", serde_json::Value::Null),
+            ("summarization", serde_json::Value::String(String::new())),
+            (
+                "multi_session_reasoning",
+                serde_json::Value::String("   ".to_owned()),
+            ),
+        ] {
+            let text = serde_json::json!({
+                "conversation_id": "c",
+                "questions": [{"category": category, "question": "q", "ideal_response": gold}],
+            })
+            .to_string();
+            let reason = expand_all(&text).expect_err(
+                "a question with no grading target must fail the load, not be graded \
+                 as a refusal test",
+            );
+            assert!(
+                reason.contains("c-000") && reason.contains(category),
+                "the failure must name the question and its ability: {reason}"
+            );
+        }
+    }
+
+    /// Only the abstention ability is exempt: the gold is the refusal itself,
+    /// and the judge grades the decline whether or not one is supplied.
+    #[test]
+    fn an_abstention_question_needs_no_gold_answer() {
+        let text = r#"{"conversation_id":"c","questions":[{"category":"abstention","question":"q","ideal_response":null}]}"#;
+        let instances = expand_all(text).expect("an abstention probe needs no grading target");
+        assert_eq!(instances.len(), 1);
+        assert_eq!(instances[0].question_type, QuestionType::Abstention);
+        assert!(instances[0].answer.is_empty());
+    }
+
+    /// BEAM's gold is free-form prose, so the heuristic top-K concatenation
+    /// cannot produce it. The rule this follows from is pinned across every
+    /// dataset by `only_substring_gold_benchmarks_skip_synthesis` in
+    /// [`crate::bench::datasets`].
+    #[test]
+    fn requires_synthesis_is_true() {
+        assert!(BeamBenchmark.requires_synthesis());
     }
 }

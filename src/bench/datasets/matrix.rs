@@ -35,9 +35,13 @@ pub fn reachable_capabilities(rows: &[MatrixRow]) -> BTreeSet<String> {
         .collect()
 }
 
-/// Load and inspect every benchmark without contacting a server or ingesting data.
-pub fn inspect(datasets_dir: &Path) -> Result<Vec<MatrixRow>, EvalError> {
-    let benchmarks: [Box<dyn Benchmark>; 9] = [
+/// Every benchmark this crate ships, in matrix order.
+///
+/// The one registry of them. A dataset absent from here is absent from the
+/// offline matrix and from the cross-dataset declaration checks in
+/// [`crate::bench::datasets`], so it ships without either.
+pub(super) fn all_benchmarks() -> [Box<dyn Benchmark>; 9] {
+    [
         Box::new(crate::bench::datasets::smoke::SmokeBenchmark),
         Box::new(crate::bench::datasets::lexical_stress::LexicalStressBenchmark),
         Box::new(crate::bench::datasets::paraphrase_stress::ParaphraseStressBenchmark),
@@ -47,7 +51,12 @@ pub fn inspect(datasets_dir: &Path) -> Result<Vec<MatrixRow>, EvalError> {
         Box::new(crate::bench::datasets::longmemeval::LongMemEvalS),
         Box::new(crate::bench::datasets::locomo::LocomoBenchmark),
         Box::new(crate::bench::datasets::beam::BeamBenchmark),
-    ];
+    ]
+}
+
+/// Load and inspect every benchmark without contacting a server or ingesting data.
+pub fn inspect(datasets_dir: &Path) -> Result<Vec<MatrixRow>, EvalError> {
+    let benchmarks = all_benchmarks();
 
     let mut rows = Vec::with_capacity(benchmarks.len());
     for benchmark in benchmarks {

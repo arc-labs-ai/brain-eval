@@ -29,8 +29,9 @@ fn session_index(label: &str) -> Option<u64> {
 ///
 /// # Errors
 ///
-/// Fails when a `session_<N>` value is not an array of turns, naming that
-/// session.
+/// Fails when a `session_<N>` value is not an array of turns, or when a
+/// `session_<N>_date_time` is present but is not a string, naming that
+/// session either way.
 pub(super) fn build_sessions(
     conversation: BTreeMap<String, serde_json::Value>,
 ) -> Result<Vec<Session>, String> {
@@ -43,9 +44,23 @@ pub(super) fn build_sessions(
     let mut session_arrays: Vec<(u64, String, serde_json::Value)> = Vec::new();
     let mut session_dates: BTreeMap<String, String> = BTreeMap::new();
     for (label, value) in conversation {
-        if let Some(session) = label.strip_suffix("_date_time") {
-            if let serde_json::Value::String(date) = value {
-                session_dates.insert(session.to_owned(), date);
+        if let Some(session) = label
+            .strip_suffix("_date_time")
+            .filter(|session| session_index(session).is_some())
+        {
+            // The key being present is the file stating that session has a
+            // date; a value that is not a string fails the load. An absent
+            // key is legal and falls back to the per-turn timestamp.
+            match value {
+                serde_json::Value::String(date) => {
+                    session_dates.insert(session.to_owned(), date);
+                }
+                other => {
+                    return Err(format!(
+                        "`{label}` is not a date string: {other}; \
+                         session `{session}` would lose every turn's event time"
+                    ))
+                }
             }
         } else if let Some(index) = session_index(&label) {
             session_arrays.push((index, label, value));
@@ -320,6 +335,82 @@ mod tests {
         assert!(
             reason.contains("session_1"),
             "the failure must name the session: {reason}"
+        );
+    }
+
+    /// A `session_<N>_date_time` that is not a string fails the load, the
+    /// same refusal as a `session_<N>` that is not an array of turns.
+    ///
+    /// Skipping it was the one way a session could lose its date in silence.
+    /// The date is not decoration: it becomes the `[date]` prefix on every
+    /// turn of that session and the turn's `occurred_at_unix_nanos`, so the
+    /// session's turns stop carrying an event time and every temporal
+    /// question over them is answered from an undated conversation — a drop
+    /// indistinguishable from a model result. `locomo10.json` is pinned by
+    /// content hash, so a value of any other type means the bytes were
+    /// substituted and the file is not the LoCoMo this crate reports against.
+    #[test]
+    fn a_session_date_that_is_not_a_string_fails_the_load() {
+        for malformed in ["1683561360", "null", "[\"8 May, 2023\"]"] {
+            let text = format!(
+                r#"[
+                {{
+                    "sample_id": "sample-0",
+                    "conversation": {{
+                        "session_1": [{{"speaker": "Alice", "text": "s1"}}],
+                        "session_1_date_time": {malformed}
+                    }},
+                    "qa": [{{"question": "q", "answer": "a", "category": 1}}]
+                }}
+            ]"#
+            );
+            let sample = one_sample(&text);
+            let mut out = Vec::new();
+            let reason = sample.expand_into(&mut out).expect_err(
+                "a `session_<N>_date_time` that is not a date string must fail the load, \
+                 not leave the session undated",
+            );
+            assert!(
+                reason.contains("session_1"),
+                "the failure must name the session that lost its date: {reason}"
+            );
+            assert!(
+                out.is_empty(),
+                "a sample that failed to load must contribute no instances; got {}",
+                out.len()
+            );
+        }
+    }
+
+    /// The refusal covers the dates that reach a turn, and only those. A
+    /// session with no `_date_time` key is ingested undated rather than
+    /// refused, and a `*_date_time` key that is not a session's supplies no
+    /// session's date, so its type is not this loader's business.
+    #[test]
+    fn only_a_sessions_own_date_can_fail_the_load() {
+        let text = r#"[
+            {
+                "sample_id": "sample-0",
+                "conversation": {
+                    "session_1": [{"speaker": "Alice", "text": "s1"}],
+                    "session_2": [{"speaker": "Bob", "text": "s2"}],
+                    "session_2_date_time": "1:56 pm on 8 May, 2023",
+                    "observation_date_time": 1683561360
+                },
+                "qa": [{"question": "q", "answer": "a", "category": 1}]
+            }
+        ]"#;
+        let sample = one_sample(text);
+        let mut out = Vec::new();
+        sample
+            .expand_into(&mut out)
+            .expect("an undated session and a non-session `*_date_time` are both legal");
+        let sessions = &out[0].sessions;
+        assert_eq!(sessions.len(), 2);
+        assert_eq!(sessions[0].turns[0].content, "Alice: s1");
+        assert_eq!(
+            sessions[1].turns[0].content,
+            "[1:56 pm on 8 May, 2023] Bob: s2"
         );
     }
 

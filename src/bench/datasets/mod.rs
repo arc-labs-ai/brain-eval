@@ -12,7 +12,7 @@
 //! | [`dmr`]          | DMR (MemGPT)   | 2023 | 500? | Single-hop fact retrieval; simplest shape. **Count unverified** — see below. |
 //! | [`longmemeval`]  | LongMemEval-S  | 2025 | 500   | Multi-session, multi-dimension; heuristic-judge is directional, LLM judge for honest numbers. |
 //! | [`locomo`]       | LoCoMo         | 2024 | 1,986 | Multi-hop, temporal, adversarial; samples expand to many instances. |
-//! | [`beam`]         | BEAM-100K      | 2025 | 400  | 20 shared conversations, 20 questions each; ten abilities at 40 questions apiece. Counted off the converted file. |
+//! | [`beam`]         | BEAM-100K      | 2025 | 320  | 20 shared conversations, 16 questions each; eight graded abilities at 40 questions apiece. Counted off the converted file. |
 //!
 //! ## Where these counts come from
 //!
@@ -33,13 +33,21 @@
 //!   `fetch-datasets.sh` asks for a manual conversion, and no `dmr/dmr.jsonl`
 //!   exists in the local dataset cache. The 500 is the figure the MemGPT paper
 //!   reports, not one measured off a file here.
-//! - **BEAM-100K — counted, but its category mapping cannot be checked.**
-//!   Conversion is manual: `scripts/convert-beam.py` turns a parquet release
-//!   into `beam/beam-100K.jsonl`. The 400 is counted off that file, not off a
-//!   fixture. What stays unverified is which ability label means which
-//!   [`crate::bench::core::instance::QuestionType`]: BEAM ships no evidence
-//!   pointers, so the per-category evidence count that settled LoCoMo's
-//!   mapping is unavailable for this dataset.
+//! - **BEAM-100K — 320, counted.** Conversion is manual:
+//!   `scripts/convert-beam.py` turns a parquet release into
+//!   `beam/beam-100K.jsonl`. The 320 is counted off that file, not off a
+//!   fixture. The release holds 400 questions at exactly 40 per ability
+//!   across ten abilities; the conversion drops the 80
+//!   `instruction_following` and `preference_following` questions, which ship
+//!   a compliance rubric rather than a gold answer this harness can judge,
+//!   leaving eight abilities at 40 apiece. What stays unverified is which
+//!   ability label means which
+//!   [`crate::bench::core::instance::QuestionType`], but not for want of
+//!   evidence pointers: 276 of the 320 reach the loader with a non-empty
+//!   `source_chat_ids` and 240 with a reference list, so the per-category
+//!   evidence count that settled LoCoMo's mapping is available to run. See
+//!   [`beam`] for the pointer fields per ability, and for the one date the
+//!   conversion still discards.
 //!
 //! Follow-ups: BEAM (1M–10M scale).
 
@@ -128,5 +136,54 @@ mod hash_tests {
     #[test]
     fn changed_dataset_bytes_have_different_hashes() {
         assert_ne!(sha256_hex(b"before"), sha256_hex(b"after"));
+    }
+}
+
+/// What every dataset must declare consistently about how it can be graded.
+#[cfg(test)]
+mod declaration_tests {
+    use crate::bench::datasets::matrix::all_benchmarks;
+    use crate::bench::score::metrics::SignalMetric;
+
+    /// A benchmark may be graded without composing an answer exactly when its
+    /// gold is a verbatim substring of the memory that stores it — which is
+    /// the same condition that makes `SignalMetric::SubstringRecall` the
+    /// figure to read, because under it both the metric and the judge reduce
+    /// to "did the target memory surface?". Every other benchmark's gold is
+    /// prose that has to be composed before a verdict means anything, and
+    /// says so with `requires_synthesis()`.
+    ///
+    /// BEAM declared no synthesis beside `ContextRecall`: free-form
+    /// `ideal_response` prose claiming it could be scored on retrieval alone.
+    #[test]
+    fn only_substring_gold_benchmarks_skip_synthesis() {
+        for benchmark in all_benchmarks() {
+            assert_eq!(
+                benchmark.requires_synthesis(),
+                benchmark.signal_metric() != SignalMetric::SubstringRecall,
+                "{}: requires_synthesis() and signal_metric() disagree about whether this \
+                 benchmark's gold can be matched without an answer being composed first",
+                benchmark.id(),
+            );
+        }
+    }
+
+    /// The rule above is only as wide as the registry it reads, so the
+    /// registry must hold every dataset module that ships a `Benchmark`.
+    #[test]
+    fn the_registry_covers_every_dataset_module() {
+        let declared = include_str!("mod.rs")
+            .lines()
+            .filter_map(|line| line.strip_prefix("pub mod "))
+            .filter_map(|line| line.strip_suffix(';'))
+            // `pin` is the contamination check and `matrix` the inventory;
+            // neither is a benchmark.
+            .filter(|module| !matches!(*module, "pin" | "matrix"))
+            .count();
+        assert_eq!(
+            all_benchmarks().len(),
+            declared,
+            "every dataset module but `pin` and `matrix` must be in the registry"
+        );
     }
 }
