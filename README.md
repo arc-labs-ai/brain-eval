@@ -63,11 +63,11 @@ this repo to run it against — read
 
 | Layer | Purpose |
 |---|---|
-| `Benchmark` trait | One impl per dataset: `SmokeBenchmark`, `DmrBenchmark`, `LongMemEvalS`, `LocomoBenchmark`, plus the compiled-in `LexicalStressBenchmark` / `ParaphraseStressBenchmark` / `SupersessionStressBenchmark` (no-download anti-overfit sets). `BeamBenchmark` (BEAM-100K, `beam/beam-100K.jsonl`) is wired in but **unverified against the release**: BEAM ships as parquet, `scripts/convert-beam.py` has to be pointed at a source by hand, and no converted file exists in the local dataset cache — so its question count and its category mapping are read off the converter script rather than off data. Verify both before publishing a BEAM figure. |
+| `Benchmark` trait | One impl per dataset: `SmokeBenchmark`, `DmrBenchmark`, `LongMemEvalS`, `LocomoBenchmark`, plus the compiled-in `LexicalStressBenchmark` / `ParaphraseStressBenchmark` / `SupersessionStressBenchmark` / `RuleExecutionBenchmark` (no-download anti-overfit sets). `BeamBenchmark` (BEAM-100K, `beam/beam-100K.jsonl`) loads, and a converted file in the local dataset cache holds 20 conversations and 400 questions, 20 each — but its **category mapping is unverified against the release**: BEAM ships as parquet, `scripts/convert-beam.py` has to be pointed at a source by hand, and the ten ability labels are mapped on the strength of their names rather than against per-category evidence counts, which is the check that caught LoCoMo's reversed multi-hop / single-hop pairing. Verify the mapping before publishing a per-dimension BEAM figure. |
 | `BrainEvalHarness` | Wraps `brain_db_sdk::BrainClient` with `ingest()` + `recall()` helpers. One harness = one `SpaceId` = full data-level isolation from other questions. Auth is mandatory server-side, so the harness mints its own data-plane key via `KeyMinter` before connecting. |
 | `EvalRunner` | Loops over instances, drives the harness, calls the judge, aggregates metrics, writes reports. |
 | Heuristic judge | Substring + token-overlap scoring against ground truth. Honest for fact benchmarks; a directional signal for multi-hop. Always available, feature-independent. |
-| `live-llm` feature | A real LLM-as-judge + answer-synthesis path (`src/llm.rs`, `src/bench/score/llm_judge.rs`, `src/bench/score/judge_prompt.rs`) — not a stub. Off by default (real API calls cost money); falls back to the heuristic judge when disabled or no key is configured. |
+| `live-llm` feature | A real LLM-as-judge + answer-synthesis path (`src/llm/`, `src/bench/score/llm_judge.rs`, `src/bench/score/judge_prompt.rs`) — not a stub. Off by default (real API calls cost money); falls back to the heuristic judge when disabled or no key is configured. |
 | `scale` / `system` / `acceptance` / `soak` (under `blackbox/`) | The black-box suites beyond per-question benchmarking: load/latency probes, behavioural scenarios (isolation, durability, chaos, typed-graph), the v1.0 acceptance gate that composes them, and a sustained-workload soak harness. See [Architecture](#architecture). |
 
 ## Repo layout expected
@@ -159,7 +159,7 @@ below assumes this is set up.
 - The answer **synthesizer** (composing a candidate answer from retrieved
   memories) has the same live/heuristic split, via `BRAIN_EVAL_SYNTH_MODEL`
   and the same `live-llm` feature + `BRAIN__LLM__API_KEY` gate — see
-  [`bench::synthesize`](src/bench/synthesize.rs).
+  [`bench::synthesize`](src/bench/synthesize/mod.rs).
 
 Without `--features live-llm` (or without a key), every command below
 still runs — just on the heuristic judge. Fine as a free smoke check; not
@@ -175,7 +175,7 @@ a headline number like LoCoMo `0.6734` on `conv-26` records what
 that tracks a human.
 
 `brain-eval meta-judge` is the measurement.
-[`bench::score::meta_judge`](src/bench/score/meta_judge.rs) computes the
+[`bench::score::meta_judge`](src/bench/score/meta_judge/mod.rs) computes the
 statistics; this command supplies the labels and the judge run.
 
 **There is no gold label set in this repo.** The machinery, the format and
@@ -373,7 +373,7 @@ or label them correct/incorrect only.
 
 ### On oracle-derived labels
 
-[`meta_judge`](src/bench/score/meta_judge.rs)'s doc allows a gold set
+[`meta_judge`](src/bench/score/meta_judge/mod.rs)'s doc allows a gold set
 graded by "a human (or a task-grounded oracle)", and LoCoMo's unambiguous
 single-hop answers are a plausible oracle seed: where the reference is a
 single unambiguous fact, whether the system answer contains it can be
@@ -409,7 +409,7 @@ digit: the churn measured above is in that untouched path, so repetitions still
 earn their place here.
 
 ```bash
-BRAIN_EVAL_RETRIEVAL_ONLY=1 cargo run --bin brain-eval -- bench --dataset dmr
+BRAIN_EVAL_RETRIEVAL_ONLY=1 cargo run --bin brain-eval -- dmr
 ```
 
 What changes in the report:
@@ -444,12 +444,16 @@ instance counts and question types, marks missing optional datasets as
 reachable:
 
 ```bash
-BRAIN_EVAL_DATASETS_DIR="$HOME/.brain-eval-datasets" cargo run --bin brain-eval -- matrix
+BRAIN_EVAL_DATASETS_DIR="$HOME/brain-eval-datasets" cargo run --bin brain-eval -- matrix
 ```
 
 The command covers smoke, lexical-stress, paraphrase-stress,
-supersession-stress, DMR, LongMemEval-S, and LoCoMo. A malformed dataset still
-fails the check so corrupt input is not mistaken for an unavailable dataset.
+supersession-stress, rule-execution, DMR, LongMemEval-S, LoCoMo and BEAM-100K.
+A malformed dataset still fails the check so corrupt input is not mistaken for
+an unavailable dataset. `matrix` is the one entry point that falls back to a
+real directory when `BRAIN_EVAL_DATASETS_DIR` is unset, and the entry points
+disagree about what that default is — see [Dataset layout](#dataset-layout)
+before reading an `UNAVAILABLE` row as missing data.
 
 ### Build
 
@@ -469,7 +473,7 @@ or inside the sibling `brain-db` repo's dev container (`just docker-up`).
 # 1. Start a brain-server. The admin token is mandatory — brain-server
 #    refuses to start without one (see "Authentication" above).
 BRAIN__ADMIN__TOKEN=eval-admin-secret \
-  cargo run --bin brain-server --manifest-path ../../brain/Cargo.toml
+  cargo run --bin brain-server --manifest-path ../brain/Cargo.toml
 
 # 2. Point the eval at your datasets directory and the matching admin secret:
 export BRAIN_EVAL_DATASETS_DIR=/path/to/your/datasets
@@ -477,7 +481,7 @@ export BRAIN_EVAL_ADMIN_SECRET=eval-admin-secret   # must match BRAIN__ADMIN__TO
 
 # 3. Drive the integration test (one ingest + recall round-trip):
 BRAIN_EVAL_ENDPOINT=127.0.0.1:9090 \
-  cargo test --test basic_e2e -- --ignored --nocapture
+  cargo test --test all suites::basic_e2e -- --ignored --nocapture
 ```
 
 ---
@@ -494,7 +498,7 @@ This is the fully wired path — one dataset, end to end:
 # "Authentication" above).
 BRAIN__ADMIN__TOKEN=eval-admin-secret \
   cargo run --release --bin brain-server \
-  --manifest-path ../../brain/Cargo.toml
+  --manifest-path ../brain/Cargo.toml
 ```
 
 Keep this running. The eval connects to it over the wire (same path a real client would use).
@@ -503,7 +507,7 @@ Keep this running. The eval connects to it over the wire (same path a real clien
 
 ```bash
 # In a second terminal
-export BRAIN_EVAL_DATASETS_DIR="$HOME/.brain-eval-datasets"
+export BRAIN_EVAL_DATASETS_DIR="$HOME/brain-eval-datasets"
 ./scripts/fetch-datasets.sh
 ```
 
@@ -525,27 +529,45 @@ export BRAIN_EVAL_TOP_K=10
 cargo run --release --bin brain-eval -- longmemeval-s
 ```
 
-Expected stdout shape:
+Expected stdout shape — a header, a preflight cost estimate, one line per
+question as it is graded, then the summary. The figures below are illustrative;
+only the line shapes and the `33` memories/min ceiling are from the source:
 
 ```
-brain-eval :: LongMemEval-S
-  endpoint    : 127.0.0.1:9090
-  max_q       : 10
-  top_k       : 10
-  output_dir  : target/eval-reports
+brain-eval :: LongMemEval (S variant, ICLR 2025) (longmemeval-s)
+  endpoint : 127.0.0.1:9090
+  cost estimate:
+    instances : 10 / 500 (2.0% of benchmark)
+    ingest    : 1000 memories, 10 conversations, wait=derived — estimated 60.6 min (estimate; measured ceiling 33 memories/min)
+    read LLM  : synthesis 30, answer judge 30, support judge 30
+    full trace: off
 
-=== LongMemEval-S — heuristic judge ===
-instances          : 10
-accuracy           : 0.3500
-  correct/partial/incorrect : 2/3/5
-ingestion errors   : 0    retrieval errors : 0
-write p50/p95 (ms) : 80/120     read p50/p95 (ms) : 4/8
-Recall@5 / @10     : 0.4000 / 0.5000
-
-Reports written under: (filename stem: longmemeval-s-<unix_nanos>)
-Tip: numbers from a heuristic judge are directional. Wire the LLM
-     judge before quoting them in a comparison.
+eval: 10 questions; streaming partial results to target/eval-reports/longmemeval-s-<unix_nanos>.partial.jsonl
+[   1/10] Correct   many       acc=1.000 q=5b6b7b2a
+[   2/10] Incorrect none       acc=0.500 q=1a3f0c91
+...
+=== LongMemEval (S variant, ICLR 2025) ===
+questions : 10
+accuracy  : 0.4000   (4/0/6 correct/partial/incorrect)
+shape     : single 3 (acc 0.667) | many 5 (acc 0.400) | abstained 2 (acc 0.000) | errored 0
+precision : 0.5000   (8 committed answers; fraction never scored incorrect)
+ctx-recall: n/a    (no LLM judge configured — run with --features live-llm)
+recall@k  : @1 0.3000   @5 0.4000   @10 0.5000   (DEPRECATED substring diagnostic)
+mrr       : 0.3625
+latency   : write p50/p95 80 ms/120 ms    read p50/p95 4 ms/8 ms
 ```
+
+The `read LLM` counts are `instances × repetitions × arms`, which is why ten
+questions preflight as thirty judge calls on the default
+`BRAIN_EVAL_REPETITIONS=3` — and why the `eval:` line and the per-question
+block above repeat once per repetition (one ingesting pass, then read-only
+passes over the same spaces). A per-capability table is printed between the
+last repetition and the summary. The partial column is always `0` on either
+judge (see [Judges](#judges)); it stays in the line because a
+`Verdict::Partial` arriving from a gold label or the staged probe still has to
+be counted somewhere. The report files themselves are not announced on stdout —
+find them under `BRAIN_EVAL_OUTPUT_DIR` with the stem
+`<benchmark_id>-<unix_nanos>`.
 
 ### Step 4 — inspect the report
 
@@ -618,7 +640,9 @@ Everything except retrieval is exercised by the unit + parser tests — no serve
 cargo test
 ```
 
-This covers the dataset loaders (against checked-in fixtures), the judge, metrics, retrieval math, and the reporters. The retrieval roundtrip is genuinely real-only: every other test file under `tests/` (`basic_e2e`, `runner_e2e`, `scale_smoke`, `server_boot`, `durability`, `membership_invariants`, `system_scenarios`, and the six `*_live` suites) is `#[ignore]`d and requires a live server, opted into via the `live` nextest profile (`cargo nextest run --profile live --run-ignored ignored-only`) or `BRAIN_EVAL_ENDPOINT` + `--ignored` for an individual file.
+This covers the dataset loaders (against checked-in fixtures), the judge, metrics, retrieval math, and the reporters. The retrieval roundtrip is genuinely real-only: every suite under `tests/suites/` except `longmemeval_loader` — `basic_e2e`, `runner_e2e`, `scale_smoke`, `server_boot`, `durability`, `membership_invariants`, `system_scenarios`, `typed_graph_external`, `typed_graph_scaffolds`, and the nine `*_live` suites — is `#[ignore]`d and requires a live server, opted into via the `live` nextest profile (`cargo nextest run --profile live --run-ignored ignored-only`).
+
+`tests/` compiles to **one** binary, `all` (see [Architecture](#architecture)), so a suite can no longer be selected by binary name: `--test basic_e2e` has nothing to match. Narrow to one suite by module path instead — `cargo nextest run --profile live --run-ignored ignored-only -E 'test(suites::basic_e2e::)'`, or `BRAIN_EVAL_ENDPOINT=… cargo test --test all suites::basic_e2e -- --ignored --nocapture`.
 
 ---
 
@@ -633,25 +657,40 @@ top of it (`bench/`, `blackbox/`):
 brain-eval/
 ├── src/
 │   ├── lib.rs                     — module declarations + crate-level docs
-│   ├── bin/brain-eval.rs          — CLI entrypoint: per-dataset benchmarks
-│   │                                 plus the acceptance / soak / summary
-│   │                                 system commands
+│   ├── bin/brain-eval/            — CLI entrypoint: per-dataset benchmarks
+│   │   │                             plus the acceptance / soak / summary
+│   │   │                             system commands
+│   │   ├── main.rs                — subcommand dispatch + benchmark resolution
+│   │   ├── args.rs                — flags; endpoint + dataset-dir resolution
+│   │   ├── commands.rs            — probe / acceptance / soak / matrix / summary
+│   │   ├── console.rs             — cost preface, metric summary, usage text
+│   │   └── meta_judge.rs          — the meta-judge command
 │   │
 │   ├── client/                    — shared adapter layer: connects to and
 │   │   │                             drives a brain-server. Used by both
 │   │   │                             surfaces below.
-│   │   ├── harness.rs             — BrainEvalHarness (wraps brain-db-sdk)
-│   │   ├── auth.rs                — KeyMinter: mints data-plane keys via the admin plane (auth is mandatory)
-│   │   ├── metrics.rs             — Prometheus /metrics scraper (extraction-drain barrier)
-│   │   ├── drain.rs               — DrainBarrierStats: was the write path
+│   │   ├── harness/               — BrainEvalHarness (wraps brain-db-sdk):
+│   │   │                            connect, ingest, recall, stage observation
+│   │   ├── auth/                  — KeyMinter: mints data-plane keys via the admin plane (auth is mandatory)
+│   │   ├── admin/                 — AdminClient: the operator admin routes the SDK does not surface
+│   │   ├── metrics/               — Prometheus /metrics scraper (extraction-drain barrier)
+│   │   ├── drain/                 — DrainBarrierStats: was the write path
 │   │   │                            settled before the first read?
-│   │   └── server.rs              — ServerHandle: docker-boot or attach-to-external brain-server
+│   │   └── server/                — ServerHandle: docker-boot or attach-to-external brain-server
 │   │
 │   ├── bench/                     — surface (A): per-question dataset benchmarking
-│   │   ├── config.rs              — RunConfig + env vars + ReporterKind
-│   │   ├── space_manifest.rs      — persist/reload the per-conversation SpaceId manifest
-│   │   ├── synthesize.rs          — top-K → candidate answer
-│   │   ├── runner.rs              — EvalRunner orchestration
+│   │   ├── config/                — RunConfig + env vars + ReporterKind, the
+│   │   │                            top-k / concurrency limits, and the
+│   │   │                            ingest-cost estimate the CLI prints
+│   │   ├── space_manifest/        — persist/reload the per-conversation SpaceId
+│   │   │                            manifest, with the corpus fingerprint that
+│   │   │                            gates its reuse
+│   │   ├── synthesize/            — top-K → candidate answer
+│   │   ├── capability/            — the capability axes a benchmark reaches
+│   │   ├── probe/                 — brain-eval probe: one write, one read,
+│   │   │                            every stage want-vs-got
+│   │   ├── runner/                — EvalRunner orchestration: provision,
+│   │   │                            ingest, read, capture, guards, progress
 │   │   │
 │   │   ├── core/                  — what types does eval revolve around?
 │   │   │   ├── benchmark.rs       — Benchmark trait + EvalError
@@ -662,19 +701,19 @@ brain-eval/
 │   │   │   ├── judge.rs           — heuristic judge (always available)
 │   │   │   ├── llm_judge.rs       — LLM-as-judge (feature `live-llm`)
 │   │   │   ├── judge_prompt.rs    — the judge prompt template + its pinned sha256
-│   │   │   ├── meta_judge.rs      — judge-vs-gold agreement / κ / bias
+│   │   │   ├── meta_judge/        — judge-vs-gold agreement / κ / bias
 │   │   │   │                        (see Judge meta-evaluation)
 │   │   │   ├── context_recall.rs  — LLM-judged "did retrieval surface the supporting context" metric
-│   │   │   ├── metrics.rs         — EvalMetrics, compute_full_metrics
+│   │   │   ├── metrics/           — EvalMetrics, compute_full_metrics
 │   │   │   ├── retrieval.rs       — RetrievalStats, Recall@1/5/10 (deprecated substring diagnostic)
-│   │   │   ├── stats.rs           — StabilityReport, StageLatencyStats
+│   │   │   ├── stats/             — bootstrap CIs, StabilityReport, StageLatencyStats
 │   │   │   └── latency.rs         — LatencyStats, percentile helpers
 │   │   │
 │   │   ├── report/                — what does the output look like?
-│   │   │   ├── shape.rs           — BenchmarkReport (incl. the promoted
+│   │   │   ├── shape/             — BenchmarkReport (incl. the promoted
 │   │   │   │                        drain / extraction caveats), BenchmarkMeta,
 │   │   │   │                        Comparability, CompetitorRow
-│   │   │   ├── run_report.rs      — RunReport, the lossless *.run.json sibling:
+│   │   │   ├── run_report/        — RunReport, the lossless *.run.json sibling:
 │   │   │   │                        full retrieved memories, write ledger,
 │   │   │   │                        DrainBarrierStats + ExtractionHealth
 │   │   │   ├── category.rs        — per-category aggregation for datasets with
@@ -684,64 +723,93 @@ brain-eval/
 │   │   │   └── format/            — output writers
 │   │   │       ├── json.rs        — the stable BenchmarkReport summary
 │   │   │       ├── run_json.rs    — the *.run.json writer
-│   │   │       ├── text.rs        — plain-text summary; also the scoring-regime
+│   │   │       ├── text/          — plain-text summary; also the scoring-regime
 │   │   │       │                    line and the DRAIN / EXTRACTION caveats
 │   │   │       └── html.rs        — standalone HTML report
 │   │   │
 │   │   └── datasets/              — which benchmarks can we load?
 │   │       ├── smoke.rs           — compiled-in Aurora corpus (zero download)
 │   │       ├── dmr.rs             — DMR (MemGPT 2023)
-│   │       ├── longmemeval.rs     — LongMemEval-S (ICLR 2025)
-│   │       ├── locomo.rs          — LoCoMo (ACL 2024)
+│   │       ├── longmemeval/       — LongMemEval-S (ICLR 2025)
+│   │       ├── locomo/            — LoCoMo (ACL 2024)
+│   │       ├── beam.rs            — BEAM-100K (2025; manual conversion required)
 │   │       ├── lexical_stress.rs  — compiled-in no-overlap set (proves semantic, not substring, retrieval)
 │   │       ├── paraphrase_stress.rs — compiled-in generated no-overlap triples + distractors
-│   │       └── supersession_stress.rs — compiled-in generated OLD→NEW updates
+│   │       ├── supersession_stress.rs — compiled-in generated OLD→NEW updates
+│   │       ├── rule_execution.rs  — compiled-in seeded rules + same-topic distractors
+│   │       ├── matrix.rs          — the offline inventory behind brain-eval matrix
+│   │       └── pin.rs             — dataset version pinning + contamination guards
 │   │
 │   ├── blackbox/                  — surface (B): whole-server black-box suites
-│   │   ├── acceptance.rs          — composes scale + system + client into the v1.0 gate
-│   │   ├── soak.rs                — sustained mixed workload + drift sampling
+│   │   ├── acceptance/            — composes scale + system + client into the v1.0 gate
+│   │   ├── soak/                  — sustained mixed workload + drift sampling
+│   │   ├── namespace_wide/        — cross-space RECALL scope check
 │   │   │
 │   │   ├── scale/                 — latency + sustained-throughput load generation
 │   │   │   ├── recall.rs
-│   │   │   ├── throughput.rs
+│   │   │   ├── throughput/        — N concurrent connections over a fixed window
 │   │   │   └── targets.rs         — the warm-shard p50/p99 targets each run is checked against
 │   │   │
 │   │   └── system/                — black-box behavioural + durability scenarios
 │   │       ├── invariants.rs      — idempotency / tombstone-grace / slot-version gates
+│   │       ├── isolation.rs       — one space's memories are invisible to another
+│   │       ├── lifecycle.rs       — encode → recall → forget
+│   │       ├── txn.rs             — read-your-writes, and a delegated txn's commit
 │   │       ├── durability.rs
 │   │       ├── chaos.rs
 │   │       ├── storage.rs
+│   │       ├── audit.rs
+│   │       ├── backfill.rs
+│   │       ├── rebuild.rs
+│   │       ├── metrics_families.rs
 │   │       └── typed_graph/       — entity / statement / relation / query / schema / extraction scenarios
 │   │
-│   └── llm.rs (feature `live-llm`) — shared LLM HTTP client for judge + synthesis
+│   └── llm/                       — shared LLM HTTP client for judge + synthesis.
+│                                    Compiled unconditionally: model and
+│                                    provider resolution is needed with or
+│                                    without `live-llm`.
 │
 └── tests/
-    ├── longmemeval_loader.rs — the one test file with no #[ignore]d tests;
-    │                           pure parser/golden coverage, runs on a plain `cargo test`
-    └── everything else (basic_e2e.rs, runner_e2e.rs, scale_smoke.rs,
-        server_boot.rs, durability.rs, membership_invariants.rs,
-        system_scenarios.rs, chaos_live.rs, invariants_live.rs,
-        regression_live.rs, soak_live.rs, storage_live.rs,
-        throughput_live.rs, typed_graph_live.rs) is `#[ignore]`d — each
-        boots or attaches to a real server. Selected via the `live`
-        nextest profile (`--run-ignored ignored-only`), never a plain
-        `cargo test`.
+    ├── all.rs                — the crate's single integration-test binary.
+    │                           Cargo compiles every .rs directly under tests/
+    │                           as its own binary, each linking the whole
+    │                           crate, so this file's whole body is `mod suites;`
+    └── suites/               — one module per suite. `longmemeval_loader` is
+                                the only one with no #[ignore]d tests — pure
+                                parser/golden coverage, runs on a plain
+                                `cargo test`. The other eighteen (basic_e2e,
+                                runner_e2e, scale_smoke, server_boot,
+                                durability, membership_invariants,
+                                system_scenarios, typed_graph_external,
+                                typed_graph_scaffolds, and the nine `*_live`
+                                suites) are `#[ignore]`d — each boots or
+                                attaches to a real server. Selected via the
+                                `live` nextest profile
+                                (`--run-ignored ignored-only`), never a plain
+                                `cargo test`.
 ```
 
-`client/` is the shared adapter layer both surfaces sit on: connect, authenticate, scrape metrics, manage the server process. `bench/` drives one dataset through the cognitive ops loop per question — types in `bench/core/`, orchestration in `bench/runner.rs`, scoring in `bench/score/`, presentation in `bench/report/`, dataset loaders in `bench/datasets/`. `blackbox/` is the parallel track — whole-server suites (`scale/`, `system/`, `soak.rs`) rather than per-question scoring — composed together by `blackbox/acceptance.rs` into the v1.0 gate. The library surface is production code only — test fixtures live in the tests that use them.
+`client/` is the shared adapter layer both surfaces sit on: connect, authenticate, scrape metrics, manage the server process. `bench/` drives one dataset through the cognitive ops loop per question — types in `bench/core/`, orchestration in `bench/runner/`, scoring in `bench/score/`, presentation in `bench/report/`, dataset loaders in `bench/datasets/`. `blackbox/` is the parallel track — whole-server suites (`scale/`, `system/`, `soak/`) rather than per-question scoring — composed together by `blackbox/acceptance/` into the v1.0 gate. The library surface is production code only — test fixtures live in the tests that use them.
+
+A directory above that carries no file name is a module whose root is its
+`mod.rs`: an oversized `X.rs` became `X/mod.rs` plus submodules, which leaves
+every `mod X;` declaration and every `crate::`-rooted path resolving exactly as
+before. So a module path quoted anywhere in this file — `bench::synthesize`,
+`bench::score::meta_judge`, `crate::bench::score::metrics::SignalMetric` — is
+still correct even where it no longer names a file.
 
 ## Environment variables
 
 | Variable | Default | Purpose |
 |---|---|---|
 | `BRAIN_EVAL_ENDPOINT` | `127.0.0.1:9090` | Brain-server endpoint. |
-| `BRAIN_EVAL_DATASETS_DIR` | _(unset)_ | Root containing `dmr/dmr.jsonl`, etc. |
+| `BRAIN_EVAL_DATASETS_DIR` | _(entry-point dependent)_ | Root containing `dmr/dmr.jsonl`, etc. There is no single default — see [Dataset layout](#dataset-layout). |
 | `BRAIN_EVAL_MAX_QUESTIONS` | _(unset = all)_ | Smoke-mode cap. |
 | `BRAIN_EVAL_TOP_K` | `100` | `top_k` (max_results) passed to RECALL. Formal leaderboard runs use `100`. Clamped to the server's ceiling of `1000`; a larger value logs a warning and runs at `1000`. The server clamps an over-cap value silently rather than refusing it, so an unclamped request would label `recall@k` / `nDCG@k` with a cut-off that was never applied. `0` means "use the server default". |
 | `BRAIN_EVAL_RETRIEVAL_ONLY` | _(unset = off)_ | Truthy (`1`/`true`) skips answer synthesis and both judges — zero LLM calls per question. Verdicts come back `NotJudged`, accuracy is scored over graded questions only, and the retrieval metrics (recall@k, nDCG@k, MRR) carry the signal. See [Retrieval-only runs](#retrieval-only-runs). |
 | `BRAIN_EVAL_ARMS` | `measured` | Comma-separated retrieval arms: `none` (floor), `oracle` (ceiling), and `shuffled` (wrong-memory mutation), alongside the always-present measured arm. |
 | `BRAIN_EVAL_OUTPUT_DIR` | `target/eval-reports` | Where reports land. |
-| `BRAIN_EVAL_FORMATS` | `json,text` | Comma list of `json` / `text`. |
+| `BRAIN_EVAL_FORMATS` | `json,text,html` | Comma list of `json` / `text` (or `txt`) / `html`. Unrecognised names are dropped, and a list that names nothing recognised falls back to all three rather than writing no report. The `*.run.json` sidecar is written regardless. |
 | `BRAIN_EVAL_QUESTION_TYPES` | _(unset = all)_ | Comma list restricting the run to specific question-type tags (e.g. `single_hop`). |
 | `BRAIN_EVAL_PERSIST_SPACES` | _(unset)_ | Write the per-conversation `space_id` manifest here during an ingesting run. The manifest carries a corpus fingerprint (benchmark, namespace, dataset-file hash, instance selector, instance count, ingest repetitions), and the write is refused without one — as is overwriting a path that already holds a manifest for a different corpus, so give each corpus its own path. |
 | `BRAIN_EVAL_READ_ONLY_SPACES` | _(unset)_ | Skip ingest; reconnect to the spaces in this manifest and only retrieve/judge. **The manifest's corpus fingerprint is checked against this run's inputs first, and the run is refused if it does not match** — including a manifest that carries no fingerprint at all, which is every manifest written before fingerprinting existed. A *changed* fingerprint is refused outright, with the differing field and both values named; re-ingest the corpus under a new `BRAIN_EVAL_PERSIST_SPACES` path rather than deleting the old manifest, which is the only record of what its spaces hold. A *missing* fingerprint can be overridden with `BRAIN_EVAL_ALLOW_UNVERIFIED_SPACES`. |
@@ -762,13 +830,39 @@ brain-eval/
 | `BRAIN_EVAL_SOAK_SECS` | `5` | Soak run duration for `brain-eval soak`. |
 | `BRAIN_EVAL_JUDGE_MODEL` | _(unset)_ | `live-llm` only: override the judge's model (else `BRAIN__LLM__MODEL`, else `gpt-4o-mini`). See [Judges](#judges). |
 | `BRAIN_EVAL_SYNTH_MODEL` | _(unset)_ | `live-llm` only: override the answer synthesizer's model, same fallback chain. |
-| `BRAIN__LLM__API_KEY` | _(unset)_ | `live-llm` only: the single shared LLM provider credential — the same variable `brain-server` itself reads. No key ⇒ falls back to the heuristic judge/synthesizer. |
-| `BRAIN__LLM__MODEL` | _(unset)_ | `live-llm` only: shared model fallback when `BRAIN_EVAL_JUDGE_MODEL`/`BRAIN_EVAL_SYNTH_MODEL` aren't set. Provider (OpenAI vs Anthropic) is derived from the model id. |
+| `BRAIN__LLM__API_KEY` | _(unset)_ | The single shared LLM provider credential — the same variable `brain-server` itself reads. **Not `live-llm` only.** On the default-feature path every ingesting run reads it to register the namespace's LLM credential before the first write, and the docker-boot harness forwards it into the container; with `live-llm` the judge and synthesizer read it too, and no key there means they fall back to their heuristic forms. |
+| `BRAIN__LLM__MODEL` | _(unset)_ | Shared model fallback, also **not** `live-llm` only: the same default-feature credential registration resolves this model (and derives OpenAI vs Anthropic from its id) to declare what the namespace's key is for. Under `live-llm` it is the fallback when `BRAIN_EVAL_JUDGE_MODEL`/`BRAIN_EVAL_SYNTH_MODEL` aren't set. |
+| `BRAIN_EVAL_CONCURRENCY` | `8` | How many conversations the runner drives at once. One cap on connections, in-flight server requests and concurrent judge calls, so it is also the LLM rate-limit control. `1` is strictly sequential; `0` or an unparseable value reads as unset. |
+| `BRAIN_EVAL_ONLY_CONVERSATION` | _(unset = all)_ | Restrict the run to one `conversation_id`, applied before grouping so only that conversation's haystack is ingested. The `--only-conversation <id>` flag overrides it. |
+| `BRAIN_EVAL_VERIFY_MEMORY_LIST` | _(unset = off)_ | Truthy enumerates each conversation's memories over `MEMORY_LIST` after its drain barrier, prints the count, and asserts it is above zero — the check that distinguishes "retrieval found nothing" from "nothing was stored". The `--verify-memory-list` flag overrides it. |
+| `BRAIN_EVAL_METRICS_PORT` | `9091` | `/metrics` port used when resolving an external server's metrics address (the same listener `BRAIN_EVAL_DRAIN_ADMIN_PORT` names for the drain check). |
+| `BRAIN_EVAL_SELF_BOOT` | _(unset = off)_ | `brain-eval probe` only: truthy boots a throwaway `brain:latest` container instead of connecting to `BRAIN_EVAL_ENDPOINT`. Its data lives on an anonymous volume that vanishes on teardown, which is why it is opt-in. `--self-boot` does the same. |
+| `BRAIN_EVAL_KEEP_SERVER` | _(unset = off)_ | `probe` only: leave a self-booted container running afterwards so a later reads-only run can reuse its ingest. Remove it with `docker rm -f brain-eval-server`. |
+| `BRAIN_EVAL_REUSE_SPACE` | _(unset)_ | `probe` only: a space uuid to read against instead of ingesting. Must be a space the same `(namespace, space)` pair already wrote. |
+| `BRAIN_EVAL_IMAGE_TAG` | `latest` | Which `brain:<tag>` image the container-booting suites under `tests/suites/` start. Read only by those suites, not by a benchmark run. |
 | `RUST_LOG` | `info` | Tracing verbosity (installed by the binary at startup). |
 
 ## Dataset layout
 
 Every loader expects a file under `$BRAIN_EVAL_DATASETS_DIR/<dataset>/`.
+
+**There is no agreed default for that root, and the three entry points differ.**
+Set `BRAIN_EVAL_DATASETS_DIR` explicitly for every invocation; the behaviours
+when it is unset are:
+
+| Entry point | Unset behaviour |
+|---|---|
+| a dataset benchmark (`dmr`, `longmemeval-s`, `locomo`) | refuses, with no fallback — `error: dataset directory is not configured` from the binary, `EvalError::DatasetsDirNotSet` from `EvalRunner::run` |
+| `brain-eval matrix` | falls back to `$HOME/brain-eval-datasets` (no leading dot), and fails only if the home directory cannot be resolved or is not absolute |
+| `scripts/fetch-datasets.sh` | writes to `$(pwd)/datasets` |
+
+So `fetch-datasets.sh` with no environment set puts the files where neither of
+the other two will look, and `brain-eval matrix` can report a dataset
+`UNAVAILABLE` from a path a benchmark run would never have consulted. **This is
+a defect, not a convention** — one of the three has to give, and nothing in the
+tree says which. (`brain-eval probe <benchmark>` is a fourth: it reads the
+variable with an empty-string default, so an unset variable resolves the
+dataset relative to the working directory.)
 
 ### DMR — `dmr/dmr.jsonl`
 
@@ -892,7 +986,7 @@ mapping was inverted here and in `report::category`'s `category_meaning` until
 this round; a per-category LoCoMo figure read off an older report has its
 `multi_hop` and `single_hop` rows swapped.
 
-**Adversarial (category 5) is included in the denominator** per the standard protocol — see `datasets/locomo.rs` for the methodology footnote.
+**Adversarial (category 5) is included in the denominator** per the standard protocol — see `datasets/locomo/mod.rs` for the methodology footnote.
 
 ## Design notes
 
