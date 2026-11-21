@@ -110,6 +110,12 @@ pub fn bootstrap_ci_with(
 }
 
 /// Linear-interpolated percentile over an already-sorted slice. `q` in `[0,1]`.
+///
+/// The result may sit BETWEEN two samples. The crate's other two percentile
+/// conventions — `super::stage_latency`'s truncating rank and
+/// `blackbox::latency::percentile`'s nearest rank — always return an observed
+/// sample and answer differently on the same input; `stage_latency`'s module
+/// documentation tabulates all three.
 fn percentile_sorted(sorted: &[f64], q: f64) -> f64 {
     if sorted.is_empty() {
         return 0.0;

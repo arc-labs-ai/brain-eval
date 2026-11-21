@@ -63,7 +63,7 @@ this repo to run it against — read
 
 | Layer | Purpose |
 |---|---|
-| `Benchmark` trait | One impl per dataset: `SmokeBenchmark`, `DmrBenchmark`, `LongMemEvalS`, `LocomoBenchmark`, plus the compiled-in `LexicalStressBenchmark` / `ParaphraseStressBenchmark` / `SupersessionStressBenchmark` / `RuleExecutionBenchmark` (no-download anti-overfit sets). `BeamBenchmark` (BEAM-100K, `beam/beam-100K.jsonl`) loads, and a converted file in the local dataset cache holds 20 conversations and 400 questions, 20 each — but its **category mapping is unverified against the release**: BEAM ships as parquet, `scripts/convert-beam.py` has to be pointed at a source by hand, and the ten ability labels are mapped on the strength of their names rather than against per-category evidence counts, which is the check that caught LoCoMo's reversed multi-hop / single-hop pairing. Verify the mapping before publishing a per-dimension BEAM figure. |
+| `Benchmark` trait | One impl per dataset: `SmokeBenchmark`, `DmrBenchmark`, `LongMemEvalS`, `LocomoBenchmark`, plus the compiled-in `LexicalStressBenchmark` / `ParaphraseStressBenchmark` / `SupersessionStressBenchmark` / `RuleExecutionBenchmark` (no-download anti-overfit sets). `BeamBenchmark` (BEAM-100K, `beam/beam-100K.jsonl`) loads, and a converted file in the local dataset cache holds 20 conversations and 320 graded questions, 16 each — the release carries 400 at 40 per ability, and `scripts/convert-beam.py` drops the 80 `instruction_following` / `preference_following` questions, which ship a rubric instead of a gold string that this harness has no grader for — but its **category mapping is unverified against the release**: BEAM ships as parquet, `scripts/convert-beam.py` has to be pointed at a source by hand, and the eight loaded ability labels are mapped on the strength of their names rather than against per-category evidence counts, which is the check that caught LoCoMo's reversed multi-hop / single-hop pairing. That check is undone here rather than unavailable: the release ships `source_chat_ids` on 360 of its 400 entries and a reference list on 240 more, and the converter now preserves both. Verify the mapping before publishing a per-dimension BEAM figure. |
 | `BrainEvalHarness` | Wraps `brain_db_sdk::BrainClient` with `ingest()` + `recall()` helpers. One harness = one `SpaceId` = full data-level isolation from other questions. Auth is mandatory server-side, so the harness mints its own data-plane key via `KeyMinter` before connecting. |
 | `EvalRunner` | Loops over instances, drives the harness, calls the judge, aggregates metrics, writes reports. |
 | Heuristic judge | Substring + token-overlap scoring against ground truth. Honest for fact benchmarks; a directional signal for multi-hop. Always available, feature-independent. |
@@ -74,7 +74,7 @@ this repo to run it against — read
 
 brain-eval depends on **the SDK only** (`brain-db-sdk`) — it is a black-box
 client that talks to a running `brain-server` over the wire, never the
-substrate's internal crates. It declares `brain-db-sdk = "0.2"` and resolves
+substrate's internal crates. It declares `brain-db-sdk = "0.4"` and resolves
 it from crates.io, so a bare clone of this repo builds on its own — no
 sibling checkout and no `[patch.crates-io]` block required.
 
@@ -865,9 +865,12 @@ the variable unset, `brain-eval matrix` found the BEAM dataset while
 reader of the variable is pinned by a test, so a second resolution cannot be
 added without failing the build.
 
-`scripts/fetch-datasets.sh` still writes to `$(pwd)/datasets` when the variable
-is unset, which is not where any `brain-eval` command looks. Export
-`BRAIN_EVAL_DATASETS_DIR` before running it, or pass the same value both times.
+`scripts/fetch-datasets.sh` resolves the same way and prints the same two
+forms, so the directory it writes to is the directory a run reads from. It also
+prints the byte count and SHA-256 of every file it keeps or fetches, in the
+lowercase hex a report publishes as `meta.dataset_bundles[].sha256`: no upstream
+publishes a checksum to pin against, and the LoCoMo URL tracks `main`, so the
+record of which bytes a number was measured on is the report's own hash.
 
 ### DMR — `dmr/dmr.jsonl`
 

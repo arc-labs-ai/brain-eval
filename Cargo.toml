@@ -39,16 +39,17 @@ live-llm = []
 # eval rig decoupled from substrate internals — the whole point of the
 # repo split.
 #
-# Local development currently uses the sibling SDK checkout through the
-# `[patch.crates-io]` override below. Remove that patch before publishing so
-# release builds resolve the registry copy again. brain-eval's only SDK-family
-# dependency is brain-db-sdk itself (no brain-edge), so there is no second
-# consumer whose resolution needs unifying.
+# There is deliberately no `[patch.crates-io]` override here: the lock resolves
+# brain-db-sdk from crates.io, so a bare clone builds with no sibling checkout.
+# To build against a local SDK, add the patch and run `cargo update` — then
+# revert both before committing, or CI fails on a patch path it cannot see.
+# brain-eval's only SDK-family dependency is brain-db-sdk itself (no
+# brain-edge), so there is no second consumer whose resolution needs unifying.
 #
-# Keep the version requirement and the patched checkout compatible: a patch
-# whose version cannot satisfy the requirement is silently ignored by Cargo
-# (it only warns "patch ... was not used in the crate graph") and the registry
-# copy is used instead. The local SDK is 0.4.5, which satisfies `0.4`.
+# If you do add the patch, keep its version compatible with the requirement: a
+# patch whose version cannot satisfy it is silently ignored by Cargo (it only
+# warns "patch ... was not used in the crate graph") and the registry copy is
+# used instead. The published SDK is 0.4.5, which satisfies `0.4`.
 # ----------------------------------------------------------------------------
 
 

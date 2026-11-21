@@ -3,39 +3,113 @@
 
 import argparse
 import ast
+import collections
 import json
 import re
+import sys
 
 import pyarrow.parquet as parquet
 
 
-TRAILING_INDEX = re.compile(r"\s*->->\s*<[^>]*>\s*$")
+# The release's turn-index marker: `->->` followed by a `session,turn` index at
+# the very end of a turn. Counted over the 5,732-turn release: 2,199 turns
+# carry one, at most one each, always terminating the turn. The strip runs to
+# end-of-string under `re.S` because 3,126 turns are multiline and a `$` anchor
+# would cut at the first line break instead.
+TRAILING_INDEX = re.compile(r"\s*->->.*\Z", re.S)
+
+# The marker body this converter recognises. 2,191 of the 2,199 are this shape;
+# the other 8 carry release-side noise (`2,N/A`, a stray `)`, a second index).
+# All are stripped, and `report` names every body that is not canonical, so a
+# release that changes the marker's shape is visible rather than silent.
+CANONICAL_INDEX = re.compile(r"^\s*[0-9]+,[0-9]+\s*$")
+
+# BEAM keys its gold per ability, so reading one key loses the rest. Counted
+# over the 400-question release: `ideal_response` carries `abstention` only
+# (40), `answer` carries the five reasoning abilities (200), `ideal_answer`
+# carries `contradiction_resolution` (40), `ideal_summary` carries
+# `summarization` (40). No entry carries two of these keys.
+GOLD_KEYS = ("answer", "ideal_answer", "ideal_summary", "ideal_response")
+
+# Evidence pointers, preserved under the release's own key names so a
+# per-category evidence count can be taken against them. Counted over the same
+# release: `source_chat_ids` on 360 questions (every ability but `abstention`),
+# `conversation_references` on 200, `conversation_reference` on 40
+# (`information_extraction`), `conversation_sessions` on 36.
+EVIDENCE_KEYS = (
+    "source_chat_ids",
+    "conversation_references",
+    "conversation_reference",
+    "conversation_sessions",
+)
+
+# The one ability whose gold may be absent: the expected answer IS the refusal,
+# and the judge grades the decline without a gold string.
+ABSTENTION_ABILITY = "abstention"
 
 
 def strip_index_marker(content):
     return TRAILING_INDEX.sub("", content)
 
 
-def parse_questions(value):
+def index_marker_body(content):
+    """The marker body a strip would remove, or None when there is no marker."""
+    found = TRAILING_INDEX.search(content)
+    if found is None:
+        return None
+    return found.group(0).replace("->->", "", 1)
+
+
+def resolve_gold(entry):
+    """The entry's gold answer: the first non-empty value among GOLD_KEYS.
+
+    Returns "" when the entry ships no gold string, which in this release means
+    a rubric-graded ability.
+    """
+    for key in GOLD_KEYS:
+        value = entry.get(key)
+        if isinstance(value, str) and value.strip():
+            return value
+    return ""
+
+
+def parse_questions(value, kept, dropped):
     # probing_questions is a Python repr in parquet, so conversion is offline
     # and the Rust crate needs no parquet dependency.
     parsed = ast.literal_eval(value) if isinstance(value, str) else value
     questions = []
     for category, entries in parsed.items():
         for entry in entries:
-            questions.append(
-                {
-                    "category": category,
-                    "question": entry["question"],
-                    "ideal_response": entry.get("ideal_response"),
-                    "difficulty": entry.get("difficulty"),
-                }
-            )
+            gold = resolve_gold(entry)
+            # `instruction_following` and `preference_following` ship a rubric
+            # and compliance indicators instead of a gold string, and this
+            # harness has no rubric grader. They are dropped rather than
+            # written with an empty gold, because an empty ground truth is
+            # graded under the judge's abstention rule — a compliance probe
+            # would score as a refusal test.
+            if not gold and category != ABSTENTION_ABILITY:
+                dropped[category] += 1
+                continue
+            question = {
+                "category": category,
+                "question": entry["question"],
+                "ideal_response": gold,
+                "difficulty": entry.get("difficulty"),
+            }
+            for key in EVIDENCE_KEYS:
+                if key in entry:
+                    question[key] = entry[key]
+            questions.append(question)
+            kept[category] += 1
     return questions
 
 
 def convert(input_path, output_path):
     table = parquet.read_table(input_path)
+    kept = collections.Counter()
+    dropped = collections.Counter()
+    markers = collections.Counter()
+    odd_markers = []
     with open(output_path, "w", encoding="utf-8") as output:
         for row in table.to_pylist():
             sessions = []
@@ -43,6 +117,13 @@ def convert(input_path, output_path):
                 session = []
                 for turn in batch:
                     item = dict(turn)
+                    body = index_marker_body(item["content"])
+                    if body is not None:
+                        if CANONICAL_INDEX.match(body):
+                            markers["canonical"] += 1
+                        else:
+                            markers["noncanonical"] += 1
+                            odd_markers.append(body.strip())
                     item["content"] = strip_index_marker(item["content"])
                     item.pop("index", None)
                     session.append(item)
@@ -51,9 +132,40 @@ def convert(input_path, output_path):
                 "conversation_id": str(row["conversation_id"]),
                 "title": row.get("title"),
                 "sessions": sessions,
-                "questions": parse_questions(row["probing_questions"]),
+                "questions": parse_questions(
+                    row["probing_questions"], kept, dropped
+                ),
             }
             output.write(json.dumps(converted, ensure_ascii=False) + "\n")
+    report(kept, dropped, markers, odd_markers)
+
+
+def report(kept, dropped, markers, odd_markers):
+    """Per-ability accounting, and what the index-marker strip removed."""
+    print(f"{'ability':30s} {'kept':>5s} {'dropped':>8s}", file=sys.stderr)
+    for ability in sorted(set(kept) | set(dropped)):
+        print(
+            f"{ability:30s} {kept[ability]:5d} {dropped[ability]:8d}",
+            file=sys.stderr,
+        )
+    print(
+        f"{'TOTAL':30s} {sum(kept.values()):5d} {sum(dropped.values()):8d}",
+        file=sys.stderr,
+    )
+    if dropped:
+        print(
+            "dropped: no gold string in the release (rubric-graded only); "
+            "writing them with an empty gold would grade them as refusal tests",
+            file=sys.stderr,
+        )
+    print(
+        f"index markers stripped: {sum(markers.values())} "
+        f"({markers['canonical']} canonical, "
+        f"{markers['noncanonical']} non-canonical)",
+        file=sys.stderr,
+    )
+    for body in sorted(set(odd_markers)):
+        print(f"  non-canonical marker body: {body!r}", file=sys.stderr)
 
 
 def main():
