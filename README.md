@@ -55,7 +55,9 @@ below assumes this is set up.
 - **Docker-boot runs** (the `*_live` tests via `ServerHandle::start_docker`,
   and the sibling `brain-db` repo's `just docker-serve` path) configure this
   automatically: the harness sets the server's admin secret + admin
-  address and mints against the loopback admin port. Nothing to do.
+  address and mints against the loopback admin port. The Docker live tier
+  requires `BRAIN_EMBED_OPENAI_KEY` for embeddings. Its `brain-models` volume
+  supplies GLiNER and the reranker weights used when reranking is enabled.
 - **External-server runs** (you boot `brain-server` yourself and point
   `--endpoint` / `BRAIN_EVAL_ENDPOINT` at it — the common case for the
   walkthroughs below) must set:
@@ -84,10 +86,8 @@ below assumes this is set up.
   for free-form multi-hop answers (LongMemEval, LoCoMo).
 - **LLM-as-judge** (`--features live-llm` + a provider key): a real model
   grades each answer correct / partial / incorrect — required for
-  cross-comparable LongMemEval / LoCoMo numbers. Uses the **single shared
-  credential** `BRAIN__LLM__API_KEY` (the same variable Brain itself
-  uses, so one key drives both the server's write-time LLM and the
-  eval's judge). Model resolution: `BRAIN_EVAL_JUDGE_MODEL`
+  cross-comparable LongMemEval / LoCoMo numbers. The evaluator reads
+  `BRAIN__LLM__API_KEY` for its optional judge and synthesizer. Model resolution: `BRAIN_EVAL_JUDGE_MODEL`
   (judge-specific override) → `BRAIN__LLM__MODEL` → `gpt-4o-mini`; the
   **provider is derived from the model id** (`gpt-*` ⇒ OpenAI, `claude-*`
   ⇒ Anthropic — no separate `ANTHROPIC_API_KEY` / `OPENAI_API_KEY`). A
@@ -267,11 +267,10 @@ A full 500-question pass with the heuristic judge takes 5–15 minutes depending
 
 The heuristic judge above is a directional signal only for LongMemEval's
 free-form question types (see [Judges](#judges)). For cross-comparable
-numbers, rebuild with `--features live-llm` and set the one shared
-credential:
+numbers, configure the evaluator credential described in [Judges](#judges)
+and rebuild with `--features live-llm`.
 
 ```bash
-export BRAIN__LLM__API_KEY=sk-...   # one key; provider derived from the model id
 cargo run --release --features live-llm --bin brain-eval -- \
     longmemeval-s --endpoint 127.0.0.1:9090
 ```
@@ -431,7 +430,7 @@ brain-eval/
 | `BRAIN_EVAL_SOAK_SECS` | `5` | Soak run duration for `brain-eval soak`. |
 | `BRAIN_EVAL_JUDGE_MODEL` | _(unset)_ | `live-llm` only: override the judge's model (else `BRAIN__LLM__MODEL`, else `gpt-4o-mini`). See [Judges](#judges). |
 | `BRAIN_EVAL_SYNTH_MODEL` | _(unset)_ | `live-llm` only: override the answer synthesizer's model, same fallback chain. |
-| `BRAIN__LLM__API_KEY` | _(unset)_ | `live-llm` only: the single shared LLM provider credential — the same variable `brain-server` itself reads. No key ⇒ falls back to the heuristic judge/synthesizer. |
+| `BRAIN__LLM__API_KEY` | _(unset)_ | `live-llm` only: provider credential for the evaluator's judge and synthesizer. No key ⇒ falls back to the heuristic judge/synthesizer. |
 | `BRAIN__LLM__MODEL` | _(unset)_ | `live-llm` only: shared model fallback when `BRAIN_EVAL_JUDGE_MODEL`/`BRAIN_EVAL_SYNTH_MODEL` aren't set. Provider (OpenAI vs Anthropic) is derived from the model id. |
 | `RUST_LOG` | `info` | Tracing verbosity (installed by the binary at startup). |
 

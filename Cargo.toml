@@ -24,9 +24,10 @@ publish = false
 default = []
 # Enables LLM-as-judge + LLM answer synthesis. Off by default — real LLM
 # calls cost money and require a live API key. Build/run with `--features
-# live-llm` and the single shared `BRAIN__LLM__API_KEY` (provider derived
-# from the model id) to opt in; the runner falls back to the heuristic
-# judge when the feature is off or no key is set.
+# live-llm` and set `BRAIN__LLM__API_KEY` for the evaluator's judge and
+# synthesizer (provider derived from the model id). The Docker harness
+# starts Brain without forwarding this key. The runner falls back to the
+# heuristic judge when the feature is off or no key is set.
 live-llm = []
 
 # ----------------------------------------------------------------------------

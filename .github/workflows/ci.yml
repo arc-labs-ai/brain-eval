@@ -132,9 +132,8 @@ jobs:
         with:
           workspaces: brain-eval
 
-      # The three models brain-server refuses to start without
-      # (embed + reranker + gliner, ~1.8 GiB). Cached across runs; the
-      # bootstrap script skips any model already on disk.
+      # The brain-models volume supplies GLiNER and the reranker weights
+      # used when reranking is enabled.
       - name: Cache models
         uses: actions/cache@v4
         with:
@@ -163,116 +162,27 @@ jobs:
           cache-from: type=gha
           cache-to: type=gha,mode=max
 
-      # Every `#[ignore]` live test boots its own full-stack container
-      # (distinct ports / names / volumes) and cleans up after itself.
-      # cargo runs the test binaries sequentially, so at most one container
-      # is live at a time. `--ignored` selects exactly the live tests.
-      # Brain refuses to boot without an LLM provider key: write-time HyPE
-      # generation is mandatory and always-on, so there is no key-less mode to
-      # fall back to. Without this the container exits on a config error, and
-      # every live gate below fails for a reason that has nothing to do with
-      # what it tests. Fail the job here, with the cause, rather than 21 times
-      # over with a boot timeout.
-      - name: Require the LLM credential
-        run: |
-          if [ -z "${BRAIN__LLM__API_KEY}" ]; then
-            echo "::error::BRAIN_LLM_API_KEY secret is not set. The CI broker \
-          serves it to every namespace Brain resolves, and write-time HyPE is \
-          mandatory, so every live acceptance gate would fail once a write \
-          needed a credential. Set the secret in repo settings, or skip the \
-          live job."
-            exit 1
-          fi
-          # The provider is derived from the MODEL id, not from the key, and
-          # the built-in default is `gpt-4o-mini`. An Anthropic key with that
-          # default boots cleanly and then fails on every upstream call, which
-          # reads as a Brain fault rather than a config one. Require the pair
-          # to agree here instead.
-          case "${BRAIN__LLM__MODEL}" in
-            claude-*|anthropic/*) provider=anthropic ;;
-            "")                   provider=default-openai ;;
-            *)                    provider=openai ;;
-          esac
-          case "${BRAIN__LLM__API_KEY}" in
-            sk-ant-*) key=anthropic ;;
-            *)        key=other ;;
-          esac
-          if [ "$key" = "anthropic" ] && [ "$provider" != "anthropic" ]; then
-            echo "::error::BRAIN_LLM_API_KEY looks like an Anthropic key but \
-          BRAIN__LLM__MODEL is '${BRAIN__LLM__MODEL:-<unset, defaults to gpt-4o-mini>}', \
-          which routes to OpenAI. Set the BRAIN_LLM_MODEL repo variable to a \
-          claude-* model id."
-            exit 1
-          fi
+      - name: Require the OpenAI embedding credential
         env:
-          BRAIN__LLM__API_KEY: ${{ secrets.BRAIN_LLM_API_KEY }}
-          BRAIN__LLM__MODEL: ${{ vars.BRAIN_LLM_MODEL }}
-
-      # Brain resolves an LLM credential per namespace and refuses to boot
-      # without `[llm.broker]` — a process-wide `[llm] api_key` is not a
-      # substitute. In production that broker is the Arc gateway; CI has one
-      # shared key and no control plane, so this stands in for it.
-      #
-      # This is what the live tier was missing. Every one of its 21 gates died
-      # in under half a second on `config error: invalid config:
-      # `[llm.broker]` is missing`, which read as 21 test failures and was one
-      # configuration gap.
-      #
-      # Bound on 0.0.0.0 and reached from inside each brain container through
-      # the `host.docker.internal:host-gateway` mapping the harness now adds.
-      - name: Start the CI LLM broker
-        working-directory: brain-eval
-        env:
-          BROKER_SERVICE_KEY: brain-eval-ci-broker
-          BROKER_MODEL: ${{ vars.BRAIN_LLM_MODEL }}
-          BROKER_LLM_API_KEY: ${{ secrets.BRAIN_LLM_API_KEY }}
-          BROKER_LISTEN: 0.0.0.0:9099
+          BRAIN_EMBED_OPENAI_KEY: ${{ secrets.BRAIN_EMBED_OPENAI_KEY }}
         run: |
-          nohup python3 scripts/ci-llm-broker.py > "${RUNNER_TEMP}/broker.log" 2>&1 &
-          for _ in $(seq 1 25); do
-            if curl -fsS -m 2 -H "authorization: Bearer brain-eval-ci-broker" \
-                 http://127.0.0.1:9099/llm/ns/preflight/resolve >/dev/null 2>&1; then
-              echo "broker is serving"; cat "${RUNNER_TEMP}/broker.log"; exit 0
-            fi
-            sleep 1
-          done
-          echo "::error::the CI LLM broker did not start"
-          cat "${RUNNER_TEMP}/broker.log" || true
-          exit 1
+          case "${BRAIN_EMBED_OPENAI_KEY-}" in
+            *[![:space:]]*) ;;
+            *)
+              echo "::error::Set the BRAIN_EMBED_OPENAI_KEY repository secret for the live tier."
+              exit 1
+              ;;
+          esac
 
       - name: Live acceptance gates
         working-directory: brain-eval
         env:
           BRAIN_EVAL_IMAGE_TAG: latest
-          # Brain resolves per namespace through the broker above. The URL is
-          # ordinary config; the service key is Brain's identity to the broker
-          # and rides a 0600 env-file, never a `docker run` argv.
-          BRAIN__LLM__BROKER__URL: http://host.docker.internal:9099
-          BRAIN__LLM__BROKER__SERVICE_KEY: brain-eval-ci-broker
-          # `BRAIN__LLM__API_KEY` is deliberately absent. It is the shard-wide
-          # fallback, not the serving credential — Brain's own config says
-          # setting it "does not make a keyless namespace work" — and its boot
-          # preflight makes a 1-token completion *only when it is present*,
-          # refusing to start if the provider rejects it. The broker holds the
-          # real credential (see the step above) and proxies completions, so
-          # the server needs none of its own. The harness also drops it
-          # whenever a broker is configured; this keeps the workflow honest
-          # about why rather than relying on that.
-          # Brain derives the provider from the model id, so this is what
-          # selects Anthropic vs OpenAI; the key alone does not. The harness
-          # forwards it into the container alongside the key.
+          BRAIN_EMBED_OPENAI_KEY: ${{ secrets.BRAIN_EMBED_OPENAI_KEY }}
           BRAIN__LLM__MODEL: ${{ vars.BRAIN_LLM_MODEL }}
         # The `live` profile pins test-threads=1 (each test boots its own
         # container). --run-ignored ignored-only selects exactly the live tests.
         run: cargo nextest run --release --profile live --run-ignored ignored-only --no-capture
-
-      - name: Stop the CI LLM broker
-        if: always()
-        run: |
-          pkill -f ci-llm-broker.py || true
-          # On a failure the broker's log says whether Brain ever resolved,
-          # which separates "the broker was wrong" from "the test was".
-          cat "${RUNNER_TEMP}/broker.log" || true
 
       - name: Clean up docker
         if: always()

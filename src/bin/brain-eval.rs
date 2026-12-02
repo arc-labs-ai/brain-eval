@@ -218,8 +218,8 @@ fn resolve_endpoint(override_: Option<SocketAddr>) -> SocketAddr {
 /// `127.0.0.1:9090`, i.e. the `just docker-serve` Brain on the persistent
 /// `brain-data` volume; override with `--endpoint` / `BRAIN_EVAL_ENDPOINT`).
 /// Self-booting a throwaway `brain:latest` container (full pipeline, models
-/// from the `brain-models` volume, LLM key from `BRAIN__LLM__API_KEY`, torn
-/// down after) is opt-in only — `--self-boot` / `BRAIN_EVAL_SELF_BOOT=1` —
+/// from the `brain-models` volume, embedding key from `BRAIN_EMBED_OPENAI_KEY`,
+/// torn down after) is opt-in only — `--self-boot` / `BRAIN_EVAL_SELF_BOOT=1` —
 /// so a run never silently writes to an anonymous volume.
 ///
 /// `benchmark = None` → single controlled write+read (a correctness gate).
@@ -275,7 +275,7 @@ async fn probe_cmd(benchmark: Option<&str>, external_endpoint: Option<SocketAddr
             (ep, KeyMinter::from_external_env(ep), None, metrics)
         }
         None => {
-            println!("brain-eval :: booting brain:latest in Docker (no --endpoint given)…");
+            println!("brain-eval :: booting brain:latest in Docker…");
             // Default arena (256MiB) is ample — even a 400-turn conversation
             // plus HyPE question vectors uses <10MB of arena. Keeping it small
             // leaves headroom for the embed + GLiNER models under Docker
@@ -290,7 +290,7 @@ async fn probe_cmd(benchmark: Option<&str>, external_endpoint: Option<SocketAddr
                 Err(e) => {
                     eprintln!("error: could not boot docker server: {e}");
                     eprintln!(
-                        "  need: BRAIN__LLM__API_KEY set, the `brain:latest` image, and the `brain-models` volume"
+                        "  need: BRAIN_EMBED_OPENAI_KEY set, the `brain:latest` image, and the `brain-models` volume"
                     );
                     return ExitCode::from(1);
                 }
@@ -593,10 +593,14 @@ fn print_usage() {
          \x20 locomo          LoCoMo (needs BRAIN_EVAL_DATASETS_DIR)\n\
          \n\
          system commands:\n\
-         \x20 probe [bench]   stage-by-stage want-vs-got; self-boots brain:latest in Docker\n\
+         \x20 probe [bench]   stage-by-stage want-vs-got\n\
          \x20                 (no bench = one controlled write+read; bench = smoke|locomo|longmemeval-s|dmr)\n\
-         \x20                 needs BRAIN__LLM__API_KEY; file datasets need BRAIN_EVAL_DATASETS_DIR;\n\
-         \x20                 BRAIN_EVAL_MAX_QUESTIONS caps it; --endpoint targets an external server\n\
+         \x20                 connects to a running server at 127.0.0.1:9090 by default\n\
+         \x20                 override the address with --endpoint or BRAIN_EVAL_ENDPOINT\n\
+         \x20                 --self-boot or BRAIN_EVAL_SELF_BOOT=1 boots brain:latest in Docker\n\
+         \x20                 and requires BRAIN_EMBED_OPENAI_KEY\n\
+         \x20                 file datasets need BRAIN_EVAL_DATASETS_DIR\n\
+         \x20                 BRAIN_EVAL_MAX_QUESTIONS caps the question count\n\
          \x20 acceptance      v1.0 acceptance suite (latency/throughput/recall/scenarios)\n\
          \x20                 --full (alias --scale) runs the reference-scale config\n\
          \x20                 (1M memories; adds the storage-footprint + chaos gates)\n\

@@ -1,9 +1,9 @@
 //! Shared LLM HTTP client for the `live-llm` eval paths (answer synthesis
 //! and the answer judge).
 //!
-//! Provider-agnostic and single-credential: the key comes from the one
-//! shared `BRAIN__LLM__API_KEY` (the same var Brain itself uses), and the
-//! provider (Anthropic / OpenAI) is derived from the model id. The model
+//! Only the evaluator reads `BRAIN__LLM__API_KEY`, for its judge and
+//! synthesizer. The Docker harness starts Brain without forwarding this key.
+//! The provider (Anthropic / OpenAI) is derived from the model id. The model
 //! is overridable via a caller-named env var (so the synthesizer and judge
 //! can use different models), falling back to `BRAIN__LLM__MODEL` then a
 //! built-in default. Compiled only under the `live-llm` feature (it pulls
@@ -47,9 +47,10 @@ struct CallError {
 }
 
 impl LlmClient {
-    /// Build from the single shared credential `BRAIN__LLM__API_KEY`, or
-    /// `None` if it is unset. The model resolves from `model_override_env`
-    /// (e.g. `BRAIN_EVAL_JUDGE_MODEL`) first, then the shared
+    /// Build from `BRAIN__LLM__API_KEY`, read only by the evaluator for its judge
+    /// and synthesizer. The Docker harness starts Brain without forwarding this
+    /// key. Returns `None` if it is unset. The model resolves from
+    /// `model_override_env` (e.g. `BRAIN_EVAL_JUDGE_MODEL`) first, then the shared
     /// `BRAIN__LLM__MODEL`, then the private `DEFAULT_MODEL`; the provider is derived
     /// from the resolved model id.
     #[must_use]
