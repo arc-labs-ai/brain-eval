@@ -1,16 +1,16 @@
 //! E2 typed-graph functional acceptance, live against a full-stack server.
 //!
-//! Boots the production image (E1 `ServerHandle::start_docker` → full
-//! capability stack: embed + reranker + gliner from the `brain-models`
-//! volume) and runs the typed-graph scenarios (schema / entity / statement /
-//! relation / extraction) against it.
+//! Runs typed-graph scenarios (schema / entity / statement / relation /
+//! extraction) against a production server. Embeddings come from the
+//! configured endpoint.
 //!
 //! Two modes, selected by `BRAIN_EVAL_ENDPOINT`:
 //!
 //! - **unset** — boots its own throwaway `brain:<tag>` container (the CI
-//!   shape). Needs Docker + a `brain:<tag>` image + the `brain-models` volume
-//!   (provisioned by brain-db's `.devcontainer/bootstrap-model.sh`). Override
-//!   the image tag with `BRAIN_EVAL_IMAGE_TAG` (default `latest`).
+//!   shape). Needs Docker, a `brain:<tag>` image, `BRAIN_EMBED_OPENAI_KEY`,
+//!   and the `brain-models` volume holding the GLiNER classifier. Brain-db's
+//!   `.devcontainer/bootstrap-model.sh` provisions the volume. Override the
+//!   image tag with `BRAIN_EVAL_IMAGE_TAG` (default `latest`).
 //! - **set** — runs the same scenarios against that already-running server
 //!   (no container is booted), minting keys through its admin plane
 //!   (`BRAIN_EVAL_ADMIN_SECRET` / `BRAIN_EVAL_ADMIN_PORT`).

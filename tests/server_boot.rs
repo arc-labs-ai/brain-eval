@@ -4,8 +4,7 @@
 //! its healthcheck, drives one encode → recall round-trip through the
 //! eval harness, then tears the container down.
 //!
-//! `#[ignore]`d: needs Docker + a `brain:<tag>` image + the bootstrapped
-//! BGE model on disk. Run explicitly:
+//! `#[ignore]`d: needs Docker + a `brain:<tag>` image + `BRAIN_EMBED_OPENAI_KEY`. Run explicitly:
 //!
 //! ```bash
 //! cargo test --test server_boot -- --ignored --nocapture
@@ -22,7 +21,7 @@ use brain_eval::client::harness::BrainEvalHarness;
 use brain_eval::client::server::{DockerServerOpts, ServerHandle};
 
 #[tokio::test]
-#[ignore = "requires docker + a brain:<tag> image + the BGE model on disk"]
+#[ignore = "requires docker + a brain:<tag> image + `BRAIN_EMBED_OPENAI_KEY`"]
 async fn start_docker_boots_a_usable_server() {
     let tag = std::env::var("BRAIN_EVAL_IMAGE_TAG").unwrap_or_else(|_| "latest".to_string());
     // Non-default ports so the test never collides with a `just

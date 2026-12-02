@@ -10,17 +10,13 @@
 //!   back the data-plane endpoint. The handle owns the container; dropping
 //!   it (or calling [`ServerHandle::stop`]) removes the container.
 //!
-//! The docker path boots the **full production capability stack**: it mounts
-//! the `brain-models` volume (provisioned by brain-db's
-//! `.devcontainer/bootstrap-model.sh`) at the location Brain's own model
-//! discovery reads, `$XDG_DATA_HOME/brain/models`, so the embedder and the
-//! GLiNER classifier both resolve without any path being pinned. The
-//! classifier therefore loads whenever the volume carries the model, and
-//! degrades quietly when it does not — the suite exercises the real read +
-//! extraction paths rather than a server with its second tier dark. Rerank
-//! stays off deliberately; nothing here measures it. The LLM is the one external dependency, and a
-//! hard one: write-time HyPE is mandatory, so the server refuses to boot
-//! without a provider key. The eval forwards the single shared credential
+//! The Docker path gets embeddings from the configured endpoint, which
+//! requires `BRAIN_EMBED_OPENAI_KEY`. The `brain-models` volume carries only
+//! the GLiNER classifier and is provisioned by brain-db's
+//! `.devcontainer/bootstrap-model.sh`. Brain discovers the classifier under
+//! `$XDG_DATA_HOME/brain/models` and runs without it if the model is absent.
+//! Reranking is disabled. Write-time HyPE is mandatory, so the server
+//! refuses to boot without a provider key. The eval forwards
 //! `BRAIN__LLM__API_KEY` from its own environment into the container
 //! (provider derived from `BRAIN__LLM__MODEL`).
 
@@ -67,8 +63,8 @@ pub struct ServerHandle {
 }
 
 /// Knobs for [`ServerHandle::start_docker`]. `Default` mirrors
-/// `just serve-local`: `brain:latest`, embed-only, BGE model from the
-/// XDG default path.
+/// `just serve-local`: `brain:latest`, the embedding endpoint, and reranking
+/// disabled. The container requires `BRAIN_EMBED_OPENAI_KEY`.
 #[derive(Debug, Clone)]
 pub struct DockerServerOpts {
     /// Image tag to run (`brain:<tag>`).
@@ -96,11 +92,8 @@ pub struct DockerServerOpts {
     /// with the cross-encoder on; comparing a rerank-off run against it is
     /// apples to oranges and fails permanently.
     pub rerank: bool,
-    /// Named docker volume holding the model set (embed + classifier; the
-    /// gliner), mounted read-only at `/models`. Provisioned by brain-db's
-    /// `.devcontainer/bootstrap-model.sh`. The three subdirectories
-    /// (`bge-small-en-v1.5`, `gliner-small-v2.1`) are
-    /// pointed at via the model env vars.
+    /// Named docker volume holding the GLiNER classifier, mounted read-only
+    /// at the XDG model discovery path.
     pub models_volume: String,
     /// Per-shard arena size (env `BRAIN__SHARD__ARENA_CAPACITY_BYTES`).
     pub arena_capacity: String,
@@ -143,10 +136,6 @@ pub async fn remove_volume(volume: &str) {
 const MODELS_MOUNT: &str = "/xdg/brain/models";
 /// Points Brain's model discovery at [`MODELS_MOUNT`].
 const XDG_ENV: &str = "XDG_DATA_HOME=/xdg";
-/// The embedder is mandatory, so its directory stays explicit: a missing
-/// embed model should fail with that path in the message rather than fall
-/// through discovery.
-const EMBED_DIR_ENV: &str = "BRAIN_EMBED_MODEL_DIR=/xdg/brain/models/bge-small-en-v1.5";
 /// Points the cross-encoder at the reranker in the same mounted volume.
 const RERANK_DIR_ENV: &str = "BRAIN_RERANK_MODEL_DIR=/xdg/brain/models/bge-reranker-base";
 
@@ -327,14 +316,8 @@ impl ServerHandle {
         // it to loopback by default; we rebind it to the container's external
         // interface (see admin_addr_env) and map it out here.
         let admin_map = format!("{}:9092", opts.admin_port);
-        // The whole model volume mounts at /models; the env vars below point
-        // each tier at its subdirectory.
-        // Mounted where Brain already looks, not at a bespoke path: the
-        // classifier and the embedder both resolve
-        // `$XDG_DATA_HOME/brain/models/<name>`, and the volume's layout is
-        // already `bge-small-en-v1.5/` + `gliner-small-v2.1/` side by side.
-        // Lining the two up means every tier auto-discovers its model with
-        // no path pinned — see the `XDG_DATA_HOME` env below.
+        // The classifier discovers its model under
+        // `$XDG_DATA_HOME/brain/models/<name>` in the mounted volume.
         let model_mount = format!("{}:{MODELS_MOUNT}:ro", opts.models_volume);
         let arena_env = format!("BRAIN__SHARD__ARENA_CAPACITY_BYTES={}", opts.arena_capacity);
         let image = format!("brain:{}", opts.image_tag);
@@ -397,7 +380,8 @@ impl ServerHandle {
             // missing broker rather than a second missing thing.
             &["BRAIN__LLM__API_KEY", "BRAIN__LLM__BROKER__SERVICE_KEY"]
         };
-        for key in forwarded {
+        // The embedding endpoint requires its own credential in every mode.
+        for key in forwarded.iter().chain([&"BRAIN_EMBED_OPENAI_KEY"]) {
             if let Ok(v) = std::env::var(key) {
                 if !v.is_empty() {
                     secret_env.push(((*key).to_string(), v));
@@ -465,18 +449,11 @@ impl ServerHandle {
             args.push("-v");
             args.push(mount);
         }
-        // Measured capability stack: embed + gliner NER load from
-        // the mounted volume; every tier stays enabled so the suite tests the
-        // real read + extraction paths. The model dirs stay bespoke deploy
-        // path (`BRAIN_EMBED_MODEL_DIR`); the
-        // classifier model path and HyPE tuning ride the generic
-        // `BRAIN__SECTION__FIELD` config override. HyPE itself is mandatory
-        // and always-on — there is no enable flag.
+        // Embeddings come from the configured endpoint; GLiNER discovers
+        // its model in the mounted volume. HyPE tuning uses config overrides.
         args.extend_from_slice(&[
             "-e",
             XDG_ENV,
-            "-e",
-            EMBED_DIR_ENV,
             // Rerank stays OFF. Brain treats an enabled-but-unloadable
             // capability as a hard shard-spawn failure, so pointing at a
             // cross-encoder the host may not have turns every self-booting
@@ -505,8 +482,8 @@ impl ServerHandle {
             // exited container and reports its log, so the same mistake
             // surfaces in well under a second with the server's own words.
             //
-            // The model ships in the same `brain-models` volume already
-            // mounted for the embedder, so nothing new has to be provisioned.
+            // Enabling reranking requires provisioning its model in the
+            // mounted classifier volume.
             &rerank_env,
             // The GLiNER classifier path is still NOT pinned, and now it
             // does not need to be. Brain treats a configured-but-unloadable
@@ -794,7 +771,7 @@ async fn run_docker(args: &[&str]) -> Result<String, ServerError> {
 
 #[cfg(test)]
 mod model_discovery_tests {
-    use super::{EMBED_DIR_ENV, MODELS_MOUNT, XDG_ENV};
+    use super::{MODELS_MOUNT, XDG_ENV};
 
     /// The mount point and the env vars have to agree, or the classifier
     /// silently goes dark again: Brain looks under
@@ -812,19 +789,6 @@ mod model_discovery_tests {
             MODELS_MOUNT,
             format!("{xdg}/brain/models"),
             "models must mount at $XDG_DATA_HOME/brain/models or discovery misses them"
-        );
-    }
-
-    /// The embedder is pinned by path, so that path must point inside the
-    /// same mount.
-    #[test]
-    fn the_embed_model_path_is_inside_the_mount() {
-        let dir = EMBED_DIR_ENV
-            .strip_prefix("BRAIN_EMBED_MODEL_DIR=")
-            .expect("EMBED_DIR_ENV sets BRAIN_EMBED_MODEL_DIR");
-        assert!(
-            dir.starts_with(&format!("{MODELS_MOUNT}/")),
-            "{dir} is not inside {MODELS_MOUNT}"
         );
     }
 }

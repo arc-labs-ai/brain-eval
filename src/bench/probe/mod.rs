@@ -131,7 +131,7 @@ async fn probe_write(client: &BrainClient) -> Result<bool, ProbeError> {
     // the memory row / arena slot / HNSW point are live.
     rows.push(StageRow::pass(
         "S1 embed",
-        "text → 384-dim BGE vector",
+        "text → embedding vector",
         "vector produced (ack returned)",
     ));
     rows.push(StageRow::check(
