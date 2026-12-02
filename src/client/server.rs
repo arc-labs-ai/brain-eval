@@ -197,6 +197,9 @@ pub enum ServerError {
     /// `BRAIN_EVAL_ENDPOINT` was set but is not a valid `host:port`.
     #[error("BRAIN_EVAL_ENDPOINT is not a valid host:port: {0}")]
     BadEndpoint(String),
+    /// An env-file value contains a newline, carriage return, or NUL.
+    #[error("secret env variable {0} contains a newline, carriage return, or NUL")]
+    InvalidEnvFileValue(String),
     /// Failed to write the temporary env-file for the embedding endpoint key.
     #[error("failed writing secret env file: {0}")]
     Io(#[from] std::io::Error),
@@ -212,8 +215,14 @@ struct SecretEnvFile {
 
 impl SecretEnvFile {
     /// Write every `(key, value)` pair as its own line.
-    fn write_many(pairs: &[(String, String)]) -> std::io::Result<Self> {
+    fn write_many(pairs: &[(String, String)]) -> Result<Self, ServerError> {
         use std::io::Write;
+
+        for (key, value) in pairs {
+            if value.contains(['\n', '\r', '\0']) {
+                return Err(ServerError::InvalidEnvFileValue(key.clone()));
+            }
+        }
 
         let path = std::env::temp_dir().join(format!(
             "brain-eval-env-{}-{}.env",
@@ -652,7 +661,25 @@ async fn run_docker(args: &[&str]) -> Result<String, ServerError> {
 
 #[cfg(test)]
 mod forwarded_env_tests {
-    use super::{PASSTHROUGH_ENV, SECRET_ENV};
+    use super::{SecretEnvFile, ServerError, PASSTHROUGH_ENV, SECRET_ENV};
+
+    #[test]
+    fn env_file_refuses_a_value_with_a_newline() {
+        let result = SecretEnvFile::write_many(&[("TEST_KEY".into(), "first\nsecond".into())]);
+        assert!(matches!(result, Err(ServerError::InvalidEnvFileValue(key)) if key == "TEST_KEY"));
+    }
+
+    #[test]
+    fn env_file_refuses_a_value_with_a_carriage_return() {
+        let result = SecretEnvFile::write_many(&[("TEST_KEY".into(), "first\rsecond".into())]);
+        assert!(matches!(result, Err(ServerError::InvalidEnvFileValue(key)) if key == "TEST_KEY"));
+    }
+
+    #[test]
+    fn env_file_refuses_a_value_with_a_nul() {
+        let result = SecretEnvFile::write_many(&[("TEST_KEY".into(), "first\0second".into())]);
+        assert!(matches!(result, Err(ServerError::InvalidEnvFileValue(key)) if key == "TEST_KEY"));
+    }
 
     #[test]
     fn no_rejected_llm_variable_is_forwarded() {
