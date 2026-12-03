@@ -42,8 +42,8 @@ use crate::client::drain::wait_for_write_flush;
 use crate::client::harness::{BrainEvalHarness, HarnessError, RecallOutcome};
 use crate::client::metrics::PrometheusMetrics;
 use brain_db_sdk::wire::types::{
-    AnswerKindWire, MemoryListDirWire, MemoryListRequest, MemoryListSortWire,
-    MemoryListTimeAxisWire, QueryRequest, QueryTraceRequest, RetrieverSelectionWire, WireMemoryId,
+    MemoryListDirWire, MemoryListRequest, MemoryListSortWire, MemoryListTimeAxisWire, QueryRequest,
+    QueryTraceRequest, RetrieverSelectionWire, WireMemoryId,
 };
 use brain_db_sdk::RecallBuilder;
 
@@ -804,7 +804,7 @@ impl EvalRunner {
         let (answer_kind, mut retrieved, read_latency_ms, retrieval_failed, system_answer) =
             match recall {
                 Ok(outcome) => {
-                    let answer_kind = answer_kind_from_wire(outcome.answer_kind);
+                    let answer_kind = outcome.answer_kind();
                     let retrieved: Vec<RetrievedMemory> = outcome
                         .memories
                         .iter()
@@ -1445,17 +1445,6 @@ fn failed_question_result(
         write_attempted: 0,
         write_stored: 0,
         write_deduplicated: 0,
-    }
-}
-
-/// The one place `AnswerKindWire` (wire type) converts to `AnswerKind`
-/// (eval-only type, adds the `Error` state the wire can't represent) —
-/// keeps `core` free of any SDK dependency.
-fn answer_kind_from_wire(kind: AnswerKindWire) -> AnswerKind {
-    match kind {
-        AnswerKindWire::Single => AnswerKind::Single,
-        AnswerKindWire::Many => AnswerKind::Many,
-        AnswerKindWire::None => AnswerKind::None,
     }
 }
 

@@ -223,10 +223,13 @@ fn resolve_endpoint(override_: Option<SocketAddr>) -> SocketAddr {
 /// `probe` — targets an already-running server by default (DEFAULT_ENDPOINT
 /// `127.0.0.1:9090`, i.e. the `just docker-serve` Brain on the persistent
 /// `brain-data` volume; override with `--endpoint` / `BRAIN_EVAL_ENDPOINT`).
-/// Self-booting a throwaway `brain:latest` container (full pipeline, models
-/// from the `brain-models` volume, embedding key from `BRAIN_EMBED_OPENAI_KEY`,
-/// torn down after) is opt-in only — `--self-boot` / `BRAIN_EVAL_SELF_BOOT=1` —
-/// so a run never silently writes to an anonymous volume.
+/// External servers must have LLM credentials registered for the namespaces
+/// the run writes to. Use `--self-boot` / `BRAIN_EVAL_SELF_BOOT=1` to boot a
+/// throwaway `brain:latest` container. Set `BRAIN_EMBED_OPENAI_KEY` for
+/// embeddings and `BRAIN__LLM__API_KEY` for namespace registration.
+/// [`ServerHandle::start_docker`] registers the LLM key through an in-container
+/// loopback relay on one extra published port. The key stays out of the
+/// container's environment and launch arguments.
 ///
 /// `benchmark = None` → single controlled write+read (a correctness gate).
 /// `Some(name)` → staged per-stage run; the report is the deliverable, so
@@ -296,7 +299,7 @@ async fn probe_cmd(benchmark: Option<&str>, external_endpoint: Option<SocketAddr
                 Err(e) => {
                     eprintln!("error: could not boot docker server: {e}");
                     eprintln!(
-                        "  need: BRAIN_EMBED_OPENAI_KEY set, the `brain:latest` image, and the `brain-models` volume"
+                        "  Set BRAIN_EMBED_OPENAI_KEY and BRAIN__LLM__API_KEY. Docker boot also requires the `brain:latest` image and `brain-models` volume. The harness registers the LLM key as the namespace credential over an in-container loopback relay and never passes it into the container through the launch environment, env-file or arguments."
                     );
                     return ExitCode::from(1);
                 }
@@ -758,7 +761,9 @@ fn print_usage() {
          \x20                 connects to a running server at 127.0.0.1:9090 by default\n\
          \x20                 override the address with --endpoint or BRAIN_EVAL_ENDPOINT\n\
          \x20                 --self-boot or BRAIN_EVAL_SELF_BOOT=1 boots brain:latest in Docker\n\
-         \x20                 and requires BRAIN_EMBED_OPENAI_KEY\n\
+         \x20                 and requires BRAIN_EMBED_OPENAI_KEY and BRAIN__LLM__API_KEY\n\
+         \x20                 The harness registers the LLM key as the namespace credential over\n\
+         \x20                 an in-container loopback relay and never passes it into the container.\n\
          \x20                 file datasets need BRAIN_EVAL_DATASETS_DIR\n\
          \x20                 BRAIN_EVAL_MAX_QUESTIONS caps the question count\n\
          \x20 acceptance      v1.0 acceptance suite (latency/throughput/recall/scenarios)\n\

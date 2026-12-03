@@ -33,12 +33,13 @@ use std::net::SocketAddr;
 use std::time::Duration;
 
 use brain_db_sdk::wire::types::{
-    AnswerKindWire, GraphEnrichment, QueryRequest, QueryTraceRequest, RetrieverSelectionWire,
+    GraphEnrichment, QueryRequest, QueryTraceRequest, RetrieverSelectionWire,
 };
 use brain_db_sdk::{BrainClient, EncodeBuilder, RecallBuilder};
 
+use crate::bench::core::outcome::AnswerKind;
 use crate::client::auth::KeyMinter;
-use crate::client::harness::{BrainEvalHarness, HarnessError};
+use crate::client::harness::{answer_kind, BrainEvalHarness, HarnessError};
 
 pub mod staged;
 
@@ -163,7 +164,11 @@ async fn probe_write(client: &BrainClient) -> Result<bool, ProbeError> {
     let graph = poll_graph(client, WRITE_SUBJECT).await?;
     println!();
 
-    let entity_names: Vec<&str> = graph.entities.iter().map(|e| e.name.as_str()).collect();
+    let entity_names: Vec<&str> = graph
+        .entities
+        .iter()
+        .map(|e| e.name.as_deref().unwrap_or_default())
+        .collect();
     let has_subject = contains_token(&entity_names, EXPECT_SUBJECT_TOKEN);
     let has_employer = contains_token(&entity_names, EXPECT_EMPLOYER);
 
@@ -251,13 +256,15 @@ async fn poll_graph(client: &BrainClient, subject: &str) -> Result<GraphEnrichme
 /// True iff some statement or relation joins the subject to the employer.
 fn employment_link(graph: &GraphEnrichment) -> bool {
     let stmt_link = graph.statements.iter().any(|s| {
-        token_in(&s.subject_name, EXPECT_SUBJECT_TOKEN)
-            && token_in(&s.object_label, EXPECT_EMPLOYER)
+        let subject = s.subject_name.as_deref().unwrap_or_default();
+        let object = s.object_label.as_deref().unwrap_or_default();
+        token_in(subject, EXPECT_SUBJECT_TOKEN) && token_in(object, EXPECT_EMPLOYER)
     });
     let rel_link = graph.relations.iter().any(|r| {
-        (token_in(&r.from_name, EXPECT_SUBJECT_TOKEN) && token_in(&r.to_name, EXPECT_EMPLOYER))
-            || (token_in(&r.from_name, EXPECT_EMPLOYER)
-                && token_in(&r.to_name, EXPECT_SUBJECT_TOKEN))
+        let from = r.from_name.as_deref().unwrap_or_default();
+        let to = r.to_name.as_deref().unwrap_or_default();
+        (token_in(from, EXPECT_SUBJECT_TOKEN) && token_in(to, EXPECT_EMPLOYER))
+            || (token_in(from, EXPECT_EMPLOYER) && token_in(to, EXPECT_SUBJECT_TOKEN))
     });
     stmt_link || rel_link
 }
@@ -269,15 +276,20 @@ fn describe_graph_facts(graph: &GraphEnrichment) -> String {
     }
     let mut parts: Vec<String> = Vec::new();
     for s in &graph.statements {
+        let subject = s.subject_name.as_deref().unwrap_or_default();
         parts.push(format!(
-            "stmt[{}]: {} --{}--> {} (conf {:.2})",
-            s.subject_name, s.subject_name, s.predicate, s.object_label, s.confidence
+            "stmt[{subject}]: {subject} --{}--> {} (conf {:.2})",
+            s.predicate,
+            s.object_label.as_deref().unwrap_or_default(),
+            s.confidence
         ));
     }
     for r in &graph.relations {
         parts.push(format!(
             "rel: {} --{}--> {}",
-            r.from_name, r.predicate, r.to_name
+            r.from_name.as_deref().unwrap_or_default(),
+            r.predicate,
+            r.to_name.as_deref().unwrap_or_default()
         ));
     }
     parts.join("; ")
@@ -331,7 +343,7 @@ async fn probe_read(client: &BrainClient) -> Result<bool, ProbeError> {
         format!("router surfaces the employer (\"{EXPECT_EMPLOYER}\")"),
         format!(
             "answer_kind = {}, {} memor{} returned, employer_present = {found}",
-            answer_kind_name(rans.answer_kind),
+            answer_kind_name(answer_kind(rans.shape, rans.memories.len())),
             rans.memories.len(),
             plural(rans.memories.len()),
         ),
@@ -378,11 +390,15 @@ fn read_surfaces(ans: &brain_db_sdk::RecallAnswer, token: &str) -> bool {
             return true;
         }
         m.graph.as_ref().is_some_and(|g| {
-            g.entities.iter().any(|e| token_in(&e.name, token))
+            g.entities
+                .iter()
+                .any(|e| token_in(e.name.as_deref().unwrap_or_default(), token))
                 || g.statements
                     .iter()
-                    .any(|s| token_in(&s.object_label, token))
-                || g.relations.iter().any(|r| token_in(&r.to_name, token))
+                    .any(|s| token_in(s.object_label.as_deref().unwrap_or_default(), token))
+                || g.relations
+                    .iter()
+                    .any(|r| token_in(r.to_name.as_deref().unwrap_or_default(), token))
         })
     })
 }
@@ -460,11 +476,12 @@ fn contains_token(names: &[&str], token: &str) -> bool {
     names.iter().any(|n| token_in(n, token))
 }
 
-fn answer_kind_name(k: AnswerKindWire) -> &'static str {
-    match k {
-        AnswerKindWire::Single => "Single",
-        AnswerKindWire::Many => "Many",
-        AnswerKindWire::None => "None",
+fn answer_kind_name(kind: AnswerKind) -> &'static str {
+    match kind {
+        AnswerKind::Single => "Single",
+        AnswerKind::Many => "Many",
+        AnswerKind::None => "None",
+        AnswerKind::Error => "Error",
     }
 }
 

@@ -15,7 +15,7 @@ use std::net::SocketAddr;
 
 use brain_db_sdk::new_id;
 use brain_db_sdk::wire::types::{
-    schema_drop_target, SchemaDropRequest, SchemaGetRequest, SchemaUploadRequest,
+    schema_drop_target, SchemaDropRequest, SchemaGetRequest, SchemaScope, SchemaUploadRequest,
 };
 
 use super::super::ScenarioOutcome;
@@ -70,6 +70,7 @@ async fn run(endpoint: SocketAddr) -> Result<ScenarioOutcome, HarnessError> {
     let up = h
         .client()
         .upload_schema(&SchemaUploadRequest {
+            scope: SchemaScope::Namespace,
             schema_document: doc.clone(),
             dry_run: false,
             allow_breaking: false,
@@ -94,6 +95,7 @@ async fn run(endpoint: SocketAddr) -> Result<ScenarioOutcome, HarnessError> {
     let dropped = h
         .client()
         .drop_schema(&SchemaDropRequest {
+            scope: SchemaScope::Namespace,
             namespace: ns.clone(),
             target_kind: schema_drop_target::PREDICATE,
             target_name: PREDICATE_NAME.to_string(),
@@ -170,6 +172,7 @@ async fn run(endpoint: SocketAddr) -> Result<ScenarioOutcome, HarnessError> {
     let redrop = h
         .client()
         .drop_schema(&SchemaDropRequest {
+            scope: SchemaScope::Namespace,
             namespace: ns.clone(),
             target_kind: schema_drop_target::PREDICATE,
             target_name: PREDICATE_NAME.to_string(),

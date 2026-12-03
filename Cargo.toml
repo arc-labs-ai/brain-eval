@@ -31,30 +31,23 @@ default = []
 live-llm = []
 
 # ----------------------------------------------------------------------------
-# Dependency on the SDK — and ONLY the SDK.
+# SDK dependency
 #
-# brain-eval is a black-box client: it drives a running brain-server purely
-# over the wire through the published Rust SDK, never the substrate's
-# internal crates. Wire types it needs (MemoryResult, MemoryKindWire, the
-# id aliases) are re-exported from `brain_db_sdk::wire`. This keeps the
-# eval rig decoupled from substrate internals — the whole point of the
-# repo split.
-#
-# We depend on the PUBLISHED crate from crates.io, with no
-# `[patch.crates-io]` override: brain-db-sdk 0.4.x is published, so this
-# repo builds standalone from a bare clone with no sibling checkout
-# required. brain-eval's only SDK-family dependency is brain-db-sdk itself
-# (no brain-edge), so there is no second consumer whose resolution would
-# need unifying — nothing here needs a patch, and a patch would only risk
-# silently diverging from what CI and consumers actually build.
-#
-# To test an unreleased SDK change locally, add a `[patch.crates-io]`
-# entry pointing at `../brain-sdk/rust` *and* make sure the version
-# requirement below is satisfiable by that checkout's version — a patch
-# whose version cannot satisfy the requirement is silently ignored by
-# Cargo (it only warns "patch ... was not used in the crate graph") and
-# the registry copy is used instead. Revert both before committing.
+# brain-eval is a black-box client that drives a running brain-server over the
+# wire exclusively through the Rust SDK, with types from brain_db_sdk::wire.
+# brain-eval feat/rearchitecture builds against the sibling brain-sdk
+# feat/rearchitecture checkout through this patch. Only the unreleased SDK
+# carries the LLM_CREDENTIAL_PUT request shape (LlmCredentialPutRequest) that
+# the server accepts.
+# Cargo uses this path patch only if the checkout's version satisfies
+# brain-db-sdk = "0.4". Otherwise Cargo warns "patch ... was not used" and
+# builds the registry copy.
+# Bare clones and CI builds require the matching SDK release and removal of
+# this patch.
 # ----------------------------------------------------------------------------
+
+[patch.crates-io]
+brain-db-sdk = { path = "../brain-sdk/rust" }
 
 [dependencies]
 brain-db-sdk = "0.4"

@@ -230,7 +230,7 @@ pub struct MemoryGraph {
 }
 
 impl MemoryGraph {
-    /// Project the SDK's [`GraphEnrichment`] into the report shape.
+    /// Project the SDK's [`GraphEnrichment`] into the report shape, using empty strings for absent names.
     #[must_use]
     pub fn from_wire(g: &GraphEnrichment) -> Self {
         Self {
@@ -238,7 +238,7 @@ impl MemoryGraph {
                 .entities
                 .iter()
                 .map(|e| GraphEntityView {
-                    name: e.name.clone(),
+                    name: e.name.clone().unwrap_or_default(),
                     type_qname: e.type_qname.clone(),
                 })
                 .collect(),
@@ -246,9 +246,9 @@ impl MemoryGraph {
                 .statements
                 .iter()
                 .map(|s| GraphStatementView {
-                    subject: s.subject_name.clone(),
+                    subject: s.subject_name.clone().unwrap_or_default(),
                     predicate: s.predicate.clone(),
-                    object: s.object_label.clone(),
+                    object: s.object_label.clone().unwrap_or_default(),
                     confidence: s.confidence,
                 })
                 .collect(),
@@ -256,9 +256,9 @@ impl MemoryGraph {
                 .relations
                 .iter()
                 .map(|r| GraphRelationView {
-                    subject: r.from_name.clone(),
+                    subject: r.from_name.clone().unwrap_or_default(),
                     predicate: r.predicate.clone(),
-                    object: r.to_name.clone(),
+                    object: r.to_name.clone().unwrap_or_default(),
                 })
                 .collect(),
         }
@@ -632,6 +632,7 @@ fn retriever_name(r: RetrieverNameWire) -> &'static str {
         RetrieverNameWire::Semantic => "semantic",
         RetrieverNameWire::Lexical => "lexical",
         RetrieverNameWire::Graph => "graph",
+        RetrieverNameWire::Unknown => "unknown",
     }
 }
 

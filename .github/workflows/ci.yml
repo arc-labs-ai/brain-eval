@@ -179,6 +179,7 @@ jobs:
         env:
           BRAIN_EVAL_IMAGE_TAG: latest
           BRAIN_EMBED_OPENAI_KEY: ${{ secrets.BRAIN_EMBED_OPENAI_KEY }}
+          BRAIN__LLM__API_KEY: ${{ secrets.BRAIN_LLM_API_KEY }}
           BRAIN__LLM__MODEL: ${{ vars.BRAIN_LLM_MODEL }}
         # The `live` profile pins test-threads=1 (each test boots its own
         # container). --run-ignored ignored-only selects exactly the live tests.

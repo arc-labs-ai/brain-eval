@@ -1,7 +1,8 @@
 //! Phase 3b — restart-recovery durability scenario (owns the server).
 //!
 //! `#[ignore]`d: boots `brain:<tag>` twice on a persistent volume, so it
-//! needs Docker + a `brain:<tag>` image + `BRAIN_EMBED_OPENAI_KEY`. Run:
+//! needs Docker, a `brain:<tag>` image, `BRAIN_EMBED_OPENAI_KEY`, and
+//! `BRAIN__LLM__API_KEY`. Run:
 //!
 //! ```bash
 //! cargo test --test durability -- --ignored --nocapture
@@ -15,7 +16,7 @@ use brain_eval::blackbox::system::{graceful_shutdown_drain, restart_recovery};
 use brain_eval::client::server::DockerServerOpts;
 
 #[tokio::test]
-#[ignore = "requires docker + a brain:<tag> image + `BRAIN_EMBED_OPENAI_KEY`"]
+#[ignore = "requires Docker, a brain:<tag> image, BRAIN_EMBED_OPENAI_KEY, and BRAIN__LLM__API_KEY"]
 async fn restart_recovery_no_data_loss() {
     let tag = std::env::var("BRAIN_EVAL_IMAGE_TAG").unwrap_or_else(|_| "latest".to_string());
     let opts = DockerServerOpts {
@@ -43,7 +44,7 @@ async fn restart_recovery_no_data_loss() {
 /// derivation-drain behaviour is advisory (observed, not gated). Distinct
 /// ports/name/volume from `restart_recovery` so the two can run back to back.
 #[tokio::test]
-#[ignore = "requires docker + a brain:<tag> image + `BRAIN_EMBED_OPENAI_KEY`"]
+#[ignore = "requires Docker, a brain:<tag> image, BRAIN_EMBED_OPENAI_KEY, and BRAIN__LLM__API_KEY"]
 async fn graceful_shutdown_drains_without_loss() {
     let tag = std::env::var("BRAIN_EVAL_IMAGE_TAG").unwrap_or_else(|_| "latest".to_string());
     let opts = DockerServerOpts {

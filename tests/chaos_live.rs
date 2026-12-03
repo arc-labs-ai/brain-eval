@@ -5,8 +5,8 @@
 //! survives every restart (WAL-before-ack, invariant #1; recovery
 //! idempotency across repeated crashes).
 //!
-//! `#[ignore]`d: needs Docker + a `brain:<tag>` image + the `brain-models`
-//! volume. Run:
+//! `#[ignore]`d: needs Docker, a `brain:<tag>` image, the `brain-models` volume,
+//! `BRAIN_EMBED_OPENAI_KEY`, and `BRAIN__LLM__API_KEY`. Run:
 //!
 //! ```bash
 //! cargo test --test chaos_live -- --ignored --nocapture
@@ -22,7 +22,7 @@ use brain_eval::blackbox::system::kill_during_write;
 use brain_eval::client::server::{remove_volume, DockerServerOpts};
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-#[ignore = "requires docker + a brain:<tag> image + the brain-models volume"]
+#[ignore = "requires Docker, a brain:<tag> image, the brain-models volume, BRAIN_EMBED_OPENAI_KEY, and BRAIN__LLM__API_KEY"]
 async fn kill_during_write_loses_no_acked_data() {
     let tag = std::env::var("BRAIN_EVAL_IMAGE_TAG").unwrap_or_else(|_| "latest".to_string());
     let volume = "brain-eval-chaos-data".to_string();

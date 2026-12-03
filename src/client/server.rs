@@ -32,13 +32,15 @@
 //! defines `model` and `credentials`. Brain refuses to boot when a
 //! `BRAIN__` variable names an unknown config field.
 
+use std::future::Future;
 use std::net::SocketAddr;
 use std::time::Duration;
 
 use tokio::process::Command;
-use tokio::time::{sleep, Instant};
+use tokio::time::{sleep, timeout, Instant};
 
 use crate::client::auth::{KeyMinter, Secret, DEFAULT_NAMESPACE};
+use crate::client::{CredentialError, CredentialRegistrar, NamespaceLlmCredential};
 
 /// Fixed admin bearer secret the eval boots its docker servers with and
 /// mints against. The brain image ships a placeholder secret; we override it
@@ -49,6 +51,103 @@ const EVAL_ADMIN_SECRET: &str = "eval-admin-secret";
 
 const SECRET_ENV: [&str; 1] = ["BRAIN_EMBED_OPENAI_KEY"];
 const PASSTHROUGH_ENV: [&str; 2] = ["BRAIN__LLM__MODEL", "BRAIN_LOG"];
+
+const RELAY_PORT: u16 = 18081;
+const RELAY_TIMEOUT: Duration = Duration::from_secs(10);
+const LOOPBACK_CONFIDENTIAL_ENV: &str = "BRAIN__SERVER__LOOPBACK_CONFIDENTIAL=true";
+const RELAY_SCRIPT: &str = r#"
+use strict;
+use warnings;
+use IO::Socket::INET;
+use POSIX qw(WNOHANG setsid);
+
+my ($port, $host, $upstream_port) = @ARGV;
+my $listener = IO::Socket::INET->new(
+    LocalAddr => '0.0.0.0', LocalPort => $port,
+    Listen => 16, ReuseAddr => 1, Proto => 'tcp',
+) or die "credential relay listen: $!\n";
+defined(my $daemon = fork()) or die "credential relay fork: $!\n";
+exit 0 if $daemon;
+setsid();
+open STDIN, '<', '/dev/null';
+open STDOUT, '>', '/dev/null';
+open STDERR, '>', '/dev/null';
+$SIG{PIPE} = 'IGNORE';
+
+sub copy_stream {
+    my ($source, $destination) = @_;
+    my $buffer;
+    while (my $length = sysread($source, $buffer, 16384)) {
+        my $offset = 0;
+        while ($offset < $length) {
+            my $written = syswrite($destination, $buffer, $length - $offset, $offset);
+            unless ($written) {
+                shutdown($source, 0);
+                shutdown($destination, 1);
+                return;
+            }
+            $offset += $written;
+        }
+    }
+    shutdown($destination, 1);
+}
+
+my @workers;
+while (my $client = $listener->accept) {
+    @workers = grep { waitpid($_, WNOHANG) == 0 } @workers;
+    next if @workers >= 16;
+    my $worker = fork();
+    next unless defined $worker;
+    if ($worker != 0) {
+        push @workers, $worker;
+        next;
+    }
+    close($listener);
+    my $upstream = IO::Socket::INET->new(
+        PeerAddr => $host, PeerPort => $upstream_port, Proto => 'tcp', Timeout => 1,
+    ) or exit 1;
+    my $upload = fork();
+    exit 1 unless defined $upload;
+    if ($upload == 0) {
+        copy_stream($client, $upstream);
+        exit 0;
+    }
+    copy_stream($upstream, $client);
+    waitpid($upload, 0);
+    exit 0;
+}
+"#;
+
+fn parse_relay_endpoint(output: &str) -> Result<SocketAddr, ServerError> {
+    output
+        .lines()
+        .find_map(|line| line.trim().strip_prefix("127.0.0.1:"))
+        .and_then(|port| port.parse::<u16>().ok())
+        .filter(|&port| port != 0)
+        .map(|port| SocketAddr::from(([127, 0, 0, 1], port)))
+        .ok_or_else(|| ServerError::RelayNotReady {
+            port: 0,
+            detail: format!("no valid loopback mapping in docker port output: {output:?}"),
+        })
+}
+
+async fn await_relay(
+    exec: impl Future<Output = Result<String, ServerError>>,
+    port: u16,
+    bound: Duration,
+) -> Result<(), ServerError> {
+    match timeout(bound, exec).await {
+        Ok(Ok(_)) => Ok(()),
+        Ok(Err(ServerError::Docker { detail, .. })) => {
+            Err(ServerError::RelayNotReady { port, detail })
+        }
+        Ok(Err(error)) => Err(error),
+        Err(_) => Err(ServerError::RelayNotReady {
+            port,
+            detail: format!("no listener within {} ms", bound.as_millis()),
+        }),
+    }
+}
 
 /// How a [`ServerHandle`] obtained its server.
 enum Backing {
@@ -61,6 +160,7 @@ enum Backing {
 /// A live `brain-server` endpoint plus ownership of whatever backs it.
 pub struct ServerHandle {
     endpoint: SocketAddr,
+    relay_endpoint: Option<SocketAddr>,
     /// Where this server publishes `/metrics` and `/healthz`. Stored so a
     /// caller can run the write-drain barrier against the same server it
     /// just wrote to, without re-deriving the port from the environment.
@@ -194,6 +294,17 @@ pub enum ServerError {
         /// Tail of the container's log, captured before removal.
         log_tail: String,
     },
+    /// Namespace LLM credential configuration or registration failed.
+    #[error(transparent)]
+    Credential(#[from] CredentialError),
+    /// The in-container credential relay failed to report readiness.
+    #[error("credential relay did not become ready on host port {port}: {detail}")]
+    RelayNotReady {
+        /// Published host port for the relay, or zero if undiscovered.
+        port: u16,
+        /// Port lookup or relay startup diagnostic.
+        detail: String,
+    },
     /// `BRAIN_EVAL_ENDPOINT` was set but is not a valid `host:port`.
     #[error("BRAIN_EVAL_ENDPOINT is not a valid host:port: {0}")]
     BadEndpoint(String),
@@ -256,6 +367,127 @@ impl Drop for SecretEnvFile {
     }
 }
 
+fn embedding_env() -> Vec<(String, String)> {
+    let mut secret_env: Vec<(String, String)> = Vec::new();
+    for key in SECRET_ENV {
+        if let Ok(v) = std::env::var(key) {
+            if !v.is_empty() {
+                secret_env.push((key.to_string(), v));
+            }
+        }
+    }
+    secret_env
+}
+
+fn docker_run_args(
+    opts: &DockerServerOpts,
+    embedding_key_file: Option<&SecretEnvFile>,
+) -> Vec<String> {
+    let data_map = format!("{}:8080", opts.data_port);
+    let metrics_map = format!("{}:9091", opts.metrics_port);
+    // Publish the admin plane so the host can mint keys. The image binds
+    // it to loopback by default; we rebind it to the container's external
+    // interface (see admin_addr_env) and map it out here.
+    let admin_map = format!("{}:9092", opts.admin_port);
+    let credential_map = format!("127.0.0.1::{RELAY_PORT}");
+    // Mount the model volume read-only at the XDG models directory.
+    let model_mount = format!("{}:{MODELS_MOUNT}:ro", opts.models_volume);
+    let arena_env = format!("BRAIN__SHARD__ARENA_CAPACITY_BYTES={}", opts.arena_capacity);
+    let image = format!("brain:{}", opts.image_tag);
+    // Optional persistent data volume (for restart-recovery).
+    let data_mount = opts
+        .data_volume
+        .as_ref()
+        .map(|v| format!("{v}:/var/lib/brain/data"));
+    // Bind the admin plane to the container's external interface (it
+    // defaults to loopback) and gate it with a known secret, so the eval
+    // can mint per-space data-plane keys through the published port. The
+    // admin listener is fail-closed: it refuses to start without a token.
+    let admin_addr_env = "BRAIN__SERVER__ADMIN_ADDR=0.0.0.0:9092".to_string();
+    let admin_token_env = format!("BRAIN__ADMIN__TOKEN={EVAL_ADMIN_SECRET}");
+
+    // Pass nonempty `BRAIN__LLM__MODEL` and `BRAIN_LOG` values via `-e`.
+    let mut extra_env: Vec<String> = Vec::new();
+    for key in PASSTHROUGH_ENV {
+        if let Ok(v) = std::env::var(key) {
+            if !v.is_empty() {
+                extra_env.push(format!("{key}={v}"));
+            }
+        }
+    }
+
+    // Per-test, not global: see `DockerServerOpts::rerank`. Off by
+    // default keeps every gate on the configuration its floor was
+    // calibrated against.
+    let rerank_env = format!("BRAIN__RERANK__ENABLED={}", opts.rerank);
+
+    let mut args: Vec<&str> = vec![
+        "run",
+        "-d",
+        "--name",
+        &opts.container_name,
+        // io_uring under Docker Desktop's VM needs the default seccomp
+        // profile relaxed AND the memlock rlimit raised.
+        "--security-opt",
+        "seccomp=unconfined",
+        "--ulimit",
+        "memlock=-1",
+        "-p",
+        &data_map,
+        "-p",
+        &metrics_map,
+        "-p",
+        &admin_map,
+        "-p",
+        &credential_map,
+        "-v",
+        &model_mount,
+    ];
+    if let Some(mount) = data_mount.as_deref() {
+        args.push("-v");
+        args.push(mount);
+    }
+    // Embeddings come from the configured endpoint. HyPE tuning uses
+    // config overrides.
+    args.extend_from_slice(&[
+        // Set the XDG data home for classifier discovery when the
+        // classifier model path is unset or empty.
+        "-e",
+        XDG_ENV,
+        // `BRAIN__RERANK__ENABLED` follows `DockerServerOpts::rerank`, which
+        // is off by default. Brain refuses to start a shard if an enabled
+        // reranker cannot load.
+        "-e",
+        &rerank_env,
+        "-e",
+        "BRAIN__EXTRACTORS__HYPE__NUM_QUESTIONS=6",
+        "-e",
+        &arena_env,
+        "-e",
+        &admin_addr_env,
+        "-e",
+        &admin_token_env,
+        "-e",
+        LOOPBACK_CONFIDENTIAL_ENV,
+    ]);
+    for e in &extra_env {
+        args.push("-e");
+        args.push(e);
+    }
+    // When reranking is enabled, eval pins the cross-encoder directory
+    // to bge-reranker-base in the mounted model volume.
+    if opts.rerank {
+        args.push("-e");
+        args.push(RERANK_DIR_ENV);
+    }
+    if let Some(f) = embedding_key_file {
+        args.push("--env-file");
+        args.push(f.path_str());
+    }
+    args.push(&image);
+    args.into_iter().map(str::to_owned).collect()
+}
+
 impl ServerHandle {
     /// Use a server this process did not start. Dropping the handle does
     /// not stop it. The admin plane (for [`key_minter`](Self::key_minter)) is
@@ -273,6 +505,7 @@ impl ServerHandle {
             .unwrap_or(crate::client::auth::DEFAULT_ADMIN_PORT);
         Self {
             endpoint,
+            relay_endpoint: None,
             metrics: crate::client::metrics::metrics_addr_from_env(endpoint),
             backing: Backing::External,
             admin_base: format!("http://{}:{admin_port}", endpoint.ip()),
@@ -319,127 +552,24 @@ impl ServerHandle {
     /// Boot `brain:<tag>` in a container, wait for `healthy`, and return a
     /// handle whose [`endpoint`](Self::endpoint) is the data plane.
     pub async fn start_docker(opts: DockerServerOpts) -> Result<Self, ServerError> {
-        // Best-effort: remove any stale container with the same name.
-        let _ = run_docker(&["rm", "-fv", &opts.container_name]).await;
-
-        let data_map = format!("{}:8080", opts.data_port);
-        let metrics_map = format!("{}:9091", opts.metrics_port);
-        // Publish the admin plane so the host can mint keys. The image binds
-        // it to loopback by default; we rebind it to the container's external
-        // interface (see admin_addr_env) and map it out here.
-        let admin_map = format!("{}:9092", opts.admin_port);
-        // Mount the model volume read-only at the XDG models directory.
-        let model_mount = format!("{}:{MODELS_MOUNT}:ro", opts.models_volume);
-        let arena_env = format!("BRAIN__SHARD__ARENA_CAPACITY_BYTES={}", opts.arena_capacity);
-        let image = format!("brain:{}", opts.image_tag);
-        // Optional persistent data volume (for restart-recovery).
-        let data_mount = opts
-            .data_volume
-            .as_ref()
-            .map(|v| format!("{v}:/var/lib/brain/data"));
-        // Forward the nonempty embedding key through a temporary env-file
-        // with owner-only permissions (0600 on Unix).
-        let mut secret_env: Vec<(String, String)> = Vec::new();
-        for key in SECRET_ENV {
-            if let Ok(v) = std::env::var(key) {
-                if !v.is_empty() {
-                    secret_env.push((key.to_string(), v));
-                }
-            }
-        }
+        let credential = NamespaceLlmCredential::from_env()?;
+        let secret_env = embedding_env();
         let embedding_key_file = if secret_env.is_empty() {
             None
         } else {
             Some(SecretEnvFile::write_many(&secret_env)?)
         };
-        // Bind the admin plane to the container's external interface (it
-        // defaults to loopback) and gate it with a known secret, so the eval
-        // can mint per-space data-plane keys through the published port. The
-        // admin listener is fail-closed: it refuses to start without a token.
-        let admin_addr_env = "BRAIN__SERVER__ADMIN_ADDR=0.0.0.0:9092".to_string();
-        let admin_token_env = format!("BRAIN__ADMIN__TOKEN={EVAL_ADMIN_SECRET}");
+        let args = docker_run_args(&opts, embedding_key_file.as_ref());
+        let args: Vec<&str> = args.iter().map(String::as_str).collect();
 
-        // Pass nonempty `BRAIN__LLM__MODEL` and `BRAIN_LOG` values via `-e`.
-        let mut extra_env: Vec<String> = Vec::new();
-        for key in PASSTHROUGH_ENV {
-            if let Ok(v) = std::env::var(key) {
-                if !v.is_empty() {
-                    extra_env.push(format!("{key}={v}"));
-                }
-            }
-        }
+        // Best-effort: remove any stale container with the same name.
+        let _ = run_docker(&["rm", "-fv", &opts.container_name]).await;
 
-        // Per-test, not global: see `DockerServerOpts::rerank`. Off by
-        // default keeps every gate on the configuration its floor was
-        // calibrated against.
-        let rerank_env = format!("BRAIN__RERANK__ENABLED={}", opts.rerank);
-
-        let mut args: Vec<&str> = vec![
-            "run",
-            "-d",
-            "--name",
-            &opts.container_name,
-            // io_uring under Docker Desktop's VM needs the default seccomp
-            // profile relaxed AND the memlock rlimit raised.
-            "--security-opt",
-            "seccomp=unconfined",
-            "--ulimit",
-            "memlock=-1",
-            "-p",
-            &data_map,
-            "-p",
-            &metrics_map,
-            "-p",
-            &admin_map,
-            "-v",
-            &model_mount,
-        ];
-        if let Some(mount) = data_mount.as_deref() {
-            args.push("-v");
-            args.push(mount);
-        }
-        // Embeddings come from the configured endpoint. HyPE tuning uses
-        // config overrides.
-        args.extend_from_slice(&[
-            // Set the XDG data home for classifier discovery when the
-            // classifier model path is unset or empty.
-            "-e",
-            XDG_ENV,
-            // `BRAIN__RERANK__ENABLED` follows `DockerServerOpts::rerank`, which
-            // is off by default. Brain refuses to start a shard if an enabled
-            // reranker cannot load.
-            "-e",
-            &rerank_env,
-            "-e",
-            "BRAIN__EXTRACTORS__HYPE__NUM_QUESTIONS=6",
-            "-e",
-            &arena_env,
-            "-e",
-            &admin_addr_env,
-            "-e",
-            &admin_token_env,
-        ]);
-        for e in &extra_env {
-            args.push("-e");
-            args.push(e);
-        }
-        // When reranking is enabled, eval pins the cross-encoder directory
-        // to bge-reranker-base in the mounted model volume.
-        if opts.rerank {
-            args.push("-e");
-            args.push(RERANK_DIR_ENV);
-        }
-        if let Some(f) = embedding_key_file.as_ref() {
-            args.push("--env-file");
-            args.push(f.path_str());
-        }
-        args.push(&image);
-        run_docker(&args).await?;
-
-        let handle = Self {
+        let mut handle = Self {
             endpoint: format!("127.0.0.1:{}", opts.data_port)
                 .parse()
                 .expect("invariant: literal 127.0.0.1:port is a valid SocketAddr"),
+            relay_endpoint: None,
             metrics: format!("127.0.0.1:{}", opts.metrics_port)
                 .parse()
                 .expect("invariant: literal 127.0.0.1:port is a valid SocketAddr"),
@@ -454,10 +584,38 @@ impl ServerHandle {
             keep: false,
         };
 
+        run_docker(&args).await?;
+        drop(embedding_key_file);
+        let mapping = run_docker(&["port", &opts.container_name, &format!("{RELAY_PORT}/tcp")])
+            .await
+            .map_err(|error| ServerError::RelayNotReady {
+                port: 0,
+                detail: error.to_string(),
+            })?;
+        let relay_endpoint = parse_relay_endpoint(&mapping)?;
         handle
             .wait_healthy(&opts.container_name, opts.health_timeout)
             .await?;
-        handle.publish_env_credentials(opts.admin_port, opts.metrics_port);
+        await_relay(
+            run_docker(&[
+                "exec",
+                &opts.container_name,
+                "perl",
+                "-e",
+                RELAY_SCRIPT,
+                &RELAY_PORT.to_string(),
+                "127.0.0.1",
+                "8080",
+            ]),
+            relay_endpoint.port(),
+            RELAY_TIMEOUT,
+        )
+        .await?;
+        CredentialRegistrar::new(relay_endpoint, credential)
+            .register(&handle.key_minter())
+            .await?;
+        handle.relay_endpoint = Some(relay_endpoint);
+        handle.publish_env_credentials(opts.admin_port, opts.metrics_port, relay_endpoint.port());
         Ok(handle)
     }
 
@@ -479,7 +637,11 @@ impl ServerHandle {
     /// writing them, so attaching to an operator's server never overwrites
     /// what the operator set. Suites run one server per test process under
     /// nextest, so a single ambient set is unambiguous.
-    fn publish_env_credentials(&self, admin_port: u16, metrics_port: u16) {
+    fn publish_env_credentials(&self, admin_port: u16, metrics_port: u16, relay_port: u16) {
+        std::env::set_var(
+            CredentialRegistrar::ENV_CREDENTIAL_PORT,
+            relay_port.to_string(),
+        );
         std::env::set_var(crate::client::auth::ENV_ADMIN_SECRET, EVAL_ADMIN_SECRET);
         std::env::set_var(crate::client::auth::ENV_ADMIN_PORT, admin_port.to_string());
         std::env::set_var(crate::client::auth::ENV_NAMESPACE, &self.namespace);
@@ -493,6 +655,12 @@ impl ServerHandle {
     #[must_use]
     pub fn endpoint(&self) -> SocketAddr {
         self.endpoint
+    }
+
+    /// The namespace credential relay address. External servers have no relay.
+    #[must_use]
+    pub fn credential_endpoint(&self) -> Option<SocketAddr> {
+        self.relay_endpoint
     }
 
     /// The address this server publishes `/metrics` and `/healthz` on.
@@ -661,7 +829,7 @@ async fn run_docker(args: &[&str]) -> Result<String, ServerError> {
 
 #[cfg(test)]
 mod forwarded_env_tests {
-    use super::{SecretEnvFile, ServerError, PASSTHROUGH_ENV, SECRET_ENV};
+    use super::*;
 
     #[test]
     fn env_file_refuses_a_value_with_a_newline() {
@@ -682,15 +850,116 @@ mod forwarded_env_tests {
     }
 
     #[test]
-    fn no_rejected_llm_variable_is_forwarded() {
-        for key in SECRET_ENV
+    fn docker_run_publishes_the_relay_and_excludes_the_llm_key() {
+        let env_file = SecretEnvFile::write_many(&[(
+            "BRAIN_EMBED_OPENAI_KEY".into(),
+            "test-embedding-key".into(),
+        )])
+        .expect("write test embedding env file");
+        let args = docker_run_args(&DockerServerOpts::default(), Some(&env_file));
+        assert!(args
+            .windows(2)
+            .any(|pair| pair == ["-p", "127.0.0.1::18081"]));
+        assert!(args
+            .windows(2)
+            .any(|pair| pair == ["-e", "BRAIN__SERVER__LOOPBACK_CONFIDENTIAL=true"]));
+        assert!(args
+            .windows(2)
+            .any(|pair| pair == ["--env-file", env_file.path_str()]));
+        assert!(args.iter().all(|arg| !arg.contains("BRAIN__LLM__API_KEY")));
+        let contents = std::fs::read_to_string(env_file.path_str()).expect("read test fixture");
+        assert_eq!(contents, "BRAIN_EMBED_OPENAI_KEY=test-embedding-key\n");
+        for key in PASSTHROUGH_ENV
             .into_iter()
-            .chain(PASSTHROUGH_ENV)
             .filter(|key| key.starts_with("BRAIN__LLM__"))
         {
             assert_eq!(key, "BRAIN__LLM__MODEL");
         }
         assert_eq!(SECRET_ENV, ["BRAIN_EMBED_OPENAI_KEY"]);
+    }
+
+    #[test]
+    fn docker_port_output_requires_a_valid_ipv4_loopback_mapping() {
+        let expected = SocketAddr::from(([127, 0, 0, 1], 29093));
+        for output in ["127.0.0.1:29093\n", "[::1]:29092\n127.0.0.1:29093\n"] {
+            assert_eq!(
+                parse_relay_endpoint(output).expect("relay mapping"),
+                expected
+            );
+        }
+        for output in ["", "[::1]:29092\n", "127.0.0.1:garbage\n", "127.0.0.1:0\n"] {
+            assert!(matches!(
+                parse_relay_endpoint(output),
+                Err(ServerError::RelayNotReady { port: 0, detail })
+                    if detail.ends_with(&format!("{output:?}"))
+            ));
+        }
+    }
+
+    #[tokio::test]
+    async fn docker_boot_refuses_a_missing_llm_key_before_invoking_docker() {
+        const CHILD: &str = "BRAIN_EVAL_TEST_MISSING_LLM_KEY";
+        if std::env::var_os(CHILD).is_none() {
+            let output = Command::new(std::env::current_exe().expect("locate test binary"))
+                .args([
+                    "--exact",
+                    concat!(
+                        module_path!(),
+                        "::docker_boot_refuses_a_missing_llm_key_before_invoking_docker"
+                    )
+                    .split_once("::")
+                    .expect("test path includes crate name")
+                    .1,
+                ])
+                .env(CHILD, "1")
+                .env_remove("BRAIN__LLM__API_KEY")
+                .env("PATH", "/dev/null")
+                .output()
+                .await
+                .expect("start isolated test");
+            assert!(
+                output.status.success(),
+                "isolated test failed ({}):\n{}\n{}",
+                output.status,
+                String::from_utf8_lossy(&output.stdout),
+                String::from_utf8_lossy(&output.stderr),
+            );
+            return;
+        }
+        assert!(matches!(
+            ServerHandle::start_docker(DockerServerOpts::default()).await,
+            Err(ServerError::Credential(CredentialError::MissingKey))
+        ));
+    }
+
+    #[tokio::test]
+    async fn relay_exec_times_out_without_readiness() {
+        let result = await_relay(std::future::pending(), 29093, Duration::from_millis(100)).await;
+        assert!(
+            matches!(result, Err(ServerError::RelayNotReady { port: 29093, detail })
+                if detail == "no listener within 100 ms")
+        );
+    }
+
+    #[tokio::test]
+    async fn relay_exec_preserves_docker_failure_detail() {
+        let exec = std::future::ready(Err(ServerError::Docker {
+            context: "exec".to_string(),
+            detail: "credential relay listen: Address already in use".to_string(),
+        }));
+        let result = await_relay(exec, 29093, Duration::from_millis(100)).await;
+        assert!(
+            matches!(result, Err(ServerError::RelayNotReady { port: 29093, detail })
+                if detail.contains("Address already in use"))
+        );
+    }
+
+    #[tokio::test]
+    async fn relay_exec_success_confirms_readiness() {
+        let exec = std::future::ready(Ok(String::new()));
+        assert!(await_relay(exec, 29093, Duration::from_millis(100))
+            .await
+            .is_ok());
     }
 }
 

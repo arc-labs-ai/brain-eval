@@ -58,6 +58,11 @@ below assumes this is set up.
   address and mints against the loopback admin port. The Docker live tier
   requires `BRAIN_EMBED_OPENAI_KEY` for embeddings. Its `brain-models` volume
   supplies GLiNER and the reranker weights used when reranking is enabled.
+  The [Docker harness](src/client/server.rs) also requires
+  `BRAIN__LLM__API_KEY`. It registers the key as the LLM credential for each
+  eval namespace through an in-container loopback relay on one extra
+  published port. The key stays out of the container's environment and
+  launch arguments. Normal eval traffic uses the data port directly.
 - **External-server runs** (you boot `brain-server` yourself and point
   `--endpoint` / `BRAIN_EVAL_ENDPOINT` at it — the common case for the
   walkthroughs below) must set:
@@ -70,6 +75,9 @@ below assumes this is set up.
   - `BRAIN_EVAL_ADMIN_PORT` — admin listener port on the endpoint host
     (default `9092`, matching the server's default `admin_addr`).
   - `BRAIN_EVAL_NAMESPACE` — tenant the run writes under (default `eval`).
+
+  Register an LLM credential on the external server for each namespace
+  the run writes to.
 
   On the *same host* as the server (both walkthroughs below), the
   server's default loopback-only admin bind is already reachable from the
@@ -102,9 +110,9 @@ below assumes this is set up.
   and the same `live-llm` feature + `BRAIN__LLM__API_KEY` gate — see
   [`bench::synthesize`](src/bench/synthesize.rs).
 
-Without `--features live-llm` (or without a key), every command below
-still runs — just on the heuristic judge. Fine as a free smoke check; not
-for headline LongMemEval/LoCoMo accuracy.
+The judge uses heuristic scoring without `--features live-llm` or an
+evaluator key. Docker boot still requires `BRAIN__LLM__API_KEY` for
+namespace registration, independently of judge selection.
 
 ## Retrieval-only runs
 
@@ -267,8 +275,8 @@ A full 500-question pass with the heuristic judge takes 5–15 minutes depending
 
 The heuristic judge above is a directional signal only for LongMemEval's
 free-form question types (see [Judges](#judges)). For cross-comparable
-numbers, configure the evaluator credential described in [Judges](#judges)
-and rebuild with `--features live-llm`.
+numbers, set `BRAIN__LLM__API_KEY` for the evaluator as described in
+[Judges](#judges) and rebuild with `--features live-llm`.
 
 ```bash
 cargo run --release --features live-llm --bin brain-eval -- \
@@ -430,8 +438,8 @@ brain-eval/
 | `BRAIN_EVAL_SOAK_SECS` | `5` | Soak run duration for `brain-eval soak`. |
 | `BRAIN_EVAL_JUDGE_MODEL` | _(unset)_ | `live-llm` only: override the judge's model (else `BRAIN__LLM__MODEL`, else `gpt-4o-mini`). See [Judges](#judges). |
 | `BRAIN_EVAL_SYNTH_MODEL` | _(unset)_ | `live-llm` only: override the answer synthesizer's model, same fallback chain. |
-| `BRAIN__LLM__API_KEY` | _(unset)_ | `live-llm` only: provider credential for the evaluator's judge and synthesizer. No key ⇒ falls back to the heuristic judge/synthesizer. |
-| `BRAIN__LLM__MODEL` | _(unset)_ | `live-llm` only: shared model fallback when `BRAIN_EVAL_JUDGE_MODEL`/`BRAIN_EVAL_SYNTH_MODEL` aren't set. Provider (OpenAI vs Anthropic) is derived from the model id. |
+| `BRAIN__LLM__API_KEY` | _(unset)_ | Required for Docker namespace credential registration. Also used by the optional `live-llm` judge and synthesizer. |
+| `BRAIN__LLM__MODEL` | `gpt-4o-mini` | Model for Docker namespace registration and the default for the `live-llm` judge and synthesizer. The model ID determines the provider. |
 | `RUST_LOG` | `info` | Tracing verbosity (installed by the binary at startup). |
 
 ## Dataset layout

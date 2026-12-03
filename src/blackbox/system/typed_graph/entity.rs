@@ -71,13 +71,15 @@ async fn run(endpoint: SocketAddr) -> Result<ScenarioOutcome, HarnessError> {
             "get_entity returned a different entity_id than was created",
         ));
     }
-    if got.entity.canonical_name != canonical {
+    let actual_name = got.entity.canonical_name.as_deref();
+    if actual_name != Some(canonical.as_str()) {
         h.close().await?;
         return Ok(ScenarioOutcome::fail(
             NAME,
             format!(
                 "get_entity canonical_name {:?} != created {:?}",
-                got.entity.canonical_name, canonical
+                actual_name.unwrap_or_default(),
+                canonical
             ),
         ));
     }

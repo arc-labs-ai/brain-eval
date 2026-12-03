@@ -21,8 +21,9 @@
 //!
 //! Two modes, selected by `BRAIN_EVAL_ENDPOINT`:
 //!
-//! - **unset** — boots its own throwaway `brain:<tag>` container (needs Docker
-//!   + a `brain:<tag>` image + the `brain-models` volume).
+//! - **unset** — boots its own throwaway `brain:<tag>` container (needs Docker,
+//!   a `brain:<tag>` image, the `brain-models` volume, `BRAIN_EMBED_OPENAI_KEY`,
+//!   and `BRAIN__LLM__API_KEY`).
 //! - **set** — runs the probe against that already-running server, minting a
 //!   data-plane key through its admin plane (`BRAIN_EVAL_ADMIN_SECRET` /
 //!   `BRAIN_EVAL_ADMIN_PORT`).
@@ -55,7 +56,7 @@ const RECALL_TOP_K: u32 = 10;
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(120);
 
 #[tokio::test]
-#[ignore = "requires docker + a brain:<tag> image + the brain-models volume"]
+#[ignore = "requires Docker, a brain:<tag> image, the brain-models volume, BRAIN_EMBED_OPENAI_KEY, and BRAIN__LLM__API_KEY"]
 async fn recall_quality_no_regression() {
     let tag = std::env::var("BRAIN_EVAL_IMAGE_TAG").unwrap_or_else(|_| "latest".to_string());
     let opts = DockerServerOpts {

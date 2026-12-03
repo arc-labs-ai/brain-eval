@@ -23,7 +23,7 @@
 
 use std::net::SocketAddr;
 
-use brain_db_sdk::wire::types::{AnswerKindWire, MemoryKindWire, RecallTraceFilterChain};
+use brain_db_sdk::wire::types::{MemoryKindWire, RecallTraceFilterChain};
 use brain_db_sdk::{EncodeBuilder, RecallBuilder};
 
 use super::super::{hex16, ScenarioOutcome};
@@ -183,7 +183,7 @@ async fn run(endpoint: SocketAddr) -> Result<ScenarioOutcome, HarnessError> {
     // --- membership shape -------------------------------------------------
     // The marker cue matches stored data: never None.
     let hit = h.recall(&marker, 10).await?;
-    if matches!(hit.answer_kind, AnswerKindWire::None) {
+    if hit.is_abstention() {
         h.close().await?;
         return Ok(ScenarioOutcome::fail(
             NAME,
@@ -196,13 +196,13 @@ async fn run(endpoint: SocketAddr) -> Result<ScenarioOutcome, HarnessError> {
 
     h.close().await?;
 
-    if !matches!(miss.answer_kind, AnswerKindWire::None) {
+    if !miss.is_abstention() {
         return Ok(ScenarioOutcome::fail(
             NAME,
             format!(
                 "a cue matching nothing resolved to {:?} with {} memories \
                  (should be an honest None)",
-                miss.answer_kind,
+                miss.answer_kind(),
                 miss.memories.len()
             ),
         ));
@@ -216,7 +216,7 @@ async fn run(endpoint: SocketAddr) -> Result<ScenarioOutcome, HarnessError> {
             trace.filter_chain.before,
             trace.filter_chain.after_limit,
             reported.len(),
-            hit.answer_kind
+            hit.answer_kind()
         ),
     ))
 }

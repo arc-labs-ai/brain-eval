@@ -8,8 +8,8 @@
 //! preallocated WAL segment + redb's initial pages); the 1M-scale budget
 //! gate runs on reference hardware via `AcceptanceConfig::full_scale`.
 //!
-//! `#[ignore]`d: needs Docker + a `brain:<tag>` image + the `brain-models`
-//! volume. Run:
+//! `#[ignore]`d: needs Docker, a `brain:<tag>` image, the `brain-models`
+//! volume, `BRAIN_EMBED_OPENAI_KEY`, and `BRAIN__LLM__API_KEY`. Run:
 //!
 //! ```bash
 //! cargo test --test storage_live -- --ignored --nocapture
@@ -23,7 +23,7 @@ use brain_eval::blackbox::system::storage_footprint;
 use brain_eval::client::server::{remove_volume, DockerServerOpts};
 
 #[tokio::test]
-#[ignore = "requires docker + a brain:<tag> image + the brain-models volume"]
+#[ignore = "requires Docker, a brain:<tag> image, the brain-models volume, BRAIN_EMBED_OPENAI_KEY, and BRAIN__LLM__API_KEY"]
 async fn storage_gauges_live_and_sane() {
     let tag = std::env::var("BRAIN_EVAL_IMAGE_TAG").unwrap_or_else(|_| "latest".to_string());
     let volume = "brain-eval-storage-data".to_string();

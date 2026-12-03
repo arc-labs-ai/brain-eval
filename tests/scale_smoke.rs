@@ -47,7 +47,7 @@ async fn server() -> ServerHandle {
 }
 
 #[tokio::test]
-#[ignore = "requires docker + a brain:<tag> image + the model volume"]
+#[ignore = "Docker mode requires Docker, a brain:<tag> image, the brain-models volume, BRAIN_EMBED_OPENAI_KEY, and BRAIN__LLM__API_KEY"]
 async fn scale_smoke_produces_a_well_formed_report() {
     let server = server().await;
     let harness = BrainEvalHarness::connect_minted(

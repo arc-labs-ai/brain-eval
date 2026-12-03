@@ -298,7 +298,7 @@ async fn focus_read(
     let recall = harness.recall(&inst.question, EPISODIC_CAP as u32).await?;
     println!(
         "  R8 recall: shape={}, {} memories returned:",
-        answer_kind_name(recall.answer_kind),
+        answer_kind_name(recall.answer_kind()),
         recall.memories.len()
     );
     for m in recall.memories.iter().take(8) {
@@ -337,18 +337,27 @@ async fn focus_read(
             None => println!("        (no graph enrichment — memory not extracted)"),
             Some(g) => {
                 for e in g.entities.iter().take(8) {
-                    println!("        entity   : {} :: {}", e.name, e.type_qname);
+                    println!(
+                        "        entity   : {} :: {}",
+                        e.name.as_deref().unwrap_or_default(),
+                        e.type_qname
+                    );
                 }
                 for s in g.statements.iter().take(8) {
                     println!(
                         "        statement: {} --{}--> {} (conf {:.2})",
-                        s.subject_name, s.predicate, s.object_label, s.confidence
+                        s.subject_name.as_deref().unwrap_or_default(),
+                        s.predicate,
+                        s.object_label.as_deref().unwrap_or_default(),
+                        s.confidence
                     );
                 }
                 for r in g.relations.iter().take(8) {
                     println!(
                         "        relation : {} --{}--> {}",
-                        r.from_name, r.predicate, r.to_name
+                        r.from_name.as_deref().unwrap_or_default(),
+                        r.predicate,
+                        r.to_name.as_deref().unwrap_or_default()
                     );
                 }
             }
@@ -515,20 +524,20 @@ async fn drain_and_count(
         for m in &ans.memories {
             let Some(g) = &m.graph else { continue };
             for e in &g.entities {
-                ents.insert(e.name.to_lowercase());
+                ents.insert(e.name.as_deref().unwrap_or_default().to_lowercase());
             }
             for s in &g.statements {
                 stmts.insert((
-                    s.subject_name.to_lowercase(),
+                    s.subject_name.as_deref().unwrap_or_default().to_lowercase(),
                     s.predicate.clone(),
-                    s.object_label.to_lowercase(),
+                    s.object_label.as_deref().unwrap_or_default().to_lowercase(),
                 ));
             }
             for r in &g.relations {
                 rels.insert((
-                    r.from_name.to_lowercase(),
+                    r.from_name.as_deref().unwrap_or_default().to_lowercase(),
                     r.predicate.clone(),
-                    r.to_name.to_lowercase(),
+                    r.to_name.as_deref().unwrap_or_default().to_lowercase(),
                 ));
             }
         }

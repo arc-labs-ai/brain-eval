@@ -45,7 +45,7 @@ use std::net::SocketAddr;
 
 use brain_db_sdk::new_id;
 use brain_db_sdk::wire::types::{
-    EntityCreateRequest, EntityResolveRequest, EvidenceRefWire, SchemaUploadRequest,
+    EntityCreateRequest, EntityResolveRequest, EvidenceRefWire, SchemaScope, SchemaUploadRequest,
     StatementCreateRequest, StatementGetRequest, StatementKindWire, StatementListRequest,
     StatementObjectWire, StatementValueWire,
 };
@@ -130,6 +130,7 @@ async fn run_schema_transition(endpoint: SocketAddr) -> Result<ScenarioOutcome, 
     let anchor_up = h
         .client()
         .upload_schema(&SchemaUploadRequest {
+            scope: SchemaScope::Namespace,
             schema_document: anchor_doc,
             dry_run: false,
             allow_breaking: false,
@@ -194,6 +195,7 @@ async fn run_schema_transition(endpoint: SocketAddr) -> Result<ScenarioOutcome, 
     let up = h
         .client()
         .upload_schema(&SchemaUploadRequest {
+            scope: SchemaScope::Namespace,
             schema_document: doc,
             dry_run: false,
             allow_breaking: false,
@@ -261,6 +263,7 @@ async fn run_contradiction(endpoint: SocketAddr) -> Result<ScenarioOutcome, Harn
     let up = h
         .client()
         .upload_schema(&SchemaUploadRequest {
+            scope: SchemaScope::Namespace,
             schema_document: doc,
             dry_run: false,
             allow_breaking: false,

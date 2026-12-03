@@ -16,11 +16,15 @@ pub mod admin;
 pub mod auth;
 pub mod drain;
 pub mod harness;
+mod llm_credential;
 pub mod metrics;
 pub mod server;
 
 pub use admin::{AdminClient, AdminError, AdminResponse};
 pub use auth::{KeyMinter, MintError, Secret};
 pub use harness::{BrainEvalHarness, HarnessError, IngestOutcome, RecallOutcome};
+pub use llm_credential::{
+    CredentialError, CredentialRegistrar, NamespaceLlmCredential, ProviderDialect,
+};
 pub use metrics::{PrometheusMetrics, DEFAULT_METRICS_PORT, ENV_METRICS_PORT};
 pub use server::{remove_volume, DockerServerOpts, ServerError, ServerHandle};

@@ -11,8 +11,8 @@
 //! meaningful on quiet reference hardware, and this runs under an emulated
 //! dev container.
 //!
-//! `#[ignore]`d: needs Docker + a `brain:<tag>` image + the `brain-models`
-//! volume. Run:
+//! `#[ignore]`d: needs Docker, a `brain:<tag>` image, the `brain-models`
+//! volume, `BRAIN_EMBED_OPENAI_KEY`, and `BRAIN__LLM__API_KEY`. Run:
 //!
 //! ```bash
 //! cargo test --test throughput_live -- --ignored --nocapture
@@ -28,7 +28,7 @@ use brain_eval::blackbox::scale::{run_concurrent_throughput, ConcurrentConfig};
 use brain_eval::client::server::{DockerServerOpts, ServerHandle};
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-#[ignore = "requires docker + a brain:<tag> image + the brain-models volume"]
+#[ignore = "requires Docker, a brain:<tag> image, the brain-models volume, BRAIN_EMBED_OPENAI_KEY, and BRAIN__LLM__API_KEY"]
 async fn concurrent_throughput_no_errors() {
     let tag = std::env::var("BRAIN_EVAL_IMAGE_TAG").unwrap_or_else(|_| "latest".to_string());
     let opts = DockerServerOpts {

@@ -77,15 +77,12 @@ pub struct JudgeResult {
 // Answer shape
 // ---------------------------------------------------------------------------
 
-/// How the router shaped an answer. Mirrors
-/// `brain_db_sdk::wire::types::AnswerKindWire`'s three real shapes
-/// (`Single` / `Many` / `None`), plus an eval-only `Error` state the wire
-/// type has no way to represent — a question whose ingest or retrieval
-/// failed before the router ever ran. Kept as a real enum (not the bare
-/// `String` this used to be) so a typo in a match arm is a compile error,
-/// not a silently-miscounted metrics bucket. `core` stays free of any SDK
-/// dependency — the `AnswerKindWire` → `AnswerKind` conversion lives in
-/// `run::runner`, where the wire type is already in scope.
+/// Eval's classification of a recall result.
+/// [`RecallOutcome::answer_kind`](crate::client::harness::RecallOutcome::answer_kind) maps recall shapes to these kinds.
+/// `Singular` and `Scalar` map to `Single`, `Set` and `Contested` to
+/// `Many`, and `Empty` to `None`. For `Passages` and `Unknown`, zero,
+/// one, or more returned memories map to `None`, `Single`, or `Many`
+/// respectively. `Error` represents a failed ingest or retrieval.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum AnswerKind {

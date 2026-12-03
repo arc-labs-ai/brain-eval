@@ -1,8 +1,9 @@
 //! Shared LLM HTTP client for the `live-llm` eval paths (answer synthesis
 //! and the answer judge).
 //!
-//! Only the evaluator reads `BRAIN__LLM__API_KEY`, for its judge and
-//! synthesizer. The Docker harness starts Brain without forwarding this key.
+//! The evaluator reads `BRAIN__LLM__API_KEY` for its judge and synthesizer.
+//! The Docker harness registers the same key as the namespace LLM credential
+//! over a loopback relay and keeps it out of the container environment and arguments.
 //! The provider (Anthropic / OpenAI) is derived from the model id. The model
 //! is overridable via a caller-named env var (so the synthesizer and judge
 //! can use different models), falling back to `BRAIN__LLM__MODEL` then a
@@ -18,6 +19,8 @@ use std::time::Duration;
 
 use serde::Deserialize;
 
+use crate::client::ProviderDialect;
+
 const ANTHROPIC_URL: &str = "https://api.anthropic.com/v1/messages";
 const OPENAI_URL: &str = "https://api.openai.com/v1/chat/completions";
 /// Default model when neither the caller-specific override nor
@@ -26,16 +29,10 @@ const DEFAULT_MODEL: &str = "gpt-4o-mini";
 const MAX_RETRIES: u32 = 3;
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(60);
 
-#[derive(Clone, Copy, Debug)]
-enum Provider {
-    Anthropic,
-    OpenAI,
-}
-
 /// A configured provider client.
 pub struct LlmClient {
     client: reqwest::Client,
-    provider: Provider,
+    provider: ProviderDialect,
     api_key: String,
     model: String,
 }
@@ -47,9 +44,8 @@ struct CallError {
 }
 
 impl LlmClient {
-    /// Build from `BRAIN__LLM__API_KEY`, read only by the evaluator for its judge
-    /// and synthesizer. The Docker harness starts Brain without forwarding this
-    /// key. Returns `None` if it is unset. The model resolves from
+    /// Build from `BRAIN__LLM__API_KEY`. Returns `None` if it is unset.
+    /// The model resolves from
     /// `model_override_env` (e.g. `BRAIN_EVAL_JUDGE_MODEL`) first, then the shared
     /// `BRAIN__LLM__MODEL`, then the private `DEFAULT_MODEL`; the provider is derived
     /// from the resolved model id.
@@ -61,7 +57,7 @@ impl LlmClient {
             .filter(|s| !s.trim().is_empty())
             .or_else(|| nonempty_env("BRAIN__LLM__MODEL"))
             .unwrap_or_else(|| DEFAULT_MODEL.to_string());
-        let provider = provider_for_model(&model);
+        let provider = ProviderDialect::for_model(&model);
 
         let client = reqwest::Client::builder()
             .timeout(REQUEST_TIMEOUT)
@@ -79,11 +75,7 @@ impl LlmClient {
     /// `<provider>:<model>` identity for report headers.
     #[must_use]
     pub fn describe(&self) -> String {
-        let p = match self.provider {
-            Provider::Anthropic => "anthropic",
-            Provider::OpenAI => "openai",
-        };
-        format!("{p}:{}", self.model)
+        format!("{}:{}", self.provider.kind(), self.model)
     }
 
     /// Send `prompt`, returning the model's text reply. Retries transient
@@ -135,8 +127,8 @@ impl LlmClient {
         json_mode: bool,
     ) -> Result<String, CallError> {
         match self.provider {
-            Provider::Anthropic => self.call_anthropic(prompt, max_tokens).await,
-            Provider::OpenAI => self.call_openai(prompt, max_tokens, json_mode).await,
+            ProviderDialect::Anthropic => self.call_anthropic(prompt, max_tokens).await,
+            ProviderDialect::OpenAi => self.call_openai(prompt, max_tokens, json_mode).await,
         }
     }
 
@@ -230,16 +222,6 @@ impl LlmClient {
 
 fn nonempty_env(key: &str) -> Option<String> {
     std::env::var(key).ok().filter(|v| !v.trim().is_empty())
-}
-
-/// Derive the provider from the model id, matching Brain's own rule:
-/// `claude*` → Anthropic, everything else → OpenAI.
-fn provider_for_model(model: &str) -> Provider {
-    if model.to_ascii_lowercase().starts_with("claude") {
-        Provider::Anthropic
-    } else {
-        Provider::OpenAI
-    }
 }
 
 /// Network/transport error — worth a retry.
