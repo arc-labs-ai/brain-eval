@@ -16,6 +16,7 @@ pub mod capability;
 pub mod config;
 pub mod core;
 pub mod datasets;
+pub mod lanes;
 /// Staged per-stage want-vs-got probe — a benchmark-runner variant that
 /// instruments each write/read stage instead of only aggregating accuracy.
 pub mod probe;

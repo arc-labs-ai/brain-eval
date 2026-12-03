@@ -22,6 +22,18 @@ fn session_index(label: &str) -> Option<u64> {
     rest.parse().ok()
 }
 
+/// The text one LoCoMo turn is ingested as: the speaker's utterance,
+/// attributed, and prefixed with its date when the conversation carries
+/// one. Retrieval ground truth is keyed on this string, so a stored
+/// memory's text and the turn it came from must render identically here.
+#[must_use]
+pub fn turn_content(when: Option<&str>, speaker: &str, text: &str) -> String {
+    match when {
+        Some(date) => format!("[{date}] {speaker}: {text}"),
+        None => format!("{speaker}: {text}"),
+    }
+}
+
 /// Partition a `conversation` object into its sessions, in chronological
 /// order, with every turn flattened, attributed and date-stamped.
 ///
@@ -138,10 +150,7 @@ pub(super) fn build_sessions(
                     // (both sides contribute facts) and prefix the
                     // speaker name to preserve attribution.
                     let when = t.date_time.as_deref().or(session_date.as_deref());
-                    let content = match when {
-                        Some(date) => format!("[{date}] {}: {}", t.speaker, t.text),
-                        None => format!("{}: {}", t.speaker, t.text),
-                    };
+                    let content = turn_content(when, &t.speaker, &t.text);
                     // Also pass the date as a structured event time so
                     // the server anchors relative dates in the utterance
                     // ("yesterday") to the message date, not ingest time.

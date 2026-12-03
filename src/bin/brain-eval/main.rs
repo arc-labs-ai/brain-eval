@@ -16,6 +16,7 @@
 mod args;
 mod commands;
 mod console;
+mod lanes;
 mod meta_judge;
 
 use std::net::SocketAddr;
@@ -102,6 +103,8 @@ enum SystemCommand {
     Summary,
     /// Meta-evaluate a judge against a gold label set.
     MetaJudge,
+    /// Retrieval-only per-lane measurement over an ingested space.
+    Lanes,
 }
 
 /// Classify a subcommand name. `None` ⇒ treat it as a benchmark name.
@@ -114,6 +117,7 @@ fn system_command(name: &str) -> Option<SystemCommand> {
         "namespace-wide" | "nswide" => SystemCommand::NamespaceWide,
         "summary" | "report" => SystemCommand::Summary,
         "meta-judge" | "judge-meta" => SystemCommand::MetaJudge,
+        "lanes" => SystemCommand::Lanes,
         _ => return None,
     })
 }
@@ -212,6 +216,9 @@ async fn async_main() -> ExitCode {
         // Measure the judge itself against human labels. No server, no
         // dataset — just a gold file and the judge under test.
         Some(SystemCommand::MetaJudge) => return meta_judge_cmd(&args[1..]).await,
+        Some(SystemCommand::Lanes) => {
+            return lanes::lanes_cmd(&args[1..], resolve_endpoint(endpoint_override)).await
+        }
         None => {}
     }
 
@@ -354,6 +361,7 @@ mod tests {
         assert_eq!(system_command("nswide"), Some(SystemCommand::NamespaceWide));
         assert_eq!(system_command("summary"), Some(SystemCommand::Summary));
         assert_eq!(system_command("report"), Some(SystemCommand::Summary));
+        assert_eq!(system_command("lanes"), Some(SystemCommand::Lanes));
         // A dataset benchmark must fall through to the benchmark table.
         assert_eq!(system_command("locomo"), None);
         assert_eq!(system_command("smoke"), None);

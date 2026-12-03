@@ -96,6 +96,7 @@ mod sessions;
 mod wire;
 
 pub use dates::parse_locomo_datetime;
+pub use sessions::turn_content;
 
 use wire::LocomoSample;
 

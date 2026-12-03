@@ -269,6 +269,12 @@ pub(crate) const USAGE: &str =
          \x20                 the default needs --features live-llm + BRAIN__LLM__API_KEY\n\
          \x20                 --json emits the report; --min-agreement/--min-kappa/--max-bias\n\
          \x20                 (all three) gate the exit code. No server, no dataset.\n\
+         \x20 lanes --space <uuid>\n\
+         \x20                 retrieval-only per-lane recall@k and MRR over an already\n\
+         \x20                 ingested space: no synthesiser, no judge, no LLM key. Ground\n\
+         \x20                 truth comes from LoCoMo's own evidence arrays. --repeat N\n\
+         \x20                 reports the spread over repetitions on fixed inputs, which is\n\
+         \x20                 the instrument's noise floor; --label names the engine config\n\
          \n\
          env: BRAIN_EVAL_ENDPOINT, BRAIN_EVAL_MAX_QUESTIONS, BRAIN_EVAL_TOP_K,\n\
          \x20    BRAIN_EVAL_OUTPUT_DIR, BRAIN_EVAL_FORMATS, BRAIN_EVAL_QUESTION_TYPES,\n\
