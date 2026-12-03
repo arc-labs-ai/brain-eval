@@ -159,7 +159,7 @@ fn parse_meta_judge_args(rest: &[String]) -> Result<MetaJudgeArgs, String> {
 /// Every accuracy figure this rig publishes is the judge's opinion, and until
 /// this command has been run over real human labels there is no evidence that
 /// opinion tracks a human's.
-pub(crate) async fn meta_judge_cmd(rest: &[String]) -> ExitCode {
+pub async fn meta_judge_cmd(rest: &[String]) -> ExitCode {
     use brain_eval::bench::score::meta_judge::{meta_evaluate, GoldItem, LabeledVerdict};
 
     let args = match parse_meta_judge_args(rest) {

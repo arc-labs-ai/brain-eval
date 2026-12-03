@@ -3,221 +3,218 @@
 
 use tracing::warn;
 
-use super::EvalRunner;
+use super::{capture, EvalRunner};
 use crate::bench::config::EvalArm;
 use crate::bench::core::instance::EvalInstance;
 use crate::bench::core::outcome::{AnswerKind, JudgeResult, QuestionResult, SupportGrade, Verdict};
-use crate::bench::report::run_report::{FailStage, PlanTrace, RetrievedMemory};
+use crate::bench::report::run_report::{FailStage, PlanTrace, QuestionRecord, RetrievedMemory};
 use crate::bench::synthesize::SynthOutput;
 use crate::client::harness::{BrainEvalHarness, RecallOutcome};
 use brain_db_sdk::wire::types::{
-    AnswerKindWire, MemoryListDirWire, MemoryListRequest, MemoryListSortWire,
+    AnswerShapeWire, MemoryListDirWire, MemoryListRequest, MemoryListSortWire,
     MemoryListTimeAxisWire,
 };
 
-impl EvalRunner {
-    #[allow(clippy::too_many_arguments)]
-    pub(super) async fn run_question(
-        &self,
-        harness: &BrainEvalHarness,
-        instance: &EvalInstance,
-        arm: EvalArm,
-        shuffled_instance: Option<&EvalInstance>,
-        write_latency_ms: u64,
-        write_attempted: u64,
-        write_stored: u64,
-        write_deduplicated: u64,
-        ingestion_failed: bool,
-        full_trace: bool,
-    ) -> QuestionRun {
-        let recall = match arm {
-            EvalArm::None => Ok(RecallOutcome {
-                answer_kind: AnswerKindWire::None,
-                memories: Vec::new(),
-                latency_ms: 0,
-            }),
-            EvalArm::Measured => {
-                harness
-                    .recall(&instance.question, self.config.max_results)
-                    .await
-            }
-            EvalArm::Oracle => {
-                harness
-                    .recall(oracle_cue(instance), self.config.max_results)
-                    .await
-            }
-            EvalArm::Shuffled => {
-                harness
-                    .recall(
-                        shuffled_instance.map_or(instance.question.as_str(), oracle_cue),
-                        self.config.max_results,
-                    )
-                    .await
-            }
-        };
-
-        // Keep the FULL retrieved memories, not just their text — the run
-        // report captures every scored field the SDK returned.
-        let (
-            answer_kind,
-            mut retrieved,
-            read_latency_ms,
-            retrieval_failed,
-            system_answer,
-            synth_tokens,
-        ) = match recall {
-            Ok(outcome) => {
-                let answer_kind = answer_kind_from_wire(outcome.answer_kind);
-                let retrieved: Vec<RetrievedMemory> = outcome
-                    .memories
-                    .iter()
-                    .map(RetrievedMemory::from_wire)
-                    .collect();
-                let latency = outcome.latency_ms;
-                // Retrieval-only: the ranked list is already captured
-                // above, and every retrieval metric is computed from it
-                // plus the ground truth. Synthesis is pure downstream
-                // cost here, so it does not run.
-                let synth = if self.config.retrieval_only {
-                    SynthOutput {
-                        answer: String::new(),
-                        tokens: None,
-                    }
-                } else {
-                    self.synth_answer(instance, &outcome).await
-                };
-                (
-                    answer_kind,
-                    retrieved,
-                    latency,
-                    false,
-                    synth.answer,
-                    synth.tokens,
-                )
-            }
-            Err(e) => {
-                warn!(
-                    question_id = %instance.question_id,
-                    error = %e,
-                    "recall failed; recording as retrieval_failed",
-                );
-                (AnswerKind::Error, Vec::new(), 0, true, String::new(), None)
-            }
-        };
-
-        // Stage-level read capture (full-trace only): the server's per-stage
-        // plan/execution trace for this cue, and the extracted typed-graph per
-        // retrieved memory (a second recall with graph enrichment, matched to
-        // the measured hits by id). Both are extra round-trips, so they are
-        // gated on `BRAIN_EVAL_FULL_TRACE`; a failure warns and leaves the
-        // capture empty rather than failing the question.
-        let mut plan_trace: Option<PlanTrace> = None;
-        if arm == EvalArm::Measured && full_trace && !retrieval_failed {
-            plan_trace = self.capture_plan_trace(harness, instance).await;
-            self.attach_retrieved_graph(harness, instance, &mut retrieved)
-                .await;
-        }
-
-        // The summary result carries texts only (metrics read them); the
-        // run-report record carries the full `retrieved` alongside.
-        let retrieved_memory_contents: Vec<String> =
-            retrieved.iter().map(|m| m.text.clone()).collect();
-        let memories_retrieved = retrieved_memory_contents.len();
-        // Both judges are LLM calls scoring an ANSWER. In retrieval-only mode
-        // there is no answer, so there is nothing to grade — and a fabricated
-        // verdict would be worse than none: `Incorrect` would read as "the
-        // system got it wrong" in every report that aggregates accuracy.
-        // `NotJudged` keeps that population out of the accuracy denominator.
-        let judged = if self.config.retrieval_only {
-            JudgeResult {
-                question_id: instance.question_id.clone(),
-                verdict: Verdict::NotJudged,
-                score: Verdict::NotJudged.score(),
-                reasoning: "retrieval-only run: no answer synthesised, nothing judged".to_owned(),
-                // No judge ran, so grading cost a known nothing — not an
-                // unmeasured amount. A retrieval-only run's grading total is
-                // legitimately zero.
-                grading_tokens: Some(0),
-            }
-        } else {
-            self.judge_answer(instance, &system_answer).await
-        };
-        // Grade retrieval independently of synthesis: did Brain surface the
-        // memory that supports the gold answer? Skip on a retrieval error
-        // (nothing meaningful to grade).
-        let support = if retrieval_failed || self.config.retrieval_only {
-            SupportGrade::not_graded()
-        } else {
-            self.judge_support(instance, &retrieved_memory_contents)
+#[allow(clippy::too_many_arguments)]
+pub async fn run_question(
+    runner: &EvalRunner,
+    harness: &BrainEvalHarness,
+    instance: &EvalInstance,
+    arm: EvalArm,
+    shuffled_instance: Option<&EvalInstance>,
+    write_latency_ms: u64,
+    write_attempted: u64,
+    write_stored: u64,
+    write_deduplicated: u64,
+    ingestion_failed: bool,
+    full_trace: bool,
+) -> QuestionRun {
+    let recall = match arm {
+        EvalArm::None => Ok(RecallOutcome {
+            shape: AnswerShapeWire::Empty,
+            memories: Vec::new(),
+            latency_ms: 0,
+        }),
+        EvalArm::Measured => {
+            harness
+                .recall(&instance.question, runner.config.max_results)
                 .await
-        };
-        let context_supported = support.supported;
-        // What this question cost to grade: both judge calls, since both are
-        // LLM calls made for this question alone.
-        let judge_tokens = add_grading_tokens(judged.grading_tokens, support.grading_tokens);
-
-        // Attribute a non-correct answer to the stage that lost it. Skip
-        // attribution on an infrastructure retrieval failure — that is not a
-        // model/retrieval quality signal.
-        // Attribution asks "which stage lost this answer?", which presumes an
-        // answer was graded. Without a verdict it cannot be computed, so it is
-        // absent rather than guessed.
-        let fail_stage = if retrieval_failed || self.config.retrieval_only {
-            None
-        } else {
-            FailStage::attribute(
-                matches!(judged.verdict, Verdict::Correct),
-                memories_retrieved,
-                context_supported,
-            )
-        };
-
-        let result = QuestionResult {
-            question_id: instance.question_id.clone(),
-            question_type: instance.question_type,
-            dataset_category: instance.dataset_category.clone(),
-            question: instance.question.clone(),
-            ground_truth: instance.answer.clone(),
-            system_answer,
-            answer_kind,
-            verdict: judged.verdict,
-            score: judged.score,
-            write_latency_ms,
-            read_latency_ms,
-            // Still `0`: the SDK reports no server-side token counts. The
-            // harness's own synthesis spend is a separate category and goes
-            // in `synth_tokens`, not here.
-            tokens_write: 0,
-            tokens_read: 0,
-            synth_tokens,
-            memories_retrieved,
-            retrieved_memory_contents,
-            judge_reasoning: judged.reasoning,
-            context_supported,
-            context_support_reasoning: support.reasoning,
-            ingestion_failed,
-            retrieval_failed,
-            write_attempted,
-            write_stored,
-            write_deduplicated,
-        };
-        QuestionRun {
-            result,
-            retrieved,
-            fail_stage,
-            plan_trace,
-            judge_tokens,
         }
+        EvalArm::Oracle => {
+            harness
+                .recall(oracle_cue(instance), runner.config.max_results)
+                .await
+        }
+        EvalArm::Shuffled => {
+            harness
+                .recall(
+                    shuffled_instance.map_or(instance.question.as_str(), oracle_cue),
+                    runner.config.max_results,
+                )
+                .await
+        }
+    };
+
+    // Keep the FULL retrieved memories, not just their text — the run
+    // report captures every scored field the SDK returned.
+    let (
+        answer_kind,
+        mut retrieved,
+        read_latency_ms,
+        retrieval_failed,
+        system_answer,
+        synth_tokens,
+    ) = match recall {
+        Ok(outcome) => {
+            let answer_kind = outcome.answer_kind();
+            let retrieved: Vec<RetrievedMemory> = outcome
+                .memories
+                .iter()
+                .map(RetrievedMemory::from_wire)
+                .collect();
+            let latency = outcome.latency_ms;
+            // Retrieval-only: the ranked list is already captured
+            // above, and every retrieval metric is computed from it
+            // plus the ground truth. Synthesis is pure downstream
+            // cost here, so it does not run.
+            let synth = if runner.config.retrieval_only {
+                SynthOutput {
+                    answer: String::new(),
+                    tokens: None,
+                }
+            } else {
+                runner.synth_answer(instance, &outcome).await
+            };
+            (
+                answer_kind,
+                retrieved,
+                latency,
+                false,
+                synth.answer,
+                synth.tokens,
+            )
+        }
+        Err(e) => {
+            warn!(
+                question_id = %instance.question_id,
+                error = %e,
+                "recall failed; recording as retrieval_failed",
+            );
+            (AnswerKind::Error, Vec::new(), 0, true, String::new(), None)
+        }
+    };
+
+    // Stage-level read capture (full-trace only): the server's per-stage
+    // plan/execution trace for this cue, and the extracted typed-graph per
+    // retrieved memory (a second recall with graph enrichment, matched to
+    // the measured hits by id). Both are extra round-trips, so they are
+    // gated on `BRAIN_EVAL_FULL_TRACE`; a failure warns and leaves the
+    // capture empty rather than failing the question.
+    let mut plan_trace: Option<PlanTrace> = None;
+    if arm == EvalArm::Measured && full_trace && !retrieval_failed {
+        plan_trace = capture::capture_plan_trace(runner, harness, instance).await;
+        capture::attach_retrieved_graph(runner, harness, instance, &mut retrieved).await;
+    }
+
+    // The summary result carries texts only (metrics read them); the
+    // run-report record carries the full `retrieved` alongside.
+    let retrieved_memory_contents: Vec<String> = retrieved.iter().map(|m| m.text.clone()).collect();
+    let memories_retrieved = retrieved_memory_contents.len();
+    // Both judges are LLM calls scoring an ANSWER. In retrieval-only mode
+    // there is no answer, so there is nothing to grade — and a fabricated
+    // verdict would be worse than none: `Incorrect` would read as "the
+    // system got it wrong" in every report that aggregates accuracy.
+    // `NotJudged` keeps that population out of the accuracy denominator.
+    let judged = if runner.config.retrieval_only {
+        JudgeResult {
+            question_id: instance.question_id.clone(),
+            verdict: Verdict::NotJudged,
+            score: Verdict::NotJudged.score(),
+            reasoning: "retrieval-only run: no answer synthesised, nothing judged".to_owned(),
+            // No judge ran, so grading cost a known nothing — not an
+            // unmeasured amount. A retrieval-only run's grading total is
+            // legitimately zero.
+            grading_tokens: Some(0),
+        }
+    } else {
+        runner.judge_answer(instance, &system_answer).await
+    };
+    // Grade retrieval independently of synthesis: did Brain surface the
+    // memory that supports the gold answer? Skip on a retrieval error
+    // (nothing meaningful to grade).
+    let support = if retrieval_failed || runner.config.retrieval_only {
+        SupportGrade::not_graded()
+    } else {
+        runner
+            .judge_support(instance, &retrieved_memory_contents)
+            .await
+    };
+    let context_supported = support.supported;
+    // What this question cost to grade: both judge calls, since both are
+    // LLM calls made for this question alone.
+    let judge_tokens = add_grading_tokens(judged.grading_tokens, support.grading_tokens);
+
+    // Attribute a non-correct answer to the stage that lost it. Skip
+    // attribution on an infrastructure retrieval failure — that is not a
+    // model/retrieval quality signal.
+    // Attribution asks "which stage lost this answer?", which presumes an
+    // answer was graded. Without a verdict it cannot be computed, so it is
+    // absent rather than guessed.
+    let fail_stage = if retrieval_failed || runner.config.retrieval_only {
+        None
+    } else {
+        FailStage::attribute(
+            matches!(judged.verdict, Verdict::Correct),
+            memories_retrieved,
+            context_supported,
+        )
+    };
+
+    let result = QuestionResult {
+        question_id: instance.question_id.clone(),
+        question_type: instance.question_type,
+        dataset_category: instance.dataset_category.clone(),
+        question: instance.question.clone(),
+        ground_truth: instance.answer.clone(),
+        system_answer,
+        answer_kind,
+        verdict: judged.verdict,
+        score: judged.score,
+        write_latency_ms,
+        read_latency_ms,
+        // Still `0`: the SDK reports no server-side token counts. The
+        // harness's own synthesis spend is a separate category and goes
+        // in `synth_tokens`, not here.
+        tokens_write: 0,
+        tokens_read: 0,
+        synth_tokens,
+        memories_retrieved,
+        retrieved_memory_contents,
+        judge_reasoning: judged.reasoning,
+        context_supported,
+        context_support_reasoning: support.reasoning,
+        ingestion_failed,
+        retrieval_failed,
+        write_attempted,
+        write_stored,
+        write_deduplicated,
+    };
+    QuestionRun {
+        result,
+        retrieved,
+        fail_stage,
+        plan_trace,
+        judge_tokens,
     }
 }
 
-/// The full output of [`EvalRunner::run_question`]: the summary result plus
+/// The full output of [`run_question`]: the summary result plus
 /// the run-report extras (full retrieved memories + attributed fail stage).
-pub(super) struct QuestionRun {
-    pub(super) result: QuestionResult,
-    pub(super) retrieved: Vec<RetrievedMemory>,
-    pub(super) fail_stage: Option<FailStage>,
-    pub(super) plan_trace: Option<PlanTrace>,
+pub struct QuestionRun {
+    result: QuestionResult,
+    retrieved: Vec<RetrievedMemory>,
+    fail_stage: Option<FailStage>,
+    plan_trace: Option<PlanTrace>,
     /// Harness-side LLM tokens grading this question cost — the verdict call
     /// and the support call added.
     ///
@@ -226,7 +223,37 @@ pub(super) struct QuestionRun {
     /// `BenchmarkMeta::judge_token_total` and that is the only place it
     /// currently surfaces. Publishing it per question needs a field on
     /// `QuestionResult`, whose construction sites span ten files.
-    pub(super) judge_tokens: Option<u64>,
+    judge_tokens: Option<u64>,
+}
+
+impl QuestionRun {
+    /// Borrow the summary for this question's arm ledger.
+    pub fn result(&self) -> &QuestionResult {
+        &self.result
+    }
+
+    /// Measured grading spend, or None when either call was unmeasured.
+    pub fn judge_tokens(&self) -> Option<u64> {
+        self.judge_tokens
+    }
+
+    /// Move read evidence into its report record and retain the result summary.
+    pub fn into_record_and_result(self) -> (QuestionRecord, QuestionResult) {
+        let Self {
+            result,
+            retrieved,
+            fail_stage,
+            plan_trace,
+            judge_tokens: _,
+        } = self;
+        let record = QuestionRecord {
+            result: result.clone(),
+            retrieved,
+            fail_stage,
+            plan_trace,
+        };
+        (record, result)
+    }
 }
 
 /// Add two grading-cost figures under the convention on
@@ -244,7 +271,7 @@ fn add_grading_tokens(verdict: Option<u64>, support: Option<u64>) -> Option<u64>
 /// own accumulator a lifetime total while this is per report — see that
 /// method's reconciliation note. Within one pass the two agree.
 #[derive(Clone, Copy, Default)]
-pub(super) struct GradingSpend {
+pub struct GradingSpend {
     tokens: u64,
     /// Set once any question's cost could not be established. While it is set
     /// the sum is a floor, so [`Self::total`] withholds a number rather than
@@ -255,7 +282,7 @@ pub(super) struct GradingSpend {
 
 impl GradingSpend {
     /// Fold one question's grading cost in.
-    pub(super) fn push(&mut self, question: Option<u64>) {
+    pub fn push(&mut self, question: Option<u64>) {
         match question {
             Some(n) => self.tokens = self.tokens.saturating_add(n),
             None => self.unmeasured = true,
@@ -263,7 +290,7 @@ impl GradingSpend {
     }
 
     /// Fold in the spend accumulated by one conversation's task.
-    pub(super) fn merge(&mut self, other: Self) {
+    pub fn merge(&mut self, other: Self) {
         self.tokens = self.tokens.saturating_add(other.tokens);
         self.unmeasured |= other.unmeasured;
     }
@@ -271,7 +298,7 @@ impl GradingSpend {
     /// Tokens this report's grading billed, or `None` when the figure would be
     /// a floor. `Some(0)` is a real answer: a heuristic or retrieval-only run
     /// grades without a model and genuinely spends nothing.
-    pub(super) fn total(self) -> Option<u64> {
+    pub fn total(self) -> Option<u64> {
         (!self.unmeasured).then_some(self.tokens)
     }
 }
@@ -293,22 +320,11 @@ fn oracle_cue(instance: &EvalInstance) -> &str {
 /// This makes the mutation arm reproducible and ensures a non-self memory
 /// source whenever the run has more than one instance.
 #[must_use]
-pub(super) fn shuffled_index(index: usize, instance_count: usize) -> Option<usize> {
+pub fn shuffled_index(index: usize, instance_count: usize) -> Option<usize> {
     if instance_count < 2 {
         None
     } else {
         Some((index + 1) % instance_count)
-    }
-}
-
-/// The one place `AnswerKindWire` (wire type) converts to `AnswerKind`
-/// (eval-only type, adds the `Error` state the wire can't represent) —
-/// keeps `core` free of any SDK dependency.
-fn answer_kind_from_wire(kind: AnswerKindWire) -> AnswerKind {
-    match kind {
-        AnswerKindWire::Single => AnswerKind::Single,
-        AnswerKindWire::Many => AnswerKind::Many,
-        AnswerKindWire::None => AnswerKind::None,
     }
 }
 
@@ -317,11 +333,7 @@ fn answer_kind_from_wire(kind: AnswerKindWire) -> AnswerKind {
 /// summary. Best-effort: a failed page is logged and stops the walk, never
 /// aborts the run. `stored` is what ingest reported writing for this
 /// conversation, used for a MATCH/MISMATCH cross-check.
-pub(super) async fn verify_memory_list(
-    client: &brain_db_sdk::BrainClient,
-    conv_key: &str,
-    stored: u64,
-) {
+pub async fn verify_memory_list(client: &brain_db_sdk::BrainClient, conv_key: &str, stored: u64) {
     const PAGE: u32 = 100;
     let mut cursor: Vec<u8> = Vec::new();
     let mut texts: Vec<String> = Vec::new();
@@ -477,5 +489,77 @@ mod grading_spend_tests {
     #[test]
     fn a_report_with_no_graded_questions_totals_zero() {
         assert_eq!(GradingSpend::default().total(), Some(0));
+    }
+}
+
+#[cfg(test)]
+mod question_run_tests {
+    use super::*;
+    use crate::bench::core::instance::QuestionType;
+    use crate::bench::runner::ingest::failed_question_result;
+
+    fn outcome(judge_tokens: Option<u64>) -> QuestionRun {
+        let instance = EvalInstance {
+            question_id: "q1".into(),
+            question: "Where?".into(),
+            answer: "Acme".into(),
+            question_type: QuestionType::SingleHop,
+            dataset_category: None,
+            conversation_id: None,
+            sessions: Vec::new(),
+        };
+        QuestionRun {
+            result: failed_question_result(&instance, "read refused".into(), false),
+            retrieved: vec![RetrievedMemory {
+                memory_id: "42".into(),
+                text: "evidence".into(),
+                similarity_score: 0.5,
+                fused_score: 0.25,
+                rerank_score: None,
+                confidence: 0.75,
+                contributing_retrievers: vec!["semantic".into()],
+                graph: None,
+            }],
+            fail_stage: Some(FailStage::WrongAnswerSupportUnknown),
+            plan_trace: Some(PlanTrace {
+                trace_text: "trace evidence".into(),
+                total_latency_ms: 1.5,
+            }),
+            judge_tokens,
+        }
+    }
+
+    #[test]
+    fn question_run_transfer_preserves_error_and_evidence_without_copying_memories() {
+        let run = outcome(None);
+        let memories = run.retrieved.as_ptr();
+        assert_eq!(run.result().question_id, "q1");
+        assert!(run.result().retrieval_failed);
+        let mut spend = GradingSpend::default();
+        spend.push(run.judge_tokens());
+        let (record, result) = run.into_record_and_result();
+        assert_eq!(spend.total(), None);
+        assert_eq!(record.retrieved.as_ptr(), memories);
+        assert_eq!(record.retrieved[0].memory_id, "42");
+        assert!(matches!(
+            record.fail_stage,
+            Some(FailStage::WrongAnswerSupportUnknown)
+        ));
+        assert_eq!(record.plan_trace.unwrap().trace_text, "trace evidence");
+        assert_eq!(record.result.question_id, result.question_id);
+        assert_eq!(record.result.judge_reasoning, "read refused");
+        assert!(result.retrieval_failed);
+    }
+
+    #[test]
+    fn question_run_transfer_keeps_measured_zero_distinct_from_unknown() {
+        for expected in [Some(0), Some(9), None] {
+            let run = outcome(expected);
+            let mut spend = GradingSpend::default();
+            spend.push(run.judge_tokens());
+            let (_record, result) = run.into_record_and_result();
+            assert_eq!(spend.total(), expected);
+            assert_eq!(result.answer_kind, AnswerKind::Error);
+        }
     }
 }

@@ -18,14 +18,17 @@ use brain_eval::blackbox::acceptance::{run_acceptance, AcceptanceConfig};
 use brain_eval::blackbox::namespace_wide::run_namespace_wide;
 use brain_eval::blackbox::soak::{run_soak, SoakConfig};
 
+use crate::args::{resolve_endpoint, ReclaimLatencyArgs, ReclaimMode};
 use crate::console::print_metrics;
+use brain_eval::blackbox::scale::{prepare_reclaim_corpus, run_reclaim_latency};
+use brain_eval::client::{admin::AdminClient, auth::KeyMinter};
 
 /// `brain-eval matrix` — inspect every dataset without a server or ingestion.
 ///
 /// An `UNAVAILABLE` row names the path it looked at, so the resolved root is
 /// printed above the table: a row is only evidence of a missing dataset once
 /// the reader knows which directory was consulted.
-pub(crate) fn matrix_cmd() -> ExitCode {
+pub fn matrix_cmd() -> ExitCode {
     let datasets_dir = match brain_eval::bench::datasets_dir() {
         Ok(resolved) => resolved,
         Err(error) => {
@@ -53,10 +56,13 @@ pub(crate) fn matrix_cmd() -> ExitCode {
 /// `probe` — targets an already-running server by default (DEFAULT_ENDPOINT
 /// `127.0.0.1:9090`, i.e. the `just docker-serve` Brain on the persistent
 /// `brain-data` volume; override with `--endpoint` / `BRAIN_EVAL_ENDPOINT`).
-/// Self-booting a throwaway `brain:latest` container (full pipeline, models
-/// from the `brain-models` volume, LLM key from `BRAIN__LLM__API_KEY`, torn
-/// down after) is opt-in only — `--self-boot` / `BRAIN_EVAL_SELF_BOOT=1` —
-/// so a run never silently writes to an anonymous volume.
+/// External servers must have LLM credentials registered for the namespaces
+/// the run writes to. Use `--self-boot` / `BRAIN_EVAL_SELF_BOOT=1` to boot a
+/// throwaway `brain:latest` container. Set `BRAIN_EMBED_OPENAI_KEY` for
+/// embeddings and `BRAIN__LLM__API_KEY` for namespace registration.
+/// [`ServerHandle::start_docker`] registers the LLM key through an in-container
+/// loopback relay on one extra published port. The key stays out of the
+/// container's environment and launch arguments.
 ///
 /// `benchmark = None` → single controlled write+read (a correctness gate).
 /// `Some(name)` → staged per-stage run; the report is the deliverable, so
@@ -65,10 +71,7 @@ pub(crate) fn matrix_cmd() -> ExitCode {
 /// and stops at the cap). A file-backed benchmark resolves its datasets
 /// directory exactly as a benchmark run does, so a probe and a run read the
 /// same corpus.
-pub(crate) async fn probe_cmd(
-    benchmark: Option<&str>,
-    external_endpoint: Option<SocketAddr>,
-) -> ExitCode {
+pub async fn probe_cmd(benchmark: Option<&str>, external_endpoint: Option<SocketAddr>) -> ExitCode {
     use brain_eval::client::{DockerServerOpts, KeyMinter, ServerHandle};
 
     // Validate the benchmark name before booting anything.
@@ -116,18 +119,12 @@ pub(crate) async fn probe_cmd(
             (ep, KeyMinter::from_external_env(ep), None, metrics)
         }
         None => {
-            println!("brain-eval :: booting brain:latest in Docker (no --endpoint given)…");
+            println!("brain-eval :: booting brain:latest in Docker (--self-boot)…");
             // Default arena (256MiB) is ample — even a 400-turn conversation
             // plus HyPE question vectors uses <10MB of arena. Keeping it small
             // leaves headroom for the embed + GLiNER models under Docker
             // Desktop's memory ceiling.
-            let opts = DockerServerOpts {
-                // Development only: opens a loopback-peered relay so the
-                // namespace LLM credential can be registered. Without it the
-                // image refuses ENCODE and neither Extractor nor Hype runs.
-                dev_credential_shim: true,
-                ..DockerServerOpts::default()
-            };
+            let opts = DockerServerOpts::default();
             // The image publishes its metrics plane (9091) at 19091 on the host.
             let metrics: SocketAddr = "127.0.0.1:19091"
                 .parse()
@@ -137,7 +134,7 @@ pub(crate) async fn probe_cmd(
                 Err(e) => {
                     eprintln!("error: could not boot docker server: {e}");
                     eprintln!(
-                        "  need: BRAIN__LLM__API_KEY set, the `brain:latest` image, and the `brain-models` volume"
+                        "  need: BRAIN_EMBED_OPENAI_KEY for embeddings, BRAIN__LLM__API_KEY for namespace registration, the `brain:latest` image, and the `brain-models` volume"
                     );
                     return ExitCode::from(1);
                 }
@@ -221,7 +218,7 @@ fn acceptance_config(endpoint: SocketAddr, full: bool) -> AcceptanceConfig {
 /// (alias `--scale`) selects the reference-hardware full-scale config,
 /// which additionally reaches the storage-footprint and kill-during-write
 /// chaos gates — far too heavy for an emulated dev container.
-pub(crate) async fn acceptance_cmd(endpoint: SocketAddr, full: bool) -> ExitCode {
+pub async fn acceptance_cmd(endpoint: SocketAddr, full: bool) -> ExitCode {
     println!(
         "brain-eval :: v1.0 acceptance{}",
         if full { " (full-scale)" } else { "" }
@@ -260,7 +257,7 @@ pub(crate) async fn acceptance_cmd(endpoint: SocketAddr, full: bool) -> ExitCode
 /// the sibling-space answers the baseline cannot reach. Equal scores exit
 /// non-zero even when every question was answered, because nothing was then
 /// shown to be unlocked.
-pub(crate) async fn namespace_wide_cmd(endpoint: SocketAddr) -> ExitCode {
+pub async fn namespace_wide_cmd(endpoint: SocketAddr) -> ExitCode {
     println!("brain-eval :: namespace-wide RECALL scenario");
     println!("  endpoint  : {endpoint}");
     println!();
@@ -319,7 +316,7 @@ fn planned_samples(cfg: &SoakConfig) -> u64 {
 /// compare samples against each other and report PASS when a run gave them
 /// too few to compare, so a shortened reference run says on stdout how many
 /// samples it will take and that a pass is not a stability result.
-pub(crate) async fn soak_cmd(endpoint: SocketAddr, reference: bool) -> ExitCode {
+pub async fn soak_cmd(endpoint: SocketAddr, reference: bool) -> ExitCode {
     let secs: Option<u64> = std::env::var("BRAIN_EVAL_SOAK_SECS")
         .ok()
         .and_then(|s| s.parse().ok());
@@ -372,7 +369,7 @@ pub(crate) async fn soak_cmd(endpoint: SocketAddr, reference: bool) -> ExitCode 
 /// from a streamed per-question results file. The runner streams every
 /// graded question to `<output_dir>/<id>-<ts>.partial.jsonl` as it goes,
 /// so even an interrupted run leaves a complete record to summarize.
-pub(crate) fn summary_cmd(rest: &[String]) -> ExitCode {
+pub fn summary_cmd(rest: &[String]) -> ExitCode {
     let Some(path) = rest.iter().find(|a| !a.starts_with("--")) else {
         eprintln!("usage: brain-eval summary <partial.jsonl>");
         return ExitCode::from(2);
@@ -423,6 +420,79 @@ pub(crate) fn summary_cmd(rest: &[String]) -> ExitCode {
          Read them from the run's own report.)"
     );
     ExitCode::SUCCESS
+}
+
+/// Usage for the reclaim command, including all resolved defaults.
+pub fn reclaim_usage() -> &'static str {
+    "usage: brain-eval reclaim-latency [--endpoint HOST:PORT] \
+             (--prepare [--memories N] [--spaces K] | --recall-space UUID [options])\n\
+             Preparation defaults: --memories 200000 --spaces 8\n\
+             Rates (requests/s): --recall-rate 100 --encode-rate 0\n\
+             Durations (seconds): --warmup-secs 60 --baseline-secs 120 --reclaim-secs 120 \
+             --cooldown-secs 60 --reclaim-every-secs 1\n\
+             Other options: --max-in-flight 64 --max-p99-ratio 1.2 \
+             --metrics-endpoint HOST:PORT --json"
+}
+
+pub async fn reclaim_latency_cmd(args: &[String]) -> ExitCode {
+    if args
+        .iter()
+        .any(|arg| matches!(arg.as_str(), "--help" | "-h"))
+    {
+        println!("{}", reclaim_usage());
+        return ExitCode::SUCCESS;
+    }
+
+    let options = match ReclaimLatencyArgs::parse(args) {
+        Ok(options) => options,
+        Err(error) => {
+            eprintln!("error: {error}");
+            return ExitCode::from(2);
+        }
+    };
+    let endpoint = resolve_endpoint(options.endpoint());
+    let minter = KeyMinter::from_external_env(endpoint);
+    let space = match options.mode() {
+        ReclaimMode::Prepare { memories, spaces } => {
+            return match prepare_reclaim_corpus(endpoint, &minter, memories, spaces).await {
+                Ok(space) => {
+                    println!("Prepared corpus. Run with --recall-space {space}");
+                    ExitCode::SUCCESS
+                }
+                Err(error) => {
+                    eprintln!("error: corpus preparation failed: {error}");
+                    ExitCode::from(1)
+                }
+            };
+        }
+        ReclaimMode::Measure { recall_space } => recall_space,
+    };
+
+    let admin = AdminClient::from_external_env(endpoint);
+    match run_reclaim_latency(endpoint, &minter, &admin, space, options.config()).await {
+        Ok(report) => {
+            if options.json() {
+                match serde_json::to_string_pretty(&report) {
+                    Ok(json) => println!("{json}"),
+                    Err(error) => {
+                        eprintln!("error: could not serialize reclaim latency report: {error}");
+                        return ExitCode::from(1);
+                    }
+                }
+            } else {
+                print!("{}", report.to_text());
+            }
+            if report.recall_p99_pass() {
+                ExitCode::SUCCESS
+            } else {
+                ExitCode::from(1)
+            }
+        }
+        Err(error) => {
+            eprintln!("error: reclaim latency run failed: {error}");
+            ExitCode::from(1)
+        }
+    }
 }
 
 #[cfg(test)]

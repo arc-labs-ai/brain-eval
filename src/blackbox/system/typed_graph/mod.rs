@@ -58,7 +58,7 @@ pub use statement_depth::statement_depth;
 /// Built-in `Person` entity type id, seeded by the `brain:` system schema
 /// at byte zero (see `crates/brain-metadata/src/system_schema/schema.brain`).
 /// Source order in that file pins it: `Person = EntityTypeId(1)`.
-pub(crate) const PERSON_TYPE_ID: u32 = 1;
+const PERSON_TYPE_ID: u32 = 1;
 
 /// Create a `Person` entity under `canonical`, returning its id.
 ///

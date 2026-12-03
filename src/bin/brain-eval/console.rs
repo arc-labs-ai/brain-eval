@@ -9,10 +9,7 @@ use brain_eval::bench::RunConfig;
 
 /// Apply the same selection order as the runner so the preflight describes
 /// the resolved run rather than the unfiltered dataset.
-pub(crate) fn select_instances(
-    instances: &[EvalInstance],
-    config: &RunConfig,
-) -> Vec<EvalInstance> {
+pub fn select_instances(instances: &[EvalInstance], config: &RunConfig) -> Vec<EvalInstance> {
     let filtered = instances.iter().filter(|instance| {
         config
             .question_types
@@ -32,7 +29,7 @@ pub(crate) fn select_instances(
 }
 
 /// Print a compact, non-interactive estimate before the runner starts work.
-pub(crate) fn print_cost_preface(
+pub fn print_cost_preface(
     full_instance_count: usize,
     instances: &[EvalInstance],
     config: &RunConfig,
@@ -137,7 +134,7 @@ pub(crate) fn print_cost_preface(
     );
 }
 
-pub(crate) fn print_summary(report: &brain_eval::bench::report::BenchmarkReport) {
+pub fn print_summary(report: &brain_eval::bench::report::BenchmarkReport) {
     println!("=== {} ===", report.meta.benchmark_name);
     print_metrics(&report.metrics);
 }
@@ -146,7 +143,7 @@ pub(crate) fn print_summary(report: &brain_eval::bench::report::BenchmarkReport)
 /// vs a set vs honest abstention — how the router actually behaves), and
 /// the committed-answer precision (the hard invariant: never confidently
 /// wrong).
-pub(crate) fn print_metrics(m: &brain_eval::bench::score::metrics::EvalMetrics) {
+pub fn print_metrics(m: &brain_eval::bench::score::metrics::EvalMetrics) {
     let format_accuracy = |value: Option<f64>, precision: usize| {
         value.map_or_else(
             || "unavailable".to_owned(),
@@ -216,7 +213,7 @@ pub(crate) fn print_metrics(m: &brain_eval::bench::score::metrics::EvalMetrics) 
     );
 }
 
-pub(crate) fn print_usage() {
+pub fn print_usage() {
     eprintln!("{USAGE}");
 }
 
@@ -224,7 +221,7 @@ pub(crate) fn print_usage() {
 /// checked against the dispatch that has to resolve them. A name printed here
 /// and missing there exits 2 with "unknown benchmark" — the state `beam` was
 /// in.
-pub(crate) const USAGE: &str =
+pub const USAGE: &str =
     "usage: brain-eval <benchmark> [--endpoint HOST:PORT]\n\
          \n\
          benchmarks:\n\
@@ -243,10 +240,15 @@ pub(crate) const USAGE: &str =
          the same way and prints the directory it used.\n\
          \n\
          system commands:\n\
-         \x20 probe [bench]   stage-by-stage want-vs-got; self-boots brain:latest in Docker\n\
+         \x20 probe [bench]   stage-by-stage want-vs-got; connects to an existing server by default\n\
          \x20                 (no bench = one controlled write+read; bench = smoke|locomo|beam|longmemeval-s|dmr)\n\
-         \x20                 needs BRAIN__LLM__API_KEY; file datasets resolve as above;\n\
-         \x20                 BRAIN_EVAL_MAX_QUESTIONS caps it; --endpoint targets an external server\n\
+         \x20                 --endpoint selects the external server; --self-boot or BRAIN_EVAL_SELF_BOOT=1\n\
+         \x20                 explicitly boots a throwaway brain:latest container\n\
+         \x20                 self-boot requires BRAIN_EMBED_OPENAI_KEY for embeddings and\n\
+         \x20                 BRAIN__LLM__API_KEY for mandatory namespace credential registration\n\
+         \x20                 external namespaces also need registered LLM credentials\n\
+         \x20                 file datasets resolve as above; BRAIN_EVAL_MAX_QUESTIONS caps the run\n\
+         \x20 reclaim-latency open-loop recall and encode latency during reclaim (see --help)\n\
          \x20 acceptance      v1.0 acceptance suite (latency/throughput/recall/scenarios)\n\
          \x20                 --full (alias --scale) runs the reference-scale config\n\
          \x20                 (1M memories; adds the storage-footprint + chaos gates)\n\
@@ -289,7 +291,7 @@ pub(crate) const USAGE: &str =
 /// block. The block ends at the first blank line, so the system commands
 /// below it are not benchmarks and are not returned.
 #[cfg(test)]
-pub(crate) fn advertised_benchmarks(usage: &str) -> Vec<&str> {
+pub fn advertised_benchmarks(usage: &str) -> Vec<&str> {
     usage
         .lines()
         .skip_while(|line| line.trim() != "benchmarks:")
@@ -318,5 +320,18 @@ mod tests {
         // The block stops before the system commands.
         assert!(!names.contains(&"probe"), "{names:?}");
         assert!(!names.contains(&"meta-judge"), "{names:?}");
+    }
+
+    #[test]
+    fn help_contract_requires_explicit_self_boot_and_both_credentials() {
+        assert!(USAGE.contains("connects to an existing server by default"));
+        assert!(USAGE.contains("--self-boot or BRAIN_EVAL_SELF_BOOT=1"));
+        assert!(USAGE.contains("self-boot requires BRAIN_EMBED_OPENAI_KEY for embeddings"));
+        assert!(
+            USAGE.contains("BRAIN__LLM__API_KEY for mandatory namespace credential registration")
+        );
+        assert!(USAGE.contains("external namespaces also need registered LLM credentials"));
+        assert!(USAGE.contains("reclaim-latency"));
+        assert!(advertised_benchmarks(USAGE).contains(&"beam"));
     }
 }

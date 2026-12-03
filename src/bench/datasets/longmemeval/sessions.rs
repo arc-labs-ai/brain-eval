@@ -22,10 +22,7 @@ use super::wire::LmeTurn;
 ///
 /// The sort is stable, which matters for the 60 adjacent pairs in the file
 /// that share a timestamp exactly.
-pub(super) fn chronological_sessions(
-    sessions: Vec<Vec<LmeTurn>>,
-    dates: &[String],
-) -> Vec<Session> {
+pub fn chronological_sessions(sessions: Vec<Vec<LmeTurn>>, dates: &[String]) -> Vec<Session> {
     let stamps: Option<Vec<u64>> = if dates.len() == sessions.len() {
         dates.iter().map(|d| parse_longmemeval_date(d)).collect()
     } else {
@@ -47,14 +44,17 @@ pub(super) fn chronological_sessions(
             session_id: format!("session-{index}"),
             turns: turns
                 .into_iter()
-                .map(|turn| TurnRecord {
-                    role: turn.role,
-                    content: turn.content,
-                    // The session's date, as a structured event time, so the
-                    // server anchors a relative reference in the utterance
-                    // ("last Tuesday") to when the session happened rather
-                    // than to when the benchmark ingested it.
-                    occurred_at_unix_nanos: when,
+                .map(|turn| {
+                    let (role, content) = turn.into_parts();
+                    TurnRecord {
+                        role,
+                        content,
+                        // The session's date, as a structured event time, so the
+                        // server anchors a relative reference in the utterance
+                        // ("last Tuesday") to when the session happened rather
+                        // than to when the benchmark ingested it.
+                        occurred_at_unix_nanos: when,
+                    }
                 })
                 .collect(),
         })

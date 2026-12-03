@@ -2,8 +2,10 @@
 
 use std::time::Instant;
 
-use brain_db_sdk::wire::types::{AnswerKindWire, MemoryResult, RecallScopeWire};
+use brain_db_sdk::wire::types::{AnswerShapeWire, MemoryResult, RecallScopeWire};
 use brain_db_sdk::RecallBuilder;
+
+use crate::bench::core::outcome::AnswerKind;
 
 use super::{elapsed_ms, BrainEvalHarness, HarnessError};
 
@@ -41,35 +43,87 @@ impl BrainEvalHarness {
         let answer = self.client.recall(&request).await?;
         let latency_ms = elapsed_ms(start);
         Ok(RecallOutcome {
-            answer_kind: answer.answer_kind,
+            shape: answer.shape,
             memories: answer.memories,
             latency_ms,
         })
     }
 }
 
-/// Outcome of one [`BrainEvalHarness::recall`] call — the memories the
-/// server's smart router returned, tagged with the shape it chose.
-///
-/// `answer_kind` is the router's verdict: `Single` (exactly one memory),
-/// `Many` (a set), or `None` (it declined — `memories` is empty). The
-/// caller never sees a separate retrieval lane; the router has already
-/// decided what to surface.
+/// Outcome of one [`BrainEvalHarness::recall`] call.
 #[derive(Debug, Clone)]
 pub struct RecallOutcome {
     /// The shape of the answer the router returned.
-    pub answer_kind: AnswerKindWire,
-    /// The memories the router surfaced. Empty iff `answer_kind` is
-    /// `None`.
+    pub shape: AnswerShapeWire,
+    /// The memories the router surfaced.
     pub memories: Vec<MemoryResult>,
     /// Wall-clock time for the RECALL, in milliseconds.
     pub latency_ms: u64,
 }
 
 impl RecallOutcome {
-    /// The router declined — no memory answers this cue.
+    /// Classify the recall for eval.
+    #[must_use]
+    pub fn answer_kind(&self) -> AnswerKind {
+        answer_kind(self.shape, self.memories.len())
+    }
+
+    /// Whether the recall is classified as empty.
     #[must_use]
     pub fn is_abstention(&self) -> bool {
-        matches!(self.answer_kind, AnswerKindWire::None)
+        self.answer_kind() == AnswerKind::None
+    }
+}
+
+/// Classify a recall shape for eval, using the memory count for passages and unknown shapes.
+#[must_use]
+pub fn answer_kind(shape: AnswerShapeWire, memory_count: usize) -> AnswerKind {
+    match shape {
+        AnswerShapeWire::Singular | AnswerShapeWire::Scalar => AnswerKind::Single,
+        AnswerShapeWire::Set | AnswerShapeWire::Contested => AnswerKind::Many,
+        AnswerShapeWire::Empty => AnswerKind::None,
+        AnswerShapeWire::Passages | AnswerShapeWire::Unknown => match memory_count {
+            0 => AnswerKind::None,
+            1 => AnswerKind::Single,
+            _ => AnswerKind::Many,
+        },
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn recall_classification_preserves_eval_kinds() {
+        use AnswerKind::{Many, None, Single};
+        use AnswerShapeWire::{Contested, Empty, Passages, Scalar, Set, Singular, Unknown};
+
+        for (shape, count, expected) in [
+            (Passages, 0, None),
+            (Passages, 1, Single),
+            (Passages, 3, Many),
+            (Unknown, 0, None),
+            (Unknown, 1, Single),
+            (Unknown, 3, Many),
+            (Singular, 1, Single),
+            (Scalar, 0, Single),
+            (Set, 3, Many),
+            (Contested, 3, Many),
+            (Empty, 0, None),
+        ] {
+            assert_eq!(
+                answer_kind(shape, count),
+                expected,
+                "{shape:?} with {count} memories"
+            );
+        }
+
+        let outcome = RecallOutcome {
+            shape: Unknown,
+            memories: Vec::new(),
+            latency_ms: 0,
+        };
+        assert!(outcome.is_abstention());
     }
 }

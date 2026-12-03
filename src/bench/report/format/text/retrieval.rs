@@ -7,7 +7,7 @@ use std::io::Write;
 use super::values::format_ndcg;
 use crate::bench::report::shape::BenchmarkReport;
 
-pub(super) fn retrieval_block(f: &mut File, report: &BenchmarkReport) -> std::io::Result<()> {
+pub fn retrieval_block(f: &mut File, report: &BenchmarkReport) -> std::io::Result<()> {
     let m = &report.metrics;
     writeln!(f, "Retrieval quality")?;
     writeln!(f, "  Signal metric: {}", report.meta.signal_metric.label())?;

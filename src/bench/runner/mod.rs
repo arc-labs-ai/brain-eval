@@ -31,8 +31,9 @@ use tracing::warn;
 use self::assemble::{
     bracket_metric, bracket_value, dataset_bundles, incomplete_derivation_counts,
     memory_lifecycle_report, metrics_for_arm, question_counts, restore_instance_order,
+    write_reports,
 };
-use self::capture::{capture_conversation_graph, memory_graph_from_fetch};
+use self::capture::capture_conversation_graph;
 use self::guards::guard_repetitions;
 use self::ingest::{
     failed_question_result, failed_record, ingest_sessions, record_failed, ConvWrite,
@@ -50,6 +51,7 @@ use crate::bench::core::benchmark::{Benchmark, EvalError};
 use crate::bench::core::instance::{EvalInstance, QuestionType};
 use crate::bench::core::outcome::{JudgeResult, QuestionResult, SupportGrade};
 use crate::bench::report::baselines::CompetitorBaselines;
+use crate::bench::report::build_stability_report;
 use crate::bench::report::run_report::{
     ConversationWrite, DrainBarrierStats, ExtractionHealth, FailureAttribution, MemoryExtraction,
     QuestionRecord, ReadReport, RunMetadata, RunMode, RunReport, WriteReport,
@@ -58,7 +60,6 @@ use crate::bench::report::shape::{
     measured_at_or_below_floor, task_completeness, top_k_violation, ArmReport, BenchmarkMeta,
     BenchmarkReport, CapabilityBracket,
 };
-use crate::bench::report::stability::build_stability_report;
 use crate::bench::score::metrics::{compute_full_metrics, ConversationWriteCounts};
 use crate::bench::score::stats::{aggregate_stage_latency, StageLatencySample};
 use crate::bench::space_manifest::{ConversationIngest, CorpusFingerprint, SpaceManifest};
@@ -68,7 +69,7 @@ use crate::client::harness::{BrainEvalHarness, RecallOutcome};
 use crate::client::metrics::PrometheusMetrics;
 use brain_db_sdk::wire::types::WaitMode;
 
-use crate::bench::score::judge::Judge;
+use crate::bench::Judge;
 
 /// Wraps the optional `live-llm` answer synthesizer — the synthesis-side
 /// sibling of [`Judge`] (runner-local; only this module synthesizes).
@@ -175,11 +176,11 @@ impl EvalRunner {
         guard_repetitions(&self.config)?;
         if self.config.repetitions <= 1 {
             let (report, run_report) = self.run_once(benchmark).await?;
-            self.write_reports(&report, &run_report)
+            write_reports(self, &report, &run_report)
                 .map_err(|e| EvalError::Pipeline(format!("report write failed: {e}")))?;
             println!(
                 "{}",
-                crate::bench::report::format::text::capability_block(&report)
+                crate::bench::report::format::text::TextReporter::capability_block(&report)
             );
             return Ok(report);
         }
@@ -285,11 +286,11 @@ impl EvalRunner {
             self.config.stability_tolerance,
             self.config.repeat_scope,
         ));
-        self.write_reports(&report, &run_report)
+        write_reports(self, &report, &run_report)
             .map_err(|e| EvalError::Pipeline(format!("report write failed: {e}")))?;
         println!(
             "{}",
-            crate::bench::report::format::text::capability_block(&report)
+            crate::bench::report::format::text::TextReporter::capability_block(&report)
         );
         Ok(report)
     }
@@ -432,8 +433,8 @@ impl EvalRunner {
         let mut tracker = IncrementalTracker::new(&self.config.output_dir, &meta);
         println!(
             "eval: {} questions; streaming partial results to {}",
-            tracker.total,
-            tracker.path.display()
+            tracker.total(),
+            tracker.path().display()
         );
 
         // Read-only mode: reconnect to the spaces a prior `--persist-spaces`
@@ -682,7 +683,7 @@ impl EvalRunner {
                     },
                 )
                 .await;
-                let missing = ingest.missing_llm_credential;
+                let missing = ingest.missing_llm_credential();
                 (ConvWrite::from_ingest(ingest), missing)
             };
             let server_version = Some(harness.server_id().to_owned());
@@ -724,7 +725,7 @@ impl EvalRunner {
         // Merge in group order so a failure's questions land where the
         // benchmark put them, not where the scheduler finished them.
         ingest_outcomes.sort_by(|a, b| a.conv_key.cmp(&b.conv_key));
-        for o in ingest_outcomes {
+        for mut o in ingest_outcomes {
             if meta.server_version.starts_with("unknown") {
                 meta = meta.with_server_version(o.server_version.clone());
             }
@@ -743,15 +744,15 @@ impl EvalRunner {
                         pp.record_ingest(
                             &o.conv_key,
                             ConversationIngest {
-                                attempted: o.cw.attempted,
-                                stored: o.cw.stored,
-                                failed: o.cw.ingest_failed || o.failure.is_some(),
+                                attempted: o.cw.attempted(),
+                                stored: o.cw.stored(),
+                                failed: o.cw.ingest_failed() || o.failure.is_some(),
                             },
                         );
                     }
                 }
             }
-            declared_stages = merge_declared_stages(declared_stages, o.cw.declared_stages);
+            declared_stages = merge_declared_stages(declared_stages, o.cw.take_declared_stages());
             match (o.space_id, o.failure) {
                 (Some(space_id), None) => {
                     if !is_read_only {
@@ -839,10 +840,10 @@ impl EvalRunner {
                 let mut out = GroupOutcome {
                     conversation_write: None,
                     write_counts: ConversationWriteCounts {
-                        latency_ms: cw.latency_ms,
-                        attempted: cw.attempted,
-                        stored: cw.stored,
-                        deduplicated: cw.deduplicated,
+                        latency_ms: cw.latency_ms(),
+                        attempted: cw.attempted(),
+                        stored: cw.stored(),
+                        deduplicated: cw.deduplicated(),
                     },
                     questions: Vec::with_capacity(idxs.len()),
                     arm_results: BTreeMap::new(),
@@ -892,7 +893,7 @@ impl EvalRunner {
 
                 // ---- MEMORY_LIST verification (opt-in) ----
                 if self.config.verify_memory_list {
-                    verify_memory_list(harness.client(), conv_key, cw.stored).await;
+                    verify_memory_list(harness.client(), conv_key, cw.stored()).await;
                 }
 
                 // ---- per-question retrieval + judging ----
@@ -902,36 +903,28 @@ impl EvalRunner {
                 if !self.config.verify_memory_list {
                     for &idx in idxs {
                         for &arm in &self.config.arms {
-                            let run = self
-                            .run_question(
+                            let run = read::run_question(
+                                self,
                                 &harness,
                                 &instances[idx],
                                 arm,
                                 shuffled_index(idx, instances.len()).and_then(|i| instances.get(i)),
-                                cw.latency_ms,
-                                cw.attempted,
-                                cw.stored,
-                                cw.deduplicated,
-                                cw.ingest_failed,
+                                cw.latency_ms(),
+                                cw.attempted(),
+                                cw.stored(),
+                                cw.deduplicated(),
+                                cw.ingest_failed(),
                                 full_trace,
                             )
                             .await;
                             // Every arm is graded, so every arm's grading is
                             // billed: counting only the measured arm would
                             // report a fraction of what the run actually spent.
-                            out.grading.push(run.judge_tokens);
-                            out.arm_results.entry(arm).or_default().push(run.result.clone());
+                            out.grading.push(run.judge_tokens());
+                            out.arm_results.entry(arm).or_default().push(run.result().clone());
                             if arm == EvalArm::Measured {
-                                out.questions.push((
-                                    idx,
-                                    QuestionRecord {
-                                        result: run.result.clone(),
-                                        retrieved: run.retrieved,
-                                        fail_stage: run.fail_stage,
-                                        plan_trace: run.plan_trace,
-                                    },
-                                    run.result,
-                                ));
+                                let (record, result) = run.into_record_and_result();
+                                out.questions.push((idx, record, result));
                             }
                         }
                     }
@@ -951,61 +944,56 @@ impl EvalRunner {
                     } else {
                         None
                     };
-                    let memory_extractions = graph_capture
-                        .as_ref()
-                        .map(|capture| {
-                            vec![MemoryExtraction {
-                                // GRAPH_FETCH is a conversation-wide export,
-                                // not a lookup for one stored memory. Keep it
-                                // in the existing report envelope with an
-                                // explicit conversation key rather than
-                                // pretending the graph belongs to one id.
-                                memory_id: format!("conversation:{conv_key}"),
-                                graph: memory_graph_from_fetch(capture),
-                            }]
-                        })
-                        .unwrap_or_default();
+                    let (memory_extractions, extraction_capture_complete, extraction_capture_error) =
+                        match graph_capture {
+                            Some(capture) => {
+                                let complete = capture.is_complete();
+                                let (graph, error) = capture.into_graph_and_error();
+                                (
+                                    vec![MemoryExtraction {
+                                        // The export is conversation-wide, not one stored memory.
+                                        memory_id: format!("conversation:{conv_key}"), graph,
+                                    }], complete, error,
+                                )
+                            }
+                            None => (Vec::new(), false, None),
+                        };
                     out.conversation_write = Some(ConversationWrite {
                         conversation_id: conv_key.to_owned(),
                         space_id: uuid::Uuid::from_bytes(harness.space_id())
                             .hyphenated()
                             .to_string(),
-                        write_latency_ms: cw.latency_ms,
-                        attempted: cw.attempted,
-                        stored: cw.stored,
-                        deduplicated: cw.deduplicated,
+                        write_latency_ms: cw.latency_ms(),
+                        attempted: cw.attempted(),
+                        stored: cw.stored(),
+                        deduplicated: cw.deduplicated(),
                         stored_memory_ids: cw
-                            .stored_ids
+                            .stored_ids()
                             .iter()
                             .map(ToString::to_string)
                             .collect(),
                         memory_extractions,
                         memory_lifecycles: cw
-                            .memory_lifecycles
+                            .memory_lifecycles()
                             .iter()
                             .map(memory_lifecycle_report)
                             .collect(),
-                        completion_observation_incomplete: cw.completion_observation_incomplete,
+                        completion_observation_incomplete: cw.completion_observation_incomplete(),
                         pending_stage_count: cw
-                            .memory_lifecycles
+                            .memory_lifecycles()
                             .iter()
                             .map(|lifecycle| lifecycle.pending_stages.len())
                             .sum(),
                         unobserved_pending_stage_count: cw
-                            .memory_lifecycles
+                            .memory_lifecycles()
                             .iter()
                             .map(|lifecycle| {
                                 lifecycle.unobserved_pending_stage_count()
                             })
                             .sum(),
-                        ingest_failed: cw.ingest_failed,
-                        extraction_capture_complete: graph_capture
-                            .as_ref()
-                            .map(|capture| capture.complete)
-                            .unwrap_or(false),
-                        extraction_capture_error: graph_capture
-                            .as_ref()
-                            .and_then(|capture| capture.error.clone()),
+                        ingest_failed: cw.ingest_failed(),
+                        extraction_capture_complete,
+                        extraction_capture_error,
                     });
                 }
 
@@ -1161,9 +1149,9 @@ impl EvalRunner {
         meta.task_completeness.ingest_failure_cause = ingest_failure_cause;
         let derivation = incomplete_derivation_counts(&conversation_writes);
         meta.task_completeness.incomplete_derivation = derivation.total();
-        meta.task_completeness.incomplete_derivation_failed = derivation.failed;
-        meta.task_completeness.incomplete_derivation_timed_out = derivation.timed_out;
-        meta.task_completeness.incomplete_derivation_unobserved = derivation.unobserved;
+        meta.task_completeness.incomplete_derivation_failed = derivation.failed();
+        meta.task_completeness.incomplete_derivation_timed_out = derivation.timed_out();
+        meta.task_completeness.incomplete_derivation_unobserved = derivation.unobserved();
         if ingest_failed_conversations > 0 {
             meta.task_completeness.meets_publication_bar = false;
         }

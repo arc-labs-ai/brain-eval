@@ -55,7 +55,7 @@ pub fn pending_by_worker(m: &PrometheusMetrics) -> Vec<(&'static str, f64)> {
 }
 
 /// Workers with work still queued, rendered for a message or a log field.
-pub(super) fn busy_label(busy: &[(&'static str, f64)]) -> String {
+pub fn busy_label(busy: &[(&'static str, f64)]) -> String {
     busy.iter()
         .map(|(w, v)| format!("{w} {v}"))
         .collect::<Vec<_>>()

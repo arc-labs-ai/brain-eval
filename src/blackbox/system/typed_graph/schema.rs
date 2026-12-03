@@ -63,12 +63,12 @@ async fn run(endpoint: SocketAddr) -> Result<ScenarioOutcome, HarnessError> {
     let up = h
         .client()
         .upload_schema(&SchemaUploadRequest {
+            scope: SchemaScope::Namespace,
             schema_document: doc.clone(),
             dry_run: false,
             allow_breaking: false,
             request_id: new_id(),
             act_as: None,
-            scope: SchemaScope::Namespace,
         })
         .await?;
 
@@ -136,9 +136,9 @@ async fn run(endpoint: SocketAddr) -> Result<ScenarioOutcome, HarnessError> {
     let valid = h
         .client()
         .validate_schema(&SchemaValidateRequest {
+            scope: SchemaScope::Namespace,
             schema_document: doc.clone(),
             act_as: None,
-            scope: SchemaScope::Namespace,
         })
         .await?;
     if !valid.validation_errors.is_empty() {
@@ -159,9 +159,9 @@ async fn run(endpoint: SocketAddr) -> Result<ScenarioOutcome, HarnessError> {
     let invalid = h
         .client()
         .validate_schema(&SchemaValidateRequest {
+            scope: SchemaScope::Namespace,
             schema_document: bad_doc,
             act_as: None,
-            scope: SchemaScope::Namespace,
         })
         .await?;
 

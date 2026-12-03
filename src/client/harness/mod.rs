@@ -24,6 +24,7 @@ use brain_db_sdk::wire::types::WireUuid;
 use brain_db_sdk::{BrainClient, BrainError};
 
 use crate::client::auth::MintError;
+use crate::client::CredentialError;
 
 mod connect;
 mod ingest;
@@ -31,7 +32,7 @@ mod recall;
 mod stages;
 
 pub use ingest::IngestOutcome;
-pub use recall::RecallOutcome;
+pub use recall::{answer_kind, RecallOutcome};
 pub use stages::{
     MemoryStageCompletion, MemoryWriteLifecycle, MemoryWriteStage, ENV_STAGE_SUBSCRIBE,
 };
@@ -46,6 +47,9 @@ pub enum HarnessError {
     /// Minting a data-plane key failed.
     #[error("key mint failed: {0}")]
     Mint(#[from] MintError),
+    /// Configuring or registering a namespace LLM credential failed.
+    #[error("namespace credential setup failed: {0}")]
+    Credential(#[from] CredentialError),
 }
 
 /// One driver bound to one space.

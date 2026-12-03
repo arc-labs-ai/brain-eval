@@ -27,9 +27,11 @@ use brain_db_sdk::{BrainClient, EncodeBuilder, RecallBuilder};
 use crate::blackbox::latency::{millis, percentile};
 use crate::client::harness::HarnessError;
 
+pub mod open_loop;
 pub mod recall;
 mod targets;
 pub mod throughput;
+pub use open_loop::{prepare_reclaim_corpus, run_reclaim_latency, OpenLoopConfig, OpenLoopReport};
 pub use recall::{no_regression, run_recall_quality, RecallQualityReport, RecallTargets};
 pub use targets::{Targets, VerbTarget};
 pub use throughput::{

@@ -69,7 +69,26 @@ pub use pin::{
 
 use std::path::Path;
 
-use crate::bench::core::benchmark::EvalError;
+use crate::bench::core::benchmark::{Benchmark, EvalError};
+
+/// Every benchmark this crate ships, in matrix order.
+///
+/// The one registry of them. A dataset absent from here is absent from the
+/// offline matrix and from the cross-dataset declaration checks in
+/// [`crate::bench::datasets`], so it ships without either.
+fn all_benchmarks() -> [Box<dyn Benchmark>; 9] {
+    [
+        Box::new(crate::bench::datasets::smoke::SmokeBenchmark),
+        Box::new(crate::bench::datasets::lexical_stress::LexicalStressBenchmark),
+        Box::new(crate::bench::datasets::paraphrase_stress::ParaphraseStressBenchmark),
+        Box::new(crate::bench::datasets::supersession_stress::SupersessionStressBenchmark),
+        Box::new(crate::bench::datasets::rule_execution::RuleExecutionBenchmark),
+        Box::new(crate::bench::datasets::dmr::DmrBenchmark),
+        Box::new(crate::bench::datasets::longmemeval::LongMemEvalS),
+        Box::new(crate::bench::datasets::locomo::LocomoBenchmark),
+        Box::new(crate::bench::datasets::beam::BeamBenchmark),
+    ]
+}
 
 /// Read a dataset file's bytes. Distinguishes a genuinely-missing file
 /// ([`EvalError::DatasetNotFound`]) from any other IO failure —
@@ -77,7 +96,7 @@ use crate::bench::core::benchmark::EvalError;
 /// surface as [`EvalError::ParseError`] rather than being misreported as
 /// "dataset not found". Shared by every file-backed loader
 /// ([`beam`], [`dmr`], [`locomo`], [`longmemeval`]).
-pub(crate) fn read_dataset_file(path: &Path) -> Result<Vec<u8>, EvalError> {
+fn read_dataset_file(path: &Path) -> Result<Vec<u8>, EvalError> {
     std::fs::read(path).map_err(|e| {
         if e.kind() == std::io::ErrorKind::NotFound {
             EvalError::DatasetNotFound {
@@ -92,20 +111,45 @@ pub(crate) fn read_dataset_file(path: &Path) -> Result<Vec<u8>, EvalError> {
     })
 }
 
-/// Hash the exact bytes loaded from disk so a report identifies the data that
-/// was actually evaluated, rather than only naming a dataset release.
-#[must_use]
-pub(crate) fn sha256_hex(bytes: &[u8]) -> String {
+mod digest {
     use sha2::{Digest, Sha256};
-    let digest = Sha256::digest(bytes);
-    digest.iter().map(|byte| format!("{byte:02x}")).collect()
+
+    /// SHA256 of the exact source bytes used by an evaluation artifact.
+    pub struct ContentDigest {
+        bytes: [u8; 32],
+    }
+
+    impl ContentDigest {
+        /// Compute the digest of the supplied bytes.
+        #[must_use]
+        pub fn from_bytes(bytes: &[u8]) -> Self {
+            let digest = Sha256::digest(bytes);
+            let mut hash_bytes = [0; 32];
+            hash_bytes.copy_from_slice(&digest);
+            Self { bytes: hash_bytes }
+        }
+
+        /// Consume the digest into 64 lowercase hexadecimal characters.
+        #[must_use]
+        pub fn into_hex(self) -> String {
+            const HEX: &[u8; 16] = b"0123456789abcdef";
+            let mut encoded = String::with_capacity(64);
+            for byte in self.bytes {
+                encoded.push(char::from(HEX[usize::from(byte >> 4)]));
+                encoded.push(char::from(HEX[usize::from(byte & 0x0f)]));
+            }
+            encoded
+        }
+    }
 }
+
+pub use digest::ContentDigest;
 
 /// Parse one JSON value per non-empty, non-`#`-comment line — the
 /// row-oriented JSONL shape some dataset releases ship instead of a
 /// single JSON array. A parse failure reports the 1-based line number so
 /// a malformed row is easy to find in a 500+ line release file.
-pub(crate) fn parse_jsonl<T: serde::de::DeserializeOwned>(
+fn parse_jsonl<T: serde::de::DeserializeOwned>(
     text: &str,
     path: &Path,
 ) -> Result<Vec<T>, EvalError> {
@@ -126,23 +170,50 @@ pub(crate) fn parse_jsonl<T: serde::de::DeserializeOwned>(
 
 #[cfg(test)]
 mod hash_tests {
-    use super::sha256_hex;
+    use super::ContentDigest;
+
+    #[test]
+    fn content_digest_matches_standard_sha256_lowercase_hex() {
+        for (bytes, expected) in [
+            (
+                b"".as_slice(),
+                "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+            ),
+            (
+                b"abc".as_slice(),
+                "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad",
+            ),
+        ] {
+            let encoded = ContentDigest::from_bytes(bytes).into_hex();
+            assert_eq!(encoded, expected);
+            assert_eq!(encoded.len(), 64);
+            assert!(encoded
+                .bytes()
+                .all(|byte| byte.is_ascii_hexdigit() && !byte.is_ascii_uppercase()));
+        }
+    }
 
     #[test]
     fn identical_dataset_bytes_have_stable_hashes() {
-        assert_eq!(sha256_hex(b"same"), sha256_hex(b"same"));
+        assert_eq!(
+            ContentDigest::from_bytes(b"same").into_hex(),
+            ContentDigest::from_bytes(b"same").into_hex()
+        );
     }
 
     #[test]
     fn changed_dataset_bytes_have_different_hashes() {
-        assert_ne!(sha256_hex(b"before"), sha256_hex(b"after"));
+        assert_ne!(
+            ContentDigest::from_bytes(b"before").into_hex(),
+            ContentDigest::from_bytes(b"after").into_hex()
+        );
     }
 }
 
 /// What every dataset must declare consistently about how it can be graded.
 #[cfg(test)]
 mod declaration_tests {
-    use crate::bench::datasets::matrix::all_benchmarks;
+    use super::all_benchmarks;
     use crate::bench::score::metrics::SignalMetric;
 
     /// A benchmark may be graded without composing an answer exactly when its

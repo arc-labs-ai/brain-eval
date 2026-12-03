@@ -17,7 +17,7 @@ use crate::bench::report::stability::{stability_scope_note, UNGATED_FIGURES};
 /// raises the column for every line in the block, not for its own line alone.
 const STABILITY_LABEL_FLOOR: usize = 18;
 
-pub(super) fn summary_block(f: &mut File, report: &BenchmarkReport) -> std::io::Result<()> {
+pub fn summary_block(f: &mut File, report: &BenchmarkReport) -> std::io::Result<()> {
     let m = &report.metrics;
     writeln!(f, "Summary")?;
     writeln!(f, "-------")?;
@@ -178,7 +178,7 @@ pub(super) fn summary_block(f: &mut File, report: &BenchmarkReport) -> std::io::
     Ok(())
 }
 
-pub(super) fn latency_block(f: &mut File, report: &BenchmarkReport) -> std::io::Result<()> {
+pub fn latency_block(f: &mut File, report: &BenchmarkReport) -> std::io::Result<()> {
     let m = &report.metrics;
     writeln!(f, "Latency (ms)")?;
     writeln!(
@@ -232,7 +232,7 @@ pub(super) fn latency_block(f: &mut File, report: &BenchmarkReport) -> std::io::
     Ok(())
 }
 
-pub(super) fn tokens_block(f: &mut File, report: &BenchmarkReport) -> std::io::Result<()> {
+pub fn tokens_block(f: &mut File, report: &BenchmarkReport) -> std::io::Result<()> {
     let m = &report.metrics;
     writeln!(f)?;
     // `unavailable` beside a figure is not noise: each of these is gated

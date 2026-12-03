@@ -8,10 +8,10 @@ use crate::bench::core::instance::QuestionType;
 /// Phrased as a statement of unavailability because the judge's rule for this
 /// type reads "the reference indicates the information is unavailable, mark
 /// correct ONLY if the system declined or said it does not know".
-pub(super) const ADVERSARIAL_REFUSAL: &str =
+pub const ADVERSARIAL_REFUSAL: &str =
     "No information available: the conversation does not support this question.";
 
-pub(super) fn map_category(cat: Option<u8>) -> QuestionType {
+pub fn map_category(cat: Option<u8>) -> QuestionType {
     match cat {
         Some(1) => QuestionType::MultiHop,
         Some(2) => QuestionType::Temporal,

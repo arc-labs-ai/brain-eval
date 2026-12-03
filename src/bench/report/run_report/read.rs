@@ -218,4 +218,48 @@ mod tests {
         assert!((g.statements[0].confidence - 0.91).abs() < 1e-6);
         assert_eq!(g.relations[0].object, "Acme Corporation");
     }
+
+    #[test]
+    fn unknown_retriever_survives_wire_projection_and_json() {
+        use brain_db_sdk::wire::types::{MemoryKindWire, MemoryResult, RetrieverNameWire};
+
+        let wire = MemoryResult {
+            memory_id: 42,
+            text: "retained memory".into(),
+            similarity_score: 0.5,
+            confidence: 0.75,
+            salience: 0.5,
+            kind: MemoryKindWire::Episodic,
+            space_id: [0; 16],
+            session_id: 0,
+            created_at_unix_nanos: 0,
+            last_accessed_at_unix_nanos: 0,
+            edges: None,
+            contributing_retrievers: vec![
+                RetrieverNameWire::from_raw(254),
+                RetrieverNameWire::Semantic,
+            ],
+            fused_score: 0.5,
+            rerank_score: None,
+            salience_initial: 0.5,
+            access_count: 0,
+            lsn: 0,
+            flags: 0,
+            consolidated_at_unix_nanos: None,
+            occurred_at_unix_nanos: None,
+            edges_out_count: 0,
+            edges_in_count: 0,
+            graph: None,
+        };
+        let projected = RetrievedMemory::from_wire(&wire);
+        let json = serde_json::to_value(&projected).unwrap();
+        assert_eq!(
+            json["contributing_retrievers"],
+            serde_json::json!(["unknown", "semantic"])
+        );
+        assert_eq!(json["memory_id"], "42");
+        assert!(json["rerank_score"].is_null());
+        let restored: RetrievedMemory = serde_json::from_value(json).unwrap();
+        assert_eq!(restored.contributing_retrievers, ["unknown", "semantic"]);
+    }
 }

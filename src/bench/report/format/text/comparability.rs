@@ -7,7 +7,7 @@ use std::io::Write;
 use crate::bench::report::format::honesty::drain_caveat;
 use crate::bench::report::shape::BenchmarkReport;
 
-pub(super) fn comparability_block(f: &mut File, report: &BenchmarkReport) -> std::io::Result<()> {
+pub fn comparability_block(f: &mut File, report: &BenchmarkReport) -> std::io::Result<()> {
     writeln!(f, "Comparability")?;
     writeln!(f, "-------------")?;
     writeln!(f, "dataset     : {}", report.comparability.dataset_id)?;

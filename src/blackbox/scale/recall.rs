@@ -17,8 +17,8 @@
 
 use brain_db_sdk::{BrainClient, EncodeBuilder, RecallBuilder};
 
+use crate::client::clamp_top_k;
 use crate::client::harness::HarnessError;
-use crate::client::limits::clamp_top_k;
 
 /// Targets the substrate commits to (default-tuned index).
 #[derive(Debug, Clone, Copy)]

@@ -8,6 +8,7 @@ use brain_db_sdk::wire::types::WireUuid;
 use brain_db_sdk::{Auth, BrainClient, ClientConfig};
 
 use crate::client::auth::KeyMinter;
+use crate::client::CredentialRegistrar;
 
 use super::{BrainEvalHarness, HarnessError};
 
@@ -43,7 +44,11 @@ impl BrainEvalHarness {
         space_id: WireUuid,
         namespace: impl Into<String>,
     ) -> Result<Self, HarnessError> {
+        let registrar = CredentialRegistrar::from_env(addr)?;
         let minter = KeyMinter::from_external_env(addr).with_namespace(namespace);
+        if let Some(registrar) = registrar {
+            registrar.register(&minter).await?;
+        }
         Self::connect_minted(&minter, addr, space_id).await
     }
 
@@ -83,5 +88,49 @@ impl BrainEvalHarness {
         config.request_timeout = Some(REQUEST_TIMEOUT);
         let client = BrainClient::connect_with(addr, config).await?;
         Ok(Self { client, space_id })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::process::Command;
+
+    use crate::client::CredentialError;
+
+    use super::*;
+
+    #[test]
+    fn connect_in_namespace_reports_missing_credential_key() {
+        const CHILD: &str = "BRAIN_EVAL_HARNESS_MISSING_KEY_TEST_CHILD";
+        if std::env::var_os(CHILD).is_none() {
+            let status = Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    "client::harness::connect::tests::connect_in_namespace_reports_missing_credential_key",
+                ])
+                .env(CHILD, "1")
+                .env(CredentialRegistrar::ENV_CREDENTIAL_PORT, "1")
+                .env_remove("BRAIN__LLM__API_KEY")
+                .status()
+                .unwrap();
+            assert!(
+                status.success(),
+                "isolated credential test failed: {status}"
+            );
+            return;
+        }
+
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .build()
+            .unwrap();
+        let result = runtime.block_on(BrainEvalHarness::connect_in_namespace(
+            "127.0.0.1:1".parse().unwrap(),
+            brain_db_sdk::new_id(),
+            "test_namespace",
+        ));
+        let Err(error @ HarnessError::Credential(CredentialError::MissingKey)) = result else {
+            panic!("expected the missing namespace credential key error");
+        };
+        assert!(error.to_string().contains("BRAIN__LLM__API_KEY"));
     }
 }

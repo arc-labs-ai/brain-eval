@@ -1,6 +1,6 @@
 [package]
 name = "brain-eval"
-version = "0.1.2"
+version = "0.1.3"
 edition = "2021"
 rust-version = "1.95"
 license = "Apache-2.0"
@@ -24,34 +24,24 @@ publish = false
 default = []
 # Enables LLM-as-judge + LLM answer synthesis. Off by default — real LLM
 # calls cost money and require a live API key. Build/run with `--features
-# live-llm` and the single shared `BRAIN__LLM__API_KEY` (provider derived
-# from the model id) to opt in; the runner falls back to the heuristic
-# judge when the feature is off or no key is set.
+# live-llm` and set `BRAIN__LLM__API_KEY` for the evaluator's judge and
+# synthesizer (provider derived from the model id). The Docker harness
+# registers it for each namespace through a loopback relay, without putting
+# it in container environment or launch arguments. The runner falls back to the
+# heuristic judge when the feature is off or no key is set.
 live-llm = []
 
 # ----------------------------------------------------------------------------
-# Dependency on the SDK — and ONLY the SDK.
+# SDK dependency
 #
-# brain-eval is a black-box client: it drives a running brain-server purely
-# over the wire through the published Rust SDK, never the substrate's
-# internal crates. Wire types it needs (MemoryResult, MemoryKindWire, the
-# id aliases) are re-exported from `brain_db_sdk::wire`. This keeps the
-# eval rig decoupled from substrate internals — the whole point of the
-# repo split.
-#
-# There is deliberately no `[patch.crates-io]` override here: the lock resolves
-# brain-db-sdk from crates.io, so a bare clone builds with no sibling checkout.
-# To build against a local SDK, add the patch and run `cargo update` — then
-# revert both before committing, or CI fails on a patch path it cannot see.
-# brain-eval's only SDK-family dependency is brain-db-sdk itself (no
-# brain-edge), so there is no second consumer whose resolution needs unifying.
-#
-# If you do add the patch, keep its version compatible with the requirement: a
-# patch whose version cannot satisfy it is silently ignored by Cargo (it only
-# warns "patch ... was not used in the crate graph") and the registry copy is
-# used instead. The published SDK is 0.4.5, which satisfies `0.4`.
+# The eval uses only SDK wire APIs, never server internals. The committed
+# sibling patch supplies the matching namespace-credential wire contract.
+# Keep its package version compatible with the 0.4 requirement and verify
+# that Cargo resolves the sibling SDK rather than the registry copy.
 # ----------------------------------------------------------------------------
 
+[patch.crates-io]
+brain-db-sdk = { path = "../brain-sdk/rust" }
 
 [dependencies]
 brain-db-sdk = "0.4"
@@ -59,6 +49,7 @@ brain-db-sdk = "0.4"
 tokio = { version = "1", features = ["rt-multi-thread", "net", "io-util", "macros", "signal", "time", "sync", "process"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
+hdrhistogram = { version = "7.6.0", default-features = false }
 uuid = { version = "1.7", features = ["v7", "serde"] }
 thiserror = "1"
 tracing = "0.1"

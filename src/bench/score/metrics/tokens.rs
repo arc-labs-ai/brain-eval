@@ -102,7 +102,7 @@ pub struct TokenStats {
     pub synth_total: TokenMetric,
 }
 
-pub(super) fn compute_token_stats(results: &[QuestionResult]) -> TokenStats {
+pub fn compute_token_stats(results: &[QuestionResult]) -> TokenStats {
     // A SIDE THAT TOTALS ZERO IS UNMEASURED, NOT FREE.
     //
     // `QuestionResult::tokens_write` / `tokens_read` are plain `u64`, so they

@@ -20,7 +20,7 @@ const REQUEST_TIMEOUT: Duration = Duration::from_secs(60);
 /// Measure one verb: run its setup, fan out `clients` workers for the
 /// window, then aggregate. Setup failure is recorded in the result (as an
 /// error or timeout) rather than aborting the whole run.
-pub(super) async fn measure_verb(
+pub async fn measure_verb(
     endpoint: SocketAddr,
     token: &str,
     verb: TputVerb,

@@ -36,7 +36,7 @@ use crate::client::drain::DrainVerdict;
 /// publishes the mean, never the points. A change to that scale makes this
 /// arithmetic wrong, and `scored_points_follow_the_scorers_scale` is what
 /// fails when it does.
-pub(super) fn scored_points(correct: usize, partial: usize) -> f64 {
+pub fn scored_points(correct: usize, partial: usize) -> f64 {
     correct as f64 + partial as f64 * 0.5
 }
 
@@ -53,7 +53,7 @@ pub(super) fn scored_points(correct: usize, partial: usize) -> f64 {
 /// Correct↔Incorrect flips, and conv-26's 0.4925 re-reads as 0.1759 under it.
 /// Comparable arithmetic over incomparable grades is still not comparable.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(super) enum ScoringRegime {
+pub enum ScoringRegime {
     /// No answer was graded, so no regime applies and there is no figure of
     /// ours at all.
     NotMeasured,
@@ -91,7 +91,7 @@ pub(super) enum ScoringRegime {
 impl ScoringRegime {
     /// Classify the regime from the verdict counts and the judge that produced
     /// them.
-    pub(super) fn of(correct: usize, partial: usize, graded: usize, judge_type: &str) -> Self {
+    pub fn of(correct: usize, partial: usize, graded: usize, judge_type: &str) -> Self {
         if graded == 0 {
             return Self::NotMeasured;
         }
@@ -110,7 +110,7 @@ impl ScoringRegime {
 
     /// Whether this regime forbids the figure being quoted against a published
     /// number.
-    pub(super) const fn refuses(self) -> bool {
+    pub const fn refuses(self) -> bool {
         matches!(
             self,
             Self::BinaryHeuristic { .. } | Self::PartialCredit { .. }
@@ -119,7 +119,7 @@ impl ScoringRegime {
 
     /// The sentence that has to sit beside the figure, in the same words in
     /// every medium.
-    pub(super) fn statement(self) -> String {
+    pub fn statement(self) -> String {
         match self {
             Self::NotMeasured => {
                 "not measured — no answer was graded, so no scoring regime applies".to_owned()
@@ -178,7 +178,7 @@ fn partial_share(partial_points: f64, points: f64) -> f64 {
 /// read-scope or unrepeated run is a canary however its answers were graded,
 /// so a report whose regime clears can still be refused here.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(super) enum Blocker {
+pub enum Blocker {
     /// The protocol conditions do not permit comparing this run with another.
     Protocol,
     /// A task failed, or the write path was never proven settled.
@@ -190,7 +190,7 @@ pub(super) enum Blocker {
 impl Blocker {
     /// The gates an assembled report fails, in the order a report states them.
     /// Empty only when all three pass.
-    pub(super) fn of(report: &BenchmarkReport) -> Vec<Self> {
+    pub fn of(report: &BenchmarkReport) -> Vec<Self> {
         let mut blockers = Vec::new();
         if !report.is_cross_comparable() {
             blockers.push(Self::Protocol);
@@ -205,7 +205,7 @@ impl Blocker {
     }
 
     /// What this gate refuses, in the same words in every medium.
-    pub(super) const fn claim(self) -> &'static str {
+    pub const fn claim(self) -> &'static str {
         match self {
             Self::Protocol => "the protocol is not cross-comparable",
             Self::PublicationBar => "the run misses the publication bar",
@@ -217,7 +217,7 @@ impl Blocker {
 
     /// Where in the report a reader finds the detail, so each medium can mark a
     /// line identifier up in its own way.
-    pub(super) const fn detail(self) -> BlockerDetail {
+    pub const fn detail(self) -> BlockerDetail {
         match self {
             Self::Protocol => BlockerDetail::Line {
                 line: "verdict",
@@ -234,7 +234,7 @@ impl Blocker {
 
 /// Where a blocker's detail is printed, which is what a reader is sent to.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(super) enum BlockerDetail {
+pub enum BlockerDetail {
     /// A line printed under the identifier `line`, which `states` what the
     /// blocker only names.
     Line {
@@ -252,7 +252,7 @@ pub(super) enum BlockerDetail {
 ///
 /// `clauses` are `Blocker`s already rendered in the medium's own markup, in
 /// the order `Blocker::of` produced them.
-pub(super) fn quotation_refusal(clauses: &[String]) -> String {
+pub fn quotation_refusal(clauses: &[String]) -> String {
     format!(
         "our figure above must NOT be quoted against the rows below — {}.",
         clauses.join("; ")
@@ -267,7 +267,7 @@ pub(super) fn quotation_refusal(clauses: &[String]) -> String {
 /// rate those rows report. The RUN is the other, and it is the one that fires
 /// in practice, which is why a cleared regime still carries `blocked`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(super) enum CompetitorComparison {
+pub enum CompetitorComparison {
     /// Nothing was graded, so there is no figure of ours to compare with the
     /// rows at all — and therefore nothing for the gates to refuse.
     NothingGraded,
@@ -293,7 +293,7 @@ pub(super) enum CompetitorComparison {
 impl CompetitorComparison {
     /// Classify the comparison from the verdict counts, the run-level gates,
     /// and whether the report carries a question-sampling interval.
-    pub(super) fn of(
+    pub fn of(
         correct: usize,
         partial: usize,
         graded: usize,
@@ -318,7 +318,7 @@ impl CompetitorComparison {
 
     /// The label a medium puts on the sentence when the regime itself refuses
     /// the comparison; `None` when the sentence is a plain note.
-    pub(super) const fn refusal_label(self) -> Option<&'static str> {
+    pub const fn refusal_label(self) -> Option<&'static str> {
         match self {
             Self::PartialCredit { .. } => Some("not apples-to-apples"),
             Self::NothingGraded | Self::Binary { .. } => None,
@@ -334,7 +334,7 @@ impl CompetitorComparison {
     /// only one that invites the comparison, so it is the only one that points
     /// at them — and it points rather than restating, or one report prints the
     /// same interval twice.
-    pub(super) fn statement(self) -> String {
+    pub fn statement(self) -> String {
         match self {
             Self::NothingGraded => {
                 "scoring: nothing in this run was graded, so there is no figure \
@@ -395,7 +395,7 @@ impl CompetitorComparison {
 ///
 /// Identical in every medium: the sentence states what the write path was
 /// observed to do, and nothing in it is markup.
-pub(super) fn drain_caveat(drain: &DrainBarrierStats) -> String {
+pub fn drain_caveat(drain: &DrainBarrierStats) -> String {
     match drain.verdict {
         // No scrape succeeded, so the pipeline was not observed slow — it was
         // not observed. "A floor, not a measurement" would be a claim this run
@@ -777,7 +777,8 @@ mod shared_judgement_tests {
 
     use super::{drain_caveat, Blocker, ScoringRegime};
     use crate::bench::config::RepeatScope;
-    use crate::bench::report::format::html::{esc, HtmlReporter};
+    use crate::bench::report::format::esc;
+    use crate::bench::report::format::html::HtmlReporter;
     use crate::bench::report::format::text::TextReporter;
     use crate::bench::report::format::Reporter;
     use crate::bench::report::run_report::DrainBarrierStats;

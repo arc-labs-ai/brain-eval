@@ -208,7 +208,7 @@ fn default_brain_eval_version() -> String {
     env!("CARGO_PKG_VERSION").to_owned()
 }
 
-pub(super) fn default_signal_metric() -> SignalMetric {
+pub fn default_signal_metric() -> SignalMetric {
     SignalMetric::ContextRecall
 }
 

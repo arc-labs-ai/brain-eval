@@ -13,7 +13,7 @@ const ABSTENTION_SUFFIX: &str = "_abs";
 /// abstention; the `question_type` of an abstention row is the dimension the
 /// question *would* have had, and taking that at face value files 30 results
 /// under four wrong headings.
-pub(super) fn map_question_type(question_id: &str, raw: &str) -> QuestionType {
+pub fn map_question_type(question_id: &str, raw: &str) -> QuestionType {
     if question_id.ends_with(ABSTENTION_SUFFIX) {
         return QuestionType::Abstention;
     }

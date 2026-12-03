@@ -4,7 +4,7 @@
 /// Opt into retrieval-only runs. See [`RunConfig::retrieval_only`].
 ///
 /// [`RunConfig::retrieval_only`]: super::RunConfig::retrieval_only
-pub(super) const ENV_RETRIEVAL_ONLY: &str = "BRAIN_EVAL_RETRIEVAL_ONLY";
+pub const ENV_RETRIEVAL_ONLY: &str = "BRAIN_EVAL_RETRIEVAL_ONLY";
 
 /// Escape hatch for reusing an unfingerprinted space manifest. See
 /// [`RunConfig::allow_unverified_spaces`].
@@ -16,7 +16,7 @@ pub const ENV_ALLOW_UNVERIFIED_SPACES: &str = "BRAIN_EVAL_ALLOW_UNVERIFIED_SPACE
 ///
 /// Absent, empty, and anything unrecognised all read as off: a safety
 /// default must not be disabled by a typo.
-pub(super) fn env_flag(var: &str) -> bool {
+pub fn env_flag(var: &str) -> bool {
     matches!(
         std::env::var(var)
             .unwrap_or_default()

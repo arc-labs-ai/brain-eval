@@ -78,7 +78,7 @@ pub const UNGATED_FIGURES: &[(&str, &str)] = &[
 ];
 
 /// State exactly which source of variance a stability figure bounds.
-pub(crate) const fn stability_verdict_label(scope: RepeatScope, stable: bool) -> &'static str {
+pub const fn stability_verdict_label(scope: RepeatScope, stable: bool) -> &'static str {
     match (scope, stable) {
         (RepeatScope::Read, true) => "read-stable only — bounds read variance over a single ingest; does NOT bound run-to-run ingest variance; do not quote as reproducible",
         (RepeatScope::Read, false) => "UNSTABLE or UNREPEATED — read repetitions bound only read variance over a single ingest; run-to-run ingest variance NOT covered; do not quote",
@@ -98,7 +98,7 @@ pub(crate) const fn stability_verdict_label(scope: RepeatScope, stable: bool) ->
 /// `repetitions` must be [`StabilityReport::repetitions`]. It is NOT
 /// `Comparability::repetitions`, which reads `1` on a stability run because
 /// the published report comes from that run's single ingest pass.
-pub(crate) fn stability_scope_note(scope: RepeatScope, repetitions: usize) -> String {
+pub fn stability_scope_note(scope: RepeatScope, repetitions: usize) -> String {
     let scope_clause = match scope {
         RepeatScope::Read => "read-scope figures bound read variance over a single ingest; they do NOT bound run-to-run ingest variance; do not quote as reproducible".to_owned(),
         RepeatScope::Full => format!("each figure is an ingest band across {repetitions} full ingests"),
@@ -151,7 +151,7 @@ const fn signal_figure(metric: SignalMetric) -> &'static str {
 /// `reports[0]` is the run whose metrics are published, so the
 /// question-sampling interval is computed from its per-question scores. The
 /// repetition figures span all of them.
-pub(crate) fn build_stability_report(
+pub fn build_stability_report(
     reports: &[BenchmarkReport],
     tolerance: f64,
     scope: RepeatScope,

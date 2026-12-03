@@ -40,7 +40,7 @@ async fn server() -> ServerHandle {
 }
 
 #[tokio::test]
-#[ignore = "requires docker + a brain:<tag> image + the model volume"]
+#[ignore = "Docker mode requires Docker, a brain:<tag> image, the brain-models volume, BRAIN_EMBED_OPENAI_KEY, and BRAIN__LLM__API_KEY"]
 async fn core_scenarios_all_pass() {
     let server = server().await;
     let outcomes = run_core_scenarios(server.endpoint()).await;

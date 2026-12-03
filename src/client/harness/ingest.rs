@@ -10,8 +10,8 @@ use crate::client::drain::DeclaredStageLedger;
 use crate::client::turn::TurnRecord;
 
 use super::stages::{
-    drain_stage_events, drain_stage_events_until_settled, pending_in_flight,
-    stage_subscription_enabled, MemoryWriteLifecycle,
+    drain_stage_events, drain_stage_events_until_settled, lifecycle_from_response,
+    pending_in_flight, stage_subscription_enabled, MemoryWriteLifecycle,
 };
 use super::{elapsed_ms, wall_clock_nanos, BrainEvalHarness, HarnessError};
 
@@ -102,7 +102,7 @@ impl BrainEvalHarness {
             }
             let resp = self.client.encode(&request).await?;
             let returned_at_unix_nanos = wall_clock_nanos();
-            memory_lifecycles.push(MemoryWriteLifecycle::from_response(
+            memory_lifecycles.push(lifecycle_from_response(
                 resp.memory_id,
                 resp.lsn,
                 &turn.content,

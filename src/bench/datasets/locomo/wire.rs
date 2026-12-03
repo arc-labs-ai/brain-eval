@@ -11,7 +11,7 @@ use super::category::{map_category, ADVERSARIAL_REFUSAL};
 use super::sessions::build_sessions;
 
 #[derive(Debug, Deserialize)]
-pub(super) struct LocomoSample {
+pub struct LocomoSample {
     #[serde(default = "default_sample_id")]
     sample_id: String,
     /// The `conversation` object mixes `session_<N>` turn arrays with
@@ -25,14 +25,21 @@ pub(super) struct LocomoSample {
 }
 
 #[derive(Debug, Deserialize)]
-pub(super) struct LocomoTurn {
-    pub(super) speaker: String,
-    pub(super) text: String,
+pub struct LocomoTurn {
+    speaker: String,
+    text: String,
     // Per-turn timestamp when present; otherwise the session-level
     // `session_<N>_date_time` is used. Stamped into the ingested text so
     // temporal questions have an absolute date to retrieve.
     #[serde(default)]
-    pub(super) date_time: Option<String>,
+    date_time: Option<String>,
+}
+
+impl LocomoTurn {
+    /// Consume the raw turn's speaker, text and optional timestamp.
+    pub fn into_parts(self) -> (String, String, Option<String>) {
+        (self.speaker, self.text, self.date_time)
+    }
 }
 
 #[derive(Debug, Deserialize)]
@@ -81,7 +88,7 @@ impl LocomoSample {
     ///
     /// Returns the reason the conversation could not be read, prefixed with
     /// the sample id.
-    pub(super) fn expand_into(self, out: &mut Vec<EvalInstance>) -> Result<(), String> {
+    pub fn expand_into(self, out: &mut Vec<EvalInstance>) -> Result<(), String> {
         let conv_id = self.sample_id.clone();
         let sessions = build_sessions(self.conversation)
             .map_err(|reason| format!("sample `{conv_id}`: {reason}"))?;
@@ -287,5 +294,38 @@ mod tests {
         }
         let turn = &out[0].sessions[0].turns[0];
         assert_eq!(turn.occurred_at_unix_nanos, Some(1_683_504_000_000_000_000));
+    }
+    #[test]
+    fn turn_date_precedes_session_date_even_when_it_cannot_be_parsed() {
+        let text = r#"{
+            "sample_id": "date-precedence",
+            "conversation": {
+                "session_1_date_time": "1:56 pm on 8 May, 2023",
+                "session_1": [
+                    {"speaker": "Alice", "text": "own", "date_time": "1:56 pm on 9 May, 2023"},
+                    {"speaker": "Bob", "text": "fallback"},
+                    {"speaker": "Alice", "text": "invalid", "date_time": "not-a-date"}
+                ]
+            },
+            "qa": [{"question": "q", "answer": "a", "category": 1}]
+        }"#;
+        let sample: LocomoSample = serde_json::from_str(text).expect("parse");
+        let mut out = Vec::new();
+        sample.expand_into(&mut out).expect("expand");
+        let turns = &out[0].sessions[0].turns;
+        assert_eq!(turns.len(), 3);
+        assert!(turns.iter().all(|turn| turn.role == "user"));
+        assert_eq!(turns[0].content, "[1:56 pm on 9 May, 2023] Alice: own");
+        assert_eq!(turns[1].content, "[1:56 pm on 8 May, 2023] Bob: fallback");
+        assert_eq!(turns[2].content, "[not-a-date] Alice: invalid");
+        assert_eq!(
+            turns[0].occurred_at_unix_nanos,
+            Some(1_683_590_400_000_000_000)
+        );
+        assert_eq!(
+            turns[1].occurred_at_unix_nanos,
+            Some(1_683_504_000_000_000_000)
+        );
+        assert_eq!(turns[2].occurred_at_unix_nanos, None);
     }
 }

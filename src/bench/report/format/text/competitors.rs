@@ -10,7 +10,7 @@ use crate::bench::report::format::honesty::{
 use crate::bench::report::shape::BenchmarkReport;
 use crate::bench::score::stats::ConfidenceInterval;
 
-pub(super) fn competitor_block(f: &mut File, report: &BenchmarkReport) -> std::io::Result<()> {
+pub fn competitor_block(f: &mut File, report: &BenchmarkReport) -> std::io::Result<()> {
     let m = &report.metrics;
     if !report.competitors.is_empty() {
         writeln!(f, "Competitor comparison")?;

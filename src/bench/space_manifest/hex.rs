@@ -4,7 +4,7 @@
 use brain_db_sdk::wire::types::WireUuid;
 
 /// 16 bytes → 32-char lowercase hex.
-pub(super) fn hex16(b: &[u8; 16]) -> String {
+pub fn hex16(b: &[u8; 16]) -> String {
     let mut s = String::with_capacity(32);
     for x in b {
         s.push_str(&format!("{x:02x}"));
@@ -13,7 +13,7 @@ pub(super) fn hex16(b: &[u8; 16]) -> String {
 }
 
 /// 32-char hex → 16 bytes, or `None` on bad length / non-hex.
-pub(super) fn unhex16(s: &str) -> Option<WireUuid> {
+pub fn unhex16(s: &str) -> Option<WireUuid> {
     if s.len() != 32 {
         return None;
     }

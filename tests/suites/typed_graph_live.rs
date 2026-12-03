@@ -1,16 +1,19 @@
 //! E2 typed-graph functional acceptance, live against a full-stack server.
 //!
-//! Boots the production image (E1 `ServerHandle::start_docker` → full
-//! capability stack: embed + reranker + gliner from the `brain-models`
-//! volume) and runs the typed-graph scenarios (schema / entity / statement /
-//! relation / extraction) against it.
+//! Runs typed-graph scenarios (schema / entity / statement / relation /
+//! extraction) against a production server. Embeddings come from the
+//! configured endpoint.
 //!
 //! Two modes, selected by `BRAIN_EVAL_ENDPOINT`:
 //!
 //! - **unset** — boots its own throwaway `brain:<tag>` container (the CI
-//!   shape). Needs Docker + a `brain:<tag>` image + the `brain-models` volume
-//!   (provisioned by brain-db's `.devcontainer/bootstrap-model.sh`). Override
-//!   the image tag with `BRAIN_EVAL_IMAGE_TAG` (default `latest`).
+//!   shape). Needs Docker, a `brain:<tag>` image, `BRAIN_EMBED_OPENAI_KEY`,
+//!   and `BRAIN__LLM__API_KEY`. Eval mounts `brain-models` read-only at
+//!   `/xdg/brain/models`. The target image supplies its configured GLiNER
+//!   classifier. For an image whose classifier model path is unset or empty,
+//!   Brain discovers GLiNER weights in the mount via XDG. This test uses the
+//!   default with reranking off. Override the image tag with
+//!   `BRAIN_EVAL_IMAGE_TAG` (default `latest`).
 //! - **set** — runs the same scenarios against that already-running server
 //!   (no container is booted), minting keys through its admin plane
 //!   (`BRAIN_EVAL_ADMIN_SECRET` / `BRAIN_EVAL_ADMIN_PORT`).
@@ -33,7 +36,7 @@ use brain_eval::blackbox::system::run_typed_graph_scenarios;
 use brain_eval::client::server::{DockerServerOpts, ServerHandle};
 
 #[tokio::test]
-#[ignore = "requires docker + a brain:<tag> image + the brain-models volume"]
+#[ignore = "Docker mode requires Docker, a brain:<tag> image, the brain-models volume, BRAIN_EMBED_OPENAI_KEY, and BRAIN__LLM__API_KEY"]
 async fn typed_graph_scenarios_all_pass() {
     let tag = std::env::var("BRAIN_EVAL_IMAGE_TAG").unwrap_or_else(|_| "latest".to_string());
     // Distinct ports/name so this never collides with other eval containers.

@@ -34,7 +34,8 @@ fn memory_block(results: &[MemoryResult], cap: usize) -> String {
 /// untouched — is detectable as a hash mismatch between two runs.
 #[must_use]
 pub fn synthesis_prompt_sha256() -> String {
-    crate::bench::datasets::sha256_hex(SYNTHESIS_PROMPT_TEMPLATE.as_bytes())
+    crate::bench::datasets::ContentDigest::from_bytes(SYNTHESIS_PROMPT_TEMPLATE.as_bytes())
+        .into_hex()
 }
 
 /// The synthesis prompt as written. `{question}` and `{memories}` are the
@@ -108,7 +109,7 @@ pub fn synthesis_prompt(question: &str, memories: &[MemoryResult], episodic_cap:
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::bench::datasets::sha256_hex;
+    use crate::bench::datasets::ContentDigest;
     use crate::bench::synthesize::tests::mem;
 
     #[test]
@@ -124,7 +125,7 @@ mod tests {
     fn the_digest_is_taken_over_the_whole_template() {
         assert_eq!(
             synthesis_prompt_sha256(),
-            sha256_hex(SYNTHESIS_PROMPT_TEMPLATE.as_bytes()),
+            ContentDigest::from_bytes(SYNTHESIS_PROMPT_TEMPLATE.as_bytes()).into_hex(),
             "the recorded digest must be the digest of the template that is sent"
         );
         // A digest that does not move with the rules cannot tell two runs
@@ -139,7 +140,7 @@ mod tests {
         );
         assert_ne!(
             synthesis_prompt_sha256(),
-            sha256_hex(edited.as_bytes()),
+            ContentDigest::from_bytes(edited.as_bytes()).into_hex(),
             "editing a rule must change the digest"
         );
     }

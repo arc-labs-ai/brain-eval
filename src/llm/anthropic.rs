@@ -10,63 +10,61 @@ use super::{http_err, net_err, parse_err, CallError, LlmClient};
 const JSON_TOOL: &str = "emit_json";
 const ANTHROPIC_URL: &str = "https://api.anthropic.com/v1/messages";
 
-impl LlmClient {
-    pub(super) async fn call_anthropic(
-        &self,
-        prompt: &str,
-        max_tokens: u32,
-        json_mode: Option<&serde_json::Value>,
-    ) -> Result<(String, AttemptCost), CallError> {
-        let mut body = serde_json::json!({
-            "model": self.model,
-            "max_tokens": max_tokens,
-            // Deterministic grading/synthesis for reproducible eval numbers.
-            "temperature": 0,
-            "messages": [{ "role": "user", "content": prompt }],
-        });
-        if let Some(schema) = json_mode {
-            // `json_mode` used to be accepted here and dropped on the floor
-            // while `call_openai` honoured it, so the SAME judge prompt was
-            // schema-constrained on one provider and free text on the other.
-            // Measured consequence on a real run: the model answered in a
-            // ```json fence with a long `reasoning` string, the reply hit
-            // `max_tokens` mid-string so it carried no closing brace, the
-            // brace-span parser found nothing to parse, and the grade
-            // silently degraded to the heuristic judge. A run can lose most
-            // of its LLM grading that way and still print a number.
-            //
-            // A forced tool call is Anthropic's structured-output mechanism:
-            // the model fills the schema instead of writing prose about it.
-            body["tools"] = serde_json::json!([{
-                "name": JSON_TOOL,
-                "description": "Return the answer as arguments to this tool.",
-                // Deliberately permissive: callers here parse the object
-                // themselves and each judge wants different keys, so pinning
-                // a shape would reject valid replies.
-                "input_schema": schema,
-            }]);
-            body["tool_choice"] = serde_json::json!({ "type": "tool", "name": JSON_TOOL });
-        }
-        let resp = self
-            .client
-            .post(ANTHROPIC_URL)
-            .header("x-api-key", &self.api_key)
-            .header("anthropic-version", "2023-06-01")
-            .json(&body)
-            .send()
-            .await
-            .map_err(net_err)?;
-        let status = resp.status();
-        let text = resp.text().await.map_err(net_err)?;
-        if !status.is_success() {
-            return Err(http_err("anthropic", status, &text));
-        }
-        parse_anthropic_body(&text)
+pub async fn call_anthropic(
+    client: &LlmClient,
+    prompt: &str,
+    max_tokens: u32,
+    json_mode: Option<&serde_json::Value>,
+) -> Result<(String, AttemptCost), CallError> {
+    let mut body = serde_json::json!({
+        "model": client.model,
+        "max_tokens": max_tokens,
+        // Deterministic grading/synthesis for reproducible eval numbers.
+        "temperature": 0,
+        "messages": [{ "role": "user", "content": prompt }],
+    });
+    if let Some(schema) = json_mode {
+        // `json_mode` used to be accepted here and dropped on the floor
+        // while `call_openai` honoured it, so the SAME judge prompt was
+        // schema-constrained on one provider and free text on the other.
+        // Measured consequence on a real run: the model answered in a
+        // ```json fence with a long `reasoning` string, the reply hit
+        // `max_tokens` mid-string so it carried no closing brace, the
+        // brace-span parser found nothing to parse, and the grade
+        // silently degraded to the heuristic judge. A run can lose most
+        // of its LLM grading that way and still print a number.
+        //
+        // A forced tool call is Anthropic's structured-output mechanism:
+        // the model fills the schema instead of writing prose about it.
+        body["tools"] = serde_json::json!([{
+            "name": JSON_TOOL,
+            "description": "Return the answer as arguments to this tool.",
+            // Deliberately permissive: callers here parse the object
+            // themselves and each judge wants different keys, so pinning
+            // a shape would reject valid replies.
+            "input_schema": schema,
+        }]);
+        body["tool_choice"] = serde_json::json!({ "type": "tool", "name": JSON_TOOL });
     }
+    let resp = client
+        .client
+        .post(ANTHROPIC_URL)
+        .header("x-api-key", &client.api_key)
+        .header("anthropic-version", "2023-06-01")
+        .json(&body)
+        .send()
+        .await
+        .map_err(net_err)?;
+    let status = resp.status();
+    let text = resp.text().await.map_err(net_err)?;
+    if !status.is_success() {
+        return Err(http_err("anthropic", status, &text));
+    }
+    parse_anthropic_body(&text)
 }
 
 /// Parse an Anthropic `/v1/messages` success body into reply text + cost.
-pub(super) fn parse_anthropic_body(body: &str) -> Result<(String, AttemptCost), CallError> {
+pub fn parse_anthropic_body(body: &str) -> Result<(String, AttemptCost), CallError> {
     #[derive(Deserialize)]
     struct Resp {
         content: Vec<Block>,

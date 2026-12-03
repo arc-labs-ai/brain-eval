@@ -3,7 +3,7 @@
 use super::{CorpusFingerprint, CorpusSelector, SpaceManifest};
 use crate::bench::report::shape::DatasetBundle;
 
-pub(super) fn bundle(path: &str, sha: &str) -> DatasetBundle {
+pub fn bundle(path: &str, sha: &str) -> DatasetBundle {
     DatasetBundle {
         path: path.to_owned(),
         size_bytes: 128,
@@ -11,7 +11,7 @@ pub(super) fn bundle(path: &str, sha: &str) -> DatasetBundle {
     }
 }
 
-pub(super) fn fingerprint() -> CorpusFingerprint {
+pub fn fingerprint() -> CorpusFingerprint {
     CorpusFingerprint::new(
         "locomo",
         "eval",
@@ -22,14 +22,14 @@ pub(super) fn fingerprint() -> CorpusFingerprint {
     )
 }
 
-pub(super) fn manifest() -> SpaceManifest {
+pub fn manifest() -> SpaceManifest {
     let mut m = SpaceManifest::new("locomo", "127.0.0.1:9090").with_corpus(fingerprint());
     m.record("conv-26", [7u8; 16]);
     m
 }
 
 /// Unique per-test path: these run in parallel in one process.
-pub(super) fn temp_path(label: &str) -> std::path::PathBuf {
+pub fn temp_path(label: &str) -> std::path::PathBuf {
     std::env::temp_dir().join(format!(
         "brain_eval_spaces_{}_{}.json",
         std::process::id(),

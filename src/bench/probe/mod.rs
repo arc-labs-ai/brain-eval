@@ -33,13 +33,14 @@ use std::net::SocketAddr;
 use std::time::Duration;
 
 use brain_db_sdk::wire::types::{
-    AnswerKindWire, GraphEnrichment, QueryRequest, QueryTraceRequest, RetrieverSelectionWire,
-    StageKind, StageOutcome, WaitMode,
+    GraphEnrichment, QueryRequest, QueryTraceRequest, RetrieverSelectionWire, StageKind,
+    StageOutcome, WaitMode,
 };
 use brain_db_sdk::{BrainClient, RecallBuilder};
 
+use crate::bench::core::outcome::AnswerKind;
 use crate::client::auth::KeyMinter;
-use crate::client::harness::{BrainEvalHarness, HarnessError, MemoryWriteLifecycle};
+use crate::client::harness::{answer_kind, BrainEvalHarness, HarnessError, MemoryWriteLifecycle};
 use crate::client::turn::TurnRecord;
 
 pub mod staged;
@@ -158,7 +159,7 @@ async fn probe_write(harness: &BrainEvalHarness) -> Result<bool, ProbeError> {
     // the memory row / arena slot / HNSW point are live.
     rows.push(StageRow::pass(
         "S1 embed",
-        "text → 384-dim BGE vector",
+        "text → embedding vector",
         "vector produced (ack returned)",
     ));
     rows.push(StageRow::check(
@@ -188,7 +189,11 @@ async fn probe_write(harness: &BrainEvalHarness) -> Result<bool, ProbeError> {
     let graph = poll_graph(client, WRITE_SUBJECT).await?;
     println!();
 
-    let entity_names: Vec<&str> = graph.entities.iter().map(|e| e.name.as_str()).collect();
+    let entity_names: Vec<&str> = graph
+        .entities
+        .iter()
+        .map(|e| e.name.as_deref().unwrap_or_default())
+        .collect();
     let has_subject = contains_token(&entity_names, EXPECT_SUBJECT_TOKEN);
     let has_employer = contains_token(&entity_names, EXPECT_EMPLOYER);
 
@@ -334,13 +339,15 @@ async fn poll_graph(client: &BrainClient, subject: &str) -> Result<GraphEnrichme
 /// True iff some statement or relation joins the subject to the employer.
 fn employment_link(graph: &GraphEnrichment) -> bool {
     let stmt_link = graph.statements.iter().any(|s| {
-        token_in(&s.subject_name, EXPECT_SUBJECT_TOKEN)
-            && token_in(&s.object_label, EXPECT_EMPLOYER)
+        let subject = s.subject_name.as_deref().unwrap_or_default();
+        let object = s.object_label.as_deref().unwrap_or_default();
+        token_in(subject, EXPECT_SUBJECT_TOKEN) && token_in(object, EXPECT_EMPLOYER)
     });
     let rel_link = graph.relations.iter().any(|r| {
-        (token_in(&r.from_name, EXPECT_SUBJECT_TOKEN) && token_in(&r.to_name, EXPECT_EMPLOYER))
-            || (token_in(&r.from_name, EXPECT_EMPLOYER)
-                && token_in(&r.to_name, EXPECT_SUBJECT_TOKEN))
+        let from = r.from_name.as_deref().unwrap_or_default();
+        let to = r.to_name.as_deref().unwrap_or_default();
+        (token_in(from, EXPECT_SUBJECT_TOKEN) && token_in(to, EXPECT_EMPLOYER))
+            || (token_in(from, EXPECT_EMPLOYER) && token_in(to, EXPECT_SUBJECT_TOKEN))
     });
     stmt_link || rel_link
 }
@@ -352,15 +359,20 @@ fn describe_graph_facts(graph: &GraphEnrichment) -> String {
     }
     let mut parts: Vec<String> = Vec::new();
     for s in &graph.statements {
+        let subject = s.subject_name.as_deref().unwrap_or_default();
         parts.push(format!(
-            "stmt[{}]: {} --{}--> {} (conf {:.2})",
-            s.subject_name, s.subject_name, s.predicate, s.object_label, s.confidence
+            "stmt[{subject}]: {subject} --{}--> {} (conf {:.2})",
+            s.predicate,
+            s.object_label.as_deref().unwrap_or_default(),
+            s.confidence
         ));
     }
     for r in &graph.relations {
         parts.push(format!(
             "rel: {} --{}--> {}",
-            r.from_name, r.predicate, r.to_name
+            r.from_name.as_deref().unwrap_or_default(),
+            r.predicate,
+            r.to_name.as_deref().unwrap_or_default()
         ));
     }
     parts.join("; ")
@@ -414,7 +426,7 @@ async fn probe_read(client: &BrainClient) -> Result<bool, ProbeError> {
         format!("router surfaces the employer (\"{EXPECT_EMPLOYER}\")"),
         format!(
             "answer_kind = {}, {} memor{} returned, employer_present = {found}",
-            answer_kind_name(rans.answer_kind),
+            answer_kind_name(answer_kind(rans.shape, rans.memories.len())),
             rans.memories.len(),
             plural(rans.memories.len()),
         ),
@@ -461,11 +473,15 @@ fn read_surfaces(ans: &brain_db_sdk::RecallAnswer, token: &str) -> bool {
             return true;
         }
         m.graph.as_ref().is_some_and(|g| {
-            g.entities.iter().any(|e| token_in(&e.name, token))
+            g.entities
+                .iter()
+                .any(|e| token_in(e.name.as_deref().unwrap_or_default(), token))
                 || g.statements
                     .iter()
-                    .any(|s| token_in(&s.object_label, token))
-                || g.relations.iter().any(|r| token_in(&r.to_name, token))
+                    .any(|s| token_in(s.object_label.as_deref().unwrap_or_default(), token))
+                || g.relations
+                    .iter()
+                    .any(|r| token_in(r.to_name.as_deref().unwrap_or_default(), token))
         })
     })
 }
@@ -543,11 +559,12 @@ fn contains_token(names: &[&str], token: &str) -> bool {
     names.iter().any(|n| token_in(n, token))
 }
 
-fn answer_kind_name(k: AnswerKindWire) -> &'static str {
-    match k {
-        AnswerKindWire::Single => "Single",
-        AnswerKindWire::Many => "Many",
-        AnswerKindWire::None => "None",
+fn answer_kind_name(kind: AnswerKind) -> &'static str {
+    match kind {
+        AnswerKind::Single => "Single",
+        AnswerKind::Many => "Many",
+        AnswerKind::None => "None",
+        AnswerKind::Error => "Error",
     }
 }
 
@@ -663,5 +680,94 @@ mod stage_completion_tests {
         let (got, ok) = stage_completion(&life, StageKind::Extractor);
         assert!(!ok, "an Empty outcome passed: {got}");
         assert!(got.contains("Empty"), "{got}");
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use brain_db_sdk::wire::types::{
+        AnswerShapeWire, EnrichedEntity, EnrichedRelation, EnrichedStatement,
+    };
+
+    use super::*;
+    use crate::client::harness::RecallOutcome;
+
+    fn graph(from: Option<&str>, to: Option<&str>) -> GraphEnrichment {
+        GraphEnrichment {
+            entities: vec![EnrichedEntity {
+                id: [1; 16],
+                name: from.map(str::to_owned),
+                type_qname: "brain:Person".to_owned(),
+            }],
+            statements: vec![EnrichedStatement {
+                id: [2; 16],
+                subject_name: from.map(str::to_owned),
+                predicate: "worksAt".to_owned(),
+                object_label: to.map(str::to_owned),
+                object_entity_id: Some([3; 16]),
+                confidence: 0.5,
+                event_at_unix_nanos: None,
+            }],
+            relations: vec![EnrichedRelation {
+                from_name: from.map(str::to_owned),
+                predicate: "employedBy".to_owned(),
+                to_name: to.map(str::to_owned),
+            }],
+        }
+    }
+
+    #[test]
+    fn sdk_optional_graph_absent_labels_render_without_inventing_an_employment_link() {
+        for (from, to) in [(None, None), (Some("Alice"), None), (None, Some("Acme"))] {
+            let graph = graph(from, to);
+            assert!(!employment_link(&graph));
+            let rendered = describe_graph_facts(&graph);
+            assert!(rendered.contains("worksAt"));
+            assert!(rendered.contains("employedBy"));
+            assert!(!rendered.contains("None"));
+            assert!(!rendered.contains("Some("));
+        }
+    }
+
+    #[test]
+    fn sdk_optional_graph_readable_labels_still_prove_the_employment_link() {
+        let graph = graph(Some("Alice Johnson"), Some("Acme Corporation"));
+        assert!(employment_link(&graph));
+        let rendered = describe_graph_facts(&graph);
+        assert!(rendered.contains("Alice Johnson --worksAt--> Acme Corporation"));
+        assert!(rendered.contains("Alice Johnson --employedBy--> Acme Corporation"));
+    }
+
+    #[test]
+    fn sdk_optional_graph_answer_display_uses_the_harness_shape_owner() {
+        for (shape, expected) in [
+            (AnswerShapeWire::Singular, "Single"),
+            (AnswerShapeWire::Scalar, "Single"),
+            (AnswerShapeWire::Set, "Many"),
+            (AnswerShapeWire::Contested, "Many"),
+            (AnswerShapeWire::Empty, "None"),
+            (AnswerShapeWire::Passages, "None"),
+            (AnswerShapeWire::Unknown, "None"),
+        ] {
+            let outcome = RecallOutcome {
+                shape,
+                memories: Vec::new(),
+                latency_ms: 0,
+            };
+            assert_eq!(answer_kind_name(outcome.answer_kind()), expected);
+            assert_eq!(answer_kind_name(answer_kind(shape, 0)), expected);
+        }
+        assert_eq!(
+            answer_kind_name(answer_kind(AnswerShapeWire::Passages, 1)),
+            "Single"
+        );
+        assert_eq!(
+            answer_kind_name(answer_kind(AnswerShapeWire::Passages, 2)),
+            "Many"
+        );
+        assert_eq!(
+            answer_kind_name(answer_kind(AnswerShapeWire::Empty, 2)),
+            "None"
+        );
     }
 }

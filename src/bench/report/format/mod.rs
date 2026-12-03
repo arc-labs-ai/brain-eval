@@ -28,3 +28,19 @@ pub trait Reporter {
     /// failure.
     fn write(&self, report: &BenchmarkReport, path: &Path) -> std::io::Result<()>;
 }
+
+/// HTML-escape a string for safe interpolation into element text / attributes.
+fn esc(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for c in s.chars() {
+        match c {
+            '&' => out.push_str("&amp;"),
+            '<' => out.push_str("&lt;"),
+            '>' => out.push_str("&gt;"),
+            '"' => out.push_str("&quot;"),
+            '\'' => out.push_str("&#39;"),
+            _ => out.push(c),
+        }
+    }
+    out
+}

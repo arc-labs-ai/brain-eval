@@ -48,7 +48,7 @@ impl TokenUsage {
 /// and "something may have been billed and we cannot tell" are opposite
 /// answers that an `Option` would collapse into the same `None`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(super) enum AttemptCost {
+pub enum AttemptCost {
     /// The provider reported the usage.
     Reported(TokenUsage),
     /// Nothing was generated, so nothing was billed — an HTTP error response
@@ -79,7 +79,7 @@ pub struct UsageTally {
 
 impl UsageTally {
     /// Fold one attempt's cost in.
-    pub(super) fn push(&mut self, cost: AttemptCost) {
+    fn push(&mut self, cost: AttemptCost) {
         match cost {
             AttemptCost::Reported(usage) => {
                 self.reported = Some(match self.reported {
@@ -106,15 +106,21 @@ impl UsageTally {
         }
     }
 }
+/// Fold one HTTP attempt into the tally through its private owner method.
+/// Available only through the private usage adapter module.
+pub fn record_attempt(tally: &mut UsageTally, cost: AttemptCost) {
+    tally.push(cost);
+}
+
 /// An attempt that succeeded but reported no readable usage is `Unknown`, not
 /// zero: the provider generated a reply and billed for it either way.
-pub(super) fn cost_of(usage: Option<TokenUsage>) -> AttemptCost {
+pub fn cost_of(usage: Option<TokenUsage>) -> AttemptCost {
     usage.map_or(AttemptCost::Unknown, AttemptCost::Reported)
 }
 
 /// Read `usage` out of a body whose reply shape did not parse — the reply was
 /// generated and billed even though we cannot use it.
-pub(super) fn salvage(
+pub fn salvage(
     body: &str,
     read: fn(&serde_json::Value) -> Option<TokenUsage>,
 ) -> Option<TokenUsage> {

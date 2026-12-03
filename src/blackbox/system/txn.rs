@@ -11,6 +11,7 @@ use super::ScenarioOutcome;
 use crate::blackbox::marker::hex16;
 use crate::client::auth::KeyMinter;
 use crate::client::harness::{BrainEvalHarness, HarnessError};
+use crate::client::CredentialRegistrar;
 
 /// A write buffered in a txn is visible to reads in that txn, and to
 /// everyone after commit.
@@ -107,6 +108,12 @@ async fn run_delegated_txn(endpoint: SocketAddr) -> Result<ScenarioOutcome, Harn
     let marker = format!("delegated-txn-{salt}");
     let text = format!("{marker}: the pager code is 8080");
 
+    if let Some(registrar) = CredentialRegistrar::from_env(endpoint)? {
+        let tenant_minter =
+            KeyMinter::from_external_env(endpoint).with_namespace(delegated_ns.as_str());
+        registrar.register(&tenant_minter).await?;
+    }
+
     let minter = KeyMinter::from_external_env(endpoint);
     let token = minter
         .mint_with_may_act(
@@ -123,6 +130,7 @@ async fn run_delegated_txn(endpoint: SocketAddr) -> Result<ScenarioOutcome, Harn
         // ingress, not a pre-derived id. The value here was already a string.
         space: delegated_space,
         grant: 0,
+        subject: String::new(),
     };
 
     // BEGIN as the delegated identity; delegation is fixed for the whole txn.

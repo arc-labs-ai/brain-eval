@@ -135,7 +135,7 @@ impl RepeatScope {
     /// Heading that identifies exactly what the stability gate bounds.
     ///
     /// The per-figure verdict wording lives with the report assembly, in
-    /// `crate::bench::report::stability::stability_verdict_label`. There was a
+    /// the implementation behind [`crate::bench::report::build_stability_report`]. There was a
     /// second copy of it here that no renderer called and whose Read/stable
     /// arm read "stable — read repetitions only" where the live one reads "do
     /// not quote as reproducible": two verdicts for one state, one of them

@@ -116,10 +116,12 @@ async fn run(endpoint: SocketAddr) -> Result<ScenarioOutcome, HarnessError> {
                 act_as: None,
             })
             .await?;
-        if listed
-            .iter()
-            .any(|it| it.entity.canonical_name.contains(&full_name))
-        {
+        if listed.iter().any(|it| {
+            it.entity
+                .canonical_name
+                .as_deref()
+                .is_some_and(|name| name.contains(&full_name))
+        }) {
             h.close().await?;
             return Ok(ScenarioOutcome::pass(
                 NAME,

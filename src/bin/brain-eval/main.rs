@@ -41,12 +41,13 @@ use crate::args::{
     parse_bool_flag, parse_endpoint_flag, parse_only_conversation_flag, resolve_endpoint,
 };
 use crate::commands::{
-    acceptance_cmd, matrix_cmd, namespace_wide_cmd, probe_cmd, soak_cmd, summary_cmd,
+    acceptance_cmd, matrix_cmd, namespace_wide_cmd, probe_cmd, reclaim_latency_cmd, soak_cmd,
+    summary_cmd,
 };
 use crate::console::{print_cost_preface, print_summary, print_usage, select_instances};
 use crate::meta_judge::meta_judge_cmd;
 
-pub(crate) const DEFAULT_ENDPOINT: &str = "127.0.0.1:9090";
+pub const DEFAULT_ENDPOINT: &str = "127.0.0.1:9090";
 
 fn main() -> ExitCode {
     init_tracing();
@@ -93,6 +94,8 @@ enum SystemCommand {
     Probe,
     /// v1.0 acceptance suite.
     Acceptance,
+    /// Open-loop recall/encode latency during reclamation.
+    ReclaimLatency,
     /// Sustained-workload soak.
     Soak,
     /// Offline dataset matrix.
@@ -113,6 +116,7 @@ fn system_command(name: &str) -> Option<SystemCommand> {
         "probe" => SystemCommand::Probe,
         "acceptance" => SystemCommand::Acceptance,
         "soak" => SystemCommand::Soak,
+        "reclaim-latency" => SystemCommand::ReclaimLatency,
         "matrix" | "dataset-matrix" => SystemCommand::Matrix,
         "namespace-wide" | "nswide" => SystemCommand::NamespaceWide,
         "summary" | "report" => SystemCommand::Summary,
@@ -164,6 +168,7 @@ async fn async_main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
     if args.is_empty() || matches!(args[0].as_str(), "-h" | "--help" | "help") {
         print_usage();
+        println!("{}", commands::reclaim_usage());
         return ExitCode::SUCCESS;
     }
 
@@ -172,6 +177,7 @@ async fn async_main() -> ExitCode {
 
     // System / offline commands that don't run a dataset eval.
     match system_command(benchmark_name) {
+        Some(SystemCommand::ReclaimLatency) => return reclaim_latency_cmd(&args[1..]).await,
         Some(SystemCommand::Probe) => {
             // `probe` alone → single controlled pair; `probe <benchmark>` →
             // staged per-stage run over that benchmark.
@@ -228,6 +234,7 @@ async fn async_main() -> ExitCode {
         None => {
             eprintln!("error: unknown benchmark '{benchmark_name}'");
             print_usage();
+            println!("{}", commands::reclaim_usage());
             return ExitCode::from(2);
         }
     };
@@ -327,7 +334,7 @@ async fn async_main() -> ExitCode {
 
 /// Report a run that completed its control flow but cannot yield a benchmark
 /// result, using the same non-zero exit path for every such precondition.
-pub(crate) fn not_a_result_exit(message: &str) -> ExitCode {
+pub fn not_a_result_exit(message: &str) -> ExitCode {
     eprintln!("error: {message}");
     ExitCode::from(1)
 }
@@ -439,5 +446,22 @@ mod tests {
             rules().is_empty(),
             "a compiled-in fixture has no published number"
         );
+    }
+}
+
+#[cfg(test)]
+mod integration_routing_tests {
+    use super::*;
+
+    #[test]
+    fn command_routing_reclaim_and_beam_keep_separate_paths() {
+        assert_eq!(
+            system_command("reclaim-latency"),
+            Some(SystemCommand::ReclaimLatency)
+        );
+        assert_eq!(system_command("beam"), None);
+        assert!(resolve_benchmark("beam").is_some());
+        assert!(commands::reclaim_usage().contains("--recall-space"));
+        assert!(commands::reclaim_usage().contains("--max-p99-ratio 1.2"));
     }
 }

@@ -13,7 +13,7 @@ use crate::client::harness::BrainEvalHarness;
 use brain_db_sdk::wire::types::{WaitMode, WireMemoryId};
 
 /// The aggregate outcome of ingesting one conversation's sessions.
-pub(super) struct IngestAggregate {
+pub struct IngestAggregate {
     latency_ms: u64,
     attempted: u64,
     deduplicated: u64,
@@ -30,10 +30,17 @@ pub(super) struct IngestAggregate {
     declared_stages: Option<DeclaredStageLedger>,
     /// Brain refuses all writes in this namespace until its LLM credential is
     /// registered, so the benchmark cannot produce a meaningful result.
-    pub(super) missing_llm_credential: bool,
+    missing_llm_credential: bool,
 }
 
-pub(super) async fn ingest_sessions(
+impl IngestAggregate {
+    /// Whether the namespace credential refusal prevented a meaningful run.
+    pub fn missing_llm_credential(&self) -> bool {
+        self.missing_llm_credential
+    }
+}
+
+pub async fn ingest_sessions(
     harness: &BrainEvalHarness,
     inst: &EvalInstance,
     wait: WaitMode,
@@ -91,27 +98,64 @@ pub(super) async fn ingest_sessions(
 /// Per-conversation write state threaded from ingest through to the
 /// conversation ledger.
 #[derive(Clone)]
-pub(super) struct ConvWrite {
-    pub(super) latency_ms: u64,
-    pub(super) attempted: u64,
-    pub(super) stored: u64,
-    pub(super) deduplicated: u64,
-    pub(super) ingest_failed: bool,
-    pub(super) stored_ids: Vec<WireMemoryId>,
-    pub(super) memory_lifecycles: Vec<crate::client::harness::MemoryWriteLifecycle>,
-    pub(super) completion_observation_incomplete: bool,
+pub struct ConvWrite {
+    latency_ms: u64,
+    attempted: u64,
+    stored: u64,
+    deduplicated: u64,
+    ingest_failed: bool,
+    stored_ids: Vec<WireMemoryId>,
+    memory_lifecycles: Vec<crate::client::harness::MemoryWriteLifecycle>,
+    completion_observation_incomplete: bool,
     /// Declared-stage evidence for the write-drain barrier, or `None` when a
     /// session wrote with no subscription open.
-    pub(super) declared_stages: Option<DeclaredStageLedger>,
+    declared_stages: Option<DeclaredStageLedger>,
 }
 
 impl ConvWrite {
+    /// Total elapsed write time for this conversation.
+    pub fn latency_ms(&self) -> u64 {
+        self.latency_ms
+    }
+    /// Number of writes attempted.
+    pub fn attempted(&self) -> u64 {
+        self.attempted
+    }
+    /// Number of freshly stored memory IDs.
+    pub fn stored(&self) -> u64 {
+        self.stored
+    }
+    /// Number of duplicate writes acknowledged by the server.
+    pub fn deduplicated(&self) -> u64 {
+        self.deduplicated
+    }
+    /// Whether any session failed to ingest.
+    pub fn ingest_failed(&self) -> bool {
+        self.ingest_failed
+    }
+    /// Fresh IDs accepted by this conversation, without copying them.
+    pub fn stored_ids(&self) -> &[WireMemoryId] {
+        &self.stored_ids
+    }
+    /// Per-memory write evidence, without copying it.
+    pub fn memory_lifecycles(&self) -> &[crate::client::harness::MemoryWriteLifecycle] {
+        &self.memory_lifecycles
+    }
+    /// Whether any session lacked complete stage observation.
+    pub fn completion_observation_incomplete(&self) -> bool {
+        self.completion_observation_incomplete
+    }
+    /// Transfer the optional stage knowledge once to the report barrier.
+    pub fn take_declared_stages(&mut self) -> Option<DeclaredStageLedger> {
+        self.declared_stages.take()
+    }
+
     /// A read-only reconnect performed no write.
     ///
     /// Its ledger is empty rather than absent: a conversation that wrote
     /// nothing declared nothing and missed nothing, so it must not erase
     /// the event evidence the conversations that did write produced.
-    pub(super) fn skipped() -> Self {
+    pub fn skipped() -> Self {
         Self {
             latency_ms: 0,
             attempted: 0,
@@ -131,7 +175,7 @@ impl ConvWrite {
     /// result was carried here, but it reads a SERVER-WIDE gauge, so the
     /// run now waits once after every ingest and records that single
     /// result directly on the report.
-    pub(super) fn from_ingest(ingest: IngestAggregate) -> Self {
+    pub fn from_ingest(ingest: IngestAggregate) -> Self {
         #[allow(clippy::cast_possible_truncation)]
         let stored = ingest.stored_ids.len() as u64;
         Self {
@@ -148,7 +192,7 @@ impl ConvWrite {
     }
 }
 
-pub(super) fn failed_question_result(
+pub fn failed_question_result(
     inst: &EvalInstance,
     reason: String,
     ingest_failed: bool,
@@ -186,7 +230,7 @@ pub(super) fn failed_question_result(
 /// The record shape for a question that never produced a reading — the
 /// same empty-trace form `record_failed` writes, hoisted so the concurrent
 /// read-back phase can build one without touching shared accumulators.
-pub(super) fn failed_record(r: QuestionResult) -> QuestionRecord {
+pub fn failed_record(r: QuestionResult) -> QuestionRecord {
     QuestionRecord {
         result: r,
         retrieved: Vec::new(),
@@ -195,7 +239,7 @@ pub(super) fn failed_record(r: QuestionResult) -> QuestionRecord {
     }
 }
 
-pub(super) fn record_failed(
+pub fn record_failed(
     tracker: &mut IncrementalTracker,
     results: &mut Vec<QuestionResult>,
     records: &mut Vec<QuestionRecord>,
@@ -209,4 +253,91 @@ pub(super) fn record_failed(
         plan_trace: None,
     });
     results.push(r);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::client::harness::MemoryWriteLifecycle;
+
+    fn aggregate(declared_stages: Option<DeclaredStageLedger>) -> IngestAggregate {
+        IngestAggregate {
+            latency_ms: 17,
+            attempted: 4,
+            deduplicated: 2,
+            failed: true,
+            stored_ids: vec![42, 43],
+            memory_lifecycles: vec![MemoryWriteLifecycle {
+                memory_id: 42,
+                lsn: 7,
+                text_sha256: "digest".into(),
+                issued_at_unix_nanos: 1,
+                returned_at_unix_nanos: 2,
+                pending_stages: Vec::new(),
+                total_latency_us: None,
+                stages: Vec::new(),
+                observed_completions: Vec::new(),
+            }],
+            completion_observation_incomplete: true,
+            declared_stages,
+            missing_llm_credential: true,
+        }
+    }
+
+    #[test]
+    fn conversation_write_skipped_retains_known_empty_knowledge_once() {
+        let mut write = ConvWrite::skipped();
+        assert_eq!(
+            (
+                write.latency_ms(),
+                write.attempted(),
+                write.stored(),
+                write.deduplicated()
+            ),
+            (0, 0, 0, 0)
+        );
+        assert!(!write.ingest_failed());
+        assert!(!write.completion_observation_incomplete());
+        assert!(write.stored_ids().is_empty());
+        assert!(write.memory_lifecycles().is_empty());
+        assert_eq!(
+            write.take_declared_stages(),
+            Some(DeclaredStageLedger::default())
+        );
+        assert_eq!(write.take_declared_stages(), None);
+    }
+
+    #[test]
+    fn conversation_write_ingest_moves_evidence_and_preserves_unknown() {
+        let input = aggregate(None);
+        assert!(input.missing_llm_credential());
+        let ids = input.stored_ids.as_ptr();
+        let lifecycles = input.memory_lifecycles.as_ptr();
+        let mut write = ConvWrite::from_ingest(input);
+        assert_eq!(
+            (
+                write.latency_ms(),
+                write.attempted(),
+                write.stored(),
+                write.deduplicated()
+            ),
+            (17, 4, 2, 2)
+        );
+        assert!(write.ingest_failed());
+        assert!(write.completion_observation_incomplete());
+        assert_eq!(write.stored_ids(), &[42, 43]);
+        assert_eq!(write.memory_lifecycles()[0].memory_id, 42);
+        assert_eq!(write.stored_ids().as_ptr(), ids);
+        assert_eq!(write.memory_lifecycles().as_ptr(), lifecycles);
+        assert_eq!(write.take_declared_stages(), None);
+    }
+
+    #[test]
+    fn conversation_write_declared_evidence_transfers_without_resetting_to_zero() {
+        let mut ledger = DeclaredStageLedger::default();
+        ledger.record_write(3, 1);
+        let mut write = ConvWrite::from_ingest(aggregate(Some(ledger)));
+        assert_eq!(write.take_declared_stages(), Some(ledger));
+        assert_eq!(write.take_declared_stages(), None);
+    }
 }

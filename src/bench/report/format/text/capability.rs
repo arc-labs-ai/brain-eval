@@ -14,7 +14,7 @@ use super::values::{format_ndcg, missing_repetitions, spread_basis, stability_ve
 use crate::bench::capability::Capability;
 use crate::bench::report::shape::BenchmarkReport;
 
-pub(super) fn capability_section(f: &mut File, report: &BenchmarkReport) -> std::io::Result<()> {
+pub fn capability_section(f: &mut File, report: &BenchmarkReport) -> std::io::Result<()> {
     let m = &report.metrics;
     writeln!(f, "Per-capability")?;
     writeln!(f, "--------------")?;
@@ -159,7 +159,7 @@ pub(super) fn capability_section(f: &mut File, report: &BenchmarkReport) -> std:
 }
 
 /// Render the seven-axis capability section for terminal output.
-pub(crate) fn capability_block(report: &BenchmarkReport) -> String {
+pub fn capability_block(report: &BenchmarkReport) -> String {
     let mut out = String::new();
     let _ = writeln!(out, "Per-capability");
     let _ = writeln!(out, "--------------");
@@ -244,7 +244,7 @@ pub(crate) fn capability_block(report: &BenchmarkReport) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::capability_block;
+    use crate::bench::report::format::text::TextReporter;
     use crate::bench::report::shape::{BenchmarkMeta, BenchmarkReport};
     use crate::bench::score::metrics::compute_full_metrics;
 
@@ -257,7 +257,7 @@ mod tests {
             Vec::new(),
             Vec::new(),
         );
-        let block = capability_block(&report);
+        let block = TextReporter::capability_block(&report);
         for label in [
             "Fact recall",
             "Compositional inference",

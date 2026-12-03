@@ -6,6 +6,8 @@ use std::path::Path;
 use crate::bench::capability::Capability;
 use crate::bench::core::benchmark::{Benchmark, EvalError};
 
+use super::all_benchmarks;
+
 /// One benchmark row in the offline dataset matrix.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct MatrixRow {
@@ -33,25 +35,6 @@ pub fn reachable_capabilities(rows: &[MatrixRow]) -> BTreeSet<String> {
     rows.iter()
         .flat_map(|row| row.capabilities.iter().cloned())
         .collect()
-}
-
-/// Every benchmark this crate ships, in matrix order.
-///
-/// The one registry of them. A dataset absent from here is absent from the
-/// offline matrix and from the cross-dataset declaration checks in
-/// [`crate::bench::datasets`], so it ships without either.
-pub(super) fn all_benchmarks() -> [Box<dyn Benchmark>; 9] {
-    [
-        Box::new(crate::bench::datasets::smoke::SmokeBenchmark),
-        Box::new(crate::bench::datasets::lexical_stress::LexicalStressBenchmark),
-        Box::new(crate::bench::datasets::paraphrase_stress::ParaphraseStressBenchmark),
-        Box::new(crate::bench::datasets::supersession_stress::SupersessionStressBenchmark),
-        Box::new(crate::bench::datasets::rule_execution::RuleExecutionBenchmark),
-        Box::new(crate::bench::datasets::dmr::DmrBenchmark),
-        Box::new(crate::bench::datasets::longmemeval::LongMemEvalS),
-        Box::new(crate::bench::datasets::locomo::LocomoBenchmark),
-        Box::new(crate::bench::datasets::beam::BeamBenchmark),
-    ]
 }
 
 /// Load and inspect every benchmark without contacting a server or ingesting data.

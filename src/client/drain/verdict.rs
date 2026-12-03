@@ -146,18 +146,18 @@ impl DrainLimits {
         plateau_window: DRAIN_PLATEAU_WINDOW,
         hype_quiet_polls: DRAIN_HYPE_QUIET_POLLS,
     };
+}
 
-    /// Consecutive no-movement polls the plateau fallback needs. At least
-    /// one, so a degenerate window cannot make the fallback accept the first
-    /// reading it sees; unreachable for a zero interval, because a wait that
-    /// does not advance time cannot infer anything from time passing.
-    pub(super) fn plateau_polls(&self) -> u32 {
-        let interval = self.interval.as_secs_f64();
-        if interval <= 0.0 {
-            return u32::MAX;
-        }
-        ((self.plateau_window.as_secs_f64() / interval) as u32).max(1)
+/// Consecutive no-movement polls the plateau fallback needs. At least
+/// one, so a degenerate window cannot make the fallback accept the first
+/// reading it sees; unreachable for a zero interval, because a wait that
+/// does not advance time cannot infer anything from time passing.
+pub fn plateau_polls(limits: &DrainLimits) -> u32 {
+    let interval = limits.interval.as_secs_f64();
+    if interval <= 0.0 {
+        return u32::MAX;
     }
+    ((limits.plateau_window.as_secs_f64() / interval) as u32).max(1)
 }
 
 impl Default for DrainLimits {

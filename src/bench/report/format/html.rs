@@ -12,7 +12,7 @@ use std::fs::File;
 use std::io::Write;
 use std::path::Path;
 
-use super::Reporter;
+use super::{esc, Reporter};
 use crate::bench::config::RepeatScope;
 use crate::bench::core::outcome::{AnswerKind, Verdict};
 use crate::bench::report::format::honesty::{
@@ -35,22 +35,6 @@ impl Reporter for HtmlReporter {
         f.flush()?;
         Ok(())
     }
-}
-
-/// HTML-escape a string for safe interpolation into element text / attributes.
-pub(super) fn esc(s: &str) -> String {
-    let mut out = String::with_capacity(s.len());
-    for c in s.chars() {
-        match c {
-            '&' => out.push_str("&amp;"),
-            '<' => out.push_str("&lt;"),
-            '>' => out.push_str("&gt;"),
-            '"' => out.push_str("&quot;"),
-            '\'' => out.push_str("&#39;"),
-            _ => out.push(c),
-        }
-    }
-    out
 }
 
 /// CSS class + label for a verdict (drives the row/chip colour).
@@ -1429,7 +1413,7 @@ mod stability_presentation_tests {
     /// the case where the scope note's run-level arithmetic and the figure's
     /// own basis disagree. Carries one per-figure unbounded reason beside the
     /// families the note already names in aggregate.
-    pub(super) fn stability() -> StabilityReport {
+    fn stability() -> StabilityReport {
         let mut stability = StabilityReport {
             scope: RepeatScope::Full,
             repetitions: 5,
@@ -1463,7 +1447,7 @@ mod stability_presentation_tests {
     /// A binary-graded LoCoMo run, repeated, whose protocol and task set both
     /// clear — so it reaches the branch that invites the comparison, which is
     /// the only branch that has to bound it.
-    pub(super) fn repeated_report() -> BenchmarkReport {
+    pub fn repeated_report() -> BenchmarkReport {
         let mut metrics = compute_full_metrics(&[], &[]);
         metrics.accuracy = Some(0.6734);
         metrics.total_questions = 199;

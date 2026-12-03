@@ -65,7 +65,7 @@ pub async fn run_staged(
     // The judge grades read answers: the LLM judge when a `live-llm` build
     // has a provider key, else the heuristic substring grader. LoCoMo's
     // temporal/derived golds need the LLM judge to be scored fairly.
-    let judge = crate::bench::score::judge::Judge::from_env();
+    let judge = crate::bench::Judge::from_env();
     println!("  judge    : {}", judge.describe());
     if reuse_space.is_some() {
         println!("  mode     : reads-only (reusing a prior ingest; no write)");
@@ -281,7 +281,7 @@ impl ReadRecord {
 /// "the question just doesn't match it".
 async fn focus_read(
     harness: &BrainEvalHarness,
-    judge: &crate::bench::score::judge::Judge,
+    judge: &crate::bench::Judge,
     inst: &EvalInstance,
 ) -> Result<(), ProbeError> {
     let client = harness.client();
@@ -311,7 +311,7 @@ async fn focus_read(
     let recall = harness.recall(&inst.question, EPISODIC_CAP as u32).await?;
     println!(
         "  R8 recall: shape={}, {} memories returned:",
-        answer_kind_name(recall.answer_kind),
+        answer_kind_name(recall.answer_kind()),
         recall.memories.len()
     );
     for m in recall.memories.iter().take(8) {
@@ -350,18 +350,27 @@ async fn focus_read(
             None => println!("        (no graph enrichment — memory not extracted)"),
             Some(g) => {
                 for e in g.entities.iter().take(8) {
-                    println!("        entity   : {} :: {}", e.name, e.type_qname);
+                    println!(
+                        "        entity   : {} :: {}",
+                        e.name.as_deref().unwrap_or_default(),
+                        e.type_qname
+                    );
                 }
                 for s in g.statements.iter().take(8) {
                     println!(
                         "        statement: {} --{}--> {} (conf {:.2})",
-                        s.subject_name, s.predicate, s.object_label, s.confidence
+                        s.subject_name.as_deref().unwrap_or_default(),
+                        s.predicate,
+                        s.object_label.as_deref().unwrap_or_default(),
+                        s.confidence
                     );
                 }
                 for r in g.relations.iter().take(8) {
                     println!(
                         "        relation : {} --{}--> {}",
-                        r.from_name, r.predicate, r.to_name
+                        r.from_name.as_deref().unwrap_or_default(),
+                        r.predicate,
+                        r.to_name.as_deref().unwrap_or_default()
                     );
                 }
             }
@@ -406,7 +415,7 @@ fn subject_hint(question: &str) -> String {
 
 async fn staged_read(
     harness: &BrainEvalHarness,
-    judge: &crate::bench::score::judge::Judge,
+    judge: &crate::bench::Judge,
     inst: &EvalInstance,
 ) -> Result<ReadRecord, ProbeError> {
     let recall = harness.recall(&inst.question, EPISODIC_CAP as u32).await?;
@@ -529,20 +538,20 @@ async fn drain_and_count(
         for m in &ans.memories {
             let Some(g) = &m.graph else { continue };
             for e in &g.entities {
-                ents.insert(e.name.to_lowercase());
+                ents.insert(e.name.as_deref().unwrap_or_default().to_lowercase());
             }
             for s in &g.statements {
                 stmts.insert((
-                    s.subject_name.to_lowercase(),
+                    s.subject_name.as_deref().unwrap_or_default().to_lowercase(),
                     s.predicate.clone(),
-                    s.object_label.to_lowercase(),
+                    s.object_label.as_deref().unwrap_or_default().to_lowercase(),
                 ));
             }
             for r in &g.relations {
                 rels.insert((
-                    r.from_name.to_lowercase(),
+                    r.from_name.as_deref().unwrap_or_default().to_lowercase(),
                     r.predicate.clone(),
-                    r.to_name.to_lowercase(),
+                    r.to_name.as_deref().unwrap_or_default().to_lowercase(),
                 ));
             }
         }
@@ -635,5 +644,74 @@ fn write_report(bench_id: &str, body: &str) {
     match std::fs::write(&path, body) {
         Ok(()) => println!("\nreport written: {path}"),
         Err(e) => eprintln!("warning: could not write report to {path}: {e}"),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::bench::core::instance::QuestionType;
+
+    fn instance(question_id: &str, conversation_id: Option<&str>) -> EvalInstance {
+        EvalInstance {
+            question_id: question_id.to_owned(),
+            question: "question".to_owned(),
+            answer: "gold".to_owned(),
+            question_type: QuestionType::SingleHop,
+            dataset_category: None,
+            conversation_id: conversation_id.map(str::to_owned),
+            sessions: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn grouping_keeps_shared_conversations_and_question_order() {
+        let groups = group_by_conversation(vec![
+            instance("q2", Some("conversation")),
+            instance("standalone", None),
+            instance("q1", Some("conversation")),
+        ]);
+        assert_eq!(groups.len(), 2);
+        assert_eq!(
+            groups["conversation"]
+                .iter()
+                .map(|q| q.question_id.as_str())
+                .collect::<Vec<_>>(),
+            ["q2", "q1"]
+        );
+        assert_eq!(groups["standalone"][0].question_id, "standalone");
+    }
+
+    #[test]
+    fn rollup_keeps_verdict_scores_and_failure_stage_counts() {
+        let mut rollup = ReadRollup::default();
+        assert_eq!(rollup.score(), 0.0);
+        for (verdict, fail_stage) in [
+            (Verdict::Correct, None),
+            (Verdict::Partial, None),
+            (Verdict::Incorrect, Some("retrieval")),
+            (Verdict::Incorrect, Some("abstention")),
+            (Verdict::Incorrect, Some("answer dropped")),
+            (Verdict::Incorrect, Some("wrong")),
+        ] {
+            rollup.record(&ReadRecord {
+                r8_answered: true,
+                verdict,
+                fail_stage,
+            });
+        }
+        assert_eq!(rollup.total, 6);
+        assert_eq!(rollup.correct, 1);
+        assert_eq!(rollup.partial, 1);
+        assert_eq!(rollup.score(), 0.25);
+        assert_eq!(
+            (
+                rollup.fail_retrieval,
+                rollup.fail_abstention,
+                rollup.fail_answer_drop,
+                rollup.fail_wrong
+            ),
+            (1, 1, 1, 1)
+        );
     }
 }

@@ -22,62 +22,60 @@ use brain_db_sdk::wire::types::{
 };
 use brain_db_sdk::RecallBuilder;
 
-impl EvalRunner {
-    /// Capture the server's `QUERY_TRACE` for this question's cue. Best-effort:
-    /// a trace failure warns and yields `None`.
-    pub(super) async fn capture_plan_trace(
-        &self,
-        harness: &BrainEvalHarness,
-        instance: &EvalInstance,
-    ) -> Option<PlanTrace> {
-        let req = QueryTraceRequest {
-            query: trace_query_request(&instance.question, self.config.max_results),
-            act_as: None,
-        };
-        match harness.client().query_trace(&req).await {
-            Ok(resp) => Some(PlanTrace::from_wire(&resp)),
-            Err(e) => {
-                warn!(
-                    question_id = %instance.question_id,
-                    error = %e,
-                    "query_trace capture failed; plan_trace omitted",
-                );
-                None
-            }
+/// Capture the server's `QUERY_TRACE` for this question's cue. Best-effort:
+/// a trace failure warns and yields `None`.
+pub async fn capture_plan_trace(
+    runner: &EvalRunner,
+    harness: &BrainEvalHarness,
+    instance: &EvalInstance,
+) -> Option<PlanTrace> {
+    let req = QueryTraceRequest {
+        query: trace_query_request(&instance.question, runner.config.max_results),
+        act_as: None,
+    };
+    match harness.client().query_trace(&req).await {
+        Ok(resp) => Some(PlanTrace::from_wire(&resp)),
+        Err(e) => {
+            warn!(
+                question_id = %instance.question_id,
+                error = %e,
+                "query_trace capture failed; plan_trace omitted",
+            );
+            None
         }
     }
+}
 
-    /// Re-recall this question with graph enrichment and attach each returned
-    /// memory's extracted graph to the matching entry in `retrieved` (by id).
-    /// Best-effort: a failure warns and leaves the graphs unset.
-    pub(super) async fn attach_retrieved_graph(
-        &self,
-        harness: &BrainEvalHarness,
-        instance: &EvalInstance,
-        retrieved: &mut [RetrievedMemory],
-    ) {
-        let req = RecallBuilder::new(instance.question.as_str())
-            .max_results(self.config.max_results)
-            .include_graph(true)
-            .include_text(true)
-            .build();
-        let enriched = match harness.client().recall(&req).await {
-            Ok(a) => a,
-            Err(e) => {
-                warn!(
-                    question_id = %instance.question_id,
-                    error = %e,
-                    "graph-enriched recall failed; retrieved graphs omitted",
-                );
-                return;
-            }
-        };
-        for m in &enriched.memories {
-            let Some(g) = &m.graph else { continue };
-            let id = m.memory_id.to_string();
-            if let Some(rm) = retrieved.iter_mut().find(|r| r.memory_id == id) {
-                rm.graph = Some(MemoryGraph::from_wire(g));
-            }
+/// Re-recall this question with graph enrichment and attach each returned
+/// memory's extracted graph to the matching entry in `retrieved` (by id).
+/// Best-effort: a failure warns and leaves the graphs unset.
+pub async fn attach_retrieved_graph(
+    runner: &EvalRunner,
+    harness: &BrainEvalHarness,
+    instance: &EvalInstance,
+    retrieved: &mut [RetrievedMemory],
+) {
+    let req = RecallBuilder::new(instance.question.as_str())
+        .max_results(runner.config.max_results)
+        .include_graph(true)
+        .include_text(true)
+        .build();
+    let enriched = match harness.client().recall(&req).await {
+        Ok(a) => a,
+        Err(e) => {
+            warn!(
+                question_id = %instance.question_id,
+                error = %e,
+                "graph-enriched recall failed; retrieved graphs omitted",
+            );
+            return;
+        }
+    };
+    for m in &enriched.memories {
+        let Some(g) = &m.graph else { continue };
+        let id = m.memory_id.to_string();
+        if let Some(rm) = retrieved.iter_mut().find(|r| r.memory_id == id) {
+            rm.graph = Some(MemoryGraph::from_wire(g));
         }
     }
 }
@@ -90,18 +88,31 @@ const GRAPH_FETCH_PAGE_SIZE: u32 = 500;
 const GRAPH_FETCH_MAX_PAGES: usize = 64;
 
 #[derive(Debug, Default)]
-pub(super) struct GraphCapture {
+pub struct GraphCapture {
     nodes: Vec<GraphNode>,
     edges: Vec<GraphEdge>,
-    pub(super) complete: bool,
-    pub(super) error: Option<String>,
+    complete: bool,
+    error: Option<String>,
+}
+
+impl GraphCapture {
+    /// Whether the export reached the end of its cursor stream.
+    pub fn is_complete(&self) -> bool {
+        self.complete
+    }
+
+    /// Project captured rows once and transfer the original diagnostic.
+    pub fn into_graph_and_error(self) -> (MemoryGraph, Option<String>) {
+        let graph = memory_graph_from_fetch(&self);
+        (graph, self.error)
+    }
 }
 
 /// Fetch one conversation's graph, following the opaque cursor until the
 /// server reports exhaustion or the safety bound is reached. A failed fetch
 /// returns an empty, incomplete capture because extraction observability must
 /// never turn an already-paid-for ingest into a failed benchmark run.
-pub(super) async fn capture_conversation_graph(harness: &BrainEvalHarness) -> GraphCapture {
+pub async fn capture_conversation_graph(harness: &BrainEvalHarness) -> GraphCapture {
     let mut pages = Vec::new();
     let mut cursor = Vec::new();
 
@@ -204,7 +215,7 @@ fn collect_graph_pages(
 /// Fact and relation edges carry the useful predicate label; statement-node
 /// plumbing edges are intentionally omitted because MemoryGraph has no raw
 /// node/edge fields.
-pub(super) fn memory_graph_from_fetch(capture: &GraphCapture) -> MemoryGraph {
+fn memory_graph_from_fetch(capture: &GraphCapture) -> MemoryGraph {
     let labels = capture
         .nodes
         .iter()
@@ -332,5 +343,31 @@ mod graph_capture_tests {
         let request = graph_fetch_request(Vec::new());
         assert!(!request.include_memories);
         assert!(!request.include_memory_edges);
+    }
+
+    #[test]
+    fn graph_capture_transfer_preserves_complete_graph_evidence() {
+        let capture = collect_graph_pages(vec![Ok(page(Vec::new(), "a"))], GRAPH_FETCH_MAX_PAGES);
+        assert!(capture.is_complete());
+        let (graph, error) = capture.into_graph_and_error();
+        assert_eq!(graph.entities.len(), 1);
+        assert_eq!(graph.entities[0].name, "a");
+        assert!(error.is_none());
+    }
+
+    #[test]
+    fn graph_capture_transfer_moves_partial_error_without_copying_diagnostic() {
+        let capture = collect_graph_pages(
+            vec![Ok(page(vec![1], "a")), Err("later page failed".into())],
+            GRAPH_FETCH_MAX_PAGES,
+        );
+        assert!(!capture.is_complete());
+        let diagnostic = capture.error.as_ref().unwrap().as_ptr();
+        let (graph, error) = capture.into_graph_and_error();
+        assert_eq!(graph.entities.len(), 1);
+        assert_eq!(graph.entities[0].name, "a");
+        let error = error.unwrap();
+        assert_eq!(error, "later page failed");
+        assert_eq!(error.as_ptr(), diagnostic);
     }
 }

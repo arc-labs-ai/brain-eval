@@ -33,7 +33,7 @@ use crate::bench::core::benchmark::EvalError;
 /// So the guard now keys on [`RunConfig::repeat_scope`]: `Read` allows both
 /// knobs, `Full` still refuses both, with the message naming which field and
 /// how to proceed.
-pub(super) fn guard_repetitions(config: &RunConfig) -> Result<(), EvalError> {
+pub fn guard_repetitions(config: &RunConfig) -> Result<(), EvalError> {
     if config.repetitions <= 1 {
         return Ok(());
     }

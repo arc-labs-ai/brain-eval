@@ -72,31 +72,29 @@ this repo to run it against — read
 
 ## Repo layout expected
 
-brain-eval depends on **the SDK only** (`brain-db-sdk`) — it is a black-box
-client that talks to a running `brain-server` over the wire, never the
-substrate's internal crates. It declares `brain-db-sdk = "0.4"` and resolves
-it from crates.io, so a bare clone of this repo builds on its own — no
-sibling checkout and no `[patch.crates-io]` block required.
-
-To develop against an unreleased SDK change, add a patch locally:
+brain-eval is a black-box client: it depends only on `brain-db-sdk` wire APIs,
+never the server's internal crates. This checkout requires the matching
+`feat/rearchitecture` SDK through the committed `[patch.crates-io]` entry:
 
 ```toml
 [patch.crates-io]
 brain-db-sdk = { path = "../brain-sdk/rust" }
 ```
 
-```
+```text
 arc-labs-ai/
-├── brain-sdk/                     # the SDK (separate repo)
-│   └── rust/                      # the brain-db-sdk crate
-└── brain-eval/                    # ← this repo
+├── brain-db/                      # matching server, for Linux live runs
+├── brain-sdk/
+│   └── rust/                      # brain-db-sdk 0.4.5
+└── brain-eval/                    # brain-eval 0.1.3
 ```
 
-A patch only applies if its version *satisfies* the requirement above — if
-the checkout's version does not (e.g. a `0.3.0` checkout against `"0.2"`),
-Cargo silently ignores the patch, warns `patch ... was not used in the crate
-graph`, and builds the registry copy instead. Keep both in step, and revert
-the patch before committing.
+The SDK package version must satisfy `brain-db-sdk = "0.4"`. Keep the patch
+and lockfile: the published SDK does not supply this checkout's complete
+namespace-credential contract. CI checks out compatible SDK/server revisions
+at these sibling paths. A standalone eval clone needs the matching SDK
+checkout before Cargo can build it.
+
 
 ## Authentication (mandatory)
 
@@ -110,7 +108,14 @@ below assumes this is set up.
 - **Docker-boot runs** (the `*_live` tests via `ServerHandle::start_docker`,
   and the sibling `brain-db` repo's `just docker-serve` path) configure this
   automatically: the harness sets the server's admin secret + admin
-  address and mints against the loopback admin port. Nothing to do.
+  address and mints against the loopback admin port. The Docker live tier
+  requires `BRAIN_EMBED_OPENAI_KEY` for embeddings. Its `brain-models` volume
+  supplies GLiNER and the reranker weights used when reranking is enabled.
+  The [Docker harness](src/client/server/mod.rs) also requires
+  `BRAIN__LLM__API_KEY`. It registers the key as the LLM credential for each
+  eval namespace through an in-container loopback relay on one extra
+  published port. The key stays out of the container's environment and
+  launch arguments. Normal eval traffic uses the data port directly.
 - **External-server runs** (you boot `brain-server` yourself and point
   `--endpoint` / `BRAIN_EVAL_ENDPOINT` at it — the common case for the
   walkthroughs below) must set:
@@ -123,6 +128,9 @@ below assumes this is set up.
   - `BRAIN_EVAL_ADMIN_PORT` — admin listener port on the endpoint host
     (default `9092`, matching the server's default `admin_addr`).
   - `BRAIN_EVAL_NAMESPACE` — tenant the run writes under (default `eval`).
+
+  Register an LLM credential on the external server for each namespace
+  the run writes to.
 
   On the *same host* as the server (both walkthroughs below), the
   server's default loopback-only admin bind is already reachable from the
@@ -145,8 +153,8 @@ below assumes this is set up.
   returns partial) — required for
   cross-comparable LongMemEval / LoCoMo numbers. Uses the **single shared
   credential** `BRAIN__LLM__API_KEY` (the same variable Brain itself
-  uses, so one key drives both the server's write-time LLM and the
-  eval's judge). Model resolution: `BRAIN_EVAL_JUDGE_MODEL`
+  uses to register each namespace's write-time LLM credential, so one
+  key can also drive the eval's judge). Model resolution: `BRAIN_EVAL_JUDGE_MODEL`
   (judge-specific override) → `BRAIN__LLM__MODEL` → `gpt-4o-mini`; the
   **provider is derived from the model id** (`gpt-*` ⇒ OpenAI, `claude-*`
   ⇒ Anthropic — no separate `ANTHROPIC_API_KEY` / `OPENAI_API_KEY`). A
@@ -161,9 +169,9 @@ below assumes this is set up.
   and the same `live-llm` feature + `BRAIN__LLM__API_KEY` gate — see
   [`bench::synthesize`](src/bench/synthesize/mod.rs).
 
-Without `--features live-llm` (or without a key), every command below
-still runs — just on the heuristic judge. Fine as a free smoke check; not
-for headline LongMemEval/LoCoMo accuracy.
+The judge uses heuristic scoring without `--features live-llm` or an
+evaluator key. Docker boot still requires `BRAIN__LLM__API_KEY` for
+namespace registration, independently of judge selection.
 
 ## Judge meta-evaluation
 
@@ -458,9 +466,9 @@ was looked up in.
 
 ```bash
 cd brain-eval
-cargo build
-cargo test
-cargo clippy --all-targets -- -D warnings
+cargo build --locked -p brain-eval
+cargo test --locked -p brain-eval --lib -- bench::datasets::locomo::
+cargo clippy --locked -p brain-eval --all-targets -- -D warnings
 ```
 
 ### Run a benchmark against a live server
@@ -472,7 +480,7 @@ or inside the sibling `brain-db` repo's dev container (`just docker-up`).
 # 1. Start a brain-server. The admin token is mandatory — brain-server
 #    refuses to start without one (see "Authentication" above).
 BRAIN__ADMIN__TOKEN=eval-admin-secret \
-  cargo run --bin brain-server --manifest-path ../brain/Cargo.toml
+  cargo run --bin brain-server --manifest-path ../brain-db/Cargo.toml
 
 # 2. Point the eval at your datasets directory and the matching admin secret:
 export BRAIN_EVAL_DATASETS_DIR=/path/to/your/datasets
@@ -497,7 +505,7 @@ This is the fully wired path — one dataset, end to end:
 # "Authentication" above).
 BRAIN__ADMIN__TOKEN=eval-admin-secret \
   cargo run --release --bin brain-server \
-  --manifest-path ../brain/Cargo.toml
+  --manifest-path ../brain-db/Cargo.toml
 ```
 
 Keep this running. The eval connects to it over the wire (same path a real client would use).
@@ -593,11 +601,10 @@ A full 500-question pass with the heuristic judge takes 5–15 minutes depending
 
 The heuristic judge above is a directional signal only for LongMemEval's
 free-form question types (see [Judges](#judges)). For cross-comparable
-numbers, rebuild with `--features live-llm` and set the one shared
-credential:
+numbers, set `BRAIN__LLM__API_KEY` for the evaluator as described in
+[Judges](#judges) and rebuild with `--features live-llm`.
 
 ```bash
-export BRAIN__LLM__API_KEY=sk-...   # one key; provider derived from the model id
 cargo run --release --features live-llm --bin brain-eval -- \
     longmemeval-s --endpoint 127.0.0.1:9090
 ```
@@ -829,8 +836,8 @@ still correct even where it no longer names a file.
 | `BRAIN_EVAL_SOAK_SECS` | `5` | Soak run duration for `brain-eval soak`. |
 | `BRAIN_EVAL_JUDGE_MODEL` | _(unset)_ | `live-llm` only: override the judge's model (else `BRAIN__LLM__MODEL`, else `gpt-4o-mini`). See [Judges](#judges). |
 | `BRAIN_EVAL_SYNTH_MODEL` | _(unset)_ | `live-llm` only: override the answer synthesizer's model, same fallback chain. |
-| `BRAIN__LLM__API_KEY` | _(unset)_ | The single shared LLM provider credential — the same variable `brain-server` itself reads. **Not `live-llm` only.** On the default-feature path every ingesting run reads it to register the namespace's LLM credential before the first write, and the docker-boot harness forwards it into the container; with `live-llm` the judge and synthesizer read it too, and no key there means they fall back to their heuristic forms. |
-| `BRAIN__LLM__MODEL` | _(unset)_ | Shared model fallback, also **not** `live-llm` only: the same default-feature credential registration resolves this model (and derives OpenAI vs Anthropic from its id) to declare what the namespace's key is for. Under `live-llm` it is the fallback when `BRAIN_EVAL_JUDGE_MODEL`/`BRAIN_EVAL_SYNTH_MODEL` aren't set. |
+| `BRAIN__LLM__API_KEY` | _(unset)_ | Required for Docker namespace credential registration before writes, independently of `live-llm`. The harness registers it through a loopback relay; the key stays out of container environment and launch arguments. The optional judge and synthesizer also read it and fall back to heuristics without it. External servers require a registered credential for each namespace. |
+| `BRAIN__LLM__MODEL` | `gpt-4o-mini` | Model for namespace credential registration; its ID determines provider, credential kind and base URL. Also the judge/synthesizer fallback under `live-llm`. |
 | `BRAIN_EVAL_CONCURRENCY` | `8` | How many conversations the runner drives at once. One cap on connections, in-flight server requests and concurrent judge calls, so it is also the LLM rate-limit control. `1` is strictly sequential; `0` or an unparseable value reads as unset. |
 | `BRAIN_EVAL_ONLY_CONVERSATION` | _(unset = all)_ | Restrict the run to one `conversation_id`, applied before grouping so only that conversation's haystack is ingested. The `--only-conversation <id>` flag overrides it. |
 | `BRAIN_EVAL_VERIFY_MEMORY_LIST` | _(unset = off)_ | Truthy enumerates each conversation's memories over `MEMORY_LIST` after its drain barrier, prints the count, and asserts it is above zero — the check that distinguishes "retrieval found nothing" from "nothing was stored". The `--verify-memory-list` flag overrides it. |

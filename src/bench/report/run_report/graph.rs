@@ -26,7 +26,7 @@ pub struct MemoryGraph {
 }
 
 impl MemoryGraph {
-    /// Project the SDK's [`GraphEnrichment`] into the report shape.
+    /// Project the SDK's [`GraphEnrichment`], using empty display strings for absent names.
     #[must_use]
     pub fn from_wire(g: &GraphEnrichment) -> Self {
         Self {
@@ -34,7 +34,7 @@ impl MemoryGraph {
                 .entities
                 .iter()
                 .map(|e| GraphEntityView {
-                    name: e.name.clone(),
+                    name: e.name.clone().unwrap_or_default(),
                     type_qname: e.type_qname.clone(),
                 })
                 .collect(),
@@ -42,9 +42,9 @@ impl MemoryGraph {
                 .statements
                 .iter()
                 .map(|s| GraphStatementView {
-                    subject: s.subject_name.clone(),
+                    subject: s.subject_name.clone().unwrap_or_default(),
                     predicate: s.predicate.clone(),
-                    object: s.object_label.clone(),
+                    object: s.object_label.clone().unwrap_or_default(),
                     confidence: s.confidence,
                 })
                 .collect(),
@@ -52,9 +52,9 @@ impl MemoryGraph {
                 .relations
                 .iter()
                 .map(|r| GraphRelationView {
-                    subject: r.from_name.clone(),
+                    subject: r.from_name.clone().unwrap_or_default(),
                     predicate: r.predicate.clone(),
-                    object: r.to_name.clone(),
+                    object: r.to_name.clone().unwrap_or_default(),
                 })
                 .collect(),
         }
@@ -110,4 +110,58 @@ pub struct MemoryExtraction {
     pub memory_id: String,
     /// What the async extractor produced for this memory.
     pub graph: MemoryGraph,
+}
+
+#[cfg(test)]
+mod tests {
+    use brain_db_sdk::wire::types::{EnrichedEntity, EnrichedRelation, EnrichedStatement};
+
+    use super::*;
+
+    #[test]
+    fn nullable_graph_labels_preserve_predicates_and_report_shape() {
+        let graph = GraphEnrichment {
+            entities: vec![
+                EnrichedEntity {
+                    id: [1; 16],
+                    name: None,
+                    type_qname: "brain:Person".into(),
+                },
+                EnrichedEntity {
+                    id: [2; 16],
+                    name: Some("Alice".into()),
+                    type_qname: "brain:Person".into(),
+                },
+            ],
+            statements: vec![EnrichedStatement {
+                id: [3; 16],
+                subject_name: None,
+                predicate: "worksAt".into(),
+                object_label: Some("Acme".into()),
+                object_entity_id: Some([4; 16]),
+                confidence: 0.5,
+                event_at_unix_nanos: None,
+            }],
+            relations: vec![EnrichedRelation {
+                from_name: Some("Alice".into()),
+                predicate: "employedBy".into(),
+                to_name: None,
+            }],
+        };
+        let projected = MemoryGraph::from_wire(&graph);
+        let json = serde_json::to_value(&projected).unwrap();
+        assert_eq!(json["entities"][0]["name"], "");
+        assert_eq!(json["entities"][1]["name"], "Alice");
+        assert_eq!(json["entities"][0]["type_qname"], "brain:Person");
+        assert_eq!(json["statements"][0]["subject"], "");
+        assert_eq!(json["statements"][0]["predicate"], "worksAt");
+        assert_eq!(json["statements"][0]["object"], "Acme");
+        assert_eq!(json["statements"][0]["confidence"], 0.5);
+        assert_eq!(json["relations"][0]["subject"], "Alice");
+        assert_eq!(json["relations"][0]["predicate"], "employedBy");
+        assert_eq!(json["relations"][0]["object"], "");
+        let restored: MemoryGraph = serde_json::from_value(json).unwrap();
+        assert!(!restored.is_empty());
+        assert_eq!(restored.entities.len(), 2);
+    }
 }

@@ -35,7 +35,7 @@ pub struct ConversationWriteCounts {
     pub deduplicated: u64,
 }
 
-pub(super) fn compute_write_quality(
+pub fn compute_write_quality(
     conversation_writes: &[ConversationWriteCounts],
 ) -> WriteQualityMetrics {
     let total_attempted: u64 = conversation_writes.iter().map(|w| w.attempted).sum();

@@ -87,6 +87,7 @@ mod gauges;
 mod verdict;
 
 use gauges::busy_label;
+use verdict::plateau_polls;
 
 pub use declared::{merge_declared_stages, DeclaredStageLedger};
 pub use gauges::{pending_by_worker, pending_write_work, DRAIN_WORKERS};
@@ -220,7 +221,7 @@ pub async fn drain_write_path_with(
     // Plateau-fallback state, used only on polls where the gauge is absent.
     let mut plateau_last: i64 = -1;
     let mut plateau_stable: u32 = 0;
-    let plateau_polls = limits.plateau_polls();
+    let plateau_polls = plateau_polls(&limits);
     let mut gauge_seen = false;
     let mut pending_at_end: Option<f64> = None;
     let mut busy_workers: Vec<(&'static str, f64)> = Vec::new();
@@ -435,7 +436,9 @@ mod drain_verdict_tests {
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     use tokio::net::TcpListener;
 
-    use super::{drain_write_path_with, DeclaredStageLedger, DrainLimits, DrainVerdict};
+    use super::{
+        drain_write_path_with, plateau_polls, DeclaredStageLedger, DrainLimits, DrainVerdict,
+    };
 
     /// A ledger for one write that declared `declared` stages and never saw
     /// `unreported` of them report.
@@ -887,7 +890,12 @@ mod drain_verdict_tests {
             plateau_window: Duration::from_millis(0),
             ..fast()
         };
-        assert_eq!(degenerate.plateau_polls(), 1);
-        assert_eq!(DrainLimits::DEFAULT.plateau_polls(), 240);
+        assert_eq!(plateau_polls(&degenerate), 1);
+        assert_eq!(plateau_polls(&DrainLimits::DEFAULT), 240);
+        let nonadvancing = DrainLimits {
+            interval: Duration::ZERO,
+            ..DrainLimits::DEFAULT
+        };
+        assert_eq!(plateau_polls(&nonadvancing), u32::MAX);
     }
 }

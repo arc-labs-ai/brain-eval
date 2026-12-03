@@ -9,7 +9,7 @@ pub mod category;
 pub mod format;
 pub mod run_report;
 pub mod shape;
-pub mod stability;
+mod stability;
 
 pub use baselines::{
     beam_competitor_baselines, dmr_competitor_baselines, lexical_stress_competitor_baselines,
@@ -20,3 +20,5 @@ pub use baselines::{
 pub use category::{aggregate_categories, category_meaning, CategoryMetrics};
 pub use format::Reporter;
 pub use shape::{BenchmarkMeta, BenchmarkReport, CompetitorRow};
+
+pub use stability::build_stability_report;

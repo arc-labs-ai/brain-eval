@@ -12,7 +12,7 @@ use crate::bench::report::shape::BenchmarkReport;
 use crate::bench::score::metrics::DimensionMetrics;
 use crate::bench::score::stats::StabilityReport;
 
-pub(super) fn breakdown_block(f: &mut File, report: &BenchmarkReport) -> std::io::Result<()> {
+pub fn breakdown_block(f: &mut File, report: &BenchmarkReport) -> std::io::Result<()> {
     let m = &report.metrics;
     write!(
         f,
@@ -72,7 +72,7 @@ fn category_label(category: &crate::bench::report::category::CategoryMetrics) ->
 /// are a row of the table like any other, but the dataset's own categories do
 /// not account for them, so the count is stated beneath the rows for a reader
 /// reconciling the table against the headline denominator.
-pub(crate) fn category_block(
+fn category_block(
     categories: Option<&[crate::bench::report::category::CategoryMetrics]>,
     uncategorized_count: usize,
 ) -> String {
@@ -143,7 +143,7 @@ pub(crate) fn category_block(
 /// parenthetical keeps its place beside the figure it accounts for. The line
 /// names no metric: `DimensionMetrics` carries accuracy only, and naming it
 /// would imply a second figure exists.
-pub(crate) fn per_dimension_block(
+fn per_dimension_block(
     dimensions: &HashMap<String, DimensionMetrics>,
     stability: Option<&StabilityReport>,
 ) -> String {

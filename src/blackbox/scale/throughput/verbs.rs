@@ -100,7 +100,7 @@ impl TputVerb {
 
 /// What a worker needs to drive its verb. Cheap to clone (ids + a name).
 #[derive(Clone)]
-pub(super) enum WorkerPlan {
+pub enum WorkerPlan {
     Encode,
     Resolve(String),
     Statement([u8; 16]),
@@ -108,7 +108,7 @@ pub(super) enum WorkerPlan {
 }
 
 /// Shared per-verb setup, indexable per worker.
-pub(super) enum Prepared {
+pub enum Prepared {
     /// No per-worker state (ENCODE).
     Shared(WorkerPlan),
     /// One entity name every worker resolves (ENTITY_RESOLVE).
@@ -120,7 +120,7 @@ pub(super) enum Prepared {
 }
 
 impl Prepared {
-    pub(super) fn for_worker(&self, w: usize) -> WorkerPlan {
+    pub fn for_worker(&self, w: usize) -> WorkerPlan {
         match self {
             Prepared::Shared(p) => p.clone(),
             Prepared::Resolve(name) => WorkerPlan::Resolve(name.clone()),
@@ -136,7 +136,7 @@ impl Prepared {
 /// Verb-specific setup on a single connection before the workers fan out.
 /// All-or-nothing: a partial failure returns `Err` so we never hand workers
 /// a short per-worker plan.
-pub(super) async fn prepare(
+pub async fn prepare(
     client: &BrainClient,
     verb: TputVerb,
     cfg: &ConcurrentConfig,
@@ -180,11 +180,7 @@ pub(super) async fn prepare(
 }
 
 /// Issue one op for the worker's verb.
-pub(super) async fn run_one(
-    client: &BrainClient,
-    plan: &WorkerPlan,
-    seq: u64,
-) -> Result<(), BrainError> {
+pub async fn run_one(client: &BrainClient, plan: &WorkerPlan, seq: u64) -> Result<(), BrainError> {
     match plan {
         WorkerPlan::Encode => {
             let text = format!("tput encode {} {seq}", short_hex(client.space_id()));

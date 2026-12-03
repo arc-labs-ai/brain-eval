@@ -4,8 +4,8 @@
 //! its healthcheck, drives one encode → recall round-trip through the
 //! eval harness, then tears the container down.
 //!
-//! `#[ignore]`d: needs Docker + a `brain:<tag>` image + the bootstrapped
-//! BGE model on disk. Run explicitly:
+//! `#[ignore]`d: needs Docker, a `brain:<tag>` image, `BRAIN_EMBED_OPENAI_KEY`,
+//! and `BRAIN__LLM__API_KEY`. Run explicitly:
 //!
 //! ```bash
 //! cargo test --test server_boot -- --ignored --nocapture
@@ -17,12 +17,13 @@
 
 use std::time::Duration;
 
+use brain_db_sdk::{new_id, wire::types::LlmCredentialGetRequest, Auth, BrainClient};
 use brain_eval::client::drain::wait_for_write_flush;
 use brain_eval::client::harness::BrainEvalHarness;
 use brain_eval::client::server::{DockerServerOpts, ServerHandle};
 
 #[tokio::test]
-#[ignore = "requires docker + a brain:<tag> image + the BGE model on disk"]
+#[ignore = "requires Docker, a brain:<tag> image, BRAIN_EMBED_OPENAI_KEY, and BRAIN__LLM__API_KEY"]
 async fn start_docker_boots_a_usable_server() {
     let tag = std::env::var("BRAIN_EVAL_IMAGE_TAG").unwrap_or_else(|_| "latest".to_string());
     // Non-default ports so the test never collides with a `just
@@ -40,6 +41,29 @@ async fn start_docker_boots_a_usable_server() {
     let server = ServerHandle::start_docker(opts)
         .await
         .expect("server should boot and become healthy");
+    let relay_endpoint = server
+        .credential_endpoint()
+        .expect("docker server should publish the credential relay");
+    let token = server
+        .key_minter()
+        .mint(new_id())
+        .await
+        .expect("mint an eval namespace key");
+    let relay = BrainClient::connect(relay_endpoint, Auth::Token(token.into_bytes()))
+        .await
+        .expect("connect through the credential relay");
+    let credential = relay
+        .get_llm_credential(&LlmCredentialGetRequest { act_as: None })
+        .await
+        .expect("read the eval namespace credential")
+        .credential
+        .expect("the eval namespace must have a registered credential");
+    let expected_model = std::env::var("BRAIN__LLM__MODEL")
+        .ok()
+        .filter(|model| !model.trim().is_empty())
+        .unwrap_or_else(|| "gpt-4o-mini".to_owned());
+    assert_eq!(credential.model, expected_model);
+    relay.close().await.expect("close the relay client");
 
     // Drive a real round-trip through the harness against the booted server.
     // Mint a data-plane key through the booted server's admin plane.

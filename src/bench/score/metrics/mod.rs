@@ -222,11 +222,7 @@ mod tests {
     use crate::bench::core::instance::QuestionType;
     use crate::bench::core::outcome::{AnswerKind, Verdict};
 
-    pub(super) fn qr(
-        answer_kind: AnswerKind,
-        verdict: Verdict,
-        system_answer: &str,
-    ) -> QuestionResult {
+    pub fn qr(answer_kind: AnswerKind, verdict: Verdict, system_answer: &str) -> QuestionResult {
         QuestionResult {
             question_id: "q".into(),
             question_type: QuestionType::SingleHop,

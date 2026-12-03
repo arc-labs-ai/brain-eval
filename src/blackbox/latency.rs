@@ -9,7 +9,7 @@
 use std::time::Duration;
 
 /// A measured duration in milliseconds.
-pub(super) fn millis(d: Duration) -> f64 {
+pub fn millis(d: Duration) -> f64 {
     d.as_secs_f64() * 1000.0
 }
 
@@ -19,7 +19,7 @@ pub(super) fn millis(d: Duration) -> f64 {
 /// between two of them. `bench::score::stats`'s `percentile_sorted` is the
 /// linear-interpolated percentile and answers differently on the same input
 /// — the two are different functions and neither substitutes for the other.
-pub(super) fn percentile(samples: &mut [f64], q: f64) -> f64 {
+pub fn percentile(samples: &mut [f64], q: f64) -> f64 {
     if samples.is_empty() {
         return 0.0;
     }

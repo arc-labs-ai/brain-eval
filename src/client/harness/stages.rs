@@ -73,8 +73,30 @@ pub struct MemoryWriteStage {
     pub latency_us: u64,
 }
 
+/// Adapt an ENCODE response into the lifecycle owned by this module.
+/// This factory is consumed only through the private stage adapter module.
+pub fn lifecycle_from_response(
+    memory_id: WireMemoryId,
+    lsn: u64,
+    text: &str,
+    issued_at_unix_nanos: u128,
+    returned_at_unix_nanos: u128,
+    pending_stages: Vec<StageKind>,
+    trace: Option<&brain_db_sdk::wire::types::EncodeTrace>,
+) -> MemoryWriteLifecycle {
+    MemoryWriteLifecycle::from_response(
+        memory_id,
+        lsn,
+        text,
+        issued_at_unix_nanos,
+        returned_at_unix_nanos,
+        pending_stages,
+        trace,
+    )
+}
+
 impl MemoryWriteLifecycle {
-    pub(super) fn from_response(
+    fn from_response(
         memory_id: WireMemoryId,
         lsn: u64,
         text: &str,
@@ -117,11 +139,13 @@ impl MemoryWriteLifecycle {
         }
     }
 
-    pub(crate) fn has_unobserved_pending_stage(&self) -> bool {
+    /// Whether at least one declared stage has no observed completion.
+    pub fn has_unobserved_pending_stage(&self) -> bool {
         self.unobserved_pending_stage_count() > 0
     }
 
-    pub(crate) fn unobserved_pending_stage_count(&self) -> usize {
+    /// Count declared stages whose completion has not been observed.
+    pub fn unobserved_pending_stage_count(&self) -> usize {
         self.pending_stages
             .iter()
             .filter(|stage| {
@@ -139,7 +163,7 @@ impl MemoryWriteLifecycle {
 /// that is not told otherwise observes its own writes.
 pub const ENV_STAGE_SUBSCRIBE: &str = "BRAIN_EVAL_STAGE_SUBSCRIBE";
 
-pub(super) fn stage_subscription_enabled() -> bool {
+pub fn stage_subscription_enabled() -> bool {
     match std::env::var(ENV_STAGE_SUBSCRIBE) {
         Ok(value) => !matches!(
             value.trim().to_ascii_lowercase().as_str(),
@@ -149,14 +173,14 @@ pub(super) fn stage_subscription_enabled() -> bool {
     }
 }
 
-pub(super) fn pending_in_flight(lifecycles: &[MemoryWriteLifecycle]) -> u64 {
+pub fn pending_in_flight(lifecycles: &[MemoryWriteLifecycle]) -> u64 {
     lifecycles
         .iter()
         .filter(|lifecycle| lifecycle.has_unobserved_pending_stage())
         .count() as u64
 }
 
-pub(super) async fn drain_stage_events(
+pub async fn drain_stage_events(
     subscription: &mut Option<brain_db_sdk::Subscription<BrainStream>>,
     lifecycles: &mut [MemoryWriteLifecycle],
     incomplete: &mut bool,
@@ -202,7 +226,7 @@ pub(super) async fn drain_stage_events(
 /// conversation runs for tens of minutes. It therefore reports progress on
 /// the same cadence as the encode loop, so a stretch with no output means a
 /// stall rather than merely a wait.
-pub(super) async fn drain_stage_events_until_settled(
+pub async fn drain_stage_events_until_settled(
     subscription: &mut Option<brain_db_sdk::Subscription<BrainStream>>,
     lifecycles: &mut [MemoryWriteLifecycle],
     incomplete: &mut bool,

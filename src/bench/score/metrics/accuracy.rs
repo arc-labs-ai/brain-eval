@@ -66,7 +66,7 @@ pub struct DimensionMetrics {
     pub incorrect: usize,
 }
 
-pub(super) fn aggregate_capabilities(results: &[QuestionResult]) -> Vec<CapabilityMetrics> {
+pub fn aggregate_capabilities(results: &[QuestionResult]) -> Vec<CapabilityMetrics> {
     Capability::ALL
         .into_iter()
         .map(|capability| {
@@ -107,7 +107,7 @@ pub(super) fn aggregate_capabilities(results: &[QuestionResult]) -> Vec<Capabili
         .collect()
 }
 
-pub(super) fn aggregate_dimensions(
+pub fn aggregate_dimensions(
     results: &[JudgeResult],
     types: &[QuestionType],
 ) -> HashMap<String, DimensionMetrics> {

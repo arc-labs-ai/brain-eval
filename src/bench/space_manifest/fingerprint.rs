@@ -94,7 +94,9 @@ impl CorpusFingerprint {
         // before hashing: a reordered `dataset_files` must not read as a
         // different corpus.
         rows.sort();
-        let dataset_sha256 = crate::bench::datasets::sha256_hex(rows.join("\n").as_bytes());
+        let dataset_sha256 =
+            crate::bench::datasets::ContentDigest::from_bytes(rows.join("\n").as_bytes())
+                .into_hex();
         let mut dataset_paths: Vec<String> = bundles.iter().map(|b| b.path.clone()).collect();
         dataset_paths.sort();
         Self {

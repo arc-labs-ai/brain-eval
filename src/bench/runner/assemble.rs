@@ -24,44 +24,42 @@ use crate::bench::report::shape::{
 use crate::bench::score::metrics::{compute_full_metrics, ConversationWriteCounts};
 use brain_db_sdk::wire::types::{StageKind, StageOutcome};
 
-impl EvalRunner {
-    pub(super) fn write_reports(
-        &self,
-        report: &BenchmarkReport,
-        run_report: &RunReport,
-    ) -> std::io::Result<()> {
-        std::fs::create_dir_all(&self.config.output_dir)?;
-        let stem = format!(
-            "{}-{}",
-            report.meta.benchmark_id, report.meta.run_started_unix_nanos
-        );
-        for kind in &self.config.reporters {
-            let path = match kind {
-                ReporterKind::Json => self.config.output_dir.join(format!("{stem}.json")),
-                ReporterKind::Text => self.config.output_dir.join(format!("{stem}.txt")),
-                ReporterKind::Html => self.config.output_dir.join(format!("{stem}.html")),
-            };
-            let result: std::io::Result<()> = match kind {
-                ReporterKind::Json => JsonReporter.write(report, &path),
-                ReporterKind::Text => TextReporter.write(report, &path),
-                ReporterKind::Html => HtmlReporter.write(report, &path),
-            };
-            if let Err(ref e) = result {
-                warn!(reporter = ?kind, error = %e, "reporter failed");
-            }
+pub fn write_reports(
+    runner: &EvalRunner,
+    report: &BenchmarkReport,
+    run_report: &RunReport,
+) -> std::io::Result<()> {
+    std::fs::create_dir_all(&runner.config.output_dir)?;
+    let stem = format!(
+        "{}-{}",
+        report.meta.benchmark_id, report.meta.run_started_unix_nanos
+    );
+    for kind in &runner.config.reporters {
+        let path = match kind {
+            ReporterKind::Json => runner.config.output_dir.join(format!("{stem}.json")),
+            ReporterKind::Text => runner.config.output_dir.join(format!("{stem}.txt")),
+            ReporterKind::Html => runner.config.output_dir.join(format!("{stem}.html")),
+        };
+        let result: std::io::Result<()> = match kind {
+            ReporterKind::Json => JsonReporter.write(report, &path),
+            ReporterKind::Text => TextReporter.write(report, &path),
+            ReporterKind::Html => HtmlReporter.write(report, &path),
+        };
+        if let Err(ref e) = result {
+            warn!(reporter = ?kind, error = %e, "reporter failed");
         }
-
-        // The exhaustive run report is always written (independent of the
-        // configured summary reporters) — it is the lossless artifact.
-        let run_path = self.config.output_dir.join(format!("{stem}.run.json"));
-        if let Err(ref e) = JsonRunReporter.write(run_report, &run_path) {
-            warn!(error = %e, "run-report write failed");
-        }
-        Ok(())
     }
+
+    // The exhaustive run report is always written (independent of the
+    // configured summary reporters) — it is the lossless artifact.
+    let run_path = runner.config.output_dir.join(format!("{stem}.run.json"));
+    if let Err(ref e) = JsonRunReporter.write(run_report, &run_path) {
+        warn!(error = %e, "run-report write failed");
+    }
+    Ok(())
 }
 
-pub(super) fn memory_lifecycle_report(
+pub fn memory_lifecycle_report(
     lifecycle: &crate::client::harness::MemoryWriteLifecycle,
 ) -> MemoryLifecycle {
     let synchronous_latency_us = lifecycle
@@ -133,30 +131,27 @@ pub(super) fn memory_lifecycle_report(
 }
 
 #[derive(Debug, Default, PartialEq, Eq)]
-pub(super) struct IncompleteDerivationCounts {
-    pub(super) failed: usize,
-    pub(super) timed_out: usize,
-    pub(super) unobserved: usize,
+pub struct IncompleteDerivationCounts {
+    failed: usize,
+    timed_out: usize,
+    unobserved: usize,
 }
 
 impl IncompleteDerivationCounts {
-    pub(super) fn total(&self) -> usize {
-        self.failed + self.unobserved
+    /// Failed derivations, distinct from timeouts and missing observations.
+    pub fn failed(&self) -> usize {
+        self.failed
     }
-}
+    /// Derivations explicitly reported timed out.
+    pub fn timed_out(&self) -> usize {
+        self.timed_out
+    }
+    /// Pending derivations without their completion observation.
+    pub fn unobserved(&self) -> usize {
+        self.unobserved
+    }
 
-pub(super) fn incomplete_derivation_counts(
-    conversations: &[ConversationWrite],
-) -> IncompleteDerivationCounts {
-    let mut counts = IncompleteDerivationCounts::default();
-    for lifecycle in conversations.iter().flat_map(|conversation| {
-        conversation.memory_lifecycles.iter().filter(|lifecycle| {
-            conversation
-                .stored_memory_ids
-                .iter()
-                .any(|id| id == &lifecycle.memory_id)
-        })
-    }) {
+    fn observe(&mut self, lifecycle: &MemoryLifecycle) {
         let completion_timed_out = lifecycle.observed_completions.iter().any(|completion| {
             completion.stage_kind == StageKind::Hype
                 && format!("{:?}", completion.outcome).eq_ignore_ascii_case("timeout")
@@ -182,12 +177,32 @@ pub(super) fn incomplete_derivation_counts(
                     .any(|completion| completion.stage_kind == StageKind::Hype)
         });
         if failed {
-            counts.failed += 1;
+            self.failed += 1;
         } else if timed_out {
-            counts.timed_out += 1;
+            self.timed_out += 1;
         } else if unobserved {
-            counts.unobserved += 1;
+            self.unobserved += 1;
         }
+    }
+
+    pub fn total(&self) -> usize {
+        self.failed + self.unobserved
+    }
+}
+
+pub fn incomplete_derivation_counts(
+    conversations: &[ConversationWrite],
+) -> IncompleteDerivationCounts {
+    let mut counts = IncompleteDerivationCounts::default();
+    for lifecycle in conversations.iter().flat_map(|conversation| {
+        conversation.memory_lifecycles.iter().filter(|lifecycle| {
+            conversation
+                .stored_memory_ids
+                .iter()
+                .any(|id| id == &lifecycle.memory_id)
+        })
+    }) {
+        counts.observe(lifecycle);
     }
     counts
 }
@@ -281,6 +296,69 @@ mod incomplete_derivation_tests {
         assert_eq!(counts.timed_out, 1);
         assert_eq!(counts.total(), 0);
     }
+
+    #[test]
+    fn counts_owner_preserves_failed_timeout_unobserved_precedence() {
+        fn lifecycle(status: Option<&str>, pending: bool) -> MemoryLifecycle {
+            MemoryLifecycle {
+                memory_id: "memory".into(),
+                lsn: 1,
+                text_sha256: String::new(),
+                issued_at_unix_nanos: 0,
+                returned_at_unix_nanos: 0,
+                pending_stages: if pending {
+                    vec![StageKind::Hype]
+                } else {
+                    Vec::new()
+                },
+                observed_completions: Vec::new(),
+                fully_written_at_unix_nanos: None,
+                synchronous_latency_us: 0,
+                async_latency_us: 0,
+                estimated_async_started_at_unix_nanos: 0,
+                total_latency_us: None,
+                stages: status
+                    .map(|status| super::MemoryLifecycleStage {
+                        name: "hype".into(),
+                        status: status.into(),
+                        latency_us: 0,
+                    })
+                    .into_iter()
+                    .collect(),
+            }
+        }
+        let mut counts = super::IncompleteDerivationCounts::default();
+        counts.observe(&lifecycle(None, true));
+        assert_eq!(
+            (
+                counts.failed(),
+                counts.timed_out(),
+                counts.unobserved(),
+                counts.total()
+            ),
+            (0, 0, 1, 1)
+        );
+        counts.observe(&lifecycle(Some("timeout"), true));
+        assert_eq!(
+            (
+                counts.failed(),
+                counts.timed_out(),
+                counts.unobserved(),
+                counts.total()
+            ),
+            (0, 1, 1, 1)
+        );
+        counts.observe(&lifecycle(Some("failed"), true));
+        assert_eq!(
+            (
+                counts.failed(),
+                counts.timed_out(),
+                counts.unobserved(),
+                counts.total()
+            ),
+            (1, 1, 1, 2)
+        );
+    }
 }
 
 fn bracket_retrieval_value(
@@ -292,14 +370,14 @@ fn bracket_retrieval_value(
         .map(|retrieval| retrieval.recall_at_1)
 }
 
-pub(super) fn metrics_for_arm(
+pub fn metrics_for_arm(
     arm_results: &[QuestionResult],
     conversation_writes: &[ConversationWriteCounts],
 ) -> crate::bench::score::metrics::EvalMetrics {
     compute_full_metrics(arm_results, conversation_writes)
 }
 
-pub(super) fn bracket_value(
+pub fn bracket_value(
     metrics: &crate::bench::score::metrics::CapabilityMetrics,
     retrieval_only: bool,
 ) -> Option<f64> {
@@ -312,7 +390,7 @@ pub(super) fn bracket_value(
     }
 }
 
-pub(super) fn bracket_metric(
+pub fn bracket_metric(
     metrics: &crate::bench::score::metrics::CapabilityMetrics,
     retrieval_only: bool,
 ) -> Option<CapabilityBracketMetric> {
@@ -336,14 +414,11 @@ pub(super) fn bracket_metric(
 /// Sorting is stable, so questions within one group keep their emitted
 /// order even if two shared an index (they cannot, but the guarantee costs
 /// nothing and makes the function total).
-pub(super) fn restore_instance_order<T>(merged: &mut [T], index_of: impl Fn(&T) -> usize) {
+pub fn restore_instance_order<T>(merged: &mut [T], index_of: impl Fn(&T) -> usize) {
     merged.sort_by_key(index_of);
 }
 
-pub(super) fn question_counts(
-    instances: &[EvalInstance],
-    benchmark: &dyn Benchmark,
-) -> QuestionCounts {
+pub fn question_counts(instances: &[EvalInstance], benchmark: &dyn Benchmark) -> QuestionCounts {
     let mut by_question_type = BTreeMap::new();
     for instance in instances {
         *by_question_type
@@ -357,7 +432,7 @@ pub(super) fn question_counts(
     }
 }
 
-pub(super) fn dataset_bundles(
+pub fn dataset_bundles(
     benchmark: &dyn Benchmark,
     datasets_dir: &Path,
     instances: &[EvalInstance],
@@ -368,7 +443,7 @@ pub(super) fn dataset_bundles(
         return vec![DatasetBundle {
             path: format!("generated:{}", benchmark.id()),
             size_bytes: bytes.len() as u64,
-            sha256: crate::bench::datasets::sha256_hex(&bytes),
+            sha256: crate::bench::datasets::ContentDigest::from_bytes(&bytes).into_hex(),
         }];
     }
     files
@@ -378,7 +453,7 @@ pub(super) fn dataset_bundles(
             Some(DatasetBundle {
                 path: path.display().to_string(),
                 size_bytes: bytes.len() as u64,
-                sha256: crate::bench::datasets::sha256_hex(&bytes),
+                sha256: crate::bench::datasets::ContentDigest::from_bytes(&bytes).into_hex(),
             })
         })
         .collect()

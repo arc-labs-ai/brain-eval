@@ -19,7 +19,7 @@ pub const MAX_RECALL_RESULTS: u32 = 1000;
 /// than asked for. Silence would be the bug — the server clamps without
 /// saying so, which is precisely what makes an unclamped request a wrong
 /// *reported* number rather than an error.
-pub(crate) fn clamp_top_k(requested: u32) -> u32 {
+pub fn clamp_top_k(requested: u32) -> u32 {
     if requested > MAX_RECALL_RESULTS {
         tracing::warn!(
             requested,

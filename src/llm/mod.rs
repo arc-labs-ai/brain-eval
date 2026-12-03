@@ -1,9 +1,10 @@
 //! Shared LLM HTTP client for the `live-llm` eval paths (answer synthesis
 //! and the answer judge).
 //!
-//! Provider-agnostic and single-credential: the key comes from the one
-//! shared `BRAIN__LLM__API_KEY` (the same var Brain itself uses), and the
-//! provider (Anthropic / OpenAI) is derived from the model id. The model
+//! The evaluator reads `BRAIN__LLM__API_KEY` for its judge and synthesizer.
+//! The Docker harness registers the same key as the namespace LLM credential
+//! over a loopback relay, keeping it out of container environment and arguments.
+//! The provider (Anthropic / OpenAI) is derived from the model id. The model
 //! is overridable via a caller-named env var (so the synthesizer and judge
 //! can use different models), falling back to `BRAIN__LLM__MODEL` then a
 //! built-in default. Compiled unconditionally: the runner and the server
@@ -20,12 +21,14 @@ mod openai;
 mod provider;
 mod usage;
 
-pub(crate) use provider::{configured_model, provider_for_model, Provider};
+pub use provider::{configured_model, provider_for_model};
+
+use crate::client::ProviderDialect;
 pub use usage::{TokenUsage, UsageTally};
 
 use std::time::Duration;
-use usage::cost_of;
 use usage::AttemptCost;
+use usage::{cost_of, record_attempt};
 
 const MAX_RETRIES: u32 = 3;
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(60);
@@ -42,7 +45,7 @@ pub struct CompletionOutput {
 /// A configured provider client.
 pub struct LlmClient {
     client: reqwest::Client,
-    provider: Provider,
+    provider: ProviderDialect,
     api_key: String,
     model: String,
 }
@@ -89,11 +92,7 @@ impl LlmClient {
     /// `<provider>:<model>` identity for report headers.
     #[must_use]
     pub fn describe(&self) -> String {
-        let p = match self.provider {
-            Provider::Anthropic => "anthropic",
-            Provider::OpenAI => "openai",
-        };
-        format!("{p}:{}", self.model)
+        format!("{}:{}", self.provider.kind(), self.model)
     }
 
     /// Send `prompt`, returning the model's text reply and what it cost.
@@ -144,10 +143,11 @@ impl LlmClient {
         json_mode: Option<&serde_json::Value>,
     ) -> Result<(String, AttemptCost), CallError> {
         match self.provider {
-            Provider::Anthropic => self.call_anthropic(prompt, max_tokens, json_mode).await,
-            Provider::OpenAI => {
-                self.call_openai(prompt, max_tokens, json_mode.is_some())
-                    .await
+            ProviderDialect::Anthropic => {
+                anthropic::call_anthropic(self, prompt, max_tokens, json_mode).await
+            }
+            ProviderDialect::OpenAi => {
+                openai::call_openai(self, prompt, max_tokens, json_mode.is_some()).await
             }
         }
     }
@@ -173,11 +173,11 @@ where
         }
         match attempt().await {
             Ok((text, cost)) => {
-                usage.push(cost);
+                record_attempt(&mut usage, cost);
                 return Ok(CompletionOutput { text, usage });
             }
             Err(e) => {
-                usage.push(e.cost);
+                record_attempt(&mut usage, e.cost);
                 let retryable = e.retryable;
                 last_err = e.message;
                 if !retryable {
@@ -254,6 +254,22 @@ mod tests {
             cost,
         }
     }
+    #[test]
+    fn describe_uses_the_namespace_provider_dialect() {
+        for (model, expected) in [
+            ("ClAuDe-sonnet", "anthropic:ClAuDe-sonnet"),
+            ("gpt-4o-mini", "openai:gpt-4o-mini"),
+        ] {
+            let client = super::LlmClient {
+                client: reqwest::Client::new(),
+                provider: super::provider_for_model(model),
+                api_key: String::new(),
+                model: model.to_owned(),
+            };
+            assert_eq!(client.describe(), expected);
+        }
+    }
+
     #[test]
     fn truncate_short_string_is_unchanged() {
         assert_eq!(truncate("hi", 300), "hi");

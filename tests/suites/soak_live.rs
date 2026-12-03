@@ -6,8 +6,8 @@
 //! emulated box; the smoke proves the harness, the sampling, and the
 //! report shape — the 48 h gate runs on reference hardware.
 //!
-//! `#[ignore]`d: needs Docker + a `brain:<tag>` image + the `brain-models`
-//! volume. Run:
+//! `#[ignore]`d: needs Docker, a `brain:<tag>` image, the `brain-models`
+//! volume, `BRAIN_EMBED_OPENAI_KEY`, and `BRAIN__LLM__API_KEY`. Run:
 //!
 //! ```bash
 //! cargo test --test soak_live -- --ignored --nocapture
@@ -21,7 +21,7 @@ use brain_eval::blackbox::soak::{run_soak, SoakConfig};
 use brain_eval::client::server::{DockerServerOpts, ServerHandle};
 
 #[tokio::test]
-#[ignore = "requires docker + a brain:<tag> image + the brain-models volume"]
+#[ignore = "requires Docker, a brain:<tag> image, the brain-models volume, BRAIN_EMBED_OPENAI_KEY, and BRAIN__LLM__API_KEY"]
 async fn soak_smoke_is_healthy() {
     let tag = std::env::var("BRAIN_EVAL_IMAGE_TAG").unwrap_or_else(|_| "latest".to_string());
     let metrics_port = 39095;

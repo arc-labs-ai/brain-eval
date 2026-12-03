@@ -7,14 +7,14 @@ use crate::bench::core::outcome::Verdict;
 
 /// Verdict class labels in confusion-matrix index order: Correct(0),
 /// Partial(1), Incorrect(2). Must stay in step with [`verdict_index`].
-pub(super) const CLASS_NAMES: [&str; 3] = ["correct", "partial", "incorrect"];
+pub const CLASS_NAMES: [&str; 3] = ["correct", "partial", "incorrect"];
 
 /// Index into the 3x3 agreement matrix.
 ///
 /// `NotJudged` has no index: the meta-judge measures a JUDGE against human
 /// labels, so an ungraded verdict is not a judgement to score. Callers filter
 /// it out before building the matrix — see `LabeledVerdict::new`.
-pub(super) fn verdict_index(v: Verdict) -> Option<usize> {
+pub fn verdict_index(v: Verdict) -> Option<usize> {
     match v {
         Verdict::Correct => Some(0),
         Verdict::Partial => Some(1),
@@ -26,7 +26,7 @@ pub(super) fn verdict_index(v: Verdict) -> Option<usize> {
 /// Cohen's κ from a 3×3 confusion matrix. `p_o` is observed agreement (the
 /// diagonal); `p_e` is expected-by-chance agreement from the marginals.
 /// Returns `1.0` when there is no room to disagree (`p_e == 1`).
-pub(super) fn cohens_kappa(confusion: &[[usize; 3]; 3], n: usize) -> f64 {
+pub fn cohens_kappa(confusion: &[[usize; 3]; 3], n: usize) -> f64 {
     if n == 0 {
         return 0.0;
     }

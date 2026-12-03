@@ -16,16 +16,16 @@ use crate::bench::core::benchmark::EvalError;
 use crate::bench::space_manifest::{CorpusFingerprint, CorpusMismatch, SpaceManifest};
 use crate::client::auth::KeyMinter;
 use crate::client::harness::{BrainEvalHarness, HarnessError};
+use crate::client::{CredentialError, NamespaceLlmCredential};
 use brain_db_sdk::wire::types::{
-    ErrorCodeWire, LlmCredentialGetRequest, LlmCredentialPutRequest, LlmCredentialVerifyRequest,
-    VerifyOutcome,
+    ErrorCodeWire, LlmCredentialGetRequest, LlmCredentialVerifyRequest, VerifyOutcome,
 };
 use brain_db_sdk::BrainError;
 
 /// Get the cached data-plane token for `space_id`, minting (and caching) a
 /// fresh one on first use. Caching keeps a reconnect of the same space on the
 /// same key instead of minting a new one each time.
-pub(super) async fn mint_or_cached(
+pub async fn mint_or_cached(
     minter: &KeyMinter,
     tokens: &mut BTreeMap<[u8; 16], String>,
     space_id: [u8; 16],
@@ -55,7 +55,7 @@ pub(super) async fn mint_or_cached(
 ///
 /// [`EvalError::Pipeline`] naming the field that differs, what each side
 /// holds, and the knob or re-ingest that resolves it.
-pub(super) fn verify_reused_corpus(
+pub fn verify_reused_corpus(
     manifest: &SpaceManifest,
     corpus: &CorpusFingerprint,
     path: &Path,
@@ -106,7 +106,7 @@ pub(super) fn verify_reused_corpus(
 ///
 /// [`EvalError::Pipeline`] with the filesystem or refusal reason and the
 /// consequence of proceeding without the manifest.
-pub(super) fn save_space_manifest(manifest: &SpaceManifest, path: &Path) -> Result<(), EvalError> {
+pub fn save_space_manifest(manifest: &SpaceManifest, path: &Path) -> Result<(), EvalError> {
     manifest.save(path).map_err(|e| {
         EvalError::Pipeline(format!(
             "failed to write the space manifest to {}: {e}. The ingest already ran, so \
@@ -118,7 +118,7 @@ pub(super) fn save_space_manifest(manifest: &SpaceManifest, path: &Path) -> Resu
     })
 }
 
-pub(super) async fn ensure_namespace_credential(
+pub async fn ensure_namespace_credential(
     harness: &BrainEvalHarness,
     namespace: &str,
 ) -> Result<(), EvalError> {
@@ -134,53 +134,31 @@ pub(super) async fn ensure_namespace_credential(
             namespace,
             provider = %credential.provider,
             model = %credential.model,
-            fingerprint = %credential.fingerprint,
             "namespace LLM credential already registered"
         );
-    } else if let Some(api_key) = std::env::var("BRAIN__LLM__API_KEY")
-        .ok()
-        .filter(|key| !key.trim().is_empty())
-    {
-        let model = crate::llm::configured_model();
-        let provider = crate::llm::provider_for_model(&model).wire_name();
-        let put = harness
-            .client()
-            .put_llm_credential(&LlmCredentialPutRequest {
-                provider: provider.to_owned(),
-                model: model.clone(),
-                api_key,
-                request_id: brain_db_sdk::new_id(),
-                act_as: None,
-            })
-            .await;
-        let put = put.map_err(HarnessError::from);
-        let response = match put {
+    } else {
+        let credential = required_namespace_credential(namespace)?;
+        let request = credential.to_request(brain_db_sdk::new_id());
+        let put = harness.client().put_llm_credential(&request).await;
+        let response = match put.map_err(HarnessError::from) {
             Ok(response) => response,
             Err(error) if is_loopback_registration_refusal(&error) => {
                 return Err(EvalError::NotAResult(loopback_registration_refusal_message(
                     namespace,
                 )))
             }
-            Err(error) => {
+            Err(_) => {
                 return Err(EvalError::NotAResult(format!(
-                    "namespace '{namespace}' has no credential and credential registration failed for provider '{provider}' and model '{model}': {error}. The key was not logged."
+                    "namespace '{namespace}' has no credential and credential registration failed. Check the credential configuration and server availability; remote diagnostic text is withheld to protect the provider key."
                 )))
             }
         };
-        // The fingerprint is the key's last four characters, so it is mildly
-        // sensitive and must not be treated as an opaque identifier.
         info!(
             namespace,
             provider = %response.provider,
             model = %response.model,
-            fingerprint = %response.fingerprint,
             "registered namespace LLM credential"
         );
-    } else {
-        // Leave the established ingest-time check as the backstop when
-        // provisioning is disabled because no provider key was supplied.
-        warn!(namespace, "namespace has no LLM credential; provisioning disabled because BRAIN__LLM__API_KEY is unset");
-        return Ok(());
     }
 
     let verified = harness
@@ -197,46 +175,56 @@ pub(super) async fn ensure_namespace_credential(
         VerifyOutcome::Unreachable => {
             warn!(
                 namespace,
-                provider = ?verified.provider,
-                model = ?verified.model,
-                detail = ?verified.detail,
+                provider = verified.provider.as_deref().unwrap_or("unspecified"),
+                model = verified.model.as_deref().unwrap_or("unspecified"),
+                detail_present = verified.detail.is_some(),
                 "namespace LLM credential verification was inconclusive; proceeding"
             );
             Ok(())
         }
         outcome => Err(EvalError::NotAResult(format!(
-            "namespace '{namespace}' LLM credential verification returned {outcome:?}: {}",
-            verified.detail.as_deref().unwrap_or("no provider detail")
+            "namespace '{namespace}' LLM credential verification returned {outcome:?}; provider diagnostic text is withheld to protect the provider key"
         ))),
     }
 }
 
+fn required_namespace_credential(namespace: &str) -> Result<NamespaceLlmCredential, EvalError> {
+    match NamespaceLlmCredential::from_env() {
+        Ok(credential) => Ok(credential),
+        Err(CredentialError::MissingKey) => Err(EvalError::NotAResult(
+            missing_llm_credential_message(namespace),
+        )),
+        Err(error) => Err(EvalError::Harness(HarnessError::Credential(error))),
+    }
+}
+
 fn is_loopback_registration_refusal(error: &HarnessError) -> bool {
-    matches!(
-        error,
-        HarnessError::Sdk(BrainError::Server {
-            code: ErrorCodeWire::PermissionDenied,
-            message,
-            ..
-        }) if message.contains("requires a TLS, mTLS or loopback connection")
-    )
+    matches!(error, HarnessError::Sdk(BrainError::InsecureTransport))
+        || matches!(
+            error,
+            HarnessError::Sdk(BrainError::Server {
+                code: ErrorCodeWire::PermissionDenied,
+                message,
+                ..
+            }) if message.contains("requires a TLS, mTLS or loopback connection")
+        )
 }
 
 fn loopback_registration_refusal_message(namespace: &str) -> String {
     format!(
-        "namespace '{namespace}' has no credential and I could not register one from here: Brain only admits plaintext credential registration over TLS, mTLS, or loopback. A published Docker port is not loopback; run the eval in the engine's network namespace or against a host-local brain. This is a network-namespace restriction, not evidence that the key is bad."
+        "namespace '{namespace}' has no credential and I could not register one from here: Brain only admits credential registration over TLS, mTLS, or loopback. Use confidential transport, a host-local brain, or the Docker harness's in-container loopback relay. A published Docker data port alone does not establish a loopback peer in the engine's network-namespace. This is a network-namespace restriction, not evidence that the key is bad."
     )
 }
 
-pub(super) fn is_missing_llm_credential(error: &HarnessError) -> bool {
+pub fn is_missing_llm_credential(error: &HarnessError) -> bool {
     matches!(error, HarnessError::Sdk(error) if error.is_llm_credential_missing())
 }
 
 /// Explain the namespace-wide precondition that makes a credential failure
 /// different from an ordinary conversation ingest failure.
-pub(super) fn missing_llm_credential_message(namespace: &str) -> String {
+pub fn missing_llm_credential_message(namespace: &str) -> String {
     format!(
-        "namespace '{namespace}' has no LLM credential; Brain refuses every write until one is registered because extraction and HyPE are mandatory. LLM_CREDENTIAL_PUT must be sent to brain-server over loopback, which is the only transport it accepts for a plaintext provider key. The existing wrapper that does this is brain-harness/.run/live/sidecar.sh"
+        "namespace '{namespace}' has no LLM credential; Brain refuses every write until one is registered because extraction and HyPE are mandatory. Set BRAIN__LLM__API_KEY and send LLM_CREDENTIAL_PUT to brain-server over TLS, mTLS, or loopback; the Docker harness registers it through an in-container loopback relay. External servers require a registered credential for each namespace."
     )
 }
 
@@ -505,7 +493,8 @@ mod ingest_failure_tests {
         assert!(message.contains("extraction and HyPE are mandatory"));
         assert!(message.contains("LLM_CREDENTIAL_PUT"));
         assert!(message.contains("loopback"));
-        assert!(message.contains("brain-harness/.run/live/sidecar.sh"));
+        assert!(message.contains("TLS, mTLS, or loopback"));
+        assert!(message.contains("in-container loopback relay"));
     }
 
     #[test]
@@ -518,9 +507,66 @@ mod ingest_failure_tests {
             retry_after_ms: None,
         }));
         assert!(is_loopback_registration_refusal(&error));
+        assert!(is_loopback_registration_refusal(&HarnessError::Sdk(
+            BrainError::InsecureTransport
+        )));
         let message = loopback_registration_refusal_message("eval-test");
         assert!(message.contains("no credential and I could not register one from here"));
         assert!(message.contains("network-namespace"));
         assert!(message.contains("key is bad"));
+    }
+}
+
+#[cfg(test)]
+mod credential_precondition_tests {
+    use super::required_namespace_credential;
+    use crate::bench::core::benchmark::EvalError;
+    use crate::client::harness::HarnessError;
+    use crate::client::CredentialError;
+
+    #[test]
+    fn namespace_precondition_refuses_missing_and_invalid_keys() {
+        const CHILD: &str = "BRAIN_EVAL_080_PROVISION_TEST_CHILD";
+        match std::env::var(CHILD).ok().as_deref() {
+            Some("missing") => {
+                let error = required_namespace_credential("test-no-key").unwrap_err();
+                assert!(matches!(&error, EvalError::NotAResult(_)));
+                let message = error.to_string();
+                assert!(message.contains("test-no-key"));
+                assert!(message.contains("BRAIN__LLM__API_KEY"));
+                assert!(message.contains("LLM_CREDENTIAL_PUT"));
+                return;
+            }
+            Some("invalid") => {
+                let error = required_namespace_credential("test-invalid-key").unwrap_err();
+                assert!(matches!(
+                    &error,
+                    EvalError::Harness(HarnessError::Credential(CredentialError::InvalidKey))
+                ));
+                assert!(!error.to_string().contains("synthetic-padded-key"));
+                return;
+            }
+            _ => {}
+        }
+        // Separate processes isolate environment from parallel tests. The
+        // production helper runs before PUT, so neither case needs a server.
+        for case in ["missing", "invalid"] {
+            let mut child = std::process::Command::new(std::env::current_exe().unwrap());
+            child
+                .arg("--exact")
+                .arg("bench::runner::provision::credential_precondition_tests::namespace_precondition_refuses_missing_and_invalid_keys")
+                .env(CHILD, case)
+                .env_remove("BRAIN__LLM__API_KEY");
+            if case == "invalid" {
+                child.env("BRAIN__LLM__API_KEY", " synthetic-padded-key ");
+            }
+            let output = child.output().expect("start isolated precondition test");
+            assert!(
+                output.status.success(),
+                "isolated {case} precondition test failed: {}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+            assert!(String::from_utf8_lossy(&output.stdout).contains("1 passed"));
+        }
     }
 }

@@ -55,7 +55,7 @@ fn is_decline(answer: &str) -> bool {
 }
 
 /// Split accuracy + precision by the router's answer shape.
-pub(super) fn compute_answer_shape(results: &[QuestionResult]) -> AnswerShapeMetrics {
+pub fn compute_answer_shape(results: &[QuestionResult]) -> AnswerShapeMetrics {
     let mut m = AnswerShapeMetrics::default();
     let (mut single_sum, mut many_sum, mut abstained_sum) = (0.0_f64, 0.0_f64, 0.0_f64);
     let (mut single_graded, mut many_graded, mut abstained_graded) = (0usize, 0usize, 0usize);

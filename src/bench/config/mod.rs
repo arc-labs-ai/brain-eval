@@ -31,7 +31,7 @@ use crate::client::auth::{
     KeyMinter, Secret, DEFAULT_ADMIN_PORT, DEFAULT_NAMESPACE, ENV_ADMIN_PORT, ENV_ADMIN_SECRET,
     ENV_NAMESPACE,
 };
-use crate::client::limits::clamp_top_k;
+use crate::client::clamp_top_k;
 
 use env::{env_flag, ENV_RETRIEVAL_ONLY};
 
@@ -53,7 +53,7 @@ pub struct RunConfig {
     /// Measured on LoCoMo: cap-10 → 0.42 accuracy, cap-50 → 0.75.
     /// Override with `BRAIN_EVAL_TOP_K`, which [`RunConfig::from_env`]
     /// clamps to the server's RECALL ceiling
-    /// ([`crate::client::limits::MAX_RECALL_RESULTS`]) — the server clamps an
+    /// ([`crate::client::MAX_RECALL_RESULTS`]) — the server clamps an
     /// over-cap value silently, so an unclamped one here would be a reported
     /// number the server never honoured.
     pub max_results: u32,

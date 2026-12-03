@@ -8,8 +8,9 @@
 //! Two modes, selected by `BRAIN_EVAL_ENDPOINT`:
 //!
 //! - **unset** — boots its own throwaway `brain:<tag>` container (needs Docker,
-//!   a `brain:<tag>` image, and the `brain-models` volume; override the tag
-//!   with `BRAIN_EVAL_IMAGE_TAG`, default `latest`).
+//!   a `brain:<tag>` image, the `brain-models` volume, `BRAIN_EMBED_OPENAI_KEY`,
+//!   and `BRAIN__LLM__API_KEY`). Override the tag with `BRAIN_EVAL_IMAGE_TAG`
+//!   (default `latest`).
 //! - **set** — runs the same scenarios against that already-running server,
 //!   minting keys through its admin plane (`BRAIN_EVAL_ADMIN_SECRET` /
 //!   `BRAIN_EVAL_ADMIN_PORT`).
@@ -32,7 +33,7 @@ use brain_eval::blackbox::system::run_invariant_scenarios;
 use brain_eval::client::server::{DockerServerOpts, ServerHandle};
 
 #[tokio::test]
-#[ignore = "requires docker + a brain:<tag> image + the brain-models volume"]
+#[ignore = "requires Docker, a brain:<tag> image, the brain-models volume, BRAIN_EMBED_OPENAI_KEY, and BRAIN__LLM__API_KEY"]
 async fn invariant_scenarios_all_pass() {
     let tag = std::env::var("BRAIN_EVAL_IMAGE_TAG").unwrap_or_else(|_| "latest".to_string());
     let opts = DockerServerOpts {

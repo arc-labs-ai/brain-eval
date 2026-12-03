@@ -8,43 +8,41 @@ use super::{http_err, net_err, parse_err, CallError, LlmClient};
 
 const OPENAI_URL: &str = "https://api.openai.com/v1/chat/completions";
 
-impl LlmClient {
-    pub(super) async fn call_openai(
-        &self,
-        prompt: &str,
-        max_tokens: u32,
-        json_mode: bool,
-    ) -> Result<(String, AttemptCost), CallError> {
-        let mut body = serde_json::json!({
-            "model": self.model,
-            "max_tokens": max_tokens,
-            "temperature": 0,
-            "messages": [{ "role": "user", "content": prompt }],
-        });
-        if json_mode {
-            // Constrain the reply to a syntactically valid JSON object so the
-            // grader never has to salvage a verdict from prose.
-            body["response_format"] = serde_json::json!({ "type": "json_object" });
-        }
-        let resp = self
-            .client
-            .post(OPENAI_URL)
-            .bearer_auth(&self.api_key)
-            .json(&body)
-            .send()
-            .await
-            .map_err(net_err)?;
-        let status = resp.status();
-        let text = resp.text().await.map_err(net_err)?;
-        if !status.is_success() {
-            return Err(http_err("openai", status, &text));
-        }
-        parse_openai_body(&text)
+pub async fn call_openai(
+    client: &LlmClient,
+    prompt: &str,
+    max_tokens: u32,
+    json_mode: bool,
+) -> Result<(String, AttemptCost), CallError> {
+    let mut body = serde_json::json!({
+        "model": client.model,
+        "max_tokens": max_tokens,
+        "temperature": 0,
+        "messages": [{ "role": "user", "content": prompt }],
+    });
+    if json_mode {
+        // Constrain the reply to a syntactically valid JSON object so the
+        // grader never has to salvage a verdict from prose.
+        body["response_format"] = serde_json::json!({ "type": "json_object" });
     }
+    let resp = client
+        .client
+        .post(OPENAI_URL)
+        .bearer_auth(&client.api_key)
+        .json(&body)
+        .send()
+        .await
+        .map_err(net_err)?;
+    let status = resp.status();
+    let text = resp.text().await.map_err(net_err)?;
+    if !status.is_success() {
+        return Err(http_err("openai", status, &text));
+    }
+    parse_openai_body(&text)
 }
 
 /// Parse an OpenAI `/v1/chat/completions` success body into reply text + cost.
-pub(super) fn parse_openai_body(body: &str) -> Result<(String, AttemptCost), CallError> {
+pub fn parse_openai_body(body: &str) -> Result<(String, AttemptCost), CallError> {
     #[derive(Deserialize)]
     struct Resp {
         choices: Vec<Choice>,

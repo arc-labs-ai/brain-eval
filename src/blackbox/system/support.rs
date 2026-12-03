@@ -11,7 +11,7 @@ use brain_db_sdk::BrainClient;
 use crate::client::harness::HarnessError;
 
 /// Did any returned hit's text contain `needle`?
-pub(super) fn any_text_contains(hits: &[MemoryResult], needle: &str) -> bool {
+pub fn any_text_contains(hits: &[MemoryResult], needle: &str) -> bool {
     hits.iter().any(|m| m.text.contains(needle))
 }
 
@@ -24,7 +24,7 @@ pub(super) fn any_text_contains(hits: &[MemoryResult], needle: &str) -> bool {
 /// first plain read after commit can race the indexer. `wait_derived` on the
 /// buffered encode covers only the pre-commit visibility; this covers the
 /// post-commit read.
-pub(super) async fn poll_recall_until(
+pub async fn poll_recall_until(
     client: &BrainClient,
     request: &RecallRequest,
     matches: impl Fn(&[MemoryResult]) -> bool,
@@ -60,7 +60,7 @@ const MEMORY_LIST_PAGE: u32 = 100;
 /// Both scenarios mint a fresh space per run, so enumerating the space is
 /// exact. Tombstoned rows are enumerated but excluded: a row that came back
 /// as a tombstone is not a survivor.
-pub(super) async fn durable_active_memory_ids(
+pub async fn durable_active_memory_ids(
     client: &BrainClient,
     marker: &str,
 ) -> Result<std::collections::HashSet<u128>, String> {
@@ -113,7 +113,7 @@ pub(super) async fn durable_active_memory_ids(
 }
 
 /// First 200 chars of a body, for error messages.
-pub(super) fn snippet(s: &str) -> String {
+pub fn snippet(s: &str) -> String {
     s.chars().take(200).collect()
 }
 

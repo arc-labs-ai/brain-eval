@@ -10,7 +10,7 @@ use brain_eval::bench::lanes::{
 };
 
 /// Run the lanes measurement from the trailing command-line args.
-pub(crate) async fn lanes_cmd(rest: &[String], endpoint: std::net::SocketAddr) -> ExitCode {
+pub async fn lanes_cmd(rest: &[String], endpoint: std::net::SocketAddr) -> ExitCode {
     let space = match value_flag(rest, "--space") {
         Ok(Some(value)) => match uuid::Uuid::parse_str(&value) {
             Ok(uuid) => WireUuid::from(*uuid.as_bytes()),

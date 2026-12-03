@@ -44,7 +44,7 @@ pub fn turn_content(when: Option<&str>, speaker: &str, text: &str) -> String {
 /// Fails when a `session_<N>` value is not an array of turns, or when a
 /// `session_<N>_date_time` is present but is not a string, naming that
 /// session either way.
-pub(super) fn build_sessions(
+pub fn build_sessions(
     conversation: BTreeMap<String, serde_json::Value>,
 ) -> Result<Vec<Session>, String> {
     // The conversation map interleaves `session_<N>` turn arrays with
@@ -149,8 +149,9 @@ pub(super) fn build_sessions(
                     // session's. Map every speaker to a `user` turn
                     // (both sides contribute facts) and prefix the
                     // speaker name to preserve attribution.
-                    let when = t.date_time.as_deref().or(session_date.as_deref());
-                    let content = turn_content(when, &t.speaker, &t.text);
+                    let (speaker, text, date_time) = t.into_parts();
+                    let when = date_time.as_deref().or(session_date.as_deref());
+                    let content = turn_content(when, &speaker, &text);
                     // Also pass the date as a structured event time so
                     // the server anchors relative dates in the utterance
                     // ("yesterday") to the message date, not ingest time.

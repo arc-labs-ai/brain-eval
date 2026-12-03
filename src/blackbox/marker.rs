@@ -8,7 +8,7 @@
 
 /// Lowercase hex of a 16-byte id, 32 chars. Used whole as a namespace or
 /// space label, and as the unique, collision-free suffix on a marker name.
-pub(super) fn hex16(id: [u8; 16]) -> String {
+pub fn hex16(id: [u8; 16]) -> String {
     let mut s = String::with_capacity(32);
     for b in id {
         s.push_str(&format!("{b:02x}"));
@@ -18,7 +18,7 @@ pub(super) fn hex16(id: [u8; 16]) -> String {
 
 /// First 12 hex chars of a 16-byte id — a compact, collision-free marker,
 /// unique per run.
-pub(super) fn short_hex(id: [u8; 16]) -> String {
+pub fn short_hex(id: [u8; 16]) -> String {
     let mut s = String::with_capacity(12);
     for b in id.iter().take(6) {
         s.push_str(&format!("{b:02x}"));
@@ -29,7 +29,7 @@ pub(super) fn short_hex(id: [u8; 16]) -> String {
 /// Wall-clock now in unix nanoseconds, saturating at `u64::MAX`; 0 if the
 /// clock is before the unix epoch. The stamp a scenario puts on a
 /// statement's `valid_from`.
-pub(super) fn unix_nanos_now() -> u64 {
+pub fn unix_nanos_now() -> u64 {
     use std::time::{SystemTime, UNIX_EPOCH};
     SystemTime::now()
         .duration_since(UNIX_EPOCH)

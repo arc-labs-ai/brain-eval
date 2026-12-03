@@ -84,7 +84,7 @@ impl Comparability {
 }
 
 #[derive(Clone, Copy)]
-pub(super) struct ComparabilityInputs<'a> {
+pub struct ComparabilityInputs<'a> {
     judge_type: &'a str,
     judge_heuristic_fallbacks: usize,
     retrieval_only: bool,
@@ -98,7 +98,7 @@ pub(super) struct ComparabilityInputs<'a> {
 impl<'a> ComparabilityInputs<'a> {
     /// The protocol conditions of a run, read off its metadata. Every
     /// condition the comparability gate weighs is recorded there.
-    pub(super) fn from_meta(meta: &'a BenchmarkMeta) -> Self {
+    pub fn from_meta(meta: &'a BenchmarkMeta) -> Self {
         Self {
             judge_type: &meta.judge_type,
             judge_heuristic_fallbacks: meta.judge_heuristic_fallbacks,
@@ -112,7 +112,7 @@ impl<'a> ComparabilityInputs<'a> {
     }
 }
 
-pub(super) fn is_cross_comparable(input: ComparabilityInputs<'_>) -> bool {
+pub fn is_cross_comparable(input: ComparabilityInputs<'_>) -> bool {
     !input.retrieval_only
         && input.judge_type.starts_with("llm:")
         && input.judge_heuristic_fallbacks == 0

@@ -15,6 +15,7 @@
 use std::collections::BTreeSet;
 use std::time::Duration;
 
+use brain_eval::bench::core::outcome::AnswerKind;
 use brain_eval::client::harness::BrainEvalHarness;
 use brain_eval::client::server::{DockerServerOpts, ServerHandle};
 use brain_eval::client::turn::TurnRecord;
@@ -226,16 +227,14 @@ async fn abstention_on_unsupported_query() {
     // Strong form: honest abstention. Reported, not asserted hard, since the
     // absolute floor is a deliberately-low default — a failure here is a signal
     // to raise it, not necessarily a bug.
+    let kind = out.answer_kind();
     eprintln!(
         "[abstention] kind={:?} returned={} (expect None / empty for an unsupported query)",
-        out.answer_kind,
+        kind,
         out.memories.len()
     );
     assert!(
-        !matches!(
-            out.answer_kind,
-            brain_db_sdk::wire::types::AnswerKindWire::Single
-        ),
+        kind != AnswerKind::Single,
         "an unsupported query must not commit to a confident Single"
     );
 }

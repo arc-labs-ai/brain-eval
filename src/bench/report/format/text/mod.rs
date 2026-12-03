@@ -16,10 +16,16 @@ mod retrieval;
 mod summary;
 mod values;
 
-pub(crate) use capability::capability_block;
-
 /// Fixed-width ASCII summary.
 pub struct TextReporter;
+
+impl TextReporter {
+    /// Render capability coverage as the standalone block used in run output.
+    #[must_use]
+    pub fn capability_block(report: &BenchmarkReport) -> String {
+        capability::capability_block(report)
+    }
+}
 
 impl Reporter for TextReporter {
     fn write(&self, report: &BenchmarkReport, path: &Path) -> std::io::Result<()> {
@@ -49,7 +55,7 @@ mod tests {
     use crate::bench::score::metrics::{compute_full_metrics, DimensionMetrics};
 
     /// One tagged dimension, with its scoring counts.
-    pub(super) fn dimension(
+    pub fn dimension(
         tag: &str,
         accuracy: Option<f64>,
         correct: usize,

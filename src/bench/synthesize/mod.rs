@@ -160,11 +160,11 @@ impl LlmSynthesizer {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use brain_db_sdk::wire::types::{AnswerKindWire, MemoryKindWire, MemoryResult};
+    use brain_db_sdk::wire::types::{AnswerShapeWire, MemoryKindWire, MemoryResult};
 
     /// A `MemoryResult` carrying nothing but `text`. Shared with
     /// [`super::prompt`]'s tests, which render that text into the prompt.
-    pub(super) fn mem(text: &str) -> MemoryResult {
+    pub fn mem(text: &str) -> MemoryResult {
         MemoryResult {
             memory_id: 0,
             text: text.to_owned(),
@@ -192,9 +192,9 @@ mod tests {
         }
     }
 
-    fn memories(kind: AnswerKindWire, texts: &[&str]) -> RecallOutcome {
+    fn memories(shape: AnswerShapeWire, texts: &[&str]) -> RecallOutcome {
         RecallOutcome {
-            answer_kind: kind,
+            shape,
             memories: texts.iter().map(|t| mem(t)).collect(),
             latency_ms: 0,
         }
@@ -202,7 +202,7 @@ mod tests {
 
     fn abstain() -> RecallOutcome {
         RecallOutcome {
-            answer_kind: AnswerKindWire::None,
+            shape: AnswerShapeWire::Empty,
             memories: Vec::new(),
             latency_ms: 0,
         }
@@ -218,7 +218,7 @@ mod tests {
     fn single_renders_the_one_memory() {
         let a = synthesize_answer(
             "where?",
-            &memories(AnswerKindWire::Single, &["Berlin"]),
+            &memories(AnswerShapeWire::Singular, &["Berlin"]),
             QuestionType::SingleHop,
             5,
         );
@@ -229,7 +229,7 @@ mod tests {
     fn many_concatenates_top_k() {
         let a = synthesize_answer(
             "q",
-            &memories(AnswerKindWire::Many, &["Paris", "Berlin", "Rome"]),
+            &memories(AnswerShapeWire::Set, &["Paris", "Berlin", "Rome"]),
             QuestionType::SingleHop,
             2,
         );
@@ -242,7 +242,7 @@ mod tests {
     fn empty_is_dont_know() {
         let a = synthesize_answer(
             "q",
-            &memories(AnswerKindWire::None, &[]),
+            &memories(AnswerShapeWire::Empty, &[]),
             QuestionType::SingleHop,
             5,
         );

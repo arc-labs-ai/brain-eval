@@ -9,7 +9,7 @@ use super::sessions::chronological_sessions;
 use super::types::map_question_type;
 
 #[derive(Debug, Deserialize)]
-pub(super) struct LmeRow {
+pub struct LmeRow {
     question_id: String,
     #[serde(default = "default_qtype")]
     question_type: String,
@@ -33,10 +33,17 @@ pub(super) struct LmeRow {
 }
 
 #[derive(Debug, Deserialize)]
-pub(super) struct LmeTurn {
-    pub(super) role: String,
+pub struct LmeTurn {
+    role: String,
     #[serde(default)]
-    pub(super) content: String,
+    content: String,
+}
+
+impl LmeTurn {
+    /// Consume the raw turn's role and content.
+    pub fn into_parts(self) -> (String, String) {
+        (self.role, self.content)
+    }
 }
 
 fn default_qtype() -> String {
@@ -58,7 +65,7 @@ where
 }
 
 impl LmeRow {
-    pub(super) fn into_eval_instance(self) -> EvalInstance {
+    pub fn into_eval_instance(self) -> EvalInstance {
         let question_type = map_question_type(&self.question_id, &self.question_type);
         EvalInstance {
             question_id: self.question_id,
@@ -80,7 +87,7 @@ impl LmeRow {
 }
 
 #[cfg(test)]
-pub(super) fn instance_of(text: &str) -> EvalInstance {
+pub fn instance_of(text: &str) -> EvalInstance {
     let row: LmeRow = serde_json::from_str(text).expect("parse");
     row.into_eval_instance()
 }
@@ -175,5 +182,31 @@ mod tests {
                 "every turn in a session shares that session's timestamp",
             );
         }
+    }
+    #[test]
+    fn turn_content_defaults_to_empty_but_role_remains_required() {
+        let row = r#"{
+            "question_id": "turn-defaults", "question": "q", "answer": "a",
+            "haystack_sessions": [[{"role": "assistant"}, {"role": "user", "content": "fact"}]]
+        }"#;
+        let instance = instance_of(row);
+        let turns = &instance.sessions[0].turns;
+        assert_eq!(turns.len(), 2);
+        assert_eq!(
+            (turns[0].role.as_str(), turns[0].content.as_str()),
+            ("assistant", "")
+        );
+        assert_eq!(
+            (turns[1].role.as_str(), turns[1].content.as_str()),
+            ("user", "fact")
+        );
+        assert!(turns
+            .iter()
+            .all(|turn| turn.occurred_at_unix_nanos.is_none()));
+        let missing_role = r#"{
+            "question_id": "turn-defaults", "question": "q", "answer": "a",
+            "haystack_sessions": [[{"content": "fact"}]]
+        }"#;
+        assert!(serde_json::from_str::<LmeRow>(missing_role).is_err());
     }
 }

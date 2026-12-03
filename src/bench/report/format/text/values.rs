@@ -12,7 +12,7 @@ use crate::bench::score::stats::{MetricStability, StabilityVerdict};
 /// and the basis printed beside it is classified from those two — not from the
 /// run's repetition count, which the scope note states. Empty when every
 /// repetition produced the figure.
-pub(super) fn missing_repetitions(metric: &MetricStability) -> String {
+pub fn missing_repetitions(metric: &MetricStability) -> String {
     if metric.missing == 0 {
         return String::new();
     }
@@ -30,7 +30,7 @@ pub(super) fn missing_repetitions(metric: &MetricStability) -> String {
 /// say whether the gate passed — a single observation is refused whatever its
 /// spread, because nothing was repeated — and the run-level refusal beside the
 /// competitor rows sends a reader to this block without naming the figure.
-pub(super) fn stability_verdict(scope: RepeatScope, metric: &MetricStability) -> String {
+pub fn stability_verdict(scope: RepeatScope, metric: &MetricStability) -> String {
     format!(
         "verdict {}",
         stability_verdict_label(scope, metric.verdict == StabilityVerdict::Stable)
@@ -42,7 +42,7 @@ pub(super) fn stability_verdict(scope: RepeatScope, metric: &MetricStability) ->
 ///
 /// `width` is the label column the whole block shares, so one wide figure
 /// name moves every line's colon rather than only its own.
-pub(super) fn spread_line(
+pub fn spread_line(
     name: &str,
     scope: RepeatScope,
     metric: &MetricStability,
@@ -72,7 +72,7 @@ pub(super) fn spread_line(
 /// `MIN_BAND_REPETITIONS` the Bessel-corrected stddev has at most three degrees
 /// of freedom, so printing it beside a two-run range publishes a figure whose
 /// own sampling error is wider than the quantity it appears to bound.
-pub(super) fn spread_basis(metric: &MetricStability) -> String {
+pub fn spread_basis(metric: &MetricStability) -> String {
     metric.band.map_or_else(
         || format!("basis {}", metric.basis.id()),
         |band| {
@@ -86,18 +86,18 @@ pub(super) fn spread_basis(metric: &MetricStability) -> String {
     )
 }
 
-pub(super) fn latency(value: Option<u64>) -> String {
+pub fn latency(value: Option<u64>) -> String {
     value.map_or_else(|| "unavailable".to_owned(), |value| format!("{value} ms"))
 }
 
-pub(super) fn rate(value: Option<f64>) -> String {
+pub fn rate(value: Option<f64>) -> String {
     value.map_or_else(|| "unavailable".to_owned(), |value| format!("{value:.4}"))
 }
 
-pub(super) fn accuracy(value: Option<f64>) -> String {
+pub fn accuracy(value: Option<f64>) -> String {
     value.map_or_else(|| "unavailable".to_owned(), |value| format!("{value:.4}"))
 }
 
-pub(super) fn format_ndcg(value: Option<f64>) -> String {
+pub fn format_ndcg(value: Option<f64>) -> String {
     value.map_or_else(|| "n/a".to_owned(), |score| format!("{score:.3}"))
 }
