@@ -309,9 +309,14 @@ mod tests {
     /// constructor does, or the check passes in tests and not in a run.
     #[test]
     fn the_config_form_matches_the_explicit_form() {
-        let mut config = RunConfig::default_for("127.0.0.1:9090".parse().unwrap());
+        let mut config = RunConfig::repetition_fixture(
+            "127.0.0.1:9090".parse().unwrap(),
+            1,
+            crate::bench::config::RepeatScope::Read,
+            None,
+            None,
+        );
         config.namespace = "eval".to_owned();
-        config.repetitions = 1;
         let bundles = [bundle("locomo/locomo10.json", "aa")];
         assert_eq!(
             CorpusFingerprint::for_run("locomo", &config, &bundles, 199),

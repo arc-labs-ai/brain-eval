@@ -131,35 +131,7 @@ impl SupportGrade {
 // Answer shape
 // ---------------------------------------------------------------------------
 
-/// Eval's classification of a recall result.
-/// [`RecallOutcome::answer_kind`](crate::client::harness::RecallOutcome::answer_kind) maps recall shapes to these kinds.
-/// `Singular` and `Scalar` map to `Single`, `Set` and `Contested` to
-/// `Many`, and `Empty` to `None`. For `Passages` and `Unknown`, zero,
-/// one, or more returned memories map to `None`, `Single`, or `Many`
-/// respectively. `Error` represents a failed ingest or retrieval.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum AnswerKind {
-    /// The router committed to one memory.
-    Single,
-    /// The router returned a set of memories.
-    Many,
-    /// The router honestly declined — no supporting memory found.
-    None,
-    /// Eval-only: ingest or retrieval failed before the router ran.
-    Error,
-}
-
-impl std::fmt::Display for AnswerKind {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str(match self {
-            Self::Single => "single",
-            Self::Many => "many",
-            Self::None => "none",
-            Self::Error => "error",
-        })
-    }
-}
+pub use crate::client::harness::AnswerKind;
 
 // ---------------------------------------------------------------------------
 // Per-question runner record

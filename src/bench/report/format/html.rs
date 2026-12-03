@@ -1454,14 +1454,10 @@ mod stability_presentation_tests {
         metrics.graded_questions = 199;
         metrics.correct = 134;
         metrics.incorrect = 65;
-        let mut meta = BenchmarkMeta::new("locomo", "LoCoMo", "", "llm:openai:gpt-4o-mini@v3", 199);
-        meta.build_profile = "release".to_owned();
-        meta.repeat_scope = RepeatScope::Full;
-        meta.repetitions = 5;
-        meta.task_completeness.meets_publication_bar = true;
-        let mut report = BenchmarkReport::build(meta, metrics, Vec::new(), Vec::new(), Vec::new());
-        report.stability = Some(stability());
-        report
+        let meta = BenchmarkMeta::new("locomo", "LoCoMo", "", "llm:openai:gpt-4o-mini@v3", 199)
+            .repetition_fixture(RepeatScope::Full, 5);
+        BenchmarkReport::build(meta, metrics, Vec::new(), Vec::new(), Vec::new())
+            .with_repetition_summary(stability())
     }
 
     /// The question-sampling interval is the axis that decides whether the gap

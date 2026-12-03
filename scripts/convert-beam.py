@@ -5,10 +5,11 @@ import argparse
 import ast
 import collections
 import json
+import os
+from pathlib import Path
 import re
 import sys
-
-import pyarrow.parquet as parquet
+import tempfile
 
 
 # The release's turn-index marker: `->->` followed by a `session,turn` index at
@@ -46,6 +47,7 @@ EVIDENCE_KEYS = (
 # The one ability whose gold may be absent: the expected answer IS the refusal,
 # and the judge grades the decline without a gold string.
 ABSTENTION_ABILITY = "abstention"
+RUBRIC_ABILITIES = {"instruction_following", "preference_following"}
 
 
 def strip_index_marker(content):
@@ -63,8 +65,7 @@ def index_marker_body(content):
 def resolve_gold(entry):
     """The entry's gold answer: the first non-empty value among GOLD_KEYS.
 
-    Returns "" when the entry ships no gold string, which in this release means
-    a rubric-graded ability.
+    Returns "" when the entry ships no nonempty gold string.
     """
     for key in GOLD_KEYS:
         value = entry.get(key)
@@ -73,13 +74,13 @@ def resolve_gold(entry):
     return ""
 
 
-def parse_questions(value, kept, dropped):
+def parse_questions(value, kept, dropped, conversation_id):
     # probing_questions is a Python repr in parquet, so conversion is offline
     # and the Rust crate needs no parquet dependency.
     parsed = ast.literal_eval(value) if isinstance(value, str) else value
     questions = []
     for category, entries in parsed.items():
-        for entry in entries:
+        for index, entry in enumerate(entries, start=1):
             gold = resolve_gold(entry)
             # `instruction_following` and `preference_following` ship a rubric
             # and compliance indicators instead of a gold string, and this
@@ -87,9 +88,14 @@ def parse_questions(value, kept, dropped):
             # written with an empty gold, because an empty ground truth is
             # graded under the judge's abstention rule — a compliance probe
             # would score as a refusal test.
-            if not gold and category != ABSTENTION_ABILITY:
+            if not gold and category in RUBRIC_ABILITIES:
                 dropped[category] += 1
                 continue
+            if not gold and category != ABSTENTION_ABILITY:
+                raise ValueError(
+                    f"conversation {conversation_id!r}, category {category!r}, "
+                    f"question {index}: missing factual gold"
+                )
             question = {
                 "category": category,
                 "question": entry["question"],
@@ -104,39 +110,59 @@ def parse_questions(value, kept, dropped):
     return questions
 
 
-def convert(input_path, output_path):
-    table = parquet.read_table(input_path)
+def read_parquet_rows(input_path):
+    import pyarrow.parquet as parquet
+
+    return parquet.read_table(input_path).to_pylist()
+
+
+def convert(input_path, output_path, *, read_rows=None):
+    rows = (read_rows or read_parquet_rows)(input_path)
     kept = collections.Counter()
     dropped = collections.Counter()
     markers = collections.Counter()
     odd_markers = []
-    with open(output_path, "w", encoding="utf-8") as output:
-        for row in table.to_pylist():
-            sessions = []
-            for batch in row["chat"]:
-                session = []
-                for turn in batch:
-                    item = dict(turn)
-                    body = index_marker_body(item["content"])
-                    if body is not None:
-                        if CANONICAL_INDEX.match(body):
-                            markers["canonical"] += 1
-                        else:
-                            markers["noncanonical"] += 1
-                            odd_markers.append(body.strip())
-                    item["content"] = strip_index_marker(item["content"])
-                    item.pop("index", None)
-                    session.append(item)
-                sessions.append(session)
-            converted = {
-                "conversation_id": str(row["conversation_id"]),
-                "title": row.get("title"),
-                "sessions": sessions,
-                "questions": parse_questions(
-                    row["probing_questions"], kept, dropped
-                ),
-            }
-            output.write(json.dumps(converted, ensure_ascii=False) + "\n")
+    destination = Path(output_path)
+    temporary = None
+    try:
+        with tempfile.NamedTemporaryFile(
+            mode="w", encoding="utf-8", dir=destination.parent,
+            prefix=f".{destination.name}.", suffix=".tmp", delete=False,
+        ) as output:
+            temporary = Path(output.name)
+            for row in rows:
+                sessions = []
+                for batch in row["chat"]:
+                    session = []
+                    for turn in batch:
+                        item = dict(turn)
+                        body = index_marker_body(item["content"])
+                        if body is not None:
+                            if CANONICAL_INDEX.match(body):
+                                markers["canonical"] += 1
+                            else:
+                                markers["noncanonical"] += 1
+                                odd_markers.append(body.strip())
+                        item["content"] = strip_index_marker(item["content"])
+                        item.pop("index", None)
+                        session.append(item)
+                    sessions.append(session)
+                converted = {
+                    "conversation_id": str(row["conversation_id"]),
+                    "title": row.get("title"),
+                    "sessions": sessions,
+                    "questions": parse_questions(
+                        row["probing_questions"], kept, dropped, str(row["conversation_id"])
+                    ),
+                }
+                output.write(json.dumps(converted, ensure_ascii=False) + "\n")
+            output.flush()
+            os.fsync(output.fileno())
+        os.replace(temporary, destination)
+        temporary = None
+    finally:
+        if temporary is not None:
+            temporary.unlink(missing_ok=True)
     report(kept, dropped, markers, odd_markers)
 
 

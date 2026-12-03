@@ -100,25 +100,7 @@ impl BenchmarkReport {
         per_question: Vec<QuestionResult>,
         arms: Vec<ArmReport>,
     ) -> Self {
-        let mut comparability = Comparability::from_meta(&meta);
-        if meta.task_completeness.ingest_failed_conversations > 0 {
-            comparability.verdict = format!(
-                "{}; not publishable: {} conversation(s) failed ingest",
-                comparability.verdict, meta.task_completeness.ingest_failed_conversations
-            );
-        }
-        if meta.task_completeness.incomplete_derivation > 0 {
-            comparability.verdict = format!(
-                "{}; not clean: {} fresh memor{} lack successful HyPE derivation",
-                comparability.verdict,
-                meta.task_completeness.incomplete_derivation,
-                if meta.task_completeness.incomplete_derivation == 1 {
-                    "y"
-                } else {
-                    "ies"
-                }
-            );
-        }
+        let comparability = Comparability::from_meta(&meta);
         let per_category =
             aggregate_categories(&per_question, &meta.question_counts.by_dataset_category);
         let uncategorized_count = if per_category.is_some() {
@@ -145,6 +127,16 @@ impl BenchmarkReport {
             drain: None,
             extraction: None,
         }
+    }
+
+    /// Attach a completed summary using its actual observation count everywhere.
+    #[must_use]
+    pub fn with_repetition_summary(mut self, stability: StabilityReport) -> Self {
+        let repetitions = stability.repetition_count();
+        self.meta = self.meta.with_repetition_count(repetitions);
+        self.comparability = self.comparability.with_finalized_meta(&self.meta);
+        self.stability = Some(stability);
+        self
     }
 
     /// Whether the report contains a figure that must not be quoted.
@@ -222,4 +214,72 @@ pub struct CompetitorRow {
     /// Free-text note. Use this to flag methodology issues (e.g.
     /// "excluded adversarial questions from the denominator").
     pub note: String,
+}
+
+#[cfg(test)]
+mod repetition_finalize_tests {
+    use super::{BenchmarkMeta, BenchmarkReport};
+    use crate::bench::config::RepeatScope;
+    use crate::bench::score::metrics::compute_full_metrics;
+    use crate::bench::score::stats::StabilityReport;
+
+    #[test]
+    fn repetition_finalize_uses_actual_summary_count() {
+        let meta =
+            BenchmarkMeta::new("test", "Test", "", "heuristic", 0).with_repeat_and_top_k(1, 25);
+        let report = BenchmarkReport::build(
+            meta,
+            compute_full_metrics(&[], &[]),
+            Vec::new(),
+            Vec::new(),
+            Vec::new(),
+        );
+        let report = report.with_repetition_summary(StabilityReport {
+            scope: RepeatScope::Full,
+            repetitions: 3,
+            ..StabilityReport::default()
+        });
+        assert_eq!(report.meta.repetitions, 3);
+        assert_eq!(report.comparability.repetitions, 3);
+        assert_eq!(report.stability.as_ref().unwrap().repetition_count(), 3);
+        assert_eq!(report.meta.top_k, 25);
+    }
+    #[test]
+    fn repeated_full_scope_verdict_tracks_observed_count() {
+        let base = || {
+            BenchmarkReport::build(
+                BenchmarkMeta::new("test", "Test", "", "llm:openai:model@v1", 0)
+                    .repetition_fixture(RepeatScope::Full, 1),
+                compute_full_metrics(&[], &[]),
+                Vec::new(),
+                Vec::new(),
+                Vec::new(),
+            )
+        };
+        let initial = base();
+        assert!(initial.comparability.verdict.contains("unrepeated"));
+        let notes = initial.comparability.compliance_notes.clone();
+        let limit = initial.comparability.leaderboard_limit.clone();
+        let repeated = initial.with_repetition_summary(StabilityReport {
+            scope: RepeatScope::Full,
+            repetitions: 3,
+            ..StabilityReport::default()
+        });
+        assert!(repeated.is_cross_comparable());
+        assert!(repeated
+            .comparability
+            .verdict
+            .starts_with("cross-comparable"));
+        assert!(!repeated.comparability.verdict.contains("unrepeated"));
+        assert_eq!(repeated.comparability.repetitions, 3);
+        assert_eq!(repeated.comparability.compliance_notes, notes);
+        assert_eq!(repeated.comparability.leaderboard_limit, limit);
+        let unrepeated = base().with_repetition_summary(StabilityReport {
+            scope: RepeatScope::Full,
+            repetitions: 1,
+            ..StabilityReport::default()
+        });
+        assert!(!unrepeated.is_cross_comparable());
+        assert!(unrepeated.comparability.verdict.contains("unrepeated"));
+    }
 }

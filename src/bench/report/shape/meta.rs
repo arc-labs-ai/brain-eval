@@ -316,6 +316,32 @@ impl BenchmarkMeta {
         self
     }
 
+    /// Record the repetition count selected by the completed summary.
+    #[must_use]
+    pub fn with_repetition_count(mut self, repetitions: usize) -> Self {
+        self.repetitions = repetitions;
+        self
+    }
+
+    /// Record the variance source the repetition protocol exercises.
+    #[must_use]
+    pub fn with_repeat_scope(mut self, repeat_scope: RepeatScope) -> Self {
+        self.repeat_scope = repeat_scope;
+        self
+    }
+
+    /// Build repeated protocol fixtures without foreign metadata field writes.
+    #[cfg(test)]
+    #[must_use]
+    pub fn repetition_fixture(mut self, scope: RepeatScope, repetitions: usize) -> Self {
+        self = self
+            .with_repeat_scope(scope)
+            .with_repetition_count(repetitions);
+        self.build_profile = "release".to_owned();
+        self.task_completeness = super::completeness::task_completeness(&[], &[]);
+        self
+    }
+
     /// Record the benchmark-declared retrieval signal.
     #[must_use]
     pub fn with_signal_metric(mut self, signal_metric: SignalMetric) -> Self {

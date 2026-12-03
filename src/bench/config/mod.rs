@@ -401,6 +401,54 @@ impl RunConfig {
         })
     }
 
+    /// Configure the single ingest pass that records a repeated run's corpus.
+    #[must_use]
+    pub fn for_ingest_subrun(&self, manifest: &std::path::Path) -> Self {
+        let mut subrun = self.clone();
+        subrun.repetitions = 1;
+        subrun.persist_spaces = Some(manifest.to_path_buf());
+        subrun.read_only_spaces = None;
+        subrun
+    }
+
+    /// Configure one read repetition against an existing recorded corpus.
+    #[must_use]
+    pub fn for_read_subrun(&self, manifest: &std::path::Path) -> Self {
+        let mut subrun = self.clone();
+        subrun.repetitions = 1;
+        subrun.persist_spaces = None;
+        subrun.read_only_spaces = Some(manifest.to_path_buf());
+        subrun
+    }
+
+    /// Configure one independent ingest-and-read repetition.
+    #[must_use]
+    pub fn for_full_subrun(&self) -> Self {
+        let mut subrun = self.clone();
+        subrun.repetitions = 1;
+        subrun.persist_spaces = None;
+        subrun.read_only_spaces = None;
+        subrun
+    }
+
+    /// Construct repetition test inputs, including invalid combinations for guards.
+    #[cfg(test)]
+    #[must_use]
+    pub fn repetition_fixture(
+        endpoint: SocketAddr,
+        repetitions: usize,
+        repeat_scope: RepeatScope,
+        read_only_spaces: Option<PathBuf>,
+        persist_spaces: Option<PathBuf>,
+    ) -> Self {
+        let mut config = Self::default_for(endpoint);
+        config.repetitions = repetitions;
+        config.repeat_scope = repeat_scope;
+        config.read_only_spaces = read_only_spaces;
+        config.persist_spaces = persist_spaces;
+        config
+    }
+
     /// Override the endpoint.
     #[must_use]
     pub fn with_endpoint(mut self, ep: SocketAddr) -> Self {
@@ -457,6 +505,45 @@ mod tests {
         assert!(
             config.repetitions > 1,
             "a single-draw default is the bug this gate exists for"
+        );
+    }
+
+    #[test]
+    fn subrun_constructors_own_transitions_without_changing_parent() {
+        let config = RunConfig::repetition_fixture(
+            "127.0.0.1:8080".parse().unwrap(),
+            3,
+            super::RepeatScope::Full,
+            Some("old-read.json".into()),
+            Some("old-persist.json".into()),
+        )
+        .with_concurrency(7)
+        .with_max_questions(9);
+        let manifest = std::path::Path::new("chosen-corpus.json");
+        let ingest = config.for_ingest_subrun(manifest);
+        let read = config.for_read_subrun(manifest);
+        let full = config.for_full_subrun();
+        for subrun in [&ingest, &read, &full] {
+            assert_eq!(subrun.repetitions, 1);
+            assert_eq!(subrun.repeat_scope, config.repeat_scope);
+            assert_eq!(subrun.concurrency, 7);
+            assert_eq!(subrun.max_questions, Some(9));
+            assert_eq!(subrun.output_dir, config.output_dir);
+        }
+        assert_eq!(ingest.persist_spaces.as_deref(), Some(manifest));
+        assert!(ingest.read_only_spaces.is_none());
+        assert_eq!(read.read_only_spaces.as_deref(), Some(manifest));
+        assert!(read.persist_spaces.is_none());
+        assert!(full.persist_spaces.is_none());
+        assert!(full.read_only_spaces.is_none());
+        assert_eq!(config.repetitions, 3);
+        assert_eq!(
+            config.persist_spaces.as_deref(),
+            Some(std::path::Path::new("old-persist.json"))
+        );
+        assert_eq!(
+            config.read_only_spaces.as_deref(),
+            Some(std::path::Path::new("old-read.json"))
         );
     }
 }

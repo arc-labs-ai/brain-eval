@@ -74,16 +74,27 @@ mod repetition_guard_tests {
     use std::path::PathBuf;
 
     fn cfg(reps: usize) -> RunConfig {
-        let mut c = RunConfig::default_for("127.0.0.1:9090".parse().unwrap());
-        c.repetitions = reps;
-        c
+        configured(reps, RepeatScope::Read, None, None)
+    }
+
+    fn configured(
+        reps: usize,
+        scope: RepeatScope,
+        read: Option<&str>,
+        persist: Option<&str>,
+    ) -> RunConfig {
+        RunConfig::repetition_fixture(
+            "127.0.0.1:9090".parse().unwrap(),
+            reps,
+            scope,
+            read.map(PathBuf::from),
+            persist.map(PathBuf::from),
+        )
     }
 
     #[test]
     fn read_only_spaces_above_one_repetition_is_refused() {
-        let mut c = cfg(3);
-        c.repeat_scope = RepeatScope::Full;
-        c.read_only_spaces = Some(PathBuf::from("/out/spaces.json"));
+        let c = configured(3, RepeatScope::Full, Some("/out/spaces.json"), None);
         let msg = format!("{}", guard_repetitions(&c).unwrap_err());
         assert!(msg.contains("read_only_spaces"), "{msg}");
         assert!(
@@ -94,9 +105,7 @@ mod repetition_guard_tests {
 
     #[test]
     fn persist_spaces_above_one_repetition_is_refused() {
-        let mut c = cfg(3);
-        c.repeat_scope = RepeatScope::Full;
-        c.persist_spaces = Some(PathBuf::from("/out/spaces.json"));
+        let c = configured(3, RepeatScope::Full, None, Some("/out/spaces.json"));
         let msg = format!("{}", guard_repetitions(&c).unwrap_err());
         assert!(msg.contains("persist_spaces"), "{msg}");
     }
@@ -105,9 +114,7 @@ mod repetition_guard_tests {
     /// already-persisted corpus and read it N times, ingesting nothing.
     #[test]
     fn read_scope_allows_reusing_a_corpus_across_repetitions() {
-        let mut c = cfg(3);
-        c.repeat_scope = RepeatScope::Read;
-        c.read_only_spaces = Some(PathBuf::from("/out/spaces.json"));
+        let c = configured(3, RepeatScope::Read, Some("/out/spaces.json"), None);
         assert!(guard_repetitions(&c).is_ok());
     }
 
@@ -115,9 +122,7 @@ mod repetition_guard_tests {
     /// instead of one minted behind their back.
     #[test]
     fn read_scope_allows_persisting_to_the_callers_path() {
-        let mut c = cfg(3);
-        c.repeat_scope = RepeatScope::Read;
-        c.persist_spaces = Some(PathBuf::from("/out/spaces.json"));
+        let c = configured(3, RepeatScope::Read, None, Some("/out/spaces.json"));
         assert!(guard_repetitions(&c).is_ok());
     }
 
@@ -125,9 +130,7 @@ mod repetition_guard_tests {
     /// the scope outright — and the message has to say which knob to move.
     #[test]
     fn full_scope_still_refuses_a_read_only_manifest() {
-        let mut c = cfg(3);
-        c.repeat_scope = RepeatScope::Full;
-        c.read_only_spaces = Some(PathBuf::from("/out/spaces.json"));
+        let c = configured(3, RepeatScope::Full, Some("/out/spaces.json"), None);
         let msg = format!("{}", guard_repetitions(&c).unwrap_err());
         assert!(msg.contains("read_only_spaces"), "{msg}");
         assert!(msg.contains("BRAIN_EVAL_REPEAT_SCOPE=read"), "{msg}");
@@ -136,9 +139,7 @@ mod repetition_guard_tests {
     /// `Full` ingests N times; all N would overwrite one manifest path.
     #[test]
     fn full_scope_still_refuses_a_persist_path() {
-        let mut c = cfg(3);
-        c.repeat_scope = RepeatScope::Full;
-        c.persist_spaces = Some(PathBuf::from("/out/spaces.json"));
+        let c = configured(3, RepeatScope::Full, None, Some("/out/spaces.json"));
         let msg = format!("{}", guard_repetitions(&c).unwrap_err());
         assert!(msg.contains("persist_spaces"), "{msg}");
         assert!(msg.contains("BRAIN_EVAL_REPEAT_SCOPE=read"), "{msg}");
@@ -147,9 +148,12 @@ mod repetition_guard_tests {
     /// The supported combination must still pass.
     #[test]
     fn one_repetition_allows_both_knobs() {
-        let mut c = cfg(1);
-        c.read_only_spaces = Some(PathBuf::from("/out/a.json"));
-        c.persist_spaces = Some(PathBuf::from("/out/b.json"));
+        let c = configured(
+            1,
+            RepeatScope::Read,
+            Some("/out/a.json"),
+            Some("/out/b.json"),
+        );
         assert!(guard_repetitions(&c).is_ok());
     }
 

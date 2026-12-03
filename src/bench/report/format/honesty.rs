@@ -747,11 +747,8 @@ mod tests {
     /// own metadata is what the protocol gate reads.
     #[test]
     fn a_read_scope_run_is_a_protocol_blocker() {
-        let mut meta = BenchmarkMeta::new("test", "Test", "", "llm:openai:model@v1", 1);
-        meta.build_profile = "release".to_owned();
-        meta.repeat_scope = RepeatScope::Read;
-        meta.repetitions = 3;
-        meta.task_completeness.meets_publication_bar = true;
+        let meta = BenchmarkMeta::new("test", "Test", "", "llm:openai:model@v1", 1)
+            .repetition_fixture(RepeatScope::Read, 3);
         let report = BenchmarkReport::build(
             meta,
             compute_full_metrics(&[], &[]),
@@ -822,12 +819,9 @@ mod shared_judgement_tests {
         metrics.graded_questions = 199;
         metrics.correct = 134;
         metrics.incorrect = 65;
-        let mut meta = BenchmarkMeta::new("locomo", "LoCoMo", "", "llm:openai:gpt-4o-mini@v3", 199);
-        meta.build_profile = "release".to_owned();
-        meta.repeat_scope = RepeatScope::Full;
-        meta.repetitions = 5;
-        meta.task_completeness.meets_publication_bar = true;
-        let mut report =
+        let meta = BenchmarkMeta::new("locomo", "LoCoMo", "", "llm:openai:gpt-4o-mini@v3", 199)
+            .repetition_fixture(RepeatScope::Full, 5);
+        let report =
             BenchmarkReport::build(meta, metrics, vec![competitor()], Vec::new(), Vec::new());
         let mut stability = StabilityReport {
             scope: RepeatScope::Full,
@@ -838,8 +832,7 @@ mod shared_judgement_tests {
             "accuracy".to_owned(),
             metric_stability(&[Some(0.6734), Some(0.6731)], 0.5).expect("two repetitions"),
         );
-        report.stability = Some(stability);
-        report
+        report.with_repetition_summary(stability)
     }
 
     /// A partial-credit run, which is the branch both renderers assemble out

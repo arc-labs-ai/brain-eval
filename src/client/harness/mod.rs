@@ -32,7 +32,7 @@ mod recall;
 mod stages;
 
 pub use ingest::IngestOutcome;
-pub use recall::{answer_kind, RecallOutcome};
+pub use recall::{answer_kind, AnswerKind, RecallOutcome};
 pub use stages::{
     MemoryStageCompletion, MemoryWriteLifecycle, MemoryWriteStage, ENV_STAGE_SUBSCRIBE,
 };

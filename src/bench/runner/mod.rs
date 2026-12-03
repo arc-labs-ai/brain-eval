@@ -185,7 +185,7 @@ impl EvalRunner {
             return Ok(report);
         }
 
-        let (mut report, run_report, reports) = match self.config.repeat_scope {
+        let (report, run_report, reports) = match self.config.repeat_scope {
             RepeatScope::Read => {
                 // Read scope bounds only reads over one corpus; ingest-induced
                 // variance is outside this figure and is not reproducibility.
@@ -214,10 +214,7 @@ impl EvalRunner {
                 let mut first: Option<(BenchmarkReport, RunReport)> = None;
 
                 if reuse.is_none() {
-                    let mut ingest_config = self.config.clone();
-                    ingest_config.repetitions = 1;
-                    ingest_config.persist_spaces = Some(manifest_path.clone());
-                    ingest_config.read_only_spaces = None;
+                    let ingest_config = self.config.for_ingest_subrun(&manifest_path);
                     let ingest_runner = Self::new(ingest_config, self.competitor_fn);
                     let (report, run_report) = ingest_runner.run_once(benchmark).await?;
                     reports.push(report.clone());
@@ -225,10 +222,7 @@ impl EvalRunner {
                 }
 
                 while reports.len() < self.config.repetitions {
-                    let mut read_config = self.config.clone();
-                    read_config.repetitions = 1;
-                    read_config.persist_spaces = None;
-                    read_config.read_only_spaces = Some(manifest_path.clone());
+                    let read_config = self.config.for_read_subrun(&manifest_path);
                     let read_runner = Self::new(read_config, self.competitor_fn);
                     let (read_report, read_run_report) = read_runner.run_once(benchmark).await?;
                     reports.push(read_report.clone());
@@ -246,10 +240,7 @@ impl EvalRunner {
                 let mut reports = Vec::with_capacity(self.config.repetitions);
                 let mut run_report = None;
                 for _ in 0..self.config.repetitions {
-                    let mut full_config = self.config.clone();
-                    full_config.repetitions = 1;
-                    full_config.persist_spaces = None;
-                    full_config.read_only_spaces = None;
+                    let full_config = self.config.for_full_subrun();
                     let full_runner = Self::new(full_config, self.competitor_fn);
                     let (full_report, full_run_report) = full_runner.run_once(benchmark).await?;
                     if run_report.is_none() {
@@ -266,22 +257,7 @@ impl EvalRunner {
             }
         };
 
-        // Restore the count this run actually repeated.
-        //
-        // Every sub-run above was built with `repetitions = 1` so it would
-        // not recurse into this branch, and the published report is one of
-        // those sub-runs — so `meta.repetitions` (and the comparability
-        // block copied from it) read 1 on a report that carries an N-value
-        // stability spread. The text reporter feeds exactly that field into
-        // its stability note, which would then announce one repetition
-        // directly above three numbers.
-        //
-        // `StabilityReport::repetitions` is the authoritative count for
-        // readers that have it; this keeps the two from disagreeing for the
-        // ones that read the meta.
-        report.meta.repetitions = self.config.repetitions;
-        report.comparability.repetitions = self.config.repetitions;
-        report.stability = Some(build_stability_report(
+        let report = report.with_repetition_summary(build_stability_report(
             &reports,
             self.config.stability_tolerance,
             self.config.repeat_scope,
@@ -359,9 +335,9 @@ impl EvalRunner {
         .with_full_instance_count(full_instance_count)
         .with_max_questions(self.config.max_questions)
         .with_repeat_and_top_k(self.config.repetitions, self.config.max_results)
-        .with_retrieval_only(self.config.retrieval_only);
+        .with_retrieval_only(self.config.retrieval_only)
+        .with_repeat_scope(self.config.repeat_scope);
         meta.ingest_wait = self.config.ingest_wait;
-        meta.repeat_scope = self.config.repeat_scope;
         meta.pipeline_code = pipeline_code_provenance();
         meta.question_counts = question_counts(&instances, benchmark);
         meta.dataset_bundles = dataset_bundles(benchmark, &datasets_dir, &instances);

@@ -241,10 +241,15 @@ mod reused_corpus_tests {
     use crate::bench::report::shape::DatasetBundle;
     use std::path::PathBuf;
 
-    fn cfg() -> RunConfig {
-        let mut c = RunConfig::default_for("127.0.0.1:9090".parse().unwrap());
+    fn cfg(repetitions: usize) -> RunConfig {
+        let mut c = RunConfig::repetition_fixture(
+            "127.0.0.1:9090".parse().unwrap(),
+            repetitions,
+            crate::bench::config::RepeatScope::Read,
+            None,
+            None,
+        );
         c.namespace = "eval".to_owned();
-        c.repetitions = 1;
         c.question_types = None;
         c.max_questions = None;
         c.only_conversation = None;
@@ -283,7 +288,7 @@ mod reused_corpus_tests {
 
     #[test]
     fn a_matching_corpus_is_reused() {
-        let config = cfg();
+        let config = cfg(1);
         assert!(
             verify_reused_corpus(&manifest_for(&config), &corpus(&config), &path(), false).is_ok()
         );
@@ -294,26 +299,25 @@ mod reused_corpus_tests {
     /// operator ends up deleting the manifest they needed.
     #[test]
     fn each_corpus_dimension_is_refused_by_name() {
-        let recorded = manifest_for(&cfg());
+        let recorded = manifest_for(&cfg(1));
 
         // dataset bytes: same benchmark, same questions, different file.
-        let changed_bytes = CorpusFingerprint::for_run("locomo", &cfg(), &[bundle("bb")], 199);
+        let changed_bytes = CorpusFingerprint::for_run("locomo", &cfg(1), &[bundle("bb")], 199);
         // instance count: a loader change the file hashes do not show.
-        let changed_count = CorpusFingerprint::for_run("locomo", &cfg(), &[bundle("aa")], 42);
+        let changed_count = CorpusFingerprint::for_run("locomo", &cfg(1), &[bundle("aa")], 42);
         // benchmark: two benchmarks can mint the same conversation key.
         let changed_benchmark =
-            CorpusFingerprint::for_run("longmemeval-s", &cfg(), &[bundle("aa")], 199);
+            CorpusFingerprint::for_run("longmemeval-s", &cfg(1), &[bundle("aa")], 199);
 
-        let mut other_ns = cfg();
+        let mut other_ns = cfg(1);
         other_ns.namespace = "eval-2".to_owned();
-        let mut filtered = cfg();
+        let mut filtered = cfg(1);
         filtered.question_types = Some(vec!["single_hop".to_owned()]);
-        let mut capped = cfg();
+        let mut capped = cfg(1);
         capped.max_questions = Some(50);
-        let mut one_conv = cfg();
+        let mut one_conv = cfg(1);
         one_conv.only_conversation = Some("conv-26".to_owned());
-        let mut doubled = cfg();
-        doubled.repetitions = 3;
+        let doubled = cfg(3);
 
         let cases: [(&str, CorpusFingerprint); 7] = [
             ("dataset_sha256", changed_bytes),
@@ -355,7 +359,7 @@ mod reused_corpus_tests {
         m.record("conv-26", [7u8; 16]);
         let msg = format!(
             "{}",
-            verify_reused_corpus(&m, &corpus(&cfg()), &path(), false).unwrap_err()
+            verify_reused_corpus(&m, &corpus(&cfg(1)), &path(), false).unwrap_err()
         );
         assert!(msg.contains("no corpus fingerprint"), "{msg}");
         assert!(
@@ -368,7 +372,7 @@ mod reused_corpus_tests {
     fn the_escape_hatch_accepts_an_unfingerprinted_manifest() {
         let mut m = SpaceManifest::new("locomo", "127.0.0.1:9090");
         m.record("conv-26", [7u8; 16]);
-        assert!(verify_reused_corpus(&m, &corpus(&cfg()), &path(), true).is_ok());
+        assert!(verify_reused_corpus(&m, &corpus(&cfg(1)), &path(), true).is_ok());
     }
 
     /// The hatch waives the ABSENCE of a fingerprint and nothing else. A
@@ -376,10 +380,10 @@ mod reused_corpus_tests {
     /// that the spaces hold another corpus.
     #[test]
     fn the_escape_hatch_does_not_waive_a_changed_fingerprint() {
-        let want = CorpusFingerprint::for_run("locomo", &cfg(), &[bundle("bb")], 199);
+        let want = CorpusFingerprint::for_run("locomo", &cfg(1), &[bundle("bb")], 199);
         let msg = format!(
             "{}",
-            verify_reused_corpus(&manifest_for(&cfg()), &want, &path(), true).unwrap_err()
+            verify_reused_corpus(&manifest_for(&cfg(1)), &want, &path(), true).unwrap_err()
         );
         assert!(msg.contains("dataset_sha256"), "{msg}");
     }
@@ -391,9 +395,9 @@ mod reused_corpus_tests {
     #[test]
     fn a_save_that_does_not_land_fails_the_run() {
         let target = temp_path("clobber");
-        manifest_for(&cfg()).save(&target).expect("first save");
+        manifest_for(&cfg(1)).save(&target).expect("first save");
 
-        let mut other = cfg();
+        let mut other = cfg(1);
         other.namespace = "eval-2".to_owned();
         let err = save_space_manifest(&manifest_for(&other), &target).unwrap_err();
         let msg = format!("{err}");
@@ -415,7 +419,7 @@ mod reused_corpus_tests {
         let blocker = temp_path("blocker");
         std::fs::write(&blocker, b"not a directory").expect("write blocker");
         let under_a_file = blocker.join("spaces.json");
-        let err = save_space_manifest(&manifest_for(&cfg()), &under_a_file).unwrap_err();
+        let err = save_space_manifest(&manifest_for(&cfg(1)), &under_a_file).unwrap_err();
         let msg = format!("{err}");
         assert!(matches!(err, EvalError::Pipeline(_)), "{msg}");
         assert!(msg.contains("space manifest"), "{msg}");
@@ -427,9 +431,9 @@ mod reused_corpus_tests {
     #[test]
     fn the_runner_attaches_a_fingerprint_before_saving() {
         let target = temp_path("fingerprinted");
-        save_space_manifest(&manifest_for(&cfg()), &target).expect("save");
+        save_space_manifest(&manifest_for(&cfg(1)), &target).expect("save");
         let loaded = SpaceManifest::load(&target).expect("load");
-        assert_eq!(loaded.corpus.as_ref(), Some(&corpus(&cfg())));
+        assert_eq!(loaded.corpus.as_ref(), Some(&corpus(&cfg(1))));
         let _ = std::fs::remove_file(&target);
     }
 
@@ -439,7 +443,7 @@ mod reused_corpus_tests {
     /// with an unattested ingest produces them at all.
     #[test]
     fn an_unattested_corpus_carries_caveats_into_a_reusing_run() {
-        let m = manifest_for(&cfg());
+        let m = manifest_for(&cfg(1));
         let caveats = m.reuse_caveats();
         assert!(
             caveats.iter().any(|c| c.contains("no drain verdict")),

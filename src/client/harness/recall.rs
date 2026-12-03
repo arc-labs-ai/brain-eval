@@ -5,7 +5,7 @@ use std::time::Instant;
 use brain_db_sdk::wire::types::{AnswerShapeWire, MemoryResult, RecallScopeWire};
 use brain_db_sdk::RecallBuilder;
 
-use crate::bench::core::outcome::AnswerKind;
+use serde::{Deserialize, Serialize};
 
 use super::{elapsed_ms, BrainEvalHarness, HarnessError};
 
@@ -46,6 +46,36 @@ impl BrainEvalHarness {
             shape: answer.shape,
             memories: answer.memories,
             latency_ms,
+        })
+    }
+}
+
+/// Eval's classification of a recall result.
+/// [`RecallOutcome::answer_kind`] maps recall shapes to these kinds.
+/// `Singular` and `Scalar` map to `Single`, `Set` and `Contested` to
+/// `Many`, and `Empty` to `None`. For `Passages` and `Unknown`, zero,
+/// one, or more returned memories map to `None`, `Single`, or `Many`
+/// respectively. `Error` represents a failed ingest or retrieval.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AnswerKind {
+    /// The router committed to one memory.
+    Single,
+    /// The router returned a set of memories.
+    Many,
+    /// The router honestly declined — no supporting memory found.
+    None,
+    /// Eval-only: ingest or retrieval failed before the router ran.
+    Error,
+}
+
+impl std::fmt::Display for AnswerKind {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            Self::Single => "single",
+            Self::Many => "many",
+            Self::None => "none",
+            Self::Error => "error",
         })
     }
 }
@@ -93,6 +123,24 @@ pub fn answer_kind(shape: AnswerShapeWire, memory_count: usize) -> AnswerKind {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn answer_kind_serialization_and_display_contract() {
+        for (kind, spelling) in [
+            (AnswerKind::Single, "single"),
+            (AnswerKind::Many, "many"),
+            (AnswerKind::None, "none"),
+            (AnswerKind::Error, "error"),
+        ] {
+            assert_eq!(kind.to_string(), spelling);
+            let json = serde_json::to_string(&kind).expect("serialize answer kind");
+            assert_eq!(json, format!("\"{spelling}\""));
+            assert_eq!(
+                serde_json::from_str::<AnswerKind>(&json).expect("deserialize answer kind"),
+                kind
+            );
+        }
+    }
 
     #[test]
     fn recall_classification_preserves_eval_kinds() {

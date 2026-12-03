@@ -266,6 +266,12 @@ pub struct StabilityReport {
 }
 
 impl StabilityReport {
+    /// Number of repetition observations represented by this summary.
+    #[must_use]
+    pub const fn repetition_count(&self) -> usize {
+        self.repetitions
+    }
+
     /// Returns true when any published figure exceeded the tolerance.
     #[must_use]
     pub fn is_unstable(&self) -> bool {

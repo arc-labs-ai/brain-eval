@@ -51,6 +51,14 @@ pub struct Comparability {
 }
 
 impl Comparability {
+    /// Refresh repetition count and decision text from finalized metadata.
+    #[must_use]
+    pub fn with_finalized_meta(mut self, meta: &BenchmarkMeta) -> Self {
+        self.repetitions = meta.repetitions;
+        self.verdict = verdict_from_meta(meta);
+        self
+    }
+
     /// Build the comparable-run block from the stable metadata.
     #[must_use]
     pub fn from_meta(meta: &BenchmarkMeta) -> Self {
@@ -58,9 +66,7 @@ impl Comparability {
             .full_instance_count
             .filter(|full| *full > 0)
             .map(|full| meta.instance_count as f64 / full as f64);
-        let inputs = ComparabilityInputs::from_meta(meta);
-        let comparable = is_cross_comparable(inputs);
-        let verdict = comparability_verdict(comparable, inputs);
+        let verdict = verdict_from_meta(meta);
         Self {
             dataset_id: meta.benchmark_id.clone(),
             instance_count: meta.instance_count,
@@ -126,6 +132,30 @@ pub fn is_cross_comparable(input: ComparabilityInputs<'_>) -> bool {
         // without this the verdict claimed "full repeat scope" over a single
         // unrepeated observation.
         && input.repetitions > 1
+}
+
+fn verdict_from_meta(meta: &BenchmarkMeta) -> String {
+    let inputs = ComparabilityInputs::from_meta(meta);
+    let mut verdict = comparability_verdict(is_cross_comparable(inputs), inputs);
+    if meta.task_completeness.ingest_failed_conversations > 0 {
+        verdict = format!(
+            "{}; not publishable: {} conversation(s) failed ingest",
+            verdict, meta.task_completeness.ingest_failed_conversations
+        );
+    }
+    if meta.task_completeness.incomplete_derivation > 0 {
+        verdict = format!(
+            "{}; not clean: {} fresh memor{} lack successful HyPE derivation",
+            verdict,
+            meta.task_completeness.incomplete_derivation,
+            if meta.task_completeness.incomplete_derivation == 1 {
+                "y"
+            } else {
+                "ies"
+            }
+        );
+    }
+    verdict
 }
 
 fn comparability_verdict(comparable: bool, input: ComparabilityInputs<'_>) -> String {
@@ -252,10 +282,8 @@ mod comparability_tests {
     /// verdict it carries.
     #[test]
     fn report_level_gate_sees_a_question_cap() {
-        let mut meta = BenchmarkMeta::new("test", "Test", "", "llm:openai:model@v1", 1);
-        meta.build_profile = "release".to_owned();
-        meta.repeat_scope = RepeatScope::Full;
-        meta.repetitions = 3;
+        let meta = BenchmarkMeta::new("test", "Test", "", "llm:openai:model@v1", 1)
+            .repetition_fixture(RepeatScope::Full, 3);
         let report = BenchmarkReport::build(
             meta.clone(),
             compute_full_metrics(&[], &[]),
@@ -266,7 +294,7 @@ mod comparability_tests {
         assert!(report.is_cross_comparable());
         assert!(report.comparability.verdict.starts_with("cross-comparable"));
 
-        meta.max_questions = Some(10);
+        let meta = meta.with_max_questions(Some(10));
         let capped = BenchmarkReport::build(
             meta,
             compute_full_metrics(&[], &[]),
