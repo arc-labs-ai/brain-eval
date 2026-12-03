@@ -47,7 +47,7 @@ brain-db-sdk = { path = "../brain-sdk/rust" }
 brain-db-sdk = "0.4"
 
 tokio = { version = "1", features = ["rt-multi-thread", "net", "io-util", "macros", "signal", "time", "sync", "process"] }
-serde = { version = "1", features = ["derive"] }
+serde = { version = "1", features = ["derive", "rc"] }
 serde_json = "1"
 hdrhistogram = { version = "7.6.0", default-features = false }
 uuid = { version = "1.7", features = ["v7", "serde"] }

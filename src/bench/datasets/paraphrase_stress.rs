@@ -38,6 +38,7 @@
 //! orthogonal, so a retriever matching on the name alone has to discriminate.
 
 use std::path::Path;
+use std::sync::Arc;
 
 use crate::bench::core::benchmark::{Benchmark, EvalError};
 use crate::bench::core::instance::{EvalInstance, QuestionType, Session};
@@ -337,7 +338,7 @@ impl Benchmark for ParaphraseStressBenchmark {
     fn load(&self, _datasets_dir: &Path) -> Result<Vec<EvalInstance>, EvalError> {
         let triples = generate_triples();
         let distractors = generate_distractors();
-        let session = Self::corpus_session(&triples, &distractors);
+        let sessions: Arc<[Session]> = vec![Self::corpus_session(&triples, &distractors)].into();
         let instances = triples
             .iter()
             .map(|t| EvalInstance {
@@ -347,7 +348,7 @@ impl Benchmark for ParaphraseStressBenchmark {
                 question_type: t.qtype,
                 dataset_category: None,
                 conversation_id: Some(CONVERSATION_ID.to_owned()),
-                sessions: vec![session.clone()],
+                sessions: Arc::clone(&sessions),
             })
             .collect();
         Ok(instances)
@@ -357,6 +358,21 @@ impl Benchmark for ParaphraseStressBenchmark {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn questions_share_one_session_allocation() {
+        let instances = ParaphraseStressBenchmark
+            .load(Path::new("."))
+            .expect("load");
+        assert!(instances.len() > 1);
+        for instance in &instances[1..] {
+            assert!(Arc::ptr_eq(&instances[0].sessions, &instance.sessions));
+            assert_eq!(
+                instances[0].sessions[0].turns[0].content.as_ptr(),
+                instance.sessions[0].turns[0].content.as_ptr()
+            );
+        }
+    }
     use std::collections::HashSet;
 
     /// Generic words that don't count as "content" overlap.

@@ -41,7 +41,7 @@ pub fn parse_locomo_datetime(s: &str) -> Option<u64> {
         return None;
     }
 
-    if !(1..=31).contains(&day) || !(1..=12).contains(&month) {
+    if !(1..=days_in_month(year, month)?).contains(&day) {
         return None;
     }
 
@@ -49,6 +49,20 @@ pub fn parse_locomo_datetime(s: &str) -> Option<u64> {
     let secs = days.checked_mul(86_400)?;
     let nanos = secs.checked_mul(1_000_000_000)?;
     u64::try_from(nanos).ok()
+}
+
+/// Number of days in a Gregorian month for the given year.
+fn days_in_month(year: i64, month: u32) -> Option<u32> {
+    match month {
+        2 => Some(if year % 400 == 0 || (year % 4 == 0 && year % 100 != 0) {
+            29
+        } else {
+            28
+        }),
+        4 | 6 | 9 | 11 => Some(30),
+        1 | 3 | 5 | 7 | 8 | 10 | 12 => Some(31),
+        _ => None,
+    }
 }
 
 /// Month number (1..=12) from a full or 3-letter English month name,
@@ -74,7 +88,7 @@ fn month_from_name(name: &str) -> Option<u32> {
 }
 
 /// Days since the unix epoch (1970-01-01) for a proleptic-Gregorian date,
-/// via Howard Hinnant's `days_from_civil` algorithm. Valid for any date;
+/// via Howard Hinnant's `days_from_civil` algorithm. Requires a valid date;
 /// returns a negative count for dates before the epoch.
 fn days_from_civil(year: i64, month: u32, day: u32) -> i64 {
     let y = if month <= 2 { year - 1 } else { year };
@@ -110,6 +124,38 @@ mod tests {
     fn parses_date_without_comma() {
         let nanos = parse_locomo_datetime("8 May 2023").expect("parse");
         assert_eq!(nanos, 1_683_504_000_000_000_000);
+    }
+
+    #[test]
+    fn impossible_gregorian_dates_are_undated() {
+        for date in [
+            "30 February 2024",
+            "31 February 2024",
+            "29 February 2023",
+            "31 April 2024",
+            "0 May 2024",
+        ] {
+            assert_eq!(parse_locomo_datetime(date), None, "{date}");
+        }
+    }
+
+    #[test]
+    fn gregorian_leap_centuries_and_valid_epochs() {
+        assert_eq!(days_in_month(1900, 2), Some(28));
+        assert_eq!(days_in_month(2000, 2), Some(29));
+        assert_eq!(days_in_month(2024, 2), Some(29));
+        assert_eq!(days_in_month(2100, 2), Some(28));
+        assert_eq!(days_in_month(2024, 0), None);
+        assert_eq!(days_in_month(2024, 13), None);
+        assert_eq!(parse_locomo_datetime("29 February 1900"), None);
+        assert_eq!(
+            parse_locomo_datetime("29 February 2000"),
+            Some(951_782_400_000_000_000)
+        );
+        assert_eq!(
+            parse_locomo_datetime("29 February 2024"),
+            Some(1_709_164_800_000_000_000)
+        );
     }
 
     #[test]

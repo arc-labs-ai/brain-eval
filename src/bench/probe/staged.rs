@@ -125,7 +125,7 @@ pub async fn run_staged(
 
         // Collect the conversation's user turns — needed for the extraction
         // read-back count whether or not we ingest.
-        let sessions = insts.first().map(|i| i.sessions.as_slice()).unwrap_or(&[]);
+        let sessions = insts.first().map(|i| i.sessions.as_ref()).unwrap_or(&[]);
         let turn_texts: Vec<String> = sessions
             .iter()
             .flat_map(|s| s.turns.iter())
@@ -660,7 +660,7 @@ mod tests {
             question_type: QuestionType::SingleHop,
             dataset_category: None,
             conversation_id: conversation_id.map(str::to_owned),
-            sessions: Vec::new(),
+            sessions: Vec::new().into(),
         }
     }
 

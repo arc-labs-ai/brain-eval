@@ -48,15 +48,15 @@ pub fn parse_longmemeval_date(s: &str) -> Option<u64> {
         return None;
     }
 
-    // Hand the date to LoCoMo's civil-date arithmetic in the prose form it
-    // reads, then add back the clock time it deliberately drops. The only
-    // date validation on that path is a range check — day in 1..=31, month
-    // in 1..=12 (`month_name` above has already enforced the latter) — so an
-    // in-range date that does not exist is converted rather than rejected:
-    // `2023/02/30` comes back as 2 March. Moot for this release, where all
-    // 23,867 timestamps are real dates, which is the only reason this is a
-    // note and not a bug.
-    let midnight = parse_locomo_datetime(&format!("{day} {} {year}", month_name(month)?))?;
+    // LongMemEval rolls an in-range day beyond the named month's end.
+    // Anchor the month at its valid first day, then add the day and clock offsets.
+    if !(1..=31).contains(&day) {
+        return None;
+    }
+    let month_start = parse_locomo_datetime(&format!("1 {} {year}", month_name(month)?))?;
+    let day_offset = i64::from(day - 1).checked_mul(86_400_000_000_000)?;
+    let midnight = i64::try_from(month_start).ok()?.checked_add(day_offset)?;
+    let midnight = u64::try_from(midnight).ok()?;
     midnight.checked_add((hours * 3_600 + minutes * 60) * 1_000_000_000)
 }
 
@@ -122,6 +122,20 @@ mod tests {
         ] {
             assert_eq!(parse_longmemeval_date(bad), None, "{bad:?} must not parse");
         }
+    }
+
+    #[test]
+    fn rollover_keeps_clock_and_epoch_boundaries() {
+        assert_eq!(
+            parse_longmemeval_date("2023/02/30 (Thu) 12:34"),
+            parse_longmemeval_date("2023/03/02 (Thu) 12:34"),
+        );
+        assert_eq!(parse_longmemeval_date("1970/01/01 00:00"), Some(0));
+        assert_eq!(parse_longmemeval_date("1969/12/31 23:59"), None);
+        assert_eq!(parse_longmemeval_date("2263/01/01 00:00"), None);
+        assert_eq!(parse_longmemeval_date("2262/04/12 00:00"), None);
+        assert_eq!(parse_longmemeval_date("2024/02/00 00:00"), None);
+        assert_eq!(parse_longmemeval_date("2024/02/32 00:00"), None);
     }
 
     /// The day check is a RANGE check, not a calendar check, so an in-range

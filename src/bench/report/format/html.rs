@@ -1238,12 +1238,13 @@ mod tests {
             Vec::new(),
             Vec::new(),
         );
-        report.write_stage_latency = aggregate_stage_latency(&[
+        let observed_write_path = aggregate_stage_latency(&[
             stage_sample("persist", 10),
             stage_sample("persist", 20),
             stage_sample("persist", 30),
             stage_sample("persist", 40),
         ]);
+        report = report.with_write_stage_latency(observed_write_path);
         let html = render(&report);
         assert!(
             html.contains(
@@ -1848,12 +1849,13 @@ mod honesty_tests {
     #[test]
     fn the_publication_line_names_which_half_of_the_bar_failed() {
         let mut report = repeated_report();
-        report.drain = Some(DrainBarrierStats {
+        let observed_write_path = Some(DrainBarrierStats {
             extractor_items_written: Some(5315),
             statement_rows_embedded: Some(369),
             flushed: false,
             verdict: Some(DrainVerdict::QueuesNotEmpty),
         });
+        report = report.with_drain(observed_write_path);
         let html = render(&report);
         assert!(html.contains("does not meet the publication bar"), "{html}");
         assert!(
@@ -1871,12 +1873,13 @@ mod honesty_tests {
     #[test]
     fn an_unsettled_drain_refuses_the_figures_below_it() {
         let mut report = repeated_report();
-        report.drain = Some(DrainBarrierStats {
+        let observed_write_path = Some(DrainBarrierStats {
             extractor_items_written: Some(5315),
             statement_rows_embedded: Some(369),
             flushed: false,
             verdict: Some(DrainVerdict::QueuesNotEmpty),
         });
+        report = report.with_drain(observed_write_path);
         let html = render(&report);
         assert!(
             html.contains("the write-path queues still held work"),
@@ -1894,12 +1897,13 @@ mod honesty_tests {
     #[test]
     fn a_never_scraped_drain_is_not_reported_as_a_racing_extractor() {
         let mut report = repeated_report();
-        report.drain = Some(DrainBarrierStats {
+        let observed_write_path = Some(DrainBarrierStats {
             extractor_items_written: None,
             statement_rows_embedded: None,
             flushed: false,
             verdict: Some(DrainVerdict::NeverScraped),
         });
+        report = report.with_drain(observed_write_path);
         let html = render(&report);
         assert!(html.contains("NOT observed at all"), "{html}");
         assert!(
@@ -1916,12 +1920,13 @@ mod honesty_tests {
     #[test]
     fn a_flushed_drain_is_silent() {
         let mut report = repeated_report();
-        report.drain = Some(DrainBarrierStats {
+        let observed_write_path = Some(DrainBarrierStats {
             extractor_items_written: Some(10),
             statement_rows_embedded: Some(10),
             flushed: true,
             verdict: Some(DrainVerdict::QueuesEmpty),
         });
+        report = report.with_drain(observed_write_path);
         assert!(!render(&report).contains("proven settled"));
     }
 
@@ -1930,7 +1935,7 @@ mod honesty_tests {
     #[test]
     fn dropped_extraction_items_are_reported_with_their_reasons() {
         let mut report = repeated_report();
-        report.extraction = Some(ExtractionHealth {
+        let observed_write_path = Some(ExtractionHealth {
             tier_ran_pattern: 419,
             tier_ran_classifier: 419,
             tier_ran_llm: 419,
@@ -1946,6 +1951,7 @@ mod honesty_tests {
             statements: 370,
             relations: 126,
         });
+        report = report.with_extraction(observed_write_path);
         let html = render(&report);
         assert!(html.contains("65 item(s) dropped"), "{html}");
         assert!(
@@ -1964,7 +1970,7 @@ mod honesty_tests {
     #[test]
     fn clean_extraction_is_silent() {
         let mut report = repeated_report();
-        report.extraction = Some(ExtractionHealth {
+        let observed_write_path = Some(ExtractionHealth {
             tier_ran_pattern: 419,
             tier_ran_classifier: 419,
             tier_ran_llm: 419,
@@ -1975,6 +1981,7 @@ mod honesty_tests {
             statements: 370,
             relations: 126,
         });
+        report = report.with_extraction(observed_write_path);
         assert!(!render(&report).contains("item(s) dropped"));
     }
 

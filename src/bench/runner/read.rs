@@ -506,7 +506,7 @@ mod question_run_tests {
             question_type: QuestionType::SingleHop,
             dataset_category: None,
             conversation_id: None,
-            sessions: Vec::new(),
+            sessions: Vec::new().into(),
         };
         QuestionRun {
             result: failed_question_result(&instance, "read refused".into(), false),

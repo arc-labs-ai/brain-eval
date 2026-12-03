@@ -46,7 +46,7 @@ fn instance_digest(inst: &EvalInstance) -> [u8; 32] {
     h.update(b"\x1f");
     h.update(inst.answer.as_bytes());
     h.update(b"\x1f");
-    for session in &inst.sessions {
+    for session in inst.sessions.iter() {
         for turn in &session.turns {
             h.update(turn.role.as_bytes());
             h.update(b"\x1e");
@@ -251,7 +251,8 @@ mod tests {
             sessions: vec![Session {
                 session_id: "s1".to_owned(),
                 turns: vec![turn("user", context)],
-            }],
+            }]
+            .into(),
         }
     }
 

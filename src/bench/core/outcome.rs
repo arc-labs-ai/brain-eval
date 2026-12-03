@@ -261,7 +261,7 @@ mod tests {
             question_type: QuestionType::SingleHop,
             dataset_category: dataset_category.map(str::to_owned),
             conversation_id: None,
-            sessions: Vec::<Session>::new(),
+            sessions: Vec::<Session>::new().into(),
         }
     }
 

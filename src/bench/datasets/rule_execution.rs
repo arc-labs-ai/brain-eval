@@ -238,7 +238,8 @@ impl Benchmark for RuleExecutionBenchmark {
                                 occurred_at_unix_nanos: None,
                             })
                             .collect(),
-                    }],
+                    }]
+                    .into(),
                 }
             })
             .collect())

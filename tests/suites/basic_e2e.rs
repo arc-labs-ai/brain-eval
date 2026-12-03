@@ -59,7 +59,8 @@ fn deterministic_single_hop(n: usize) -> Vec<EvalInstance> {
                             occurred_at_unix_nanos: None,
                         },
                     ],
-                }],
+                }]
+                .into(),
             }
         })
         .collect()
@@ -101,7 +102,7 @@ async fn ingest_recall_judge_round_trip() {
     let instances = deterministic_single_hop(3);
 
     for inst in &instances {
-        for session in &inst.sessions {
+        for session in inst.sessions.iter() {
             let out = harness
                 .ingest(&session.turns)
                 .await

@@ -538,7 +538,8 @@ mod tests {
     #[test]
     fn the_blockers_read_the_protocol_off_the_report() {
         let mut meta = BenchmarkMeta::new("test", "Test", "", "heuristic", 0);
-        meta.task_completeness.meets_publication_bar = true;
+        let task_evidence = crate::bench::report::shape::task_completeness(&[], &[]);
+        meta = meta.with_task_completeness(task_evidence);
         let report = BenchmarkReport::build(
             meta,
             compute_full_metrics(&[], &[]),
@@ -850,12 +851,13 @@ mod shared_judgement_tests {
     /// floor.
     fn unsettled_drain() -> BenchmarkReport {
         let mut report = comparable();
-        report.drain = Some(DrainBarrierStats {
+        let observed_write_path = Some(DrainBarrierStats {
             extractor_items_written: Some(5315),
             statement_rows_embedded: Some(369),
             flushed: false,
             verdict: Some(DrainVerdict::QueuesNotEmpty),
         });
+        report = report.with_drain(observed_write_path);
         report
     }
 
@@ -863,12 +865,13 @@ mod shared_judgement_tests {
     /// about the write path either way.
     fn never_scraped() -> BenchmarkReport {
         let mut report = comparable();
-        report.drain = Some(DrainBarrierStats {
+        let observed_write_path = Some(DrainBarrierStats {
             extractor_items_written: None,
             statement_rows_embedded: None,
             flushed: false,
             verdict: Some(DrainVerdict::NeverScraped),
         });
+        report = report.with_drain(observed_write_path);
         report
     }
 
@@ -992,12 +995,13 @@ mod shared_judgement_tests {
     #[test]
     fn neither_reporter_invents_a_drain_caveat() {
         let mut report = comparable();
-        report.drain = Some(DrainBarrierStats {
+        let observed_write_path = Some(DrainBarrierStats {
             extractor_items_written: Some(10),
             statement_rows_embedded: Some(10),
             flushed: true,
             verdict: Some(DrainVerdict::QueuesEmpty),
         });
+        report = report.with_drain(observed_write_path);
         let (text, html) = render_both(&report, "flushed");
         assert!(!text.contains("NOT proven settled"), "{text}");
         assert!(!html.contains("NOT proven settled"), "{html}");

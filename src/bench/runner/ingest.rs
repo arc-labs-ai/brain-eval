@@ -55,7 +55,7 @@ pub async fn ingest_sessions(
     let mut declared_stages = Some(DeclaredStageLedger::default());
     let mut missing_llm_credential = false;
 
-    for session in &inst.sessions {
+    for session in inst.sessions.iter() {
         match harness.ingest_with_wait(&session.turns, wait).await {
             Ok(out) => {
                 total_latency_ms = total_latency_ms.saturating_add(out.latency_ms);

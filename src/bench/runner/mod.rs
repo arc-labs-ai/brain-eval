@@ -57,8 +57,8 @@ use crate::bench::report::run_report::{
     QuestionRecord, ReadReport, RunMetadata, RunMode, RunReport, WriteReport,
 };
 use crate::bench::report::shape::{
-    measured_at_or_below_floor, task_completeness, top_k_violation, ArmReport, BenchmarkMeta,
-    BenchmarkReport, CapabilityBracket,
+    measured_at_or_below_floor, ArmReport, BenchmarkMeta, BenchmarkReport, CapabilityBracket,
+    ContractEvidence, DerivationObservations, IngestObservations, TaskCompleteness,
 };
 use crate::bench::score::metrics::{compute_full_metrics, ConversationWriteCounts};
 use crate::bench::score::stats::{aggregate_stage_latency, StageLatencySample};
@@ -336,11 +336,13 @@ impl EvalRunner {
         .with_max_questions(self.config.max_questions)
         .with_repeat_and_top_k(self.config.repetitions, self.config.max_results)
         .with_retrieval_only(self.config.retrieval_only)
-        .with_repeat_scope(self.config.repeat_scope);
-        meta.ingest_wait = self.config.ingest_wait;
-        meta.pipeline_code = pipeline_code_provenance();
-        meta.question_counts = question_counts(&instances, benchmark);
-        meta.dataset_bundles = dataset_bundles(benchmark, &datasets_dir, &instances);
+        .with_repeat_scope(self.config.repeat_scope)
+        .with_ingest_wait(self.config.ingest_wait)
+        .with_corpus_provenance(
+            pipeline_code_provenance(),
+            question_counts(&instances, benchmark),
+            dataset_bundles(benchmark, &datasets_dir, &instances),
+        );
 
         // Identity of the corpus THIS run's inputs describe. Computed from
         // the same `DatasetBundle` values the report publishes, so the
@@ -445,7 +447,7 @@ impl EvalRunner {
                 // saved artifact never saw this run's console, and a read-only
                 // report that says nothing about the ingest behind its numbers
                 // is how runs get published with no provenance at all.
-                meta.corpus_caveats = caveats;
+                meta = meta.with_corpus_caveats(caveats);
                 Some(m)
             }
             None => None,
@@ -1082,7 +1084,7 @@ impl EvalRunner {
         // `LlmJudge::judge_token_total` is a lifetime total that would bill
         // pass 2 for pass 1's spend. Within a single pass the two figures are
         // the same number — see that method's reconciliation note.
-        meta.judge_token_total = grading.total();
+        meta = meta.with_grading_tokens(grading.total());
 
         let mut arm_reports = Vec::new();
         for arm in &self.config.arms {
@@ -1102,38 +1104,23 @@ impl EvalRunner {
                 || compute_full_metrics(&question_results, &conversation_write_counts),
                 |a| a.metrics.clone(),
             );
-        meta.contract_errors = crate::bench::report::shape::ContractEvidence {
-            top_k_violations: question_results
-                .iter()
-                .filter(|result| {
-                    top_k_violation(result.memories_retrieved, self.config.max_results)
-                })
-                .count(),
-            total_errors: question_results
-                .iter()
-                .filter(|result| {
-                    top_k_violation(result.memories_retrieved, self.config.max_results)
-                })
-                .count(),
-        };
+        let contract = ContractEvidence::from_results(&question_results, self.config.max_results);
         let expected_ids = instances
             .iter()
             .map(|instance| instance.question_id.clone())
             .collect::<Vec<_>>();
-        meta.task_completeness = task_completeness(&expected_ids, &question_results);
-        meta.task_completeness.ingest_failed_conversations = ingest_failed_conversations;
-        meta.task_completeness.ingest_failure_cause = ingest_failure_cause;
         let derivation = incomplete_derivation_counts(&conversation_writes);
-        meta.task_completeness.incomplete_derivation = derivation.total();
-        meta.task_completeness.incomplete_derivation_failed = derivation.failed();
-        meta.task_completeness.incomplete_derivation_timed_out = derivation.timed_out();
-        meta.task_completeness.incomplete_derivation_unobserved = derivation.unobserved();
-        if ingest_failed_conversations > 0 {
-            meta.task_completeness.meets_publication_bar = false;
-        }
-        if meta.task_completeness.incomplete_derivation > 0 {
-            meta.task_completeness.meets_publication_bar = false;
-        }
+        let completeness = TaskCompleteness::from_observations(
+            &expected_ids,
+            &question_results,
+            IngestObservations::new(ingest_failed_conversations, ingest_failure_cause),
+            DerivationObservations::new(
+                derivation.failed(),
+                derivation.timed_out(),
+                derivation.unobserved(),
+            ),
+        );
+        meta = meta.with_execution_evidence(contract, completeness);
         let floor = arm_reports.iter().find(|a| a.arm == EvalArm::None);
         let ceiling = arm_reports.iter().find(|a| a.arm == EvalArm::Oracle);
         let measured_metrics = arm_reports
@@ -1182,7 +1169,7 @@ impl EvalRunner {
             })
             .collect::<Vec<_>>();
         if let Some(measured) = arm_reports.iter_mut().find(|a| a.arm == EvalArm::Measured) {
-            measured.brackets = brackets;
+            measured.record_capability_brackets(brackets);
         }
         let competitors = (self.competitor_fn)();
         let mut report = BenchmarkReport::build(
@@ -1191,21 +1178,6 @@ impl EvalRunner {
             competitors.clone(),
             question_results,
             arm_reports,
-        );
-        report.write_stage_latency = aggregate_stage_latency(
-            &conversation_writes
-                .iter()
-                .flat_map(|conversation| {
-                    conversation.memory_lifecycles.iter().flat_map(|memory| {
-                        memory.stages.iter().map(|stage| StageLatencySample {
-                            stage: stage.name.clone(),
-                            latency_us: stage.latency_us,
-                            failed: stage.status == "failed",
-                            timed_out: stage.status == "timeout",
-                        })
-                    })
-                })
-                .collect::<Vec<_>>(),
         );
 
         // ---- assemble the exhaustive run report ----
@@ -1252,8 +1224,10 @@ impl EvalRunner {
         // the sidecar. An unsettled drain or a non-zero `dropped` bounds every
         // accuracy figure the text report prints, and a reader of the summary
         // should not have to open the run JSON to learn that.
-        report.drain = last_drain.clone();
-        report.extraction = extraction.clone();
+        report = report
+            .with_write_stage_latency(stage_latency.clone())
+            .with_drain(last_drain.clone())
+            .with_extraction(extraction.clone());
         let run_report = RunReport::new(
             run_meta,
             WriteReport {

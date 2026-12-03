@@ -316,6 +316,59 @@ impl BenchmarkMeta {
         self
     }
 
+    /// Record the ingest completion protocol used for the run.
+    #[must_use]
+    pub fn with_ingest_wait(mut self, ingest_wait: IngestWaitMode) -> Self {
+        self.ingest_wait = ingest_wait;
+        self
+    }
+
+    /// Record the corpus inputs and the pipeline provenance that interprets them.
+    #[must_use]
+    pub fn with_corpus_provenance(
+        mut self,
+        pipeline_code: PipelineCodeProvenance,
+        question_counts: QuestionCounts,
+        dataset_bundles: Vec<DatasetBundle>,
+    ) -> Self {
+        self.pipeline_code = pipeline_code;
+        self.question_counts = question_counts;
+        self.dataset_bundles = dataset_bundles;
+        self
+    }
+
+    /// Retain the evidence caveats of a corpus ingested by another run.
+    #[must_use]
+    pub fn with_corpus_caveats(mut self, caveats: Vec<String>) -> Self {
+        self.corpus_caveats = caveats;
+        self
+    }
+
+    /// Record grading spend, retaining unknown versus measured-zero semantics.
+    #[must_use]
+    pub fn with_grading_tokens(mut self, tokens: Option<u64>) -> Self {
+        self.judge_token_total = tokens;
+        self
+    }
+
+    /// Record contract and complete task evidence derived by their owners.
+    #[must_use]
+    pub fn with_execution_evidence(
+        mut self,
+        contract: ContractEvidence,
+        completeness: TaskCompleteness,
+    ) -> Self {
+        self.contract_errors = contract;
+        self.with_task_completeness(completeness)
+    }
+
+    /// Retain complete task evidence without accepting independent gate flags.
+    #[must_use]
+    pub fn with_task_completeness(mut self, completeness: TaskCompleteness) -> Self {
+        self.task_completeness = completeness;
+        self
+    }
+
     /// Record the repetition count selected by the completed summary.
     #[must_use]
     pub fn with_repetition_count(mut self, repetitions: usize) -> Self {

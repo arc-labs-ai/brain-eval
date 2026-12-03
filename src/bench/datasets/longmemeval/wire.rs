@@ -81,7 +81,7 @@ impl LmeRow {
             // runner ingests fresh sessions per question. No conversation
             // sharing.
             conversation_id: None,
-            sessions: chronological_sessions(self.haystack_sessions, &self.haystack_dates),
+            sessions: chronological_sessions(self.haystack_sessions, &self.haystack_dates).into(),
         }
     }
 }

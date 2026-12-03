@@ -125,7 +125,7 @@ mod tests {
                 question_type: QuestionType::SingleHop,
                 dataset_category: None,
                 conversation_id: None,
-                sessions: Vec::new(),
+                sessions: Vec::new().into(),
             },
             "read unavailable".into(),
             false,

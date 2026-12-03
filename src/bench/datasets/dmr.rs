@@ -151,7 +151,8 @@ impl DmrRow {
                         })
                         .collect(),
                 })
-                .collect(),
+                .collect::<Vec<_>>()
+                .into(),
         }
     }
 }

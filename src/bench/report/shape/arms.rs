@@ -18,6 +18,13 @@ pub struct ArmReport {
     pub brackets: Vec<CapabilityBracket>,
 }
 
+impl ArmReport {
+    /// Record the completed floor/measured/ceiling observations for this arm.
+    pub fn record_capability_brackets(&mut self, brackets: Vec<CapabilityBracket>) {
+        self.brackets = brackets;
+    }
+}
+
 /// The score bracket for one capability axis.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct CapabilityBracket {

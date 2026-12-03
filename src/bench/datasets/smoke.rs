@@ -25,6 +25,7 @@
 //! not about answer synthesis.
 
 use std::path::Path;
+use std::sync::Arc;
 
 use crate::bench::core::benchmark::{Benchmark, EvalError};
 use crate::bench::core::instance::{EvalInstance, QuestionType, Session};
@@ -180,7 +181,7 @@ impl Benchmark for SmokeBenchmark {
         // Every instance carries the same conversation so the runner
         // ingests the corpus once (off the first instance) and runs all
         // 12 questions against it.
-        let session = Self::corpus_session();
+        let sessions: Arc<[Session]> = vec![Self::corpus_session()].into();
         let instances = QUESTIONS
             .iter()
             .map(|(qid, cue, gold, qtype)| EvalInstance {
@@ -190,7 +191,7 @@ impl Benchmark for SmokeBenchmark {
                 question_type: *qtype,
                 dataset_category: None,
                 conversation_id: Some(CONVERSATION_ID.to_owned()),
-                sessions: vec![session.clone()],
+                sessions: Arc::clone(&sessions),
             })
             .collect();
         Ok(instances)
@@ -200,6 +201,19 @@ impl Benchmark for SmokeBenchmark {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn questions_share_one_session_allocation() {
+        let instances = SmokeBenchmark.load(Path::new(".")).expect("load");
+        assert!(instances.len() > 1);
+        for instance in &instances[1..] {
+            assert!(Arc::ptr_eq(&instances[0].sessions, &instance.sessions));
+            assert_eq!(
+                instances[0].sessions[0].turns[0].content.as_ptr(),
+                instance.sessions[0].turns[0].content.as_ptr()
+            );
+        }
+    }
 
     #[test]
     fn loads_twelve_questions() {

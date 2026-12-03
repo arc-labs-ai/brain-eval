@@ -1,5 +1,7 @@
 //! Common dataset shapes — every benchmark loader normalizes to these.
 
+use std::sync::Arc;
+
 use serde::{Deserialize, Serialize};
 
 use crate::client::turn::TurnRecord;
@@ -28,7 +30,7 @@ pub struct EvalInstance {
     /// The conversation turns that must be ingested before the
     /// question can be asked. Empty when the dataset only provides
     /// the question text.
-    pub sessions: Vec<Session>,
+    pub sessions: Arc<[Session]>,
 }
 
 /// A "session" is a contiguous conversation — a sequence of turns
@@ -113,7 +115,8 @@ mod serialized_shape_tests {
                     content: "i moved to berlin".to_owned(),
                     occurred_at_unix_nanos: Some(1_700_000_000_000_000_000),
                 }],
-            }],
+            }]
+            .into(),
         };
         let json = serde_json::to_string(&instance).expect("instance serializes");
         assert_eq!(
@@ -132,5 +135,30 @@ mod serialized_shape_tests {
         let turn = &instance.sessions[0].turns[0];
         assert_eq!(turn.role, "user");
         assert_eq!(turn.occurred_at_unix_nanos, Some(1_700_000_000_000_000_000));
+    }
+
+    #[test]
+    fn cloning_an_instance_shares_session_and_turn_allocations() {
+        let original: EvalInstance = serde_json::from_str(r#"{"question_id":"q","question":"Q","answer":"A","question_type":"single_hop","dataset_category":null,"conversation_id":"c","sessions":[{"session_id":"s","turns":[{"role":"user","content":"retained history","occurred_at_unix_nanos":null}]}]}"#).unwrap();
+        let cloned = original.clone();
+        assert!(std::sync::Arc::ptr_eq(&original.sessions, &cloned.sessions));
+        assert_eq!(
+            original.sessions[0].turns.as_ptr(),
+            cloned.sessions[0].turns.as_ptr()
+        );
+        assert_eq!(
+            original.sessions[0].turns[0].content.as_ptr(),
+            cloned.sessions[0].turns[0].content.as_ptr()
+        );
+        drop(original);
+        assert_eq!(cloned.sessions[0].turns[0].content, "retained history");
+    }
+
+    #[test]
+    fn empty_shared_sessions_remain_a_json_array() {
+        let json = r#"{"question_id":"q","question":"Q","answer":"A","question_type":"single_hop","dataset_category":null,"conversation_id":null,"sessions":[]}"#;
+        let instance: EvalInstance = serde_json::from_str(json).unwrap();
+        assert!(instance.sessions.is_empty());
+        assert_eq!(serde_json::to_string(&instance).unwrap(), json);
     }
 }

@@ -52,37 +52,126 @@ pub fn top_k_violation(returned: usize, top_k: u32) -> bool {
     returned > top_k as usize
 }
 
-/// Derive task completeness from the expected ids and recorded results.
-#[must_use]
-pub fn task_completeness(expected: &[String], results: &[QuestionResult]) -> TaskCompleteness {
-    let mut seen = std::collections::BTreeMap::<&str, usize>::new();
-    let mut failed = 0;
-    for result in results {
-        *seen.entry(result.question_id.as_str()).or_insert(0) += 1;
-        if result.ingestion_failed || result.retrieval_failed {
-            failed += 1;
+/// Observed conversation ingest failures and their first recorded cause.
+#[derive(Debug, Default)]
+pub struct IngestObservations {
+    failed_conversations: usize,
+    first_failure: Option<String>,
+}
+
+impl IngestObservations {
+    /// Retain observed counts and optional cause without copying the cause.
+    #[must_use]
+    pub fn new(failed_conversations: usize, first_failure: Option<String>) -> Self {
+        Self {
+            failed_conversations,
+            first_failure,
         }
     }
-    let missing = expected
-        .iter()
-        .filter(|id| !seen.contains_key(id.as_str()))
-        .count();
-    let duplicated = seen.values().filter(|count| **count > 1).count();
-    TaskCompleteness {
-        failed,
-        missing,
-        duplicated,
-        ingest_failed_conversations: 0,
-        incomplete_derivation: 0,
-        incomplete_derivation_failed: 0,
-        incomplete_derivation_timed_out: 0,
-        incomplete_derivation_unobserved: 0,
-        ingest_failure_cause: None,
-        meets_publication_bar: failed == 0
-            && missing == 0
-            && duplicated == 0
-            && results.len() == expected.len(),
+
+    fn into_parts(self) -> (usize, Option<String>) {
+        (self.failed_conversations, self.first_failure)
     }
+}
+
+/// Mutually classified incomplete derivations observed for fresh memories.
+#[derive(Debug, Default)]
+pub struct DerivationObservations {
+    failed: usize,
+    timed_out: usize,
+    unobserved: usize,
+}
+
+impl DerivationObservations {
+    /// Record existing failure, timeout and missing-observation classifications.
+    #[must_use]
+    pub fn new(failed: usize, timed_out: usize, unobserved: usize) -> Self {
+        Self {
+            failed,
+            timed_out,
+            unobserved,
+        }
+    }
+
+    fn into_parts(self) -> (usize, usize, usize) {
+        (self.failed, self.timed_out, self.unobserved)
+    }
+}
+
+impl ContractEvidence {
+    /// Derive the existing returned-top-k contract counts from recorded answers.
+    #[must_use]
+    pub fn from_results(results: &[QuestionResult], top_k: u32) -> Self {
+        let violations = results
+            .iter()
+            .filter(|result| top_k_violation(result.memories_retrieved, top_k))
+            .count();
+        Self {
+            top_k_violations: violations,
+            total_errors: violations,
+        }
+    }
+}
+
+impl TaskCompleteness {
+    /// Derive task, ingest and derivation evidence with one publication decision.
+    #[must_use]
+    pub fn from_observations(
+        expected: &[String],
+        results: &[QuestionResult],
+        ingest: IngestObservations,
+        derivation: DerivationObservations,
+    ) -> Self {
+        let (ingest_failed_conversations, ingest_failure_cause) = ingest.into_parts();
+        let (
+            incomplete_derivation_failed,
+            incomplete_derivation_timed_out,
+            incomplete_derivation_unobserved,
+        ) = derivation.into_parts();
+        // Live timeouts are recorded separately, not counted as incomplete.
+        let incomplete_derivation = incomplete_derivation_failed + incomplete_derivation_unobserved;
+        let mut seen = std::collections::BTreeMap::<&str, usize>::new();
+        let mut failed = 0;
+        for result in results {
+            *seen.entry(result.question_id.as_str()).or_insert(0) += 1;
+            if result.ingestion_failed || result.retrieval_failed {
+                failed += 1;
+            }
+        }
+        let missing = expected
+            .iter()
+            .filter(|id| !seen.contains_key(id.as_str()))
+            .count();
+        let duplicated = seen.values().filter(|count| **count > 1).count();
+        Self {
+            failed,
+            missing,
+            duplicated,
+            ingest_failed_conversations,
+            incomplete_derivation,
+            incomplete_derivation_failed,
+            incomplete_derivation_timed_out,
+            incomplete_derivation_unobserved,
+            ingest_failure_cause,
+            meets_publication_bar: failed == 0
+                && missing == 0
+                && duplicated == 0
+                && results.len() == expected.len()
+                && ingest_failed_conversations == 0
+                && incomplete_derivation == 0,
+        }
+    }
+}
+
+/// Derive task completeness without additional ingest or derivation observations.
+#[must_use]
+pub fn task_completeness(expected: &[String], results: &[QuestionResult]) -> TaskCompleteness {
+    TaskCompleteness::from_observations(
+        expected,
+        results,
+        IngestObservations::default(),
+        DerivationObservations::default(),
+    )
 }
 
 #[cfg(test)]
@@ -130,5 +219,73 @@ mod comparability_evidence_tests {
         let evidence = task_completeness(&["q1".into()], &[result("q1", true)]);
         assert_eq!(evidence.failed, 1);
         assert!(!evidence.meets_publication_bar);
+    }
+}
+
+#[cfg(test)]
+mod publication_observation_tests {
+    use super::{DerivationObservations, IngestObservations, TaskCompleteness};
+
+    #[test]
+    fn publication_observations_require_successful_ingest_and_derivation() {
+        let clean = TaskCompleteness::from_observations(
+            &[],
+            &[],
+            IngestObservations::default(),
+            DerivationObservations::default(),
+        );
+        assert!(clean.meets_publication_bar);
+        let failed = TaskCompleteness::from_observations(
+            &[],
+            &[],
+            IngestObservations::new(1, Some("recorded ingest failure".to_owned())),
+            DerivationObservations::default(),
+        );
+        assert!(!failed.meets_publication_bar);
+        assert_eq!(failed.ingest_failed_conversations, 1);
+        assert_eq!(
+            failed.ingest_failure_cause.as_deref(),
+            Some("recorded ingest failure")
+        );
+        for counts in [(1, 0, 0), (0, 0, 1)] {
+            let result = TaskCompleteness::from_observations(
+                &[],
+                &[],
+                IngestObservations::default(),
+                DerivationObservations::new(counts.0, counts.1, counts.2),
+            );
+            assert!(!result.meets_publication_bar);
+            assert_eq!(result.incomplete_derivation, 1);
+            assert_eq!(
+                (
+                    result.incomplete_derivation_failed,
+                    result.incomplete_derivation_timed_out,
+                    result.incomplete_derivation_unobserved
+                ),
+                counts
+            );
+            assert!(result.ingest_failure_cause.is_none());
+        }
+    }
+    #[test]
+    fn publication_observations_do_not_count_live_timeouts_as_incomplete() {
+        let timeout = TaskCompleteness::from_observations(
+            &[],
+            &[],
+            IngestObservations::default(),
+            DerivationObservations::new(0, 1, 0),
+        );
+        assert!(timeout.meets_publication_bar);
+        assert_eq!(timeout.incomplete_derivation, 0);
+        assert_eq!(timeout.incomplete_derivation_timed_out, 1);
+        let mixed = TaskCompleteness::from_observations(
+            &[],
+            &[],
+            IngestObservations::default(),
+            DerivationObservations::new(1, 1, 1),
+        );
+        assert!(!mixed.meets_publication_bar);
+        assert_eq!(mixed.incomplete_derivation, 2);
+        assert_eq!(mixed.incomplete_derivation_timed_out, 1);
     }
 }

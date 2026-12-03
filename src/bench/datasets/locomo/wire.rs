@@ -2,10 +2,11 @@
 //! one evaluation instance per QA pair.
 
 use std::collections::BTreeMap;
+use std::sync::Arc;
 
 use serde::Deserialize;
 
-use crate::bench::core::instance::{EvalInstance, QuestionType};
+use crate::bench::core::instance::{EvalInstance, QuestionType, Session};
 
 use super::category::{map_category, ADVERSARIAL_REFUSAL};
 use super::sessions::build_sessions;
@@ -90,8 +91,9 @@ impl LocomoSample {
     /// the sample id.
     pub fn expand_into(self, out: &mut Vec<EvalInstance>) -> Result<(), String> {
         let conv_id = self.sample_id.clone();
-        let sessions = build_sessions(self.conversation)
-            .map_err(|reason| format!("sample `{conv_id}`: {reason}"))?;
+        let sessions: Arc<[Session]> = build_sessions(self.conversation)
+            .map_err(|reason| format!("sample `{conv_id}`: {reason}"))?
+            .into();
 
         for (idx, qa) in self.qa.into_iter().enumerate() {
             let question_id = format!("{}-{idx:04}", self.sample_id);
@@ -126,7 +128,7 @@ impl LocomoSample {
                 question_type,
                 dataset_category: qa.category.map(|category| category.to_string()),
                 conversation_id: Some(conv_id.clone()),
-                sessions: sessions.clone(),
+                sessions: Arc::clone(&sessions),
             });
         }
         Ok(())
@@ -136,6 +138,30 @@ impl LocomoSample {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn questions_share_sessions_but_distinct_conversations_do_not() {
+        let first: Vec<LocomoSample> = serde_json::from_str(sample_text()).expect("sample");
+        let mut second: serde_json::Value =
+            serde_json::from_str(sample_text()).expect("sample JSON");
+        second[0]["sample_id"] = serde_json::json!("separate-conversation");
+        let second: Vec<LocomoSample> = serde_json::from_value(second).expect("separate sample");
+        let mut instances = Vec::new();
+        for sample in first.into_iter().chain(second) {
+            sample.expand_into(&mut instances).expect("expand sample");
+        }
+        assert_eq!(instances.len(), 4);
+        assert!(Arc::ptr_eq(&instances[0].sessions, &instances[1].sessions));
+        assert!(Arc::ptr_eq(&instances[2].sessions, &instances[3].sessions));
+        assert!(!Arc::ptr_eq(&instances[0].sessions, &instances[2].sessions));
+        assert_eq!(
+            instances[0].sessions[0].turns[0].content.as_ptr(),
+            instances[1].sessions[0].turns[0].content.as_ptr()
+        );
+        assert!(
+            serde_json::to_value(&instances[0]).expect("serialize instance")["sessions"].is_array()
+        );
+    }
 
     fn sample_text() -> &'static str {
         r#"[

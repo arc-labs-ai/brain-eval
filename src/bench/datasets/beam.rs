@@ -77,7 +77,7 @@
 //!   re-ingested. That is the fingerprint doing its job, not a fault to work
 //!   around.
 
-use std::path::Path;
+use std::{path::Path, sync::Arc};
 
 use serde::Deserialize;
 
@@ -185,7 +185,7 @@ impl BeamRow {
     /// nothing about the ability the label names.
     fn expand_into(self, out: &mut Vec<EvalInstance>) -> Result<(), String> {
         let conversation_id = self.conversation_id.clone();
-        let sessions = self
+        let sessions: Arc<[Session]> = self
             .sessions
             .into_iter()
             .enumerate()
@@ -217,7 +217,8 @@ impl BeamRow {
                         .collect(),
                 }
             })
-            .collect::<Vec<_>>();
+            .collect::<Vec<_>>()
+            .into();
 
         for (question_index, question) in self.questions.into_iter().enumerate() {
             let question_id = format!("{conversation_id}-{question_index:03}");
@@ -240,7 +241,7 @@ impl BeamRow {
                 question_type,
                 dataset_category: Some(question.category),
                 conversation_id: Some(conversation_id.clone()),
-                sessions: sessions.clone(),
+                sessions: Arc::clone(&sessions),
             });
         }
         Ok(())
@@ -506,6 +507,63 @@ mod tests {
         );
     }
 
+    #[test]
+    fn impossible_calendar_session_anchor_does_not_propagate() {
+        for anchor in [
+            "February-30-2024",
+            "February-31-2024",
+            "February-29-2023",
+            "April-31-2024",
+            "February-29-1900",
+        ] {
+            let text = serde_json::json!({
+                "conversation_id": "invalid-calendar",
+                "sessions": [[
+                    {"role": "user", "content": "opening", "time_anchor": anchor},
+                    {"role": "assistant", "content": "reply", "time_anchor": null}
+                ]],
+                "questions": [{"category": "temporal_reasoning", "question": "q", "ideal_response": "gold"}]
+            }).to_string();
+            let instances = expand_all(&text).expect("invalid calendar anchor remains loadable");
+            assert!(
+                instances[0].sessions[0]
+                    .turns
+                    .iter()
+                    .all(|turn| turn.occurred_at_unix_nanos.is_none()),
+                "{anchor}"
+            );
+        }
+    }
+
+    #[test]
+    fn valid_leap_day_session_anchor_propagates() {
+        for (anchor, expected) in [
+            ("February-29-2000", 951_782_400_000_000_000),
+            ("February-29-2024", 1_709_164_800_000_000_000),
+        ] {
+            let text = serde_json::json!({
+                "conversation_id": "leap-calendar",
+                "sessions": [[
+                    {"role": "user", "content": "opening", "time_anchor": anchor},
+                    {"role": "assistant", "content": "invalid explicit date", "time_anchor": "April-31-2024"},
+                    {"role": "user", "content": "inherited", "time_anchor": null}
+                ]],
+                "questions": [{"category": "temporal_reasoning", "question": "q", "ideal_response": "gold"}]
+            }).to_string();
+            let instances = expand_all(&text).expect("leap-day conversation loads");
+            let timestamps = instances[0].sessions[0]
+                .turns
+                .iter()
+                .map(|turn| turn.occurred_at_unix_nanos)
+                .collect::<Vec<_>>();
+            assert_eq!(
+                timestamps,
+                vec![Some(expected), None, Some(expected)],
+                "{anchor}"
+            );
+        }
+    }
+
     /// One question per ability, each with a gold answer except the
     /// abstention probe, whose verdict is the decline and which the judge
     /// grades without one.
@@ -616,5 +674,51 @@ mod tests {
         assert_eq!(instances.len(), 1);
         assert_eq!(instances[0].question_type, QuestionType::Abstention);
         assert!(instances[0].answer.is_empty());
+    }
+
+    #[test]
+    fn sixteen_questions_share_one_conversation_allocation() {
+        let text = String::from("one owned conversation turn");
+        let original_content = text.as_ptr();
+        let row = BeamRow {
+            conversation_id: "shared".into(),
+            sessions: vec![vec![BeamTurn {
+                role: "user".into(),
+                content: text,
+                time_anchor: None,
+            }]],
+            questions: (0..16)
+                .map(|index| BeamQuestion {
+                    category: "information_extraction".into(),
+                    question: format!("Q{index}"),
+                    ideal_response: format!("A{index}"),
+                })
+                .collect(),
+        };
+        let mut instances = Vec::new();
+        row.expand_into(&mut instances).unwrap();
+        assert_eq!(instances.len(), 16);
+        assert_eq!(Arc::strong_count(&instances[0].sessions), 16);
+        for (index, instance) in instances.iter().enumerate() {
+            assert_eq!(instance.question_id, format!("shared-{index:03}"));
+            assert_eq!(instance.question, format!("Q{index}"));
+            assert_eq!(instance.answer, format!("A{index}"));
+            assert!(Arc::ptr_eq(&instances[0].sessions, &instance.sessions));
+            assert_eq!(
+                instance.sessions[0].turns.as_ptr(),
+                instances[0].sessions[0].turns.as_ptr()
+            );
+            assert_eq!(
+                instance.sessions[0].turns[0].content.as_ptr(),
+                original_content
+            );
+        }
+        let survivor = instances.pop().unwrap();
+        drop(instances);
+        assert_eq!(Arc::strong_count(&survivor.sessions), 1);
+        assert_eq!(
+            survivor.sessions[0].turns[0].content,
+            "one owned conversation turn"
+        );
     }
 }

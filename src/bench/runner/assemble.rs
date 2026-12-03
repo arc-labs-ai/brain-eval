@@ -184,10 +184,6 @@ impl IncompleteDerivationCounts {
             self.unobserved += 1;
         }
     }
-
-    pub fn total(&self) -> usize {
-        self.failed + self.unobserved
-    }
 }
 
 pub fn incomplete_derivation_counts(
@@ -294,7 +290,6 @@ mod incomplete_derivation_tests {
         }];
         let counts = incomplete_derivation_counts(&conversations);
         assert_eq!(counts.timed_out, 1);
-        assert_eq!(counts.total(), 0);
     }
 
     #[test]
@@ -330,33 +325,18 @@ mod incomplete_derivation_tests {
         let mut counts = super::IncompleteDerivationCounts::default();
         counts.observe(&lifecycle(None, true));
         assert_eq!(
-            (
-                counts.failed(),
-                counts.timed_out(),
-                counts.unobserved(),
-                counts.total()
-            ),
-            (0, 0, 1, 1)
+            (counts.failed(), counts.timed_out(), counts.unobserved(),),
+            (0, 0, 1)
         );
         counts.observe(&lifecycle(Some("timeout"), true));
         assert_eq!(
-            (
-                counts.failed(),
-                counts.timed_out(),
-                counts.unobserved(),
-                counts.total()
-            ),
-            (0, 1, 1, 1)
+            (counts.failed(), counts.timed_out(), counts.unobserved(),),
+            (0, 1, 1)
         );
         counts.observe(&lifecycle(Some("failed"), true));
         assert_eq!(
-            (
-                counts.failed(),
-                counts.timed_out(),
-                counts.unobserved(),
-                counts.total()
-            ),
-            (1, 1, 1, 2)
+            (counts.failed(), counts.timed_out(), counts.unobserved(),),
+            (1, 1, 1)
         );
     }
 }

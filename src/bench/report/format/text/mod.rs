@@ -706,12 +706,13 @@ mod write_path_caveat_tests {
     #[test]
     fn an_unflushed_drain_warns_in_the_summary() {
         let mut report = sample_report();
-        report.drain = Some(DrainBarrierStats {
+        let observed_write_path = Some(DrainBarrierStats {
             extractor_items_written: Some(5315),
             statement_rows_embedded: Some(369),
             flushed: false,
             verdict: Some(DrainVerdict::QueuesNotEmpty),
         });
+        report = report.with_drain(observed_write_path);
         let text = render(&report, "unflushed");
         assert!(text.contains("DRAIN"), "{text}");
         assert!(text.contains("NOT proven settled"), "{text}");
@@ -742,12 +743,13 @@ mod write_path_caveat_tests {
             ("unscraped", DrainVerdict::NeverScraped),
         ] {
             let mut report = sample_report();
-            report.drain = Some(DrainBarrierStats {
+            let observed_write_path = Some(DrainBarrierStats {
                 extractor_items_written: Some(5315),
                 statement_rows_embedded: Some(369),
                 flushed: false,
                 verdict: Some(verdict),
             });
+            report = report.with_drain(observed_write_path);
             let text = render(&report, label);
             assert!(
                 text.contains(verdict.as_str()),
@@ -767,12 +769,13 @@ mod write_path_caveat_tests {
     #[test]
     fn a_never_scraped_drain_is_not_reported_as_a_racing_extractor() {
         let mut report = sample_report();
-        report.drain = Some(DrainBarrierStats {
+        let observed_write_path = Some(DrainBarrierStats {
             extractor_items_written: None,
             statement_rows_embedded: None,
             flushed: false,
             verdict: Some(DrainVerdict::NeverScraped),
         });
+        report = report.with_drain(observed_write_path);
         let text = render(&report, "never-scraped");
         assert!(
             text.contains("the metrics endpoint never answered a single scrape"),
@@ -795,7 +798,8 @@ mod write_path_caveat_tests {
     #[test]
     fn a_verdict_less_drain_says_so_instead_of_guessing() {
         let mut report = sample_report();
-        report.drain = Some(DrainBarrierStats::default());
+        let observed_write_path = Some(DrainBarrierStats::default());
+        report = report.with_drain(observed_write_path);
         let text = render(&report, "no-verdict");
         assert!(text.contains("records no reason"), "{text}");
         assert!(text.contains("No drain counter was observed"), "{text}");
@@ -811,17 +815,19 @@ mod write_path_caveat_tests {
     #[test]
     fn an_unflushed_drain_fails_the_publication_bar() {
         let mut report = sample_report();
-        report.meta.task_completeness.meets_publication_bar = true;
+        let task_evidence = crate::bench::report::shape::task_completeness(&[], &[]);
+        report = report.with_task_completeness(task_evidence);
         assert!(
             report.meets_publication_bar(),
             "a complete run with no drain recorded clears the bar"
         );
-        report.drain = Some(DrainBarrierStats {
+        let observed_write_path = Some(DrainBarrierStats {
             extractor_items_written: Some(5315),
             statement_rows_embedded: Some(369),
             flushed: false,
             verdict: Some(DrainVerdict::QueuesNotEmpty),
         });
+        report = report.with_drain(observed_write_path);
         assert!(!report.meets_publication_bar());
         let text = render(&report, "bar");
         assert!(text.contains("publication_bar=false"), "{text}");
@@ -835,12 +841,13 @@ mod write_path_caveat_tests {
     #[test]
     fn a_flushed_drain_is_silent() {
         let mut report = sample_report();
-        report.drain = Some(DrainBarrierStats {
+        let observed_write_path = Some(DrainBarrierStats {
             extractor_items_written: Some(10),
             statement_rows_embedded: Some(10),
             flushed: true,
             verdict: Some(DrainVerdict::QueuesEmpty),
         });
+        report = report.with_drain(observed_write_path);
         assert!(!render(&report, "flushed").contains("DRAIN"));
     }
 
@@ -854,7 +861,7 @@ mod write_path_caveat_tests {
     #[test]
     fn dropped_extraction_items_warn_in_the_summary() {
         let mut report = sample_report();
-        report.extraction = Some(ExtractionHealth {
+        let observed_write_path = Some(ExtractionHealth {
             tier_ran_pattern: 419,
             tier_ran_classifier: 419,
             tier_ran_llm: 419,
@@ -870,6 +877,7 @@ mod write_path_caveat_tests {
             statements: 370,
             relations: 126,
         });
+        report = report.with_extraction(observed_write_path);
         let text = render(&report, "dropped");
         assert!(text.contains("EXTRACTION"), "{text}");
         assert!(text.contains("65 item(s) dropped"), "{text}");
@@ -886,7 +894,7 @@ mod write_path_caveat_tests {
     #[test]
     fn clean_extraction_is_silent() {
         let mut report = sample_report();
-        report.extraction = Some(ExtractionHealth {
+        let observed_write_path = Some(ExtractionHealth {
             tier_ran_pattern: 419,
             tier_ran_classifier: 419,
             tier_ran_llm: 419,
@@ -897,6 +905,7 @@ mod write_path_caveat_tests {
             statements: 370,
             relations: 126,
         });
+        report = report.with_extraction(observed_write_path);
         assert!(!render(&report, "clean").contains("EXTRACTION"));
     }
 
@@ -946,12 +955,13 @@ mod stage_latency_tests {
             Vec::new(),
             Vec::new(),
         );
-        report.write_stage_latency = aggregate_stage_latency(&[
+        let observed_write_path = aggregate_stage_latency(&[
             stage_sample("persist", 10),
             stage_sample("persist", 20),
             stage_sample("persist", 30),
             stage_sample("persist", 40),
         ]);
+        report = report.with_write_stage_latency(observed_write_path);
         let out = std::env::temp_dir().join(format!(
             "brain-eval-text-stage-latency-{}.txt",
             std::process::id()

@@ -19,7 +19,10 @@ mod meta;
 
 pub use arms::{measured_at_or_below_floor, ArmReport, CapabilityBracket, CapabilityBracketMetric};
 pub use comparability::Comparability;
-pub use completeness::{task_completeness, top_k_violation, ContractEvidence, TaskCompleteness};
+pub use completeness::{
+    task_completeness, top_k_violation, ContractEvidence, DerivationObservations,
+    IngestObservations, TaskCompleteness,
+};
 pub use meta::{BenchmarkMeta, ContextBudget, DatasetBundle, QuestionCounts};
 
 use comparability::{is_cross_comparable, ComparabilityInputs};
@@ -127,6 +130,35 @@ impl BenchmarkReport {
             drain: None,
             extraction: None,
         }
+    }
+
+    /// Record observed write-stage timing without inventing missing stages.
+    #[must_use]
+    pub fn with_write_stage_latency(mut self, stages: Vec<StageLatencyStats>) -> Self {
+        self.write_stage_latency = stages;
+        self
+    }
+
+    /// Record the write-path drain observation, preserving absence as absence.
+    #[must_use]
+    pub fn with_drain(mut self, drain: Option<DrainBarrierStats>) -> Self {
+        self.drain = drain;
+        self
+    }
+
+    /// Record extractor health without treating an unobserved extractor as zero.
+    #[must_use]
+    pub fn with_extraction(mut self, extraction: Option<ExtractionHealth>) -> Self {
+        self.extraction = extraction;
+        self
+    }
+
+    /// Retain owner-derived task evidence and refresh the protocol narrative.
+    #[must_use]
+    pub fn with_task_completeness(mut self, completeness: TaskCompleteness) -> Self {
+        self.meta = self.meta.with_task_completeness(completeness);
+        self.comparability = self.comparability.with_finalized_meta(&self.meta);
+        self
     }
 
     /// Attach a completed summary using its actual observation count everywhere.
@@ -281,5 +313,66 @@ mod repetition_finalize_tests {
         });
         assert!(!unrepeated.is_cross_comparable());
         assert!(unrepeated.comparability.verdict.contains("unrepeated"));
+    }
+}
+
+#[cfg(test)]
+mod publication_finalize_tests {
+    use super::{
+        task_completeness, BenchmarkMeta, BenchmarkReport, DerivationObservations,
+        IngestObservations, TaskCompleteness,
+    };
+    use crate::bench::score::metrics::compute_full_metrics;
+
+    fn base() -> BenchmarkReport {
+        BenchmarkReport::build(
+            BenchmarkMeta::new("test", "Test", "", "heuristic", 0),
+            compute_full_metrics(&[], &[]),
+            Vec::new(),
+            Vec::new(),
+            Vec::new(),
+        )
+    }
+
+    #[test]
+    fn finalized_publication_refuses_ingest_and_derivation_failures() {
+        let clean = base().with_task_completeness(task_completeness(&[], &[]));
+        assert!(clean.meets_publication_bar());
+        let ingest = TaskCompleteness::from_observations(
+            &[],
+            &[],
+            IngestObservations::new(1, Some("original ingest cause".to_owned())),
+            DerivationObservations::default(),
+        );
+        let report = base().with_task_completeness(ingest);
+        assert!(!report.meets_publication_bar());
+        assert_eq!(
+            report
+                .meta
+                .task_completeness
+                .ingest_failure_cause
+                .as_deref(),
+            Some("original ingest cause")
+        );
+        assert!(report.comparability.verdict.contains("failed ingest"));
+        let derivation = TaskCompleteness::from_observations(
+            &[],
+            &[],
+            IngestObservations::default(),
+            DerivationObservations::new(0, 0, 1),
+        );
+        let report = base().with_task_completeness(derivation);
+        assert!(!report.meets_publication_bar());
+        assert_eq!(
+            report
+                .meta
+                .task_completeness
+                .incomplete_derivation_unobserved,
+            1
+        );
+        assert!(report
+            .comparability
+            .verdict
+            .contains("lack successful HyPE derivation"));
     }
 }

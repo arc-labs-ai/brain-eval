@@ -24,6 +24,7 @@
 //! fixed pool indexed by position. No `Date::now`, no entropy RNG.
 
 use std::path::Path;
+use std::sync::Arc;
 
 use crate::bench::core::benchmark::{Benchmark, EvalError};
 use crate::bench::core::instance::{EvalInstance, QuestionType, Session};
@@ -202,7 +203,7 @@ impl Benchmark for SupersessionStressBenchmark {
 
     fn load(&self, _datasets_dir: &Path) -> Result<Vec<EvalInstance>, EvalError> {
         let pairs = generate_pairs();
-        let session = Self::corpus_session(&pairs);
+        let sessions: Arc<[Session]> = vec![Self::corpus_session(&pairs)].into();
         let mut instances = Vec::with_capacity(pairs.len() * 2);
         for p in &pairs {
             instances.push(EvalInstance {
@@ -212,7 +213,7 @@ impl Benchmark for SupersessionStressBenchmark {
                 question_type: QuestionType::KnowledgeUpdate,
                 dataset_category: None,
                 conversation_id: Some(CONVERSATION_ID.to_owned()),
-                sessions: vec![session.clone()],
+                sessions: Arc::clone(&sessions),
             });
             instances.push(EvalInstance {
                 question_id: format!("{}-prior", p.pair_id),
@@ -221,7 +222,7 @@ impl Benchmark for SupersessionStressBenchmark {
                 question_type: QuestionType::Temporal,
                 dataset_category: None,
                 conversation_id: Some(CONVERSATION_ID.to_owned()),
-                sessions: vec![session.clone()],
+                sessions: Arc::clone(&sessions),
             });
         }
         Ok(instances)
@@ -231,6 +232,21 @@ impl Benchmark for SupersessionStressBenchmark {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn questions_share_one_session_allocation() {
+        let instances = SupersessionStressBenchmark
+            .load(Path::new("."))
+            .expect("load");
+        assert!(instances.len() > 1);
+        for instance in &instances[1..] {
+            assert!(Arc::ptr_eq(&instances[0].sessions, &instance.sessions));
+            assert_eq!(
+                instances[0].sessions[0].turns[0].content.as_ptr(),
+                instance.sessions[0].turns[0].content.as_ptr()
+            );
+        }
+    }
     use std::collections::HashSet;
 
     #[test]
