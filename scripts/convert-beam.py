@@ -74,10 +74,50 @@ def resolve_gold(entry):
     return ""
 
 
-def parse_questions(value, kept, dropped, conversation_id):
-    # probing_questions is a Python repr in parquet, so conversion is offline
-    # and the Rust crate needs no parquet dependency.
-    parsed = ast.literal_eval(value) if isinstance(value, str) else value
+def validate_row(row, row_index):
+    """Validate loader-facing input before normalization and accounting."""
+    context = f"conversation at row {row_index}"
+
+    def require(value, kind, location, field):
+        if not isinstance(value, kind):
+            raise ValueError(f"{location}: {field} must be {kind.__name__}")
+
+    require(row, dict, context, "row")
+    if "conversation_id" not in row:
+        raise ValueError(f"{context}: missing conversation_id")
+    conversation_id = str(row["conversation_id"])
+    context = f"conversation {conversation_id!r}"
+    require(row.get("chat"), list, context, "chat")
+    for session_index, session in enumerate(row["chat"], start=1):
+        session_context = f"{context}, session {session_index}"
+        require(session, list, session_context, "session")
+        for turn_index, turn in enumerate(session, start=1):
+            turn_context = f"{session_context}, turn {turn_index}"
+            require(turn, dict, turn_context, "turn")
+            for field in ("role", "content"):
+                require(turn.get(field), str, turn_context, field)
+            if turn.get("time_anchor") is not None:
+                require(turn["time_anchor"], str, turn_context, "time_anchor")
+
+    # The release stores probing_questions as a Python repr in Parquet.
+    value = row.get("probing_questions")
+    try:
+        parsed = ast.literal_eval(value) if isinstance(value, str) else value
+    except (ValueError, SyntaxError):
+        raise ValueError(f"{context}: invalid probing_questions representation") from None
+    require(parsed, dict, context, "probing_questions")
+    for category_index, (category, entries) in enumerate(parsed.items(), start=1):
+        require(category, str, f"{context}, category {category_index}", "category")
+        category_context = f"{context}, category {category!r}"
+        require(entries, list, category_context, "questions")
+        for question_index, entry in enumerate(entries, start=1):
+            question_context = f"{category_context}, question {question_index}"
+            require(entry, dict, question_context, "question entry")
+            require(entry.get("question"), str, question_context, "question")
+    return conversation_id, parsed
+
+
+def parse_questions(parsed, kept, dropped, conversation_id):
     questions = []
     for category, entries in parsed.items():
         for index, entry in enumerate(entries, start=1):
@@ -130,7 +170,8 @@ def convert(input_path, output_path, *, read_rows=None):
             prefix=f".{destination.name}.", suffix=".tmp", delete=False,
         ) as output:
             temporary = Path(output.name)
-            for row in rows:
+            for row_index, row in enumerate(rows, start=1):
+                conversation_id, questions = validate_row(row, row_index)
                 sessions = []
                 for batch in row["chat"]:
                     session = []
@@ -148,14 +189,14 @@ def convert(input_path, output_path, *, read_rows=None):
                         session.append(item)
                     sessions.append(session)
                 converted = {
-                    "conversation_id": str(row["conversation_id"]),
+                    "conversation_id": conversation_id,
                     "title": row.get("title"),
                     "sessions": sessions,
                     "questions": parse_questions(
-                        row["probing_questions"], kept, dropped, str(row["conversation_id"])
+                        questions, kept, dropped, conversation_id
                     ),
                 }
-                output.write(json.dumps(converted, ensure_ascii=False) + "\n")
+                output.write(json.dumps(converted, ensure_ascii=False, allow_nan=False) + "\n")
             output.flush()
             os.fsync(output.fileno())
         os.replace(temporary, destination)

@@ -111,15 +111,8 @@ jobs:
           cargo nextest run --locked --all-features
           cargo test --locked --doc --all-features
 
-      # Nothing audited dependencies. This crate mints data-plane keys and
-      # talks to a real server, and the sibling SDK, MCP and edge repos all
-      # gate this; here it was the one missing check.
-      #
-      # `cargo audit` exits non-zero on a *vulnerability* and only warns on
-      # `unsound`/`unmaintained`, which is what is wanted: the tree carries two
-      # unsoundness warnings (anyhow's `Error::downcast_mut` and tokio's
-      # `AsyncFd::new`) that no released version fixes yet, and failing on them
-      # would mean pinning the gate open from day one.
+      # Dependency vulnerabilities fail this gate. Informational unsound or
+      # unmaintained notices remain warnings; keep the audit output visible.
       - name: Install cargo-audit
         uses: taiki-e/install-action@v2
         with:

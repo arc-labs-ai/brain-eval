@@ -74,7 +74,7 @@ class ConverterTests(unittest.TestCase):
                 with self.subTest(existing=exists, bad=bad):
                     if exists:
                         self.destination.write_bytes(self.original)
-                    with self.assertRaises(KeyError):
+                    with self.assertRaises(ValueError):
                         self.convert([row(), bad])
                     self.assert_preserved(exists)
                     if exists:
@@ -134,6 +134,164 @@ class ConverterTests(unittest.TestCase):
         output = json.loads(self.destination.read_text())
         self.assertEqual(output["questions"], [{"category": "abstention", "question": "decline", "ideal_response": "", "difficulty": None}])
         self.assertIn("rubric-graded only", report)
+
+    def test_schema_refusals_preserve_old_or_absent_destination(self):
+        cases = []
+
+        def turn_case(name, turn, context):
+            cases.append((name, row("schema-42") | {"chat": [[turn]]}, context))
+
+        for field in ("role", "content"):
+            for value in (None, 7, False, [], {}):
+                turn = {"role": "user", "content": "private turn content", field: value}
+                turn_case(f"{field}-{type(value).__name__}", turn,
+                          ("schema-42", "session 1", "turn 1", field))
+            turn = {"role": "user", "content": "private turn content"}
+            del turn[field]
+            turn_case(f"missing-{field}", turn, ("schema-42", "session 1", "turn 1", field))
+        for value in (7, False, [], {}):
+            turn_case("time_anchor", {"role": "user", "content": "private turn content", "time_anchor": value},
+                      ("schema-42", "session 1", "turn 1", "time_anchor"))
+        for value in (None, 7, False):
+            cases.append(("category", row("schema-42", {value: [{"question": "private question", "answer": "gold"}]}),
+                          ("schema-42", "category 1", "category")))
+        for category in ("information_extraction", "instruction_following", "preference_following"):
+            for value in (None, 7, False, [], {}):
+                cases.append(("question", row("schema-42", {category: [{"question": value, "answer": "gold"}]}),
+                              ("schema-42", category, "question 1")))
+            cases.append(("missing-question", row("schema-42", {category: [{}]}),
+                          ("schema-42", category, "question 1")))
+        for field, value, context in [
+            ("chat", None, ("chat",)), ("chat", {}, ("chat",)),
+            ("chat", "private payload", ("chat",)),
+            ("chat", [None], ("session 1",)), ("chat", [{}], ("session 1",)),
+            ("chat", [[None]], ("session 1", "turn 1")),
+            ("chat", [[[]]], ("session 1", "turn 1")),
+            ("probing_questions", None, ("probing_questions",)),
+            ("probing_questions", [], ("probing_questions",)),
+            ("probing_questions", "not valid Python", ("probing_questions",)),
+            ("probing_questions", {"information_extraction": None}, ("information_extraction", "questions")),
+            ("probing_questions", {"information_extraction": {}}, ("information_extraction", "questions")),
+            ("probing_questions", {"information_extraction": [None]}, ("information_extraction", "question 1")),
+            ("probing_questions", {"information_extraction": [[]]}, ("information_extraction", "question 1")),
+        ]:
+            cases.append((field, row("schema-42") | {field: value}, ("schema-42", *context)))
+        missing_id = row(); del missing_id["conversation_id"]
+        missing_chat = row("schema-42"); del missing_chat["chat"]
+        missing_questions = row("schema-42"); del missing_questions["probing_questions"]
+        cases.extend([("row", None, ("row 2", "row")),
+                      ("missing-id", missing_id, ("row 2", "conversation_id")),
+                      ("missing-chat", missing_chat, ("schema-42", "chat")),
+                      ("missing-questions", missing_questions, ("schema-42", "probing_questions"))])
+        for exists in (False, True):
+            for name, invalid, expected in cases:
+                with self.subTest(existing=exists, case=name, expected=expected):
+                    if exists:
+                        self.destination.write_bytes(self.original)
+                    with self.assertRaises(ValueError) as error:
+                        self.convert([row(), invalid])
+                    message = str(error.exception)
+                    for context in expected:
+                        self.assertIn(context, message)
+                    self.assertNotIn("private turn content", message)
+                    self.assertNotIn("private question", message)
+                    self.assertNotIn("private payload", message)
+                    self.assert_preserved(exists)
+                    if exists:
+                        self.destination.unlink()
+
+    def test_valid_loader_fields_optional_values_and_repr_are_preserved(self):
+        rows = []
+        for anchor in (None, "2026-12-04T00:00:00Z", ""):
+            value = row(len(rows), {
+                "information_extraction": [{"question": "Unicode café?", "answer": "gold", "difficulty": None}],
+                "abstention": [{"question": "decline?"}],
+                "instruction_following": [{"question": "rubric-only"}],
+            })
+            value["chat"][0][0]["time_anchor"] = anchor
+            value["probing_questions"] = repr(value["probing_questions"])
+            rows.append(value)
+        rows.append(row("missing-anchor"))
+        self.convert(rows)
+        output = [json.loads(line) for line in self.destination.read_text().splitlines()]
+        self.assertEqual([value["conversation_id"] for value in output], ["0", "1", "2", "missing-anchor"])
+        for value, anchor in zip(output, (None, "2026-12-04T00:00:00Z", "")):
+            self.assertEqual(value["sessions"][0][0]["time_anchor"], anchor)
+            self.assertEqual([q["category"] for q in value["questions"]], ["information_extraction", "abstention"])
+            self.assertEqual(value["questions"][0]["question"], "Unicode café?")
+        self.assertNotIn("time_anchor", output[-1]["sessions"][0][0])
+
+    def test_invalid_repr_traceback_omits_raw_question_payload(self):
+        import traceback
+
+        invalid = row("schema-42")
+        invalid["probing_questions"] = "private source payload !! not Python"
+        try:
+            self.convert([row(), invalid])
+        except ValueError:
+            output = traceback.format_exc()
+        else:
+            self.fail("malformed probing_questions must refuse")
+        self.assertIn("schema-42", output)
+        self.assertIn("invalid probing_questions representation", output)
+        self.assertNotIn("private source payload", output)
+        self.assertNotIn("SyntaxError", output)
+        self.assert_preserved(False)
+
+    @staticmethod
+    def metadata_row(value, location, identity="numeric"):
+        result = row(identity)
+        if location == "title":
+            result["title"] = value
+        elif location == "difficulty":
+            result["probing_questions"]["information_extraction"][0]["difficulty"] = value
+        elif location == "evidence":
+            result["probing_questions"]["information_extraction"][0]["source_chat_ids"] = value
+        elif location == "extra-turn":
+            result["chat"][0][0]["metadata"] = value
+        else:
+            raise AssertionError("unknown metadata location")
+        return result
+
+    @staticmethod
+    def output_metadata(result, location):
+        if location == "title":
+            return result["title"]
+        if location == "difficulty":
+            return result["questions"][0]["difficulty"]
+        if location == "evidence":
+            return result["questions"][0]["source_chat_ids"]
+        return result["sessions"][0][0]["metadata"]
+
+    def test_nonfinite_metadata_refuses_before_publication_recursively(self):
+        for exists in (False, True):
+            for location in ("title", "difficulty", "evidence", "extra-turn"):
+                for value in (float("nan"), float("inf"), float("-inf")):
+                    for nested in (False, True):
+                        with self.subTest(existing=exists, location=location, value=value, nested=nested):
+                            if exists:
+                                self.destination.write_bytes(self.original)
+                            payload = {"nested": [value]} if nested else value
+                            with self.assertRaises(ValueError):
+                                self.convert([row(), self.metadata_row(payload, location)])
+                            self.assert_preserved(exists)
+                            if exists:
+                                self.destination.unlink()
+
+    def test_finite_and_huge_integer_metadata_publish_unchanged(self):
+        for exists in (False, True):
+            for location in ("title", "difficulty", "evidence", "extra-turn"):
+                for value in (0.0, -123.5, 1 << 4096, -(1 << 4096)):
+                    with self.subTest(existing=exists, location=location, value_type=type(value).__name__):
+                        if exists:
+                            self.destination.write_bytes(self.original)
+                        payload = {"nested": [value]}
+                        self.convert([row(), self.metadata_row(payload, location)])
+                        output = [json.loads(line) for line in self.destination.read_text().splitlines()]
+                        self.assertEqual(len(output), 2)
+                        self.assertEqual(self.output_metadata(output[1], location), payload)
+                        self.assertEqual(list(self.root.iterdir()), [self.destination])
+                        self.destination.unlink()
 
     def test_all_gold_keys_precedence_and_evidence_are_preserved(self):
         entries = []
