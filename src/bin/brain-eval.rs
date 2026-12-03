@@ -15,6 +15,7 @@
 
 use std::net::SocketAddr;
 use std::process::ExitCode;
+use std::time::Duration;
 
 use brain_eval::bench::core::benchmark::Benchmark;
 use brain_eval::bench::datasets::{
@@ -29,7 +30,9 @@ use brain_eval::bench::report::{
 };
 use brain_eval::bench::{EvalRunner, RunConfig};
 use brain_eval::blackbox::acceptance::{run_acceptance, AcceptanceConfig};
+use brain_eval::blackbox::scale::{prepare_reclaim_corpus, run_reclaim_latency, OpenLoopConfig};
 use brain_eval::blackbox::soak::{run_soak, SoakConfig};
+use brain_eval::client::{admin::AdminClient, auth::KeyMinter};
 
 const DEFAULT_ENDPOINT: &str = "127.0.0.1:9090";
 
@@ -73,6 +76,9 @@ async fn async_main() -> ExitCode {
     }
 
     let benchmark_name = args[0].as_str();
+    if benchmark_name == "reclaim-latency" {
+        return reclaim_latency_cmd(&args[1..]).await;
+    }
     let endpoint_override = parse_endpoint_flag(&args[1..]);
 
     // System / offline commands that don't run a dataset eval.
@@ -437,6 +443,160 @@ async fn soak_cmd(endpoint: SocketAddr) -> ExitCode {
     }
 }
 
+async fn reclaim_latency_cmd(args: &[String]) -> ExitCode {
+    if args
+        .iter()
+        .any(|arg| matches!(arg.as_str(), "--help" | "-h"))
+    {
+        println!(
+            "usage: brain-eval reclaim-latency [--endpoint HOST:PORT] \
+             (--prepare [--memories N] [--spaces K] | --recall-space UUID [options])\n\
+             Preparation defaults: --memories 200000 --spaces 8\n\
+             Rates (requests/s): --recall-rate 100 --encode-rate 0\n\
+             Durations (seconds): --warmup-secs 60 --baseline-secs 120 --reclaim-secs 120 \
+             --cooldown-secs 60 --reclaim-every-secs 1\n\
+             Other options: --max-in-flight 64 --max-p99-ratio 1.2 \
+             --metrics-endpoint HOST:PORT --json"
+        );
+        return ExitCode::SUCCESS;
+    }
+
+    let options = match ReclaimLatencyArgs::parse(args) {
+        Ok(options) => options,
+        Err(error) => {
+            eprintln!("error: {error}");
+            return ExitCode::from(2);
+        }
+    };
+    let endpoint = resolve_endpoint(options.endpoint);
+    let minter = KeyMinter::from_external_env(endpoint);
+    let space = match options.mode {
+        ReclaimMode::Prepare { memories, spaces } => {
+            return match prepare_reclaim_corpus(endpoint, &minter, memories, spaces).await {
+                Ok(space) => {
+                    println!("Prepared corpus. Run with --recall-space {space}");
+                    ExitCode::SUCCESS
+                }
+                Err(error) => {
+                    eprintln!("error: corpus preparation failed: {error}");
+                    ExitCode::from(1)
+                }
+            };
+        }
+        ReclaimMode::Measure { recall_space } => recall_space,
+    };
+
+    let admin = AdminClient::from_external_env(endpoint);
+    match run_reclaim_latency(endpoint, &minter, &admin, space, &options.config).await {
+        Ok(report) => {
+            if options.json {
+                match serde_json::to_string_pretty(&report) {
+                    Ok(json) => println!("{json}"),
+                    Err(error) => {
+                        eprintln!("error: could not serialize reclaim latency report: {error}");
+                        return ExitCode::from(1);
+                    }
+                }
+            } else {
+                print!("{}", report.to_text());
+            }
+            if report.recall_p99_pass() {
+                ExitCode::SUCCESS
+            } else {
+                ExitCode::from(1)
+            }
+        }
+        Err(error) => {
+            eprintln!("error: reclaim latency run failed: {error}");
+            ExitCode::from(1)
+        }
+    }
+}
+
+struct ReclaimLatencyArgs {
+    config: OpenLoopConfig,
+    endpoint: Option<SocketAddr>,
+    mode: ReclaimMode,
+    json: bool,
+}
+
+enum ReclaimMode {
+    Prepare { memories: usize, spaces: usize },
+    Measure { recall_space: uuid::Uuid },
+}
+
+impl ReclaimLatencyArgs {
+    fn parse(args: &[String]) -> Result<Self, String> {
+        let mut config = OpenLoopConfig::default();
+        let mut endpoint = None;
+        let mut recall_space = None;
+        let mut prepare = false;
+        let mut json = false;
+        let mut memories = 200_000;
+        let mut spaces = 8;
+        let mut args = args.iter();
+        while let Some(arg) = args.next() {
+            match arg.as_str() {
+                "--prepare" => prepare = true,
+                "--json" => json = true,
+                _ => {
+                    let (flag, inline) = arg
+                        .split_once('=')
+                        .map_or((arg.as_str(), None), |(flag, value)| (flag, Some(value)));
+                    let value = inline
+                        .or_else(|| args.next().map(String::as_str))
+                        .filter(|value| !value.starts_with("--"))
+                        .ok_or_else(|| format!("missing value for {flag}"))?;
+                    let cfg = &mut config;
+                    match flag {
+                        "--endpoint" => endpoint = Some(parse_reclaim_value(flag, value)?),
+                        "--recall-space" => recall_space = Some(parse_reclaim_value(flag, value)?),
+                        "--metrics-endpoint" => {
+                            cfg.metrics_endpoint = Some(parse_reclaim_value(flag, value)?)
+                        }
+                        "--recall-rate" => cfg.recall_rate = parse_reclaim_value(flag, value)?,
+                        "--encode-rate" => cfg.encode_rate = parse_reclaim_value(flag, value)?,
+                        "--max-in-flight" => cfg.max_in_flight = parse_reclaim_value(flag, value)?,
+                        "--max-p99-ratio" => cfg.max_p99_ratio = parse_reclaim_value(flag, value)?,
+                        "--memories" => memories = parse_reclaim_value(flag, value)?,
+                        "--spaces" => spaces = parse_reclaim_value(flag, value)?,
+                        "--warmup-secs" => cfg.warmup = reclaim_duration(flag, value)?,
+                        "--baseline-secs" => cfg.baseline = reclaim_duration(flag, value)?,
+                        "--reclaim-secs" => cfg.reclaim = reclaim_duration(flag, value)?,
+                        "--cooldown-secs" => cfg.cooldown = reclaim_duration(flag, value)?,
+                        "--reclaim-every-secs" => {
+                            cfg.reclaim_every = reclaim_duration(flag, value)?
+                        }
+                        _ => return Err(format!("unknown option {flag}")),
+                    }
+                }
+            }
+        }
+        let mode = match (prepare, recall_space) {
+            (true, None) => ReclaimMode::Prepare { memories, spaces },
+            (false, Some(recall_space)) => ReclaimMode::Measure { recall_space },
+            _ => return Err("specify exactly one of --prepare and --recall-space".into()),
+        };
+        Ok(Self {
+            config,
+            endpoint,
+            mode,
+            json,
+        })
+    }
+}
+
+fn parse_reclaim_value<T: std::str::FromStr>(flag: &str, value: &str) -> Result<T, String> {
+    value
+        .parse()
+        .map_err(|_| format!("invalid value for {flag}"))
+}
+
+fn reclaim_duration(flag: &str, value: &str) -> Result<Duration, String> {
+    let seconds = parse_reclaim_value::<f64>(flag, value)?;
+    Duration::try_from_secs_f64(seconds).map_err(|_| format!("invalid duration for {flag}"))
+}
+
 /// Pull `--endpoint HOST:PORT` (or `--endpoint=HOST:PORT`) out of the
 /// trailing args. Returns `None` when absent; exits the process is left
 /// to the caller — a malformed value is reported and treated as absent
@@ -605,6 +765,7 @@ fn print_usage() {
          \x20                 --full (alias --scale) runs the reference-scale config\n\
          \x20                 (1M memories; adds the storage-footprint + chaos gates)\n\
          \x20                 BRAIN_EVAL_RESTART_RECOVERY=1 adds the restart-recovery gate\n\
+         \x20 reclaim-latency open-loop recall and encode latency during reclaim (see --help)\n\
          \x20 soak            sustained workload + drift sampling (BRAIN_EVAL_SOAK_SECS)\n\
          \x20 namespace-wide  cross-space RECALL scope check (namespace-wide hits > space-scoped)\n\
          \x20 summary <file>  recompute metrics from a streamed .partial.jsonl\n\
