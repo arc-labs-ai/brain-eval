@@ -253,10 +253,12 @@ impl SpaceManifest {
     ///
     /// # Errors
     ///
-    /// Any filesystem error, or [`std::io::ErrorKind::InvalidData`] for
-    /// unparseable JSON or a manifest that fails [`Self::validate`].
+    /// [`std::io::ErrorKind::InvalidInput`] for a path in the reserved
+    /// publication namespace, including its resolved form.
+    /// [`std::io::ErrorKind::InvalidData`] for unparseable JSON or a manifest
+    /// that fails [`Self::validate`]. Filesystem errors propagate unchanged.
     pub fn load(path: &Path) -> std::io::Result<Self> {
-        let bytes = std::fs::read(path)?;
+        let bytes = publication::read_snapshot(path)?;
         let manifest: Self = serde_json::from_slice(&bytes)
             .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
         manifest.validate()?;
@@ -347,6 +349,80 @@ mod tests {
     fn a_missing_manifest_reports_not_found() {
         let err = SpaceManifest::load(&temp_path("absent-manifest")).unwrap_err();
         assert_eq!(err.kind(), std::io::ErrorKind::NotFound);
+        assert!(err.raw_os_error().is_some());
+    }
+
+    #[test]
+    fn reserved_publication_artifacts_are_not_loadable() {
+        use std::fs;
+        use std::io::ErrorKind;
+
+        let path = temp_path("reserved-load");
+        let expected = manifest();
+        expected.save(&path).unwrap();
+        let bytes = fs::read(&path).unwrap();
+
+        let parent = path.parent().unwrap();
+        for name in [
+            ".brn0-pub-tmp-0193aa00-0000-7000-8000-000000000000",
+            ".BRN0-PUB-TMP-0193aa00-0000-7000-8000-000000000001",
+            ".brn0-pub-lock-auxiliary.json",
+        ] {
+            let artifact = parent.join(name);
+            fs::write(&artifact, &bytes).unwrap();
+            let error = SpaceManifest::load(&artifact).unwrap_err();
+            assert_eq!(error.kind(), ErrorKind::InvalidInput);
+            assert!(error.to_string().contains("reserved publication namespace"));
+            assert_eq!(fs::read(artifact).unwrap(), bytes);
+        }
+
+        let loaded = SpaceManifest::load(&path).unwrap();
+        loaded.verify_for(&expected.corpus).unwrap();
+        assert_eq!(loaded.space_for("conv-26"), Some([7; 16]));
+        assert_eq!(fs::read(&path).unwrap(), bytes);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn manifest_load_follows_only_ordinary_path_aliases() {
+        use std::fs;
+        use std::io::ErrorKind;
+        use std::os::unix::fs::symlink;
+
+        let path = temp_path("reserved-load-alias");
+        let expected = manifest();
+        expected.save(&path).unwrap();
+        let bytes = fs::read(&path).unwrap();
+        let parent = path.parent().unwrap();
+
+        let orphan = parent.join(".brn0-pub-tmp-0193aa00-0000-7000-8000-000000000000");
+        fs::write(&orphan, &bytes).unwrap();
+        let alias = parent.join("file-alias.json");
+        symlink(&orphan, &alias).unwrap();
+
+        let reserved_parent = parent.join(".brn0-pub-directory");
+        fs::create_dir(&reserved_parent).unwrap();
+        let nested = reserved_parent.join("manifest.json");
+        fs::write(&nested, &bytes).unwrap();
+        let parent_alias = parent.join("parent-alias");
+        symlink(&reserved_parent, &parent_alias).unwrap();
+
+        for disallowed in [&alias, &parent_alias.join("manifest.json")] {
+            let error = SpaceManifest::load(disallowed).unwrap_err();
+            assert_eq!(error.kind(), ErrorKind::InvalidInput);
+            assert!(error.to_string().contains("reserved publication namespace"));
+        }
+        assert_eq!(fs::read_link(&alias).unwrap(), orphan);
+        assert_eq!(fs::read(orphan).unwrap(), bytes);
+        assert_eq!(fs::read_link(&parent_alias).unwrap(), reserved_parent);
+        assert_eq!(fs::read(nested).unwrap(), bytes);
+
+        let ordinary_alias = parent.join("published-alias.json");
+        symlink(&path, &ordinary_alias).unwrap();
+        let loaded = SpaceManifest::load(&ordinary_alias).unwrap();
+        loaded.verify_for(&expected.corpus).unwrap();
+        assert_eq!(loaded.space_for("conv-26"), Some([7; 16]));
+        assert_eq!(fs::read(&path).unwrap(), bytes);
     }
 
     #[test]

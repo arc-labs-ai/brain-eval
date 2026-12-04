@@ -119,27 +119,32 @@ impl PrometheusMetrics {
                 continue;
             }
             let tail = &line[end..];
-            let tail_offset = line_offset + end;
+            let name_end = line_offset + end;
+            let label_tail = tail.trim_start();
             let first_label = labels.len();
-            let (raw_labels, values, labels_valid) = if let Some(body) = tail.strip_prefix('{') {
-                let body_offset = tail_offset + 1;
-                if let Some(values) = parse_label_spans(body, body_offset, &mut labels) {
-                    (
-                        body_offset..body_offset + body.len() - values.len(),
-                        values,
-                        true,
-                    )
+            let (raw_labels, values, labels_valid) =
+                if let Some(body) = label_tail.strip_prefix('{') {
+                    let label_offset = name_end + tail.len() - label_tail.len();
+                    let body_offset = label_offset + 1;
+                    if let Some(values) = parse_label_spans(body, body_offset, &mut labels) {
+                        (
+                            body_offset..body_offset + body.len() - values.len(),
+                            values,
+                            true,
+                        )
+                    } else {
+                        labels.truncate(first_label);
+                        let (raw_end, values) = label_end(label_tail)
+                            .map_or((label_tail.len(), ""), |end| {
+                                (end + 1, &label_tail[end + 1..])
+                            });
+                        (body_offset..label_offset + raw_end, values, false)
+                    }
+                } else if tail.is_empty() || tail.starts_with(char::is_whitespace) {
+                    (name_end..name_end, tail, true)
                 } else {
-                    labels.truncate(first_label);
-                    let (raw_end, values) =
-                        label_end(tail).map_or((tail.len(), ""), |end| (end + 1, &tail[end + 1..]));
-                    (body_offset..tail_offset + raw_end, values, false)
-                }
-            } else if tail.is_empty() || tail.starts_with(char::is_whitespace) {
-                (tail_offset..tail_offset, tail, true)
-            } else {
-                continue;
-            };
+                    continue;
+                };
             let mut tokens = values.split_whitespace();
             let raw = tokens.next().unwrap_or("");
             let timestamp = tokens.next();
@@ -147,16 +152,16 @@ impl PrometheusMetrics {
                 && !raw.is_empty()
                 && timestamp.is_none_or(|timestamp| timestamp.parse::<i64>().is_ok())
                 && tokens.next().is_none();
-            let counter = if !syntax_valid {
-                CounterObservation::Invalid(CounterInvalid::Sample)
+            let (value, counter) = if syntax_valid {
+                (raw.parse::<f64>().ok(), exact_counter(raw))
             } else {
-                exact_counter(raw)
+                (None, CounterObservation::Invalid(CounterInvalid::Sample))
             };
             samples.push(Sample {
-                name: line_offset..tail_offset,
+                name: line_offset..name_end,
                 raw_labels,
                 labels: labels_valid.then_some(first_label..labels.len()),
-                value: raw.parse::<f64>().ok(),
+                value,
                 counter,
             });
         }
@@ -287,23 +292,24 @@ impl PrometheusMetrics {
         self.family_samples(family).find_map(|s| s.value)
     }
 
-    /// Whether any sampled family name begins with `prefix` (e.g.
+    /// Whether a family with a numeric observation begins with `prefix` (e.g.
     /// `brain_worker_`). Used by the metrics-completeness gate to assert a
     /// whole metric family emits (`worker_*` / `extractor_*` / …).
     #[must_use]
     pub fn has_prefix(&self, prefix: &str) -> bool {
         self.samples
             .iter()
-            .any(|s| s.name(&self.text).starts_with(prefix))
+            .any(|s| s.value.is_some() && s.name(&self.text).starts_with(prefix))
     }
 
-    /// The distinct family names beginning with `prefix`, sorted — for a
+    /// The distinct observed family names beginning with `prefix`, sorted — for a
     /// human-readable report of what a prefix covered.
     #[must_use]
     pub fn families_with_prefix(&self, prefix: &str) -> Vec<String> {
         let mut names: Vec<String> = self
             .samples
             .iter()
+            .filter(|s| s.value.is_some())
             .map(|s| s.name(&self.text))
             .filter(|name| name.starts_with(prefix))
             .map(str::to_owned)
@@ -743,6 +749,84 @@ brain_arena_slots_used{shard=\"0\"} 25
         let fams = m.families_with_prefix("brain_");
         assert!(fams.contains(&"brain_wal_size_bytes".to_string()));
         assert!(fams.contains(&"brain_arena_slots_used".to_string()));
+    }
+
+    #[test]
+    fn gauge_queries_and_family_presence_share_sample_validity() {
+        let family = "brain_worker_pending_work";
+        let prefix = "brain_worker_";
+        let selector = r#"class="ingest""#;
+        let invalid_sample = CounterObservation::Invalid(CounterInvalid::Sample);
+        let invalid_labels = CounterObservation::Invalid(CounterInvalid::Labels);
+        for (suffix, gauge, counter) in [
+            ("", None, invalid_sample),
+            (r#"{class="ingest"} broken"#, None, invalid_sample),
+            (r#"{class="ingest"} 2 broken"#, None, invalid_sample),
+            (
+                r#"{class="ingest"} 2 1700000000000 trailing"#,
+                None,
+                invalid_sample,
+            ),
+            (r#" {class="ingest"}"#, None, invalid_sample),
+            (r#" {class="ingest"} broken"#, None, invalid_sample),
+            (r#" {class="ingest"} 4 broken"#, None, invalid_sample),
+            (
+                r#" {class="ingest"} 4"#,
+                Some(4.0),
+                CounterObservation::Measured(4),
+            ),
+            (
+                "\t\u{2003}{class=\"ingest\"} 5",
+                Some(5.0),
+                CounterObservation::Measured(5),
+            ),
+            (r#"{class="ingest"}0"#, None, invalid_sample),
+            (
+                r#"{class="ingest"} 0"#,
+                Some(0.0),
+                CounterObservation::Measured(0),
+            ),
+            (
+                r#"{class="ingest"} 2 1700000000000"#,
+                Some(2.0),
+                CounterObservation::Measured(2),
+            ),
+            (r#"{class="ingest"} -2.5"#, Some(-2.5), invalid_sample),
+            (
+                r#"{class="ingest",class="other"} 4"#,
+                Some(4.0),
+                invalid_labels,
+            ),
+        ] {
+            let metrics = PrometheusMetrics::parse(&format!("{family}{suffix}"));
+            let groups = gauge
+                .map(|value| BTreeMap::from([("ingest".to_owned(), value)]))
+                .unwrap_or_default();
+            let families = if gauge.is_some() {
+                vec![family.to_owned()]
+            } else {
+                Vec::new()
+            };
+            assert_eq!(metrics.get(family), gauge, "{suffix}");
+            assert_eq!(metrics.sum(family), gauge, "{suffix}");
+            assert_eq!(metrics.sum_where(family, selector), gauge, "{suffix}");
+            assert_eq!(metrics.sum_by_label(family, "class"), groups, "{suffix}");
+            assert_eq!(metrics.has_prefix(prefix), gauge.is_some(), "{suffix}");
+            assert_eq!(metrics.families_with_prefix(prefix), families, "{suffix}");
+            assert_eq!(metrics.counter(family), counter, "{suffix}");
+            if let CounterObservation::Measured(_) = counter {
+                assert_eq!(
+                    metrics.counter_where(family, &[("class", "ingest")]),
+                    counter,
+                    "{suffix}"
+                );
+                assert_eq!(
+                    metrics.counter_by_label(family, "class").get("ingest"),
+                    Some(&counter),
+                    "{suffix}"
+                );
+            }
+        }
     }
 
     #[test]

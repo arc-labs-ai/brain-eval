@@ -1748,22 +1748,20 @@ mod stability_presentation_tests {
         metrics.graded_questions = 199;
         metrics.correct = 134;
         metrics.incorrect = 65;
-        let mut report = BenchmarkReport::build(
-            BenchmarkMeta::new("locomo", "LoCoMo", "", "llm:openai:gpt-4o-mini@v3", 199),
-            metrics,
-            Vec::new(),
-            Vec::new(),
-            Vec::new(),
-        )
-        .expect("raw unstabilized competitor fixture");
-        report.competitors.push(CompetitorRow {
+        let meta = BenchmarkMeta::new("locomo", "LoCoMo", "", "llm:openai:gpt-4o-mini@v3", 199)
+            .repetition_fixture(RepeatScope::Full, 5);
+        let competitors = vec![CompetitorRow {
             system: "GPT-4 (full-context)".to_owned(),
             accuracy: 0.58,
             source: "Maharana et al., ACL 2024".to_owned(),
             note: String::new(),
-        });
+        }];
+        let report = BenchmarkReport::build(meta, metrics, competitors, Vec::new(), Vec::new())
+            .expect("raw unstabilized competitor fixture");
+        assert!(report.stability.is_none());
         let html = render(&report);
         assert!(html.contains("Competitor comparison"), "{html}");
+        assert!(html.contains("these are directly comparable"), "{html}");
         assert!(!html.contains("question-sampling"), "{html}");
     }
 

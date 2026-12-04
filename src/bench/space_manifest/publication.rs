@@ -5,6 +5,13 @@ use std::fs::{self, File, OpenOptions};
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 
+pub fn read_snapshot(path: &Path) -> io::Result<Vec<u8>> {
+    validate_namespace(path)?;
+    let resolved = fs::canonicalize(path)?;
+    validate_namespace(&resolved)?;
+    fs::read(resolved)
+}
+
 pub fn publish(
     path: &Path,
     bytes: &[u8],
