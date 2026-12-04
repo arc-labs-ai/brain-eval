@@ -43,8 +43,8 @@ use self::ingest::{
 };
 use self::progress::IncrementalTracker;
 use self::provision::{
-    ensure_namespace_credential, mint_or_cached, missing_llm_credential_message,
-    save_space_manifest, verify_reused_corpus,
+    ensure_namespace_credential, load_space_manifest, mint_or_cached,
+    missing_llm_credential_message, save_space_manifest,
 };
 use self::read::{shuffled_index, verify_memory_list, GradingSpend};
 use crate::bench::config::{
@@ -450,49 +450,42 @@ impl EvalRunner {
         // Read-only mode: reconnect to the spaces a prior `--persist-spaces`
         // run recorded and SKIP ingest entirely, so the read path can be
         // re-measured against the already-populated store with no write cost.
-        let read_only = match &self.config.read_only_spaces {
-            Some(path) => {
-                let m = SpaceManifest::load(path).map_err(|e| EvalError::ParseError {
-                    path: path.display().to_string(),
-                    reason: format!("read-only space manifest: {e}"),
-                })?;
-                // The space ids resolve either way, so a corpus mismatch is
-                // not an error the store will raise — it surfaces only as
-                // plausible accuracy taken off the wrong haystack, under a
-                // report that publishes THIS run's dataset hash.
-                verify_reused_corpus(&m, &corpus, path)?;
-                println!(
-                    "eval: read-only mode — reusing {} spaces from {} (no ingest)",
-                    m.len(),
-                    path.display()
-                );
-                // A read-only run has no write phase, so its own report
-                // records `write.drain = null` and `write` counts of zero.
-                // Whatever bounds the ingesting run observed can only reach
-                // this run's reader through the manifest.
-                let caveats = m.reuse_caveats();
-                for caveat in &caveats {
-                    println!("eval: reused-corpus caveat — {caveat}");
-                    warn!(manifest = %path.display(), caveat = %caveat, "reused corpus caveat");
+        let (read_only, persist_corpus) =
+            match (&self.config.read_only_spaces, &self.config.persist_spaces) {
+                (Some(path), persist_path) => {
+                    let persist_corpus = persist_path.as_ref().map(|_| corpus.clone());
+                    let m =
+                        load_space_manifest(&self.manifest_publisher, path.clone(), corpus).await?;
+                    println!(
+                        "eval: read-only mode — reusing {} spaces from {} (no ingest)",
+                        m.len(),
+                        path.display()
+                    );
+                    // A read-only run has no write phase, so its own report
+                    // records `write.drain = null` and `write` counts of zero.
+                    // Whatever bounds the ingesting run observed can only reach
+                    // this run's reader through the manifest.
+                    let caveats = m.reuse_caveats();
+                    for caveat in &caveats {
+                        println!("eval: reused-corpus caveat — {caveat}");
+                        warn!(manifest = %path.display(), caveat = %caveat, "reused corpus caveat");
+                    }
+                    // Into the report as well as onto stdout: a reader of the
+                    // saved artifact never saw this run's console, and a read-only
+                    // report that says nothing about the ingest behind its numbers
+                    // is how runs get published with no provenance at all.
+                    meta = meta.with_corpus_caveats(caveats).map_err(|error| {
+                        EvalError::Pipeline(format!("raw report assembly refused: {error}"))
+                    })?;
+                    (Some(m), persist_corpus)
                 }
-                // Into the report as well as onto stdout: a reader of the
-                // saved artifact never saw this run's console, and a read-only
-                // report that says nothing about the ingest behind its numbers
-                // is how runs get published with no provenance at all.
-                meta = meta.with_corpus_caveats(caveats).map_err(|error| {
-                    EvalError::Pipeline(format!("raw report assembly refused: {error}"))
-                })?;
-                Some(m)
-            }
-            None => None,
-        };
+                (None, Some(_)) => (None, Some(corpus)),
+                (None, None) => (None, None),
+            };
         // Persist mode: record each conversation's space id so a later
         // read-only run can reuse it. Only meaningful on an ingesting run.
-        let mut persist = self
-            .config
-            .persist_spaces
-            .as_ref()
-            .map(|_| SpaceManifest::new(self.config.endpoint.to_string(), corpus));
+        let mut persist = persist_corpus
+            .map(|corpus| SpaceManifest::new(self.config.endpoint.to_string(), corpus));
 
         // One minter for the whole run; mint a data-plane key per space and
         // cache it so a reconnect of the same space reuses its token rather

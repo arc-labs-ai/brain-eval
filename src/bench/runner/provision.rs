@@ -8,7 +8,7 @@
 //! verified once per run, before any conversation attempts ENCODE.
 
 use std::collections::BTreeMap;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 
 use super::manifest_publication::{ManifestPublisher, PublicationReceipt};
 
@@ -40,17 +40,16 @@ pub async fn mint_or_cached(
     Ok(token)
 }
 
-/// Require the recorded fingerprint to match the corpus selected for this run.
-/// Missing fingerprints cannot be loaded as a manifest.
-pub fn verify_reused_corpus(
-    manifest: &SpaceManifest,
-    corpus: &CorpusFingerprint,
-    path: &Path,
-) -> Result<(), EvalError> {
-    manifest.verify_for(corpus).map_err(|error| EvalError::Pipeline(format!(
-        "read-only space manifest {}: {error}. Re-ingest this corpus with BRAIN_EVAL_PERSIST_SPACES=<new path>, or point BRAIN_EVAL_READ_ONLY_SPACES at its matching manifest; retain the existing corpus record.",
-        path.display(),
-    )))
+/// Load a published manifest and verify its corpus off the async worker.
+pub async fn load_space_manifest(
+    publisher: &ManifestPublisher,
+    path: PathBuf,
+    corpus: CorpusFingerprint,
+) -> Result<SpaceManifest, EvalError> {
+    publisher
+        .load_verified(path, corpus)
+        .await
+        .map_err(|error| EvalError::Io(error.into_io()))
 }
 
 /// Publish an owned snapshot off the async worker, failing on uncertain completion.
@@ -186,10 +185,13 @@ pub fn missing_llm_credential_message(namespace: &str) -> String {
 /// nothing can address.
 #[cfg(test)]
 mod reused_corpus_tests {
+    use super::super::manifest_publication::ReuseFailure;
     use super::*;
     use crate::bench::config::RunConfig;
     use crate::bench::report::shape::DatasetBundle;
-    use std::path::PathBuf;
+    use crate::bench::space_manifest::CorpusMismatch;
+    use std::io::ErrorKind;
+    use std::path::Path;
 
     fn cfg(repetitions: usize) -> RunConfig {
         let mut c = RunConfig::repetition_fixture(
@@ -225,10 +227,6 @@ mod reused_corpus_tests {
         m
     }
 
-    fn path() -> PathBuf {
-        PathBuf::from("/out/spaces.json")
-    }
-
     struct OwnedManifestPath(PathBuf);
 
     impl std::ops::Deref for OwnedManifestPath {
@@ -262,18 +260,62 @@ mod reused_corpus_tests {
         OwnedManifestPath(directory.join("manifest.json"))
     }
 
-    #[test]
-    fn a_matching_corpus_is_reused() {
+    fn read_error(error: &EvalError) -> (ErrorKind, &ReuseFailure) {
+        let EvalError::Io(error) = error else {
+            panic!("expected an I/O error, got {error}");
+        };
+        let cause = error
+            .get_ref()
+            .and_then(|cause| cause.downcast_ref::<ReuseFailure>())
+            .expect("reuse should retain the typed read error");
+        (error.kind(), cause)
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_matching_corpus_is_reused() {
         let config = cfg(1);
-        assert!(verify_reused_corpus(&manifest_for(&config), &corpus(&config), &path()).is_ok());
+        let target = temp_path("matching_corpus");
+        manifest_for(&config).save(&target).unwrap();
+        let loaded = load_space_manifest(
+            &ManifestPublisher::new(),
+            target.to_path_buf(),
+            corpus(&config),
+        )
+        .await
+        .unwrap();
+        assert_eq!(loaded.space_for("conv-26"), Some([7u8; 16]));
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn reserved_artifact_refuses_read_only_loading() {
+        let config = cfg(1);
+        let target = temp_path("reserved_corpus");
+        let reserved = target.with_file_name(".brn0-pub-tmp-fixture");
+        let bytes = serde_json::to_vec(&manifest_for(&config)).unwrap();
+        std::fs::write(&reserved, &bytes).unwrap();
+
+        let error =
+            load_space_manifest(&ManifestPublisher::new(), reserved.clone(), corpus(&config))
+                .await
+                .unwrap_err();
+        let (kind, cause) = read_error(&error);
+        assert_eq!(kind, ErrorKind::InvalidInput);
+        assert!(matches!(cause, ReuseFailure::Load { path, source }
+                if path == &reserved && source.kind() == ErrorKind::InvalidInput));
+        let message = error.to_string();
+        assert!(message.contains("read-only space manifest"), "{message}");
+        assert!(!message.contains("durability"), "{message}");
+        assert_eq!(std::fs::read(&reserved).unwrap(), bytes);
     }
 
     /// Every dimension that changed what was WRITTEN has to refuse, and the
     /// message has to name it: "corpus mismatch" with no field is how an
     /// operator ends up deleting the manifest they needed.
-    #[test]
-    fn each_corpus_dimension_is_refused_by_name() {
-        let recorded = manifest_for(&cfg(1));
+    #[tokio::test(flavor = "current_thread")]
+    async fn each_corpus_dimension_is_refused_by_name() {
+        let target = temp_path("changed_corpus");
+        manifest_for(&cfg(1)).save(&target).unwrap();
+        let publisher = ManifestPublisher::new();
 
         // dataset bytes: same benchmark, same questions, different file.
         let changed_bytes = CorpusFingerprint::for_run("locomo", &cfg(1), &[bundle("bb")], 199);
@@ -293,20 +335,28 @@ mod reused_corpus_tests {
         one_conv.only_conversation = Some("conv-26".to_owned());
         let doubled = cfg(3);
 
-        let cases: [(&str, CorpusFingerprint); 7] = [
+        let cases = [
             ("dataset_sha256", changed_bytes),
             ("instance_count", changed_count),
             ("benchmark", changed_benchmark),
             ("namespace", corpus(&other_ns)),
             ("selector", corpus(&filtered)),
             ("selector", corpus(&capped)),
+            ("selector", corpus(&one_conv)),
             ("ingest_repetitions", corpus(&doubled)),
         ];
         for (field, want) in cases {
-            let msg = format!(
-                "{}",
-                verify_reused_corpus(&recorded, &want, &path()).unwrap_err()
+            let error = load_space_manifest(&publisher, target.to_path_buf(), want)
+                .await
+                .unwrap_err();
+            let (kind, cause) = read_error(&error);
+            assert_eq!(kind, ErrorKind::InvalidData);
+            assert!(
+                matches!(cause, ReuseFailure::Corpus { source: CorpusMismatch::Changed { field: actual, .. }, .. }
+                    if *actual == field),
+                "{cause}"
             );
+            let msg = error.to_string();
             assert!(msg.contains(field), "must name {field}: {msg}");
             assert!(
                 msg.contains("BRAIN_EVAL_PERSIST_SPACES")
@@ -314,21 +364,15 @@ mod reused_corpus_tests {
                 "must say what to do about it: {msg}"
             );
         }
-
-        // A narrowed selector must refuse even though it only ever writes a
-        // SUBSET: the missing conversations would score as retrieval misses.
-        let msg = format!(
-            "{}",
-            verify_reused_corpus(&recorded, &corpus(&one_conv), &path()).unwrap_err()
-        );
-        assert!(msg.contains("selector"), "{msg}");
     }
 
-    #[test]
-    fn missing_and_null_fingerprints_refuse_read_only_loading() {
+    #[tokio::test(flavor = "current_thread")]
+    async fn missing_and_null_fingerprints_refuse_read_only_loading() {
+        let config = cfg(1);
+        let publisher = ManifestPublisher::new();
         for null in [false, true] {
             let target = temp_path("required_corpus");
-            let mut value = serde_json::to_value(manifest_for(&cfg(1))).unwrap();
+            let mut value = serde_json::to_value(manifest_for(&config)).unwrap();
             if null {
                 value["corpus"] = serde_json::Value::Null;
             } else {
@@ -336,9 +380,15 @@ mod reused_corpus_tests {
             }
             let bytes = serde_json::to_vec(&value).unwrap();
             std::fs::write(&target, &bytes).unwrap();
-            let error = SpaceManifest::load(&target).unwrap_err();
-            assert_eq!(error.kind(), std::io::ErrorKind::InvalidData);
-            let cause = error
+            let error = load_space_manifest(&publisher, target.to_path_buf(), corpus(&config))
+                .await
+                .unwrap_err();
+            let (kind, cause) = read_error(&error);
+            assert_eq!(kind, ErrorKind::InvalidData);
+            let ReuseFailure::Load { source, .. } = cause else {
+                panic!("expected a load failure, got {cause}");
+            };
+            let cause = source
                 .get_ref()
                 .and_then(|cause| cause.downcast_ref::<serde_json::Error>())
                 .expect("manifest decode error should retain the serde JSON cause");

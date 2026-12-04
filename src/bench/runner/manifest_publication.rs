@@ -1,4 +1,4 @@
-//! Bounded ownership of complete synchronous manifest publication transactions.
+//! Bounded execution of synchronous manifest publication and verified reuse.
 
 use std::io;
 use std::path::{Path, PathBuf};
@@ -7,9 +7,9 @@ use std::sync::Arc;
 use tokio::sync::{Semaphore, TryAcquireError};
 use tokio::task::JoinError;
 
-use crate::bench::space_manifest::SpaceManifest;
+use crate::bench::space_manifest::{CorpusFingerprint, CorpusMismatch, SpaceManifest};
 
-/// One queued-or-running publication per runner family, with fail-fast admission.
+/// One queued-or-running manifest job per runner family, with fail-fast admission.
 #[derive(Clone)]
 pub struct ManifestPublisher {
     permits: Arc<Semaphore>,
@@ -73,6 +73,65 @@ impl PublicationFailure {
     }
 }
 
+/// Admission or execution failure shared by both manifest operations.
+#[derive(Debug, thiserror::Error)]
+pub enum ManifestJobFailure {
+    /// The runner family's slot is occupied.
+    #[error("the manifest slot is busy; no job was queued")]
+    Busy(#[source] TryAcquireError),
+    /// A submitted job could not be joined.
+    #[error("blocking manifest job could not be joined: {0}")]
+    Join(#[source] JoinError),
+}
+
+impl From<ManifestJobFailure> for PublicationFailure {
+    fn from(failure: ManifestJobFailure) -> Self {
+        match failure {
+            ManifestJobFailure::Busy(source) => Self::Busy { source },
+            ManifestJobFailure::Join(source) => Self::Join { source },
+        }
+    }
+}
+
+/// A read-only manifest refusal with its original cause.
+#[derive(Debug, thiserror::Error)]
+pub enum ReuseFailure {
+    /// The worker could not run the load to completion.
+    #[error("read-only space manifest: {0}")]
+    Job(#[from] ManifestJobFailure),
+    /// The source could not be opened, decoded or validated.
+    #[error("read-only space manifest {}: {source}", path.display())]
+    Load {
+        /// The configured source path.
+        path: PathBuf,
+        /// The original load or validation error.
+        #[source]
+        source: io::Error,
+    },
+    /// The loaded snapshot does not answer the requested corpus.
+    #[error("read-only space manifest {}: {source}. Re-ingest this corpus with BRAIN_EVAL_PERSIST_SPACES=<new path>, or point BRAIN_EVAL_READ_ONLY_SPACES at its matching manifest; retain the existing corpus record.", path.display())]
+    Corpus {
+        /// The configured source path.
+        path: PathBuf,
+        /// The typed fingerprint refusal.
+        #[source]
+        source: CorpusMismatch,
+    },
+}
+
+impl ReuseFailure {
+    /// Preserve the typed refusal in the core's I/O envelope.
+    pub fn into_io(self) -> io::Error {
+        let kind = match &self {
+            Self::Job(ManifestJobFailure::Busy(_)) => io::ErrorKind::WouldBlock,
+            Self::Job(ManifestJobFailure::Join(_)) => io::ErrorKind::Other,
+            Self::Load { source, .. } => source.kind(),
+            Self::Corpus { .. } => io::ErrorKind::InvalidData,
+        };
+        io::Error::new(kind, self)
+    }
+}
+
 impl Default for ManifestPublisher {
     fn default() -> Self {
         Self::new()
@@ -80,7 +139,7 @@ impl Default for ManifestPublisher {
 }
 
 impl ManifestPublisher {
-    /// Resolve the publication budget once for a parent and its sub-runners.
+    /// Resolve the manifest job budget once for a parent and its sub-runners.
     pub fn new() -> Self {
         Self {
             permits: Arc::new(Semaphore::new(1)),
@@ -100,23 +159,42 @@ impl ManifestPublisher {
                 Err(source) => Err(PublicationFailure::Filesystem { path, source }),
             }
         })
-        .await
+        .await?
     }
 
-    async fn run_job<F, T>(&self, job: F) -> Result<T, PublicationFailure>
+    /// Load and verify the requested corpus under one owned blocking job.
+    pub async fn load_verified(
+        &self,
+        path: PathBuf,
+        corpus: CorpusFingerprint,
+    ) -> Result<SpaceManifest, ReuseFailure> {
+        self.run_job(move || {
+            let manifest = match SpaceManifest::load(&path) {
+                Ok(manifest) => manifest,
+                Err(source) => return Err(ReuseFailure::Load { path, source }),
+            };
+            match manifest.verify_for(&corpus) {
+                Ok(()) => Ok(manifest),
+                Err(source) => Err(ReuseFailure::Corpus { path, source }),
+            }
+        })
+        .await?
+    }
+
+    async fn run_job<F, T>(&self, job: F) -> Result<T, ManifestJobFailure>
     where
-        F: FnOnce() -> Result<T, PublicationFailure> + Send + 'static,
+        F: FnOnce() -> T + Send + 'static,
         T: Send + 'static,
     {
         let permit = Arc::clone(&self.permits)
             .try_acquire_owned()
-            .map_err(|source| PublicationFailure::Busy { source })?;
+            .map_err(ManifestJobFailure::Busy)?;
         tokio::task::spawn_blocking(move || {
             let _permit = permit;
             job()
         })
         .await
-        .map_err(|source| PublicationFailure::Join { source })?
+        .map_err(ManifestJobFailure::Join)
     }
 }
 
@@ -143,7 +221,7 @@ mod tests {
                     entered.send(std::thread::current().id()).unwrap();
                     held.recv_timeout(TEST_BOUND)
                         .expect("bounded worker release");
-                    Ok(7)
+                    7
                 })
                 .await
         });
@@ -162,15 +240,14 @@ mod tests {
         let refusal = publisher
             .run_job(move || {
                 second_invoked.store(true, Ordering::SeqCst);
-                Ok(())
             })
             .await
             .unwrap_err();
-        assert!(matches!(refusal, PublicationFailure::Busy { .. }));
+        assert!(matches!(refusal, ManifestJobFailure::Busy(_)));
         assert!(!invoked.load(Ordering::SeqCst));
         release.send(()).unwrap();
         assert_eq!(running.await.unwrap().unwrap(), 7);
-        assert_eq!(publisher.run_job(|| Ok(13)).await.unwrap(), 13);
+        assert_eq!(publisher.run_job(|| 13).await.unwrap(), 13);
     }
 
     #[tokio::test(flavor = "current_thread")]
@@ -185,7 +262,6 @@ mod tests {
                     entered.send(()).unwrap();
                     held.recv_timeout(TEST_BOUND)
                         .expect("bounded cancelled-job release");
-                    Ok(())
                 })
                 .await
         });
@@ -196,8 +272,8 @@ mod tests {
         waiting.abort();
         assert!(waiting.await.unwrap_err().is_cancelled());
         assert!(matches!(
-            publisher.run_job(|| Ok(())).await,
-            Err(PublicationFailure::Busy { .. })
+            publisher.run_job(|| ()).await,
+            Err(ManifestJobFailure::Busy(_))
         ));
         release.send(()).unwrap();
         let idle = tokio::time::timeout(TEST_BOUND, Arc::clone(&publisher.permits).acquire_owned())
@@ -205,7 +281,7 @@ mod tests {
             .unwrap()
             .unwrap();
         drop(idle);
-        assert!(publisher.run_job(|| Ok(())).await.is_ok());
+        assert!(publisher.run_job(|| ()).await.is_ok());
     }
 
     #[tokio::test(flavor = "current_thread")]
@@ -222,6 +298,7 @@ mod tests {
                 })
             })
             .await
+            .unwrap()
             .unwrap_err();
         let io = failure.into_io();
         assert_eq!(io.kind(), io::ErrorKind::PermissionDenied);
@@ -236,24 +313,23 @@ mod tests {
         assert!(io
             .to_string()
             .contains("new snapshot may already be visible"));
-        assert!(publisher.run_job(|| Ok(())).await.is_ok());
+        assert!(publisher.run_job(|| ()).await.is_ok());
     }
 
     #[tokio::test(flavor = "current_thread")]
     async fn panic_join_retains_typed_cause_and_releases_capacity() {
         let publisher = ManifestPublisher::new();
         let failure = publisher
-            .run_job(|| -> Result<(), PublicationFailure> {
-                panic!("controlled publication panic")
-            })
+            .run_job::<_, ()>(|| panic!("controlled publication panic"))
             .await
             .unwrap_err();
+        let failure = PublicationFailure::from(failure);
         assert!(matches!(&failure, PublicationFailure::Join { source } if source.is_panic()));
         let io = failure.into_io();
         assert_eq!(io.kind(), io::ErrorKind::Other);
         assert!(
             matches!(io.get_ref().unwrap().downcast_ref::<PublicationFailure>(), Some(PublicationFailure::Join { source }) if source.is_panic())
         );
-        assert!(publisher.run_job(|| Ok(())).await.is_ok());
+        assert!(publisher.run_job(|| ()).await.is_ok());
     }
 }
