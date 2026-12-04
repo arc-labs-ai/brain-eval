@@ -6,6 +6,7 @@ use std::net::SocketAddr;
 use std::time::Duration;
 
 use brain_eval::blackbox::scale::OpenLoopConfig;
+use brain_eval::client::metrics::metrics_addr_from_env;
 
 use crate::DEFAULT_ENDPOINT;
 
@@ -86,6 +87,7 @@ mod tests {
 #[derive(Debug)]
 pub struct ReclaimLatencyArgs {
     config: OpenLoopConfig,
+    metrics_endpoint: Option<SocketAddr>,
     endpoint: Option<SocketAddr>,
     mode: ReclaimMode,
     json: bool,
@@ -108,9 +110,14 @@ impl ReclaimLatencyArgs {
         self.mode
     }
 
-    /// Immutable benchmark parameters resolved by this parser.
-    pub fn config(&self) -> &OpenLoopConfig {
-        &self.config
+    /// Benchmark parameters with the metrics listener resolved for the data endpoint.
+    pub fn into_config(self, endpoint: SocketAddr) -> OpenLoopConfig {
+        OpenLoopConfig {
+            metrics_endpoint: self
+                .metrics_endpoint
+                .unwrap_or_else(|| metrics_addr_from_env(endpoint)),
+            ..self.config
+        }
     }
 
     /// Whether the command emits its structured report.
@@ -128,10 +135,12 @@ impl ReclaimLatencyArgs {
             mut reclaim,
             mut cooldown,
             mut reclaim_every,
-            mut metrics_endpoint,
+            metrics_endpoint: default_metrics_endpoint,
+            mut metrics_timeout,
             mut max_p99_ratio,
         } = OpenLoopConfig::default();
         let mut endpoint = None;
+        let mut metrics_endpoint = None;
         let mut recall_space = None;
         let mut prepare = false;
         let mut json = false;
@@ -166,6 +175,12 @@ impl ReclaimLatencyArgs {
                         "--baseline-secs" => baseline = reclaim_duration(flag, value)?,
                         "--reclaim-secs" => reclaim = reclaim_duration(flag, value)?,
                         "--cooldown-secs" => cooldown = reclaim_duration(flag, value)?,
+                        "--metrics-timeout-secs" => {
+                            metrics_timeout = reclaim_duration(flag, value)?;
+                            if metrics_timeout.is_zero() {
+                                return Err(format!("{flag} must be positive"));
+                            }
+                        }
                         "--reclaim-every-secs" => reclaim_every = reclaim_duration(flag, value)?,
                         _ => return Err(format!("unknown option {flag}")),
                     }
@@ -187,9 +202,11 @@ impl ReclaimLatencyArgs {
                 reclaim,
                 cooldown,
                 reclaim_every,
-                metrics_endpoint,
+                metrics_endpoint: default_metrics_endpoint,
+                metrics_timeout,
                 max_p99_ratio,
             },
+            metrics_endpoint,
             endpoint,
             mode,
             json,
@@ -274,6 +291,8 @@ mod reclaim_tests {
             "0.25",
             "--metrics-endpoint",
             "127.0.0.1:9091",
+            "--metrics-timeout-secs",
+            "1.5",
         ]))
         .unwrap();
         assert_eq!(
@@ -282,7 +301,7 @@ mod reclaim_tests {
                 recall_space: id.parse().unwrap()
             }
         );
-        let config = options.config();
+        let config = options.into_config("127.0.0.2:9090".parse().unwrap());
         assert_eq!(
             (config.recall_rate, config.encode_rate, config.max_in_flight),
             (17, 3, 7)
@@ -293,10 +312,8 @@ mod reclaim_tests {
         assert_eq!(config.reclaim, Duration::from_secs(3));
         assert_eq!(config.cooldown, Duration::from_secs(4));
         assert_eq!(config.reclaim_every, Duration::from_millis(250));
-        assert_eq!(
-            config.metrics_endpoint,
-            Some("127.0.0.1:9091".parse().unwrap())
-        );
+        assert_eq!(config.metrics_timeout, Duration::from_millis(1500));
+        assert_eq!(config.metrics_endpoint, "127.0.0.1:9091".parse().unwrap());
     }
 
     #[test]
@@ -311,6 +328,7 @@ mod reclaim_tests {
             vec!["--recall-space", "invalid"],
             vec!["--prepare", "--warmup-secs", "-1"],
             vec!["--prepare", "--warmup-secs", "NaN"],
+            vec!["--prepare", "--metrics-timeout-secs", "0"],
             vec!["--prepare", "--spaces"],
             vec!["--prepare", "--recall-rate", "bad"],
             vec!["--prepare", "--unknown", "value"],
