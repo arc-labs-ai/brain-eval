@@ -123,7 +123,8 @@ mod tests {
             }],
             Vec::new(),
             Vec::new(),
-        );
+        )
+        .expect("raw fixture assembly");
 
         // The pid keeps two concurrent `cargo test` invocations from writing
         // the same path, as in `write_path_caveat_tests::render`.
@@ -231,6 +232,7 @@ mod stability_presentation_tests {
         let meta = BenchmarkMeta::new("locomo", "LoCoMo", "", "llm:openai:gpt-4o-mini@v3", 199)
             .repetition_fixture(RepeatScope::Full, 5);
         BenchmarkReport::build(meta, metrics, Vec::new(), Vec::new(), Vec::new())
+            .expect("raw fixture assembly")
             .with_stability_fixture(stability())
     }
 
@@ -679,6 +681,7 @@ mod write_path_caveat_tests {
             Vec::new(),
             Vec::new(),
         )
+        .expect("raw fixture assembly")
     }
 
     /// `label` must be unique per test: these run in parallel in one process,
@@ -712,7 +715,9 @@ mod write_path_caveat_tests {
             flushed: false,
             verdict: Some(DrainVerdict::QueuesNotEmpty),
         });
-        report = report.with_drain(observed_write_path);
+        report = report
+            .with_drain(observed_write_path)
+            .expect("raw fixture assembly");
         let text = render(&report, "unflushed");
         assert!(text.contains("DRAIN"), "{text}");
         assert!(text.contains("NOT proven settled"), "{text}");
@@ -749,7 +754,9 @@ mod write_path_caveat_tests {
                 flushed: false,
                 verdict: Some(verdict),
             });
-            report = report.with_drain(observed_write_path);
+            report = report
+                .with_drain(observed_write_path)
+                .expect("raw fixture assembly");
             let text = render(&report, label);
             assert!(
                 text.contains(verdict.as_str()),
@@ -775,7 +782,9 @@ mod write_path_caveat_tests {
             flushed: false,
             verdict: Some(DrainVerdict::NeverScraped),
         });
-        report = report.with_drain(observed_write_path);
+        report = report
+            .with_drain(observed_write_path)
+            .expect("raw fixture assembly");
         let text = render(&report, "never-scraped");
         assert!(
             text.contains("the metrics endpoint never answered a single scrape"),
@@ -799,7 +808,9 @@ mod write_path_caveat_tests {
     fn a_verdict_less_drain_says_so_instead_of_guessing() {
         let mut report = sample_report();
         let observed_write_path = Some(DrainBarrierStats::default());
-        report = report.with_drain(observed_write_path);
+        report = report
+            .with_drain(observed_write_path)
+            .expect("raw fixture assembly");
         let text = render(&report, "no-verdict");
         assert!(text.contains("records no reason"), "{text}");
         assert!(text.contains("No drain counter was observed"), "{text}");
@@ -816,7 +827,9 @@ mod write_path_caveat_tests {
     fn an_unflushed_drain_fails_the_publication_bar() {
         let mut report = sample_report();
         let task_evidence = crate::bench::report::shape::task_completeness(&[], &[]);
-        report = report.with_task_completeness(task_evidence);
+        report = report
+            .with_task_completeness(task_evidence)
+            .expect("raw fixture assembly");
         assert!(
             report.meets_publication_bar(),
             "a complete run with no drain recorded clears the bar"
@@ -827,7 +840,9 @@ mod write_path_caveat_tests {
             flushed: false,
             verdict: Some(DrainVerdict::QueuesNotEmpty),
         });
-        report = report.with_drain(observed_write_path);
+        report = report
+            .with_drain(observed_write_path)
+            .expect("raw fixture assembly");
         assert!(!report.meets_publication_bar());
         let text = render(&report, "bar");
         assert!(text.contains("publication_bar=false"), "{text}");
@@ -847,7 +862,9 @@ mod write_path_caveat_tests {
             flushed: true,
             verdict: Some(DrainVerdict::QueuesEmpty),
         });
-        report = report.with_drain(observed_write_path);
+        report = report
+            .with_drain(observed_write_path)
+            .expect("raw fixture assembly");
         assert!(!render(&report, "flushed").contains("DRAIN"));
     }
 
@@ -877,7 +894,9 @@ mod write_path_caveat_tests {
             statements: 370,
             relations: 126,
         });
-        report = report.with_extraction(observed_write_path);
+        report = report
+            .with_extraction(observed_write_path)
+            .expect("raw fixture assembly");
         let text = render(&report, "dropped");
         assert!(text.contains("EXTRACTION"), "{text}");
         assert!(text.contains("65 item(s) dropped"), "{text}");
@@ -905,7 +924,9 @@ mod write_path_caveat_tests {
             statements: 370,
             relations: 126,
         });
-        report = report.with_extraction(observed_write_path);
+        report = report
+            .with_extraction(observed_write_path)
+            .expect("raw fixture assembly");
         assert!(!render(&report, "clean").contains("EXTRACTION"));
     }
 
@@ -954,14 +975,17 @@ mod stage_latency_tests {
             Vec::new(),
             Vec::new(),
             Vec::new(),
-        );
+        )
+        .expect("raw fixture assembly");
         let observed_write_path = aggregate_stage_latency(&[
             stage_sample("persist", 10),
             stage_sample("persist", 20),
             stage_sample("persist", 30),
             stage_sample("persist", 40),
         ]);
-        report = report.with_write_stage_latency(observed_write_path);
+        report = report
+            .with_write_stage_latency(observed_write_path)
+            .expect("raw fixture assembly");
         let out = std::env::temp_dir().join(format!(
             "brain-eval-text-stage-latency-{}.txt",
             std::process::id()

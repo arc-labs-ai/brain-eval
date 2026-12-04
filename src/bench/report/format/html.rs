@@ -1237,14 +1237,17 @@ mod tests {
             Vec::new(),
             Vec::new(),
             Vec::new(),
-        );
+        )
+        .expect("raw fixture assembly");
         let observed_write_path = aggregate_stage_latency(&[
             stage_sample("persist", 10),
             stage_sample("persist", 20),
             stage_sample("persist", 30),
             stage_sample("persist", 40),
         ]);
-        report = report.with_write_stage_latency(observed_write_path);
+        report = report
+            .with_write_stage_latency(observed_write_path)
+            .expect("raw fixture assembly");
         let html = render(&report);
         assert!(
             html.contains(
@@ -1270,7 +1273,8 @@ mod tests {
             Vec::new(),
             Vec::new(),
             Vec::new(),
-        );
+        )
+        .expect("raw fixture assembly");
         report.per_category = Some(vec![CategoryMetrics {
             category: Some("1".to_owned()),
             meaning: "single-hop".to_owned(),
@@ -1293,7 +1297,8 @@ mod tests {
             Vec::new(),
             Vec::new(),
             Vec::new(),
-        );
+        )
+        .expect("raw fixture assembly");
         report.per_category = Some(vec![
             CategoryMetrics {
                 category: Some("uncategorized".to_owned()),
@@ -1328,7 +1333,8 @@ mod tests {
             Vec::new(),
             Vec::new(),
             Vec::new(),
-        );
+        )
+        .expect("raw fixture assembly");
         report.per_category = Some(vec![
             CategoryMetrics {
                 category: Some("1".to_owned()),
@@ -1366,7 +1372,8 @@ mod tests {
             Vec::new(),
             Vec::new(),
             Vec::new(),
-        );
+        )
+        .expect("raw fixture assembly");
         report.per_category = Some(vec![CategoryMetrics {
             category: Some("1".to_owned()),
             meaning: "multi-hop".to_owned(),
@@ -1392,6 +1399,7 @@ mod stability_presentation_tests {
     use super::render;
     use crate::bench::capability::Capability;
     use crate::bench::config::RepeatScope;
+    use crate::bench::report::run_report::{DrainBarrierStats, ExtractionHealth};
     use crate::bench::report::shape::{BenchmarkMeta, BenchmarkReport, CompetitorRow};
     use crate::bench::report::stability::UNGATED_FIGURES;
     use crate::bench::score::metrics::{compute_full_metrics, CapabilityCoverage};
@@ -1449,6 +1457,14 @@ mod stability_presentation_tests {
     /// clear — so it reaches the branch that invites the comparison, which is
     /// the only branch that has to bound it.
     pub fn repeated_report() -> BenchmarkReport {
+        repeated_report_with_observations(None, None)
+    }
+
+    /// Finalize synthetic statistics after recording raw write-path observations.
+    pub fn repeated_report_with_observations(
+        drain: Option<DrainBarrierStats>,
+        extraction: Option<ExtractionHealth>,
+    ) -> BenchmarkReport {
         let mut metrics = compute_full_metrics(&[], &[]);
         metrics.accuracy = Some(0.6734);
         metrics.total_questions = 199;
@@ -1458,6 +1474,11 @@ mod stability_presentation_tests {
         let meta = BenchmarkMeta::new("locomo", "LoCoMo", "", "llm:openai:gpt-4o-mini@v3", 199)
             .repetition_fixture(RepeatScope::Full, 5);
         BenchmarkReport::build(meta, metrics, Vec::new(), Vec::new(), Vec::new())
+            .expect("raw fixture assembly")
+            .with_drain(drain)
+            .expect("raw fixture drain")
+            .with_extraction(extraction)
+            .expect("raw fixture extraction")
             .with_stability_fixture(stability())
     }
 
@@ -1789,7 +1810,7 @@ mod honesty_tests {
     use std::collections::BTreeMap;
 
     use super::render;
-    use super::stability_presentation_tests::repeated_report;
+    use super::stability_presentation_tests::{repeated_report, repeated_report_with_observations};
     use crate::bench::capability::Capability;
     use crate::bench::config::EvalArm;
     use crate::bench::report::run_report::{DrainBarrierStats, ExtractionHealth};
@@ -1810,6 +1831,7 @@ mod honesty_tests {
             Vec::new(),
             Vec::new(),
         )
+        .expect("raw fixture assembly")
     }
 
     fn competitor() -> CompetitorRow {
@@ -1848,14 +1870,13 @@ mod honesty_tests {
     /// to name which half failed.
     #[test]
     fn the_publication_line_names_which_half_of_the_bar_failed() {
-        let mut report = repeated_report();
         let observed_write_path = Some(DrainBarrierStats {
             extractor_items_written: Some(5315),
             statement_rows_embedded: Some(369),
             flushed: false,
             verdict: Some(DrainVerdict::QueuesNotEmpty),
         });
-        report = report.with_drain(observed_write_path);
+        let report = repeated_report_with_observations(observed_write_path, None);
         let html = render(&report);
         assert!(html.contains("does not meet the publication bar"), "{html}");
         assert!(
@@ -1872,14 +1893,13 @@ mod honesty_tests {
     /// floor, and the page did not say so at all.
     #[test]
     fn an_unsettled_drain_refuses_the_figures_below_it() {
-        let mut report = repeated_report();
         let observed_write_path = Some(DrainBarrierStats {
             extractor_items_written: Some(5315),
             statement_rows_embedded: Some(369),
             flushed: false,
             verdict: Some(DrainVerdict::QueuesNotEmpty),
         });
-        report = report.with_drain(observed_write_path);
+        let report = repeated_report_with_observations(observed_write_path, None);
         let html = render(&report);
         assert!(
             html.contains("the write-path queues still held work"),
@@ -1896,14 +1916,13 @@ mod honesty_tests {
     /// supports no claim about the write path either way.
     #[test]
     fn a_never_scraped_drain_is_not_reported_as_a_racing_extractor() {
-        let mut report = repeated_report();
         let observed_write_path = Some(DrainBarrierStats {
             extractor_items_written: None,
             statement_rows_embedded: None,
             flushed: false,
             verdict: Some(DrainVerdict::NeverScraped),
         });
-        report = report.with_drain(observed_write_path);
+        let report = repeated_report_with_observations(observed_write_path, None);
         let html = render(&report);
         assert!(html.contains("NOT observed at all"), "{html}");
         assert!(
@@ -1919,14 +1938,13 @@ mod honesty_tests {
     /// A settled drain is the expected case and earns no line.
     #[test]
     fn a_flushed_drain_is_silent() {
-        let mut report = repeated_report();
         let observed_write_path = Some(DrainBarrierStats {
             extractor_items_written: Some(10),
             statement_rows_embedded: Some(10),
             flushed: true,
             verdict: Some(DrainVerdict::QueuesEmpty),
         });
-        report = report.with_drain(observed_write_path);
+        let report = repeated_report_with_observations(observed_write_path, None);
         assert!(!render(&report).contains("proven settled"));
     }
 
@@ -1934,7 +1952,6 @@ mod honesty_tests {
     /// the read path is reached — and the reasons matter more than the total.
     #[test]
     fn dropped_extraction_items_are_reported_with_their_reasons() {
-        let mut report = repeated_report();
         let observed_write_path = Some(ExtractionHealth {
             tier_ran_pattern: 419,
             tier_ran_classifier: 419,
@@ -1951,7 +1968,7 @@ mod honesty_tests {
             statements: 370,
             relations: 126,
         });
-        report = report.with_extraction(observed_write_path);
+        let report = repeated_report_with_observations(None, observed_write_path);
         let html = render(&report);
         assert!(html.contains("65 item(s) dropped"), "{html}");
         assert!(
@@ -1969,7 +1986,6 @@ mod honesty_tests {
     /// A clean extraction earns no line either.
     #[test]
     fn clean_extraction_is_silent() {
-        let mut report = repeated_report();
         let observed_write_path = Some(ExtractionHealth {
             tier_ran_pattern: 419,
             tier_ran_classifier: 419,
@@ -1981,7 +1997,7 @@ mod honesty_tests {
             statements: 370,
             relations: 126,
         });
-        report = report.with_extraction(observed_write_path);
+        let report = repeated_report_with_observations(None, observed_write_path);
         assert!(!render(&report).contains("item(s) dropped"));
     }
 

@@ -11,6 +11,7 @@ use crate::bench::score::judge_prompt::{
 };
 use crate::bench::score::metrics::SignalMetric;
 
+use super::assembly::{self, AssemblyRefusal};
 use super::completeness::{ContractEvidence, TaskCompleteness};
 use super::repetition::RepetitionEvidence;
 
@@ -138,6 +139,26 @@ pub struct BenchmarkMeta {
     pub task_completeness: TaskCompleteness,
 }
 
+/// Attach observations only within the validated report finalizer.
+pub fn finalize_repetitions(
+    mut meta: BenchmarkMeta,
+    evidence: RepetitionEvidence,
+) -> BenchmarkMeta {
+    meta.repetitions = evidence.repetitions();
+    meta.task_completeness =
+        super::completeness::finalize_repetitions(meta.task_completeness, evidence);
+    meta
+}
+
+/// Record a task value after the raw report boundary has checked both values.
+pub fn record_task_completeness(
+    mut meta: BenchmarkMeta,
+    completeness: TaskCompleteness,
+) -> BenchmarkMeta {
+    meta.task_completeness = completeness;
+    meta
+}
+
 /// Hash and byte size for one loaded dataset bundle.
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
 pub struct DatasetBundle {
@@ -214,14 +235,6 @@ pub fn default_signal_metric() -> SignalMetric {
 }
 
 impl BenchmarkMeta {
-    /// Record the observed count and all-run publication evidence together.
-    #[must_use]
-    pub fn with_repetition_evidence(mut self, evidence: RepetitionEvidence) -> Self {
-        self.repetitions = evidence.repetitions();
-        self.task_completeness = self.task_completeness.with_repetition_evidence(evidence);
-        self
-    }
-
     /// Build a fresh meta block. `run_started_unix_nanos` is filled
     /// from the wall clock; pass `instance_count` from the loaded
     /// dataset.
@@ -286,110 +299,193 @@ impl BenchmarkMeta {
     }
 
     /// Stamp the concurrency this run actually used.
-    #[must_use]
-    pub fn with_concurrency(mut self, concurrency: usize) -> Self {
+    pub fn with_concurrency(mut self, concurrency: usize) -> Result<Self, AssemblyRefusal<Self>> {
+        self = assembly::raw(
+            self,
+            |meta| meta.task_completeness.repetition_evidence().is_some(),
+            false,
+        )?;
         self.concurrency = concurrency;
-        self
+        Ok(self)
     }
 
     /// Record the full loaded benchmark size before run filters and caps.
-    #[must_use]
-    pub fn with_full_instance_count(mut self, count: usize) -> Self {
+    pub fn with_full_instance_count(mut self, count: usize) -> Result<Self, AssemblyRefusal<Self>> {
+        self = assembly::raw(
+            self,
+            |meta| meta.task_completeness.repetition_evidence().is_some(),
+            false,
+        )?;
         self.full_instance_count = Some(count);
-        self
+        Ok(self)
     }
 
     /// Record the configured question-count cap.
-    #[must_use]
-    pub fn with_max_questions(mut self, max_questions: Option<usize>) -> Self {
+    pub fn with_max_questions(
+        mut self,
+        max_questions: Option<usize>,
+    ) -> Result<Self, AssemblyRefusal<Self>> {
+        self = assembly::raw(
+            self,
+            |meta| meta.task_completeness.repetition_evidence().is_some(),
+            false,
+        )?;
         self.max_questions = max_questions;
-        self
+        Ok(self)
     }
 
     /// Record the server build identifier from the live handshake.
-    #[must_use]
-    pub fn with_server_version(mut self, version: Option<String>) -> Self {
+    pub fn with_server_version(
+        mut self,
+        version: Option<String>,
+    ) -> Result<Self, AssemblyRefusal<Self>> {
+        self = assembly::raw(
+            self,
+            |meta| meta.task_completeness.repetition_evidence().is_some(),
+            false,
+        )?;
         if let Some(version) = version {
             if !version.trim().is_empty() {
                 self.server_version = version;
             }
         }
-        self
+        Ok(self)
     }
 
     /// Record the configured repetition and retrieval cap values.
-    #[must_use]
-    pub fn with_repeat_and_top_k(mut self, repetitions: usize, top_k: u32) -> Self {
+    pub fn with_repeat_and_top_k(
+        mut self,
+        repetitions: usize,
+        top_k: u32,
+    ) -> Result<Self, AssemblyRefusal<Self>> {
+        self = assembly::raw(
+            self,
+            |meta| meta.task_completeness.repetition_evidence().is_some(),
+            false,
+        )?;
         self.repetitions = repetitions;
         self.top_k = top_k;
-        self
+        Ok(self)
     }
 
     /// Record the ingest completion protocol used for the run.
-    #[must_use]
-    pub fn with_ingest_wait(mut self, ingest_wait: IngestWaitMode) -> Self {
+    pub fn with_ingest_wait(
+        mut self,
+        ingest_wait: IngestWaitMode,
+    ) -> Result<Self, AssemblyRefusal<Self>> {
+        self = assembly::raw(
+            self,
+            |meta| meta.task_completeness.repetition_evidence().is_some(),
+            false,
+        )?;
         self.ingest_wait = ingest_wait;
-        self
+        Ok(self)
     }
 
     /// Record the corpus inputs and the pipeline provenance that interprets them.
-    #[must_use]
     pub fn with_corpus_provenance(
         mut self,
         pipeline_code: PipelineCodeProvenance,
         question_counts: QuestionCounts,
         dataset_bundles: Vec<DatasetBundle>,
-    ) -> Self {
+    ) -> Result<Self, AssemblyRefusal<Self>> {
+        self = assembly::raw(
+            self,
+            |meta| meta.task_completeness.repetition_evidence().is_some(),
+            false,
+        )?;
         self.pipeline_code = pipeline_code;
         self.question_counts = question_counts;
         self.dataset_bundles = dataset_bundles;
-        self
+        Ok(self)
     }
 
     /// Retain the evidence caveats of a corpus ingested by another run.
-    #[must_use]
-    pub fn with_corpus_caveats(mut self, caveats: Vec<String>) -> Self {
+    pub fn with_corpus_caveats(
+        mut self,
+        caveats: Vec<String>,
+    ) -> Result<Self, AssemblyRefusal<Self>> {
+        self = assembly::raw(
+            self,
+            |meta| meta.task_completeness.repetition_evidence().is_some(),
+            false,
+        )?;
         self.corpus_caveats = caveats;
-        self
+        Ok(self)
     }
 
     /// Record grading spend, retaining unknown versus measured-zero semantics.
-    #[must_use]
-    pub fn with_grading_tokens(mut self, tokens: Option<u64>) -> Self {
+    pub fn with_grading_tokens(
+        mut self,
+        tokens: Option<u64>,
+    ) -> Result<Self, AssemblyRefusal<Self>> {
+        self = assembly::raw(
+            self,
+            |meta| meta.task_completeness.repetition_evidence().is_some(),
+            false,
+        )?;
         self.judge_token_total = tokens;
-        self
+        Ok(self)
     }
 
     /// Record contract and complete task evidence derived by their owners.
-    #[must_use]
     pub fn with_execution_evidence(
         mut self,
         contract: ContractEvidence,
         completeness: TaskCompleteness,
-    ) -> Self {
+    ) -> Result<Self, AssemblyRefusal<Self>> {
+        let (raw, completeness) = assembly::raw_with_task(
+            self,
+            |meta| meta.task_completeness.repetition_evidence().is_some(),
+            completeness,
+        )?;
+        self = raw;
         self.contract_errors = contract;
-        self.with_task_completeness(completeness)
+        self.task_completeness = completeness;
+        Ok(self)
     }
 
     /// Retain complete task evidence without accepting independent gate flags.
-    #[must_use]
-    pub fn with_task_completeness(mut self, completeness: TaskCompleteness) -> Self {
+    pub fn with_task_completeness(
+        mut self,
+        completeness: TaskCompleteness,
+    ) -> Result<Self, AssemblyRefusal<Self>> {
+        let (raw, completeness) = assembly::raw_with_task(
+            self,
+            |meta| meta.task_completeness.repetition_evidence().is_some(),
+            completeness,
+        )?;
+        self = raw;
         self.task_completeness = completeness;
-        self
+        Ok(self)
     }
 
     /// Record the repetition count selected by the completed summary.
-    #[must_use]
-    pub fn with_repetition_count(mut self, repetitions: usize) -> Self {
+    pub fn with_repetition_count(
+        mut self,
+        repetitions: usize,
+    ) -> Result<Self, AssemblyRefusal<Self>> {
+        self = assembly::raw(
+            self,
+            |meta| meta.task_completeness.repetition_evidence().is_some(),
+            false,
+        )?;
         self.repetitions = repetitions;
-        self
+        Ok(self)
     }
 
     /// Record the variance source the repetition protocol exercises.
-    #[must_use]
-    pub fn with_repeat_scope(mut self, repeat_scope: RepeatScope) -> Self {
+    pub fn with_repeat_scope(
+        mut self,
+        repeat_scope: RepeatScope,
+    ) -> Result<Self, AssemblyRefusal<Self>> {
+        self = assembly::raw(
+            self,
+            |meta| meta.task_completeness.repetition_evidence().is_some(),
+            false,
+        )?;
         self.repeat_scope = repeat_scope;
-        self
+        Ok(self)
     }
 
     /// Build repeated protocol fixtures without foreign metadata field writes.
@@ -407,23 +503,119 @@ impl BenchmarkMeta {
     pub fn repetition_fixture(mut self, scope: RepeatScope, repetitions: usize) -> Self {
         self = self
             .with_repeat_scope(scope)
-            .with_repetition_count(repetitions);
+            .expect("raw scope fixture")
+            .with_repetition_count(repetitions)
+            .expect("raw count fixture");
         self.build_profile = "release".to_owned();
         self.task_completeness = super::completeness::task_completeness(&[], &[]);
         self
     }
 
     /// Record the benchmark-declared retrieval signal.
-    #[must_use]
-    pub fn with_signal_metric(mut self, signal_metric: SignalMetric) -> Self {
+    pub fn with_signal_metric(
+        mut self,
+        signal_metric: SignalMetric,
+    ) -> Result<Self, AssemblyRefusal<Self>> {
+        self = assembly::raw(
+            self,
+            |meta| meta.task_completeness.repetition_evidence().is_some(),
+            false,
+        )?;
         self.signal_metric = signal_metric;
-        self
+        Ok(self)
     }
 
     /// Record that the run measured retrieval without answer judging.
-    #[must_use]
-    pub fn with_retrieval_only(mut self, retrieval_only: bool) -> Self {
+    pub fn with_retrieval_only(
+        mut self,
+        retrieval_only: bool,
+    ) -> Result<Self, AssemblyRefusal<Self>> {
+        self = assembly::raw(
+            self,
+            |meta| meta.task_completeness.repetition_evidence().is_some(),
+            false,
+        )?;
         self.retrieval_only = retrieval_only;
-        self
+        Ok(self)
+    }
+}
+
+#[cfg(test)]
+mod finalized_update_tests {
+    use super::super::{repetition::blocked_test_report, AssemblyRefusalReason, BenchmarkReport};
+    use super::*;
+
+    #[test]
+    fn every_raw_metadata_update_preserves_finalized_evidence() {
+        type Update = fn(BenchmarkMeta) -> Result<BenchmarkMeta, AssemblyRefusal<BenchmarkMeta>>;
+        let updates: &[Update] = &[
+            |m| m.with_concurrency(2),
+            |m| m.with_full_instance_count(99),
+            |m| m.with_max_questions(Some(1)),
+            |m| m.with_server_version(Some("other".to_owned())),
+            |m| m.with_repeat_and_top_k(99, 99),
+            |m| m.with_ingest_wait(IngestWaitMode::Ack),
+            |m| {
+                m.with_corpus_provenance(
+                    PipelineCodeProvenance::default(),
+                    QuestionCounts::default(),
+                    Vec::new(),
+                )
+            },
+            |m| m.with_corpus_caveats(Vec::new()),
+            |m| m.with_grading_tokens(Some(0)),
+            |m| m.with_execution_evidence(ContractEvidence::default(), TaskCompleteness::default()),
+            |m| m.with_task_completeness(TaskCompleteness::default()),
+            |m| m.with_repetition_count(99),
+            |m| m.with_repeat_scope(RepeatScope::Read),
+            |m| m.with_signal_metric(SignalMetric::SubstringRecall),
+            |m| m.with_retrieval_only(true),
+        ];
+        for update in updates {
+            let original = blocked_test_report().meta;
+            let before = serde_json::to_value(&original).unwrap();
+            let refusal = update(original).expect_err("finalized target");
+            assert_eq!(refusal.reason(), AssemblyRefusalReason::FinalizedTarget);
+            assert_eq!(serde_json::to_value(refusal.original()).unwrap(), before);
+            assert!(!refusal.original().task_completeness.meets_publication_bar);
+            assert!(refusal
+                .original()
+                .task_completeness
+                .repetition_evidence()
+                .unwrap()
+                .refusal()
+                .unwrap()
+                .contains("run 2: 1 conversation(s) failed ingest: middle failed"));
+        }
+    }
+
+    #[test]
+    fn raw_metadata_refuses_task_transplant_before_contract_assignment_and_retains_donor() {
+        for execution in [false, true] {
+            let raw = BenchmarkReport::measured_repetition_fixture();
+            let contract = ContractEvidence::from_results(&raw.per_question, 0);
+            assert_eq!(contract.total_errors, 1);
+            let before = serde_json::to_value(&raw.meta).unwrap();
+            let donor = blocked_test_report().meta.task_completeness;
+            let result = if execution {
+                raw.meta.with_execution_evidence(contract, donor)
+            } else {
+                raw.meta.with_task_completeness(donor)
+            };
+            let refusal = result.expect_err("proof-bearing input");
+            assert_eq!(refusal.reason(), AssemblyRefusalReason::FinalizedInput);
+            assert_eq!(serde_json::to_value(refusal.original()).unwrap(), before);
+            assert!(refusal
+                .rejected_task()
+                .unwrap()
+                .repetition_evidence()
+                .unwrap()
+                .refusal()
+                .unwrap()
+                .contains("middle failed"));
+            let (original, donor) = refusal.into_parts();
+            assert_eq!(original.contract_errors.total_errors, 0);
+            assert!(!donor.unwrap().meets_publication_bar);
+        }
     }
 }

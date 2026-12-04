@@ -166,6 +166,24 @@ impl<'a> NonemptyReports<'a> {
 /// it and every report in `rest`. A first report is required even when the tail
 /// is empty.
 ///
+/// A first report with an empty tail is a valid one-observation summary.
+/// Statistical construction does not establish measurement eligibility:
+///
+/// ```
+/// use brain_eval::bench::config::RepeatScope;
+/// use brain_eval::bench::report::{build_stability_report, BenchmarkMeta, BenchmarkReport};
+/// use brain_eval::bench::score::metrics::compute_full_metrics;
+/// let first = BenchmarkReport::build(
+///     BenchmarkMeta::new("example", "Example", "", "heuristic", 0)
+///         .with_repeat_scope(RepeatScope::Full).expect("raw fixture assembly"),
+///     compute_full_metrics(&[], &[]),
+///     Vec::new(), Vec::new(), Vec::new(),
+/// ).expect("raw fixture assembly");
+/// let summary = build_stability_report(&first, &[], 0.0, RepeatScope::Full);
+/// assert_eq!(summary.repetitions, 1);
+/// assert!(!first.is_cross_comparable());
+/// ```
+///
 /// An empty slice cannot supply the required first report:
 ///
 /// ```compile_fail,E0308
@@ -462,6 +480,7 @@ mod tests {
         let metrics = compute_full_metrics(&results, &[]);
         let meta = BenchmarkMeta::new("locomo", "LoCoMo", "", "llm:test", results.len());
         BenchmarkReport::build(meta, metrics, Vec::new(), results, Vec::new())
+            .expect("raw fixture assembly")
     }
 
     /// One repetition whose questions carry a ground truth that is present in
@@ -483,6 +502,7 @@ mod tests {
         let metrics = compute_full_metrics(&results, &[]);
         let meta = BenchmarkMeta::new("locomo", "LoCoMo", "", "llm:test", results.len());
         BenchmarkReport::build(meta, metrics, Vec::new(), results, Vec::new())
+            .expect("raw fixture assembly")
     }
 
     #[test]

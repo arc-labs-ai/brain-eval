@@ -539,14 +539,17 @@ mod tests {
     fn the_blockers_read_the_protocol_off_the_report() {
         let mut meta = BenchmarkMeta::new("test", "Test", "", "heuristic", 0);
         let task_evidence = crate::bench::report::shape::task_completeness(&[], &[]);
-        meta = meta.with_task_completeness(task_evidence);
+        meta = meta
+            .with_task_completeness(task_evidence)
+            .expect("raw fixture assembly");
         let report = BenchmarkReport::build(
             meta,
             compute_full_metrics(&[], &[]),
             Vec::new(),
             Vec::new(),
             Vec::new(),
-        );
+        )
+        .expect("raw fixture assembly");
         assert_eq!(Blocker::of(&report), vec![Blocker::Protocol]);
     }
 
@@ -756,7 +759,8 @@ mod tests {
             Vec::new(),
             Vec::new(),
             Vec::new(),
-        );
+        )
+        .expect("raw fixture assembly");
         assert!(Blocker::of(&report).contains(&Blocker::Protocol));
     }
 }
@@ -804,7 +808,8 @@ mod shared_judgement_tests {
             vec![competitor()],
             Vec::new(),
             Vec::new(),
-        );
+        )
+        .expect("raw fixture assembly");
         report.metrics.accuracy = Some(0.6734);
         report.metrics.graded_questions = 199;
         report.metrics.correct = 134;
@@ -813,7 +818,7 @@ mod shared_judgement_tests {
 
     /// A run whose protocol, task set and repetitions all clear — the only
     /// shape that reaches the branch inviting the comparison.
-    fn comparable() -> BenchmarkReport {
+    fn comparable_with_drain(drain: Option<DrainBarrierStats>) -> BenchmarkReport {
         let mut metrics = compute_full_metrics(&[], &[]);
         metrics.accuracy = Some(0.6734);
         metrics.total_questions = 199;
@@ -823,7 +828,9 @@ mod shared_judgement_tests {
         let meta = BenchmarkMeta::new("locomo", "LoCoMo", "", "llm:openai:gpt-4o-mini@v3", 199)
             .repetition_fixture(RepeatScope::Full, 5);
         let report =
-            BenchmarkReport::build(meta, metrics, vec![competitor()], Vec::new(), Vec::new());
+            BenchmarkReport::build(meta, metrics, vec![competitor()], Vec::new(), Vec::new())
+                .expect("raw fixture assembly");
+        let report = report.with_drain(drain).expect("raw fixture drain");
         let mut stability = StabilityReport {
             scope: RepeatScope::Full,
             repetitions: 5,
@@ -834,6 +841,10 @@ mod shared_judgement_tests {
             metric_stability(&[Some(0.6734), Some(0.6731)], 0.5).expect("two repetitions"),
         );
         report.with_stability_fixture(stability)
+    }
+
+    fn comparable() -> BenchmarkReport {
+        comparable_with_drain(None)
     }
 
     /// A partial-credit run, which is the branch both renderers assemble out
@@ -850,29 +861,25 @@ mod shared_judgement_tests {
     /// A run whose write path was observed still working, so every figure is a
     /// floor.
     fn unsettled_drain() -> BenchmarkReport {
-        let mut report = comparable();
         let observed_write_path = Some(DrainBarrierStats {
             extractor_items_written: Some(5315),
             statement_rows_embedded: Some(369),
             flushed: false,
             verdict: Some(DrainVerdict::QueuesNotEmpty),
         });
-        report = report.with_drain(observed_write_path);
-        report
+        comparable_with_drain(observed_write_path)
     }
 
     /// A run whose metrics endpoint never answered, which supports no claim
     /// about the write path either way.
     fn never_scraped() -> BenchmarkReport {
-        let mut report = comparable();
         let observed_write_path = Some(DrainBarrierStats {
             extractor_items_written: None,
             statement_rows_embedded: None,
             flushed: false,
             verdict: Some(DrainVerdict::NeverScraped),
         });
-        report = report.with_drain(observed_write_path);
-        report
+        comparable_with_drain(observed_write_path)
     }
 
     /// Renderings so far in this process. Two tests in this module render the
@@ -910,14 +917,14 @@ mod shared_judgement_tests {
         let clean = BenchmarkReport::measured_repetition_fixture();
         let first_accuracy = clean.metrics.accuracy;
         let cause = "later <ingest> refused & unsafe";
-        let failed = BenchmarkReport::measured_repetition_fixture().with_task_completeness(
-            TaskCompleteness::from_observations(
+        let failed = BenchmarkReport::measured_repetition_fixture()
+            .with_task_completeness(TaskCompleteness::from_observations(
                 &[],
                 &[],
                 IngestObservations::new(1, Some(cause.to_owned())),
                 DerivationObservations::default(),
-            ),
-        );
+            ))
+            .expect("raw fixture assembly");
         let report = BenchmarkReport::from_repetitions(
             vec![
                 clean,
@@ -1049,14 +1056,13 @@ mod shared_judgement_tests {
     /// surface, or the caveat's absence stops meaning anything.
     #[test]
     fn neither_reporter_invents_a_drain_caveat() {
-        let mut report = comparable();
         let observed_write_path = Some(DrainBarrierStats {
             extractor_items_written: Some(10),
             statement_rows_embedded: Some(10),
             flushed: true,
             verdict: Some(DrainVerdict::QueuesEmpty),
         });
-        report = report.with_drain(observed_write_path);
+        let report = comparable_with_drain(observed_write_path);
         let (text, html) = render_both(&report, "flushed");
         assert!(!text.contains("NOT proven settled"), "{text}");
         assert!(!html.contains("NOT proven settled"), "{html}");

@@ -13,12 +13,14 @@ use crate::bench::score::metrics::EvalMetrics;
 use crate::bench::score::stats::{StabilityReport, StageLatencyStats};
 
 mod arms;
+mod assembly;
 mod comparability;
 mod completeness;
 mod meta;
 mod repetition;
 
 pub use arms::{measured_at_or_below_floor, ArmReport, CapabilityBracket, CapabilityBracketMetric};
+pub use assembly::{AssemblyRefusal, AssemblyRefusalReason};
 pub use comparability::{Comparability, ProtocolBlockReason};
 pub use completeness::{
     task_completeness, top_k_violation, ContractEvidence, DerivationObservations,
@@ -96,15 +98,19 @@ pub struct BenchmarkReport {
 }
 
 impl BenchmarkReport {
-    /// Bundle the pieces into a report. No I/O.
-    #[must_use]
+    /// Bundle raw pieces into a report. No I/O.
+    ///
+    /// Finalized metadata is refused intact and recoverable from the error.
+    /// Other supplied pieces are consumed; a refused constructor never returns a report.
     pub fn build(
         meta: BenchmarkMeta,
         metrics: EvalMetrics,
         competitors: Vec<CompetitorRow>,
         per_question: Vec<QuestionResult>,
         arms: Vec<ArmReport>,
-    ) -> Self {
+    ) -> Result<Self, AssemblyRefusal<BenchmarkMeta>> {
+        let finalized_input = meta.task_completeness.repetition_evidence().is_some();
+        let meta = assembly::raw(meta, |_| false, finalized_input)?;
         let comparability = Comparability::from_meta(&meta);
         let per_category =
             aggregate_categories(&per_question, &meta.question_counts.by_dataset_category);
@@ -116,7 +122,7 @@ impl BenchmarkReport {
         } else {
             0
         };
-        Self {
+        Ok(Self {
             meta,
             metrics,
             per_category,
@@ -131,39 +137,121 @@ impl BenchmarkReport {
             // already collected for the run-report sidecar.
             drain: None,
             extraction: None,
-        }
+        })
     }
 
     /// Record observed write-stage timing without inventing missing stages.
-    #[must_use]
-    pub fn with_write_stage_latency(mut self, stages: Vec<StageLatencyStats>) -> Self {
+    pub fn with_write_stage_latency(
+        mut self,
+        stages: Vec<StageLatencyStats>,
+    ) -> Result<Self, AssemblyRefusal<Self>> {
+        self = assembly::raw(
+            self,
+            |report| {
+                report.stability.is_some()
+                    || report
+                        .meta
+                        .task_completeness
+                        .repetition_evidence()
+                        .is_some()
+            },
+            false,
+        )?;
         self.write_stage_latency = stages;
-        self
+        Ok(self)
     }
 
     /// Record the write-path drain observation, preserving absence as absence.
-    #[must_use]
-    pub fn with_drain(mut self, drain: Option<DrainBarrierStats>) -> Self {
+    pub fn with_drain(
+        mut self,
+        drain: Option<DrainBarrierStats>,
+    ) -> Result<Self, AssemblyRefusal<Self>> {
+        self = assembly::raw(
+            self,
+            |report| {
+                report.stability.is_some()
+                    || report
+                        .meta
+                        .task_completeness
+                        .repetition_evidence()
+                        .is_some()
+            },
+            false,
+        )?;
         self.drain = drain;
-        self
+        Ok(self)
     }
 
     /// Record extractor health without treating an unobserved extractor as zero.
-    #[must_use]
-    pub fn with_extraction(mut self, extraction: Option<ExtractionHealth>) -> Self {
+    pub fn with_extraction(
+        mut self,
+        extraction: Option<ExtractionHealth>,
+    ) -> Result<Self, AssemblyRefusal<Self>> {
+        self = assembly::raw(
+            self,
+            |report| {
+                report.stability.is_some()
+                    || report
+                        .meta
+                        .task_completeness
+                        .repetition_evidence()
+                        .is_some()
+            },
+            false,
+        )?;
         self.extraction = extraction;
-        self
+        Ok(self)
     }
 
-    /// Retain owner-derived task evidence and refresh the protocol narrative.
-    #[must_use]
-    pub fn with_task_completeness(mut self, completeness: TaskCompleteness) -> Self {
-        self.meta = self.meta.with_task_completeness(completeness);
-        self.comparability = self.comparability.with_finalized_meta(&self.meta);
-        self
+    /// Retain raw task evidence and refresh the protocol narrative.
+    ///
+    /// A finalized target or donor is refused before mutation. The error retains
+    /// the unchanged report and rejected donor for inspection or recovery.
+    pub fn with_task_completeness(
+        mut self,
+        completeness: TaskCompleteness,
+    ) -> Result<Self, AssemblyRefusal<Self>> {
+        let (raw, completeness) = assembly::raw_with_task(
+            self,
+            |report| {
+                report.stability.is_some()
+                    || report
+                        .meta
+                        .task_completeness
+                        .repetition_evidence()
+                        .is_some()
+            },
+            completeness,
+        )?;
+        self = raw;
+        self.meta = meta::record_task_completeness(self.meta, completeness);
+        self.comparability = comparability::finalize_repetitions(self.comparability, &self.meta);
+        Ok(self)
     }
 
     /// Finalize a nonempty, compatible series while retaining the first point estimate.
+    ///
+    /// Public raw reports can construct a series without claiming missing evidence:
+    ///
+    /// ```
+    /// use brain_eval::bench::config::RepeatScope;
+    /// use brain_eval::bench::report::{BenchmarkMeta, BenchmarkReport};
+    /// use brain_eval::bench::score::metrics::compute_full_metrics;
+    /// fn raw_report() -> BenchmarkReport {
+    ///     BenchmarkReport::build(
+    ///         BenchmarkMeta::new("example", "Example", "", "heuristic", 0)
+    ///             .with_repeat_scope(RepeatScope::Full).expect("raw fixture assembly"),
+    ///         compute_full_metrics(&[], &[]),
+    ///         Vec::new(), Vec::new(), Vec::new(),
+    ///     ).expect("raw fixture assembly")
+    /// }
+    /// let report = BenchmarkReport::from_repetitions(
+    ///     vec![raw_report(), raw_report()], 0.0, RepeatScope::Full,
+    /// ).expect("compatible nonempty series");
+    /// assert_eq!(report.meta.repetitions, 2);
+    /// assert_eq!(report.stability.as_ref().expect("series statistics").repetitions, 2);
+    /// assert!(!report.meets_publication_bar());
+    /// ```
     ///
     /// Every contributing run supplies publication evidence. Empty input is a typed refusal.
     ///
@@ -174,6 +262,89 @@ impl BenchmarkReport {
     ///     BenchmarkReport::from_repetitions(Vec::new(), 0.0, RepeatScope::Full),
     ///     Err(RepeatedReportError::Empty)
     /// ));
+    /// ```
+    ///
+    /// Finalized evidence cannot be replaced with evidence from a clean series:
+    ///
+    /// ```
+    /// use brain_eval::bench::{
+    ///     config::RepeatScope,
+    ///     core::{instance::QuestionType, outcome::{AnswerKind, QuestionResult, Verdict}},
+    ///     report::{AssemblyRefusalReason, BenchmarkMeta, BenchmarkReport},
+    ///     report::shape::{TaskCompleteness, IngestObservations, DerivationObservations},
+    ///     score::metrics::compute_full_metrics,
+    /// };
+    /// # fn raw(failed_ingest: bool) -> BenchmarkReport {
+    /// # let question = QuestionResult {
+    /// #     question_id: "q1".into(), question_type: QuestionType::SingleHop,
+    /// #     dataset_category: None, question: "fact?".into(), ground_truth: "gold fact".into(),
+    /// #     system_answer: "gold fact".into(), answer_kind: AnswerKind::Single,
+    /// #     verdict: Verdict::Correct, score: 1.0, write_latency_ms: 0, read_latency_ms: 0,
+    /// #     tokens_write: 0, tokens_read: 0, synth_tokens: None, memories_retrieved: 1,
+    /// #     retrieved_memory_contents: vec!["gold fact".into()], judge_reasoning: String::new(),
+    /// #     context_supported: Some(true), context_support_reasoning: String::new(),
+    /// #     ingestion_failed: false, retrieval_failed: false, write_attempted: 0,
+    /// #     write_stored: 0, write_deduplicated: 0,
+    /// # };
+    /// # let results = vec![question];
+    /// # let meta = BenchmarkMeta {
+    /// #     build_profile: "release".into(),
+    /// #     ..BenchmarkMeta::new("fixture", "Fixture", "", "llm:fixture", 1)
+    /// # }.with_repeat_scope(RepeatScope::Full).expect("raw protocol")
+    /// # .with_task_completeness(TaskCompleteness::from_observations(
+    /// #     &["q1".into()], &results,
+    /// #     IngestObservations::new(usize::from(failed_ingest), failed_ingest.then(|| "middle failed".into())),
+    /// #     DerivationObservations::default(),
+    /// # )).expect("raw task observations");
+    /// # BenchmarkReport::build(meta, compute_full_metrics(&results, &[]), Vec::new(), results, Vec::new())
+    /// #     .expect("raw report")
+    /// # }
+    /// let clean = BenchmarkReport::from_repetitions(
+    ///     vec![raw(false), raw(false), raw(false)], 0.0, RepeatScope::Full,
+    /// ).expect("compatible clean series");
+    /// assert!(clean.meets_publication_bar());
+    /// let blocked = BenchmarkReport::from_repetitions(
+    ///     vec![raw(false), raw(true), raw(false)], 0.0, RepeatScope::Full,
+    /// ).expect("compatible series retains its failure");
+    /// let before = serde_json::to_value(&blocked).unwrap();
+    /// let first_answers = blocked.per_question.as_ptr();
+    /// let refusal = blocked.with_task_completeness(clean.meta.task_completeness)
+    ///     .expect_err("a finalized report is immutable");
+    /// assert_eq!(refusal.reason(), AssemblyRefusalReason::FinalizedTarget);
+    /// let original = refusal.into_original();
+    /// assert_eq!(serde_json::to_value(&original).unwrap(), before);
+    /// assert_eq!(original.per_question.as_ptr(), first_answers);
+    /// assert_eq!(original.meta.repetitions, 3);
+    /// assert!(!original.meta.task_completeness.meets_publication_bar);
+    /// assert!(!original.meets_publication_bar());
+    /// assert!(original.comparability.verdict.contains("run 2: 1 conversation(s) failed ingest: middle failed"));
+    /// ```
+    ///
+    /// Evidence attachment is not a public task operation:
+    ///
+    /// ```compile_fail,E0599
+    /// use brain_eval::bench::report::shape::{TaskCompleteness, RepetitionEvidence};
+    /// fn attach(task: TaskCompleteness, evidence: RepetitionEvidence) {
+    ///     let _ = task.with_repetition_evidence(evidence);
+    /// }
+    /// ```
+    ///
+    /// Metadata cannot publicly attach a different series proof:
+    ///
+    /// ```compile_fail,E0599
+    /// use brain_eval::bench::report::shape::{BenchmarkMeta, RepetitionEvidence};
+    /// fn attach(meta: BenchmarkMeta, evidence: RepetitionEvidence) {
+    ///     let _ = meta.with_repetition_evidence(evidence);
+    /// }
+    /// ```
+    ///
+    /// Verdict refresh is owned by finalization, not an external replacement operation:
+    ///
+    /// ```compile_fail,E0599
+    /// use brain_eval::bench::report::shape::{BenchmarkMeta, Comparability};
+    /// fn replace(comparison: Comparability, clean: &BenchmarkMeta) {
+    ///     let _ = comparison.with_finalized_meta(clean);
+    /// }
     /// ```
     pub fn from_repetitions(
         reports: Vec<Self>,
@@ -188,8 +359,8 @@ impl BenchmarkReport {
             .into_iter()
             .next()
             .ok_or(RepeatedReportError::Empty)?;
-        first.meta = first.meta.with_repetition_evidence(evidence);
-        first.comparability = first.comparability.with_finalized_meta(&first.meta);
+        first.meta = meta::finalize_repetitions(first.meta, evidence);
+        first.comparability = comparability::finalize_repetitions(first.comparability, &first.meta);
         first.stability = Some(stability);
         Ok(first)
     }
@@ -198,10 +369,11 @@ impl BenchmarkReport {
     #[cfg(test)]
     #[must_use]
     pub fn with_stability_fixture(mut self, stability: StabilityReport) -> Self {
-        self.meta = self
-            .meta
-            .with_repetition_evidence(repetition::fixture_evidence(stability.repetition_count()));
-        self.comparability = self.comparability.with_finalized_meta(&self.meta);
+        self.meta = meta::finalize_repetitions(
+            self.meta,
+            repetition::fixture_evidence(stability.repetition_count()),
+        );
+        self.comparability = comparability::finalize_repetitions(self.comparability, &self.meta);
         self.stability = Some(stability);
         self
     }
@@ -305,15 +477,17 @@ mod repetition_finalize_tests {
 
     #[test]
     fn repetition_finalize_uses_actual_summary_count() {
-        let meta =
-            BenchmarkMeta::new("test", "Test", "", "heuristic", 0).with_repeat_and_top_k(1, 25);
+        let meta = BenchmarkMeta::new("test", "Test", "", "heuristic", 0)
+            .with_repeat_and_top_k(1, 25)
+            .expect("raw fixture assembly");
         let report = BenchmarkReport::build(
             meta,
             compute_full_metrics(&[], &[]),
             Vec::new(),
             Vec::new(),
             Vec::new(),
-        );
+        )
+        .expect("raw fixture assembly");
         let report = report.with_stability_fixture(StabilityReport {
             scope: RepeatScope::Full,
             repetitions: 3,
@@ -335,6 +509,7 @@ mod repetition_finalize_tests {
                 Vec::new(),
                 Vec::new(),
             )
+            .expect("raw fixture assembly")
         };
         let initial = base();
         assert!(initial.comparability.verdict.contains("unrepeated"));
@@ -380,11 +555,14 @@ mod publication_finalize_tests {
             Vec::new(),
             Vec::new(),
         )
+        .expect("raw fixture assembly")
     }
 
     #[test]
     fn finalized_publication_refuses_ingest_and_derivation_failures() {
-        let clean = base().with_task_completeness(task_completeness(&[], &[]));
+        let clean = base()
+            .with_task_completeness(task_completeness(&[], &[]))
+            .expect("raw fixture assembly");
         assert!(clean.meets_publication_bar());
         let ingest = TaskCompleteness::from_observations(
             &[],
@@ -392,7 +570,9 @@ mod publication_finalize_tests {
             IngestObservations::new(1, Some("original ingest cause".to_owned())),
             DerivationObservations::default(),
         );
-        let report = base().with_task_completeness(ingest);
+        let report = base()
+            .with_task_completeness(ingest)
+            .expect("raw fixture assembly");
         assert!(!report.meets_publication_bar());
         assert_eq!(
             report
@@ -409,7 +589,9 @@ mod publication_finalize_tests {
             IngestObservations::default(),
             DerivationObservations::new(0, 0, 1),
         );
-        let report = base().with_task_completeness(derivation);
+        let report = base()
+            .with_task_completeness(derivation)
+            .expect("raw fixture assembly");
         assert!(!report.meets_publication_bar());
         assert_eq!(
             report
@@ -440,12 +622,14 @@ mod repeated_series_tests {
             .expect("compatible raw runs")
     }
     fn ingest_failure() -> BenchmarkReport {
-        clean().with_task_completeness(TaskCompleteness::from_observations(
-            &[],
-            &[],
-            IngestObservations::new(1, Some("fixture ingest refused".to_owned())),
-            DerivationObservations::default(),
-        ))
+        clean()
+            .with_task_completeness(TaskCompleteness::from_observations(
+                &[],
+                &[],
+                IngestObservations::new(1, Some("fixture ingest refused".to_owned())),
+                DerivationObservations::default(),
+            ))
+            .expect("raw fixture assembly")
     }
 
     #[test]
@@ -523,12 +707,14 @@ mod repeated_series_tests {
             DerivationObservations::new(1, 0, 0),
             DerivationObservations::new(0, 0, 1),
         ] {
-            let failed = clean().with_task_completeness(TaskCompleteness::from_observations(
-                &[],
-                &[],
-                IngestObservations::default(),
-                derivation,
-            ));
+            let failed = clean()
+                .with_task_completeness(TaskCompleteness::from_observations(
+                    &[],
+                    &[],
+                    IngestObservations::default(),
+                    derivation,
+                ))
+                .expect("raw fixture assembly");
             let report = finalized(vec![clean(), clean(), failed]);
             assert!(!report.meta.task_completeness.meets_publication_bar);
             assert!(report
@@ -541,11 +727,13 @@ mod repeated_series_tests {
             Some(DrainVerdict::NeverScraped),
             None,
         ] {
-            let failed = clean().with_drain(Some(DrainBarrierStats {
-                flushed: false,
-                verdict,
-                ..DrainBarrierStats::default()
-            }));
+            let failed = clean()
+                .with_drain(Some(DrainBarrierStats {
+                    flushed: false,
+                    verdict,
+                    ..DrainBarrierStats::default()
+                }))
+                .expect("raw fixture assembly");
             let report = finalized(vec![clean(), failed, clean()]);
             assert!(!report.meets_publication_bar());
             assert!(!report.meta.task_completeness.meets_publication_bar);
@@ -562,12 +750,14 @@ mod repeated_series_tests {
 
     #[test]
     fn pure_live_timeout_is_not_counted_twice_as_incomplete() {
-        let timeout = clean().with_task_completeness(TaskCompleteness::from_observations(
-            &[],
-            &[],
-            IngestObservations::default(),
-            DerivationObservations::new(0, 1, 0),
-        ));
+        let timeout = clean()
+            .with_task_completeness(TaskCompleteness::from_observations(
+                &[],
+                &[],
+                IngestObservations::default(),
+                DerivationObservations::new(0, 1, 0),
+            ))
+            .expect("raw fixture assembly");
         assert!(finalized(vec![clean(), timeout, clean()]).meets_publication_bar());
     }
 
@@ -580,7 +770,8 @@ mod repeated_series_tests {
             raw.competitors,
             raw.per_question,
             raw.arms,
-        );
+        )
+        .expect("raw fixture assembly");
         let protocol = finalized(vec![clean(), fallback]);
         assert!(!protocol.is_cross_comparable());
         assert!(!protocol.meta.task_completeness.meets_publication_bar);
@@ -596,7 +787,9 @@ mod repeated_series_tests {
             .contains("run 2: declared measured signal missing"));
         let unknown = finalized(vec![
             clean(),
-            clean().with_task_completeness(TaskCompleteness::default()),
+            clean()
+                .with_task_completeness(TaskCompleteness::default())
+                .expect("raw fixture assembly"),
         ]);
         assert!(!unknown.meets_publication_bar());
         assert!(unknown
@@ -626,5 +819,113 @@ mod repeated_series_tests {
         let one = finalized(vec![clean()]);
         assert!(!one.meets_publication_bar());
         assert!(one.comparability.verdict.contains("unrepeated"));
+    }
+}
+
+#[cfg(test)]
+mod finalized_evidence_tests {
+    use super::*;
+    use crate::bench::config::RepeatScope;
+
+    fn blocked() -> BenchmarkReport {
+        repetition::blocked_test_report()
+    }
+
+    #[test]
+    fn public_clean_donor_cannot_erase_middle_failure_and_original_is_identical() {
+        let clean = BenchmarkReport::from_repetitions(
+            (0..3)
+                .map(|_| BenchmarkReport::measured_repetition_fixture())
+                .collect(),
+            0.0,
+            RepeatScope::Full,
+        )
+        .unwrap();
+        assert!(clean.meets_publication_bar());
+        let blocked = blocked();
+        let before = serde_json::to_value(&blocked).unwrap();
+        let first_answers = blocked.per_question.as_ptr();
+        let refusal = blocked
+            .with_task_completeness(clean.meta.task_completeness)
+            .expect_err("finalized target");
+        assert_eq!(refusal.reason(), AssemblyRefusalReason::FinalizedTarget);
+        assert!(
+            !format!("{refusal:?} {refusal}").contains("middle failed"),
+            "errors must not dump original DTOs"
+        );
+        assert!(refusal.rejected_task().unwrap().meets_publication_bar);
+        let original = refusal.into_original();
+        assert_eq!(serde_json::to_value(&original).unwrap(), before);
+        assert_eq!(original.per_question.as_ptr(), first_answers);
+        assert_eq!(original.meta.repetitions, 3);
+        assert!(!original.meta.task_completeness.meets_publication_bar);
+        assert!(!original.meets_publication_bar());
+        assert!(original
+            .comparability
+            .verdict
+            .contains("run 2: 1 conversation(s) failed ingest: middle failed"));
+    }
+
+    #[test]
+    fn all_raw_report_updates_reject_finalized_target_without_changes() {
+        type Update =
+            fn(BenchmarkReport) -> Result<BenchmarkReport, AssemblyRefusal<BenchmarkReport>>;
+        let updates: &[Update] = &[
+            |report| report.with_task_completeness(TaskCompleteness::default()),
+            |report| report.with_drain(None),
+            |report| report.with_extraction(None),
+            |report| report.with_write_stage_latency(Vec::new()),
+        ];
+        for update in updates {
+            let original = blocked();
+            let before = serde_json::to_value(&original).unwrap();
+            let refusal = update(original).expect_err("finalized target");
+            assert_eq!(refusal.reason(), AssemblyRefusalReason::FinalizedTarget);
+            assert_eq!(serde_json::to_value(refusal.original()).unwrap(), before);
+        }
+    }
+
+    #[test]
+    fn raw_report_cannot_accept_finalized_donor_and_both_inputs_survive() {
+        let raw = BenchmarkReport::measured_repetition_fixture();
+        let before = serde_json::to_value(&raw).unwrap();
+        let refusal = raw
+            .with_task_completeness(blocked().meta.task_completeness)
+            .expect_err("finalized donor");
+        assert_eq!(refusal.reason(), AssemblyRefusalReason::FinalizedInput);
+        assert_eq!(serde_json::to_value(refusal.original()).unwrap(), before);
+        assert!(refusal
+            .rejected_task()
+            .unwrap()
+            .repetition_evidence()
+            .unwrap()
+            .refusal()
+            .unwrap()
+            .contains("middle failed"));
+    }
+
+    #[test]
+    fn raw_constructor_returns_finalized_metadata_not_an_invalid_report() {
+        let metadata = blocked().meta;
+        let before = serde_json::to_value(&metadata).unwrap();
+        let raw = BenchmarkReport::measured_repetition_fixture();
+        let refusal = BenchmarkReport::build(
+            metadata,
+            raw.metrics,
+            raw.competitors,
+            raw.per_question,
+            raw.arms,
+        )
+        .expect_err("finalized metadata");
+        assert_eq!(refusal.reason(), AssemblyRefusalReason::FinalizedInput);
+        let original_metadata: BenchmarkMeta = refusal.into_original();
+        assert_eq!(serde_json::to_value(&original_metadata).unwrap(), before);
+        assert!(original_metadata
+            .task_completeness
+            .repetition_evidence()
+            .unwrap()
+            .refusal()
+            .unwrap()
+            .contains("middle failed"));
     }
 }

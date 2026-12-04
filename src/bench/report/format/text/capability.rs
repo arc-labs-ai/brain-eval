@@ -256,7 +256,8 @@ mod tests {
             Vec::new(),
             Vec::new(),
             Vec::new(),
-        );
+        )
+        .expect("raw fixture assembly");
         let block = TextReporter::capability_block(&report);
         for label in [
             "Fact recall",

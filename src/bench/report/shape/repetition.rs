@@ -337,7 +337,13 @@ pub fn validate(
         return Err(RepeatedReportError::InvalidTolerance);
     }
     for (index, report) in std::iter::once(first).chain(rest).enumerate() {
-        if report.stability.is_some() {
+        if report.stability.is_some()
+            || report
+                .meta
+                .task_completeness
+                .repetition_evidence()
+                .is_some()
+        {
             return Err(RepeatedReportError::AlreadyRepeated {
                 run_index: index + 1,
             });
@@ -453,7 +459,8 @@ pub fn test_report_with_signal(context_supported: Option<bool>) -> BenchmarkRepo
     let results = vec![result];
     let meta = BenchmarkMeta::new("fixture", "Fixture", "", "llm:fixture", 1)
         .repetition_fixture(RepeatScope::Full, 1)
-        .with_task_completeness(task_completeness(&["q1".to_owned()], &results));
+        .with_task_completeness(task_completeness(&["q1".to_owned()], &results))
+        .expect("raw fixture assembly");
     BenchmarkReport::build(
         meta,
         compute_full_metrics(&results, &[]),
@@ -461,6 +468,27 @@ pub fn test_report_with_signal(context_supported: Option<bool>) -> BenchmarkRepo
         results,
         Vec::new(),
     )
+    .expect("raw fixture assembly")
+}
+
+/// A measured three-run fixture whose middle ingest failed.
+#[cfg(test)]
+pub fn blocked_test_report() -> BenchmarkReport {
+    use super::{DerivationObservations, IngestObservations, TaskCompleteness};
+    let failed = test_report()
+        .with_task_completeness(TaskCompleteness::from_observations(
+            &[],
+            &[],
+            IngestObservations::new(1, Some("middle failed".to_owned())),
+            DerivationObservations::default(),
+        ))
+        .expect("raw failed-ingest fixture");
+    BenchmarkReport::from_repetitions(
+        vec![test_report(), failed, test_report()],
+        0.0,
+        RepeatScope::Full,
+    )
+    .expect("compatible measured series")
 }
 
 #[cfg(test)]
@@ -488,12 +516,14 @@ mod tests {
     #[test]
     fn later_ingest_cause_survives_without_becoming_identity_mismatch() {
         let first = test_report();
-        let second = test_report().with_task_completeness(TaskCompleteness::from_observations(
-            &[],
-            &[],
-            IngestObservations::new(1, Some("fixture ingest refused".to_owned())),
-            DerivationObservations::default(),
-        ));
+        let second = test_report()
+            .with_task_completeness(TaskCompleteness::from_observations(
+                &[],
+                &[],
+                IngestObservations::new(1, Some("fixture ingest refused".to_owned())),
+                DerivationObservations::default(),
+            ))
+            .expect("raw fixture assembly");
         assert!(validate(
             &first,
             std::slice::from_ref(&second),
@@ -536,7 +566,8 @@ mod tests {
             Vec::new(),
             Vec::new(),
             Vec::new(),
-        );
+        )
+        .expect("raw fixture assembly");
         assert!(matches!(
             validate(&first, &[different], 0.0, RepeatScope::Full),
             Err(RepeatedReportError::IncompatibleRun { run_index: 2, .. })

@@ -329,18 +329,27 @@ impl EvalRunner {
             instances.len(),
         )
         .with_signal_metric(benchmark.signal_metric())
+        .map_err(|error| EvalError::Pipeline(format!("raw report assembly refused: {error}")))?
         .with_concurrency(self.config.concurrency.max(1))
+        .map_err(|error| EvalError::Pipeline(format!("raw report assembly refused: {error}")))?
         .with_full_instance_count(full_instance_count)
+        .map_err(|error| EvalError::Pipeline(format!("raw report assembly refused: {error}")))?
         .with_max_questions(self.config.max_questions)
+        .map_err(|error| EvalError::Pipeline(format!("raw report assembly refused: {error}")))?
         .with_repeat_and_top_k(self.config.repetitions, self.config.max_results)
+        .map_err(|error| EvalError::Pipeline(format!("raw report assembly refused: {error}")))?
         .with_retrieval_only(self.config.retrieval_only)
+        .map_err(|error| EvalError::Pipeline(format!("raw report assembly refused: {error}")))?
         .with_repeat_scope(self.config.repeat_scope)
+        .map_err(|error| EvalError::Pipeline(format!("raw report assembly refused: {error}")))?
         .with_ingest_wait(self.config.ingest_wait)
+        .map_err(|error| EvalError::Pipeline(format!("raw report assembly refused: {error}")))?
         .with_corpus_provenance(
             pipeline_code_provenance(),
             question_counts(&instances, benchmark),
             dataset_bundles(benchmark, &datasets_dir, &instances),
-        );
+        )
+        .map_err(|error| EvalError::Pipeline(format!("raw report assembly refused: {error}")))?;
 
         // Identity of the corpus THIS run's inputs describe. Computed from
         // the same `DatasetBundle` values the report publishes, so the
@@ -445,7 +454,9 @@ impl EvalRunner {
                 // saved artifact never saw this run's console, and a read-only
                 // report that says nothing about the ingest behind its numbers
                 // is how runs get published with no provenance at all.
-                meta = meta.with_corpus_caveats(caveats);
+                meta = meta.with_corpus_caveats(caveats).map_err(|error| {
+                    EvalError::Pipeline(format!("raw report assembly refused: {error}"))
+                })?;
                 Some(m)
             }
             None => None,
@@ -703,7 +714,11 @@ impl EvalRunner {
         ingest_outcomes.sort_by(|a, b| a.conv_key.cmp(&b.conv_key));
         for mut o in ingest_outcomes {
             if meta.server_version.starts_with("unknown") {
-                meta = meta.with_server_version(o.server_version.clone());
+                meta = meta
+                    .with_server_version(o.server_version.clone())
+                    .map_err(|error| {
+                        EvalError::Pipeline(format!("raw report assembly refused: {error}"))
+                    })?;
             }
             // A space id is recorded BEFORE the first write, so on its own it
             // says only "a space was minted for this key": a conversation
@@ -1082,7 +1097,9 @@ impl EvalRunner {
         // `LlmJudge::judge_token_total` is a lifetime total that would bill
         // pass 2 for pass 1's spend. Within a single pass the two figures are
         // the same number — see that method's reconciliation note.
-        meta = meta.with_grading_tokens(grading.total());
+        meta = meta.with_grading_tokens(grading.total()).map_err(|error| {
+            EvalError::Pipeline(format!("raw report assembly refused: {error}"))
+        })?;
 
         let mut arm_reports = Vec::new();
         for arm in &self.config.arms {
@@ -1118,7 +1135,11 @@ impl EvalRunner {
                 derivation.unobserved(),
             ),
         );
-        meta = meta.with_execution_evidence(contract, completeness);
+        meta = meta
+            .with_execution_evidence(contract, completeness)
+            .map_err(|error| {
+                EvalError::Pipeline(format!("raw report assembly refused: {error}"))
+            })?;
         let floor = arm_reports.iter().find(|a| a.arm == EvalArm::None);
         let ceiling = arm_reports.iter().find(|a| a.arm == EvalArm::Oracle);
         let measured_metrics = arm_reports
@@ -1176,7 +1197,8 @@ impl EvalRunner {
             competitors.clone(),
             question_results,
             arm_reports,
-        );
+        )
+        .map_err(|error| EvalError::Pipeline(format!("raw report assembly refused: {error}")))?;
 
         // ---- assemble the exhaustive run report ----
         // Extraction health is a single run-level snapshot: the extractor
@@ -1224,8 +1246,13 @@ impl EvalRunner {
         // should not have to open the run JSON to learn that.
         report = report
             .with_write_stage_latency(stage_latency.clone())
+            .map_err(|error| EvalError::Pipeline(format!("raw report assembly refused: {error}")))?
             .with_drain(last_drain.clone())
-            .with_extraction(extraction.clone());
+            .map_err(|error| EvalError::Pipeline(format!("raw report assembly refused: {error}")))?
+            .with_extraction(extraction.clone())
+            .map_err(|error| {
+                EvalError::Pipeline(format!("raw report assembly refused: {error}"))
+            })?;
         let run_report = RunReport::new(
             run_meta,
             WriteReport {

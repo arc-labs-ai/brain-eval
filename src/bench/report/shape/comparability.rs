@@ -51,14 +51,6 @@ pub struct Comparability {
 }
 
 impl Comparability {
-    /// Refresh repetition count and decision text from finalized metadata.
-    #[must_use]
-    pub fn with_finalized_meta(mut self, meta: &BenchmarkMeta) -> Self {
-        self.repetitions = meta.repetitions;
-        self.verdict = verdict_from_meta(meta);
-        self
-    }
-
     /// Build the comparable-run block from the stable metadata.
     #[must_use]
     pub fn from_meta(meta: &BenchmarkMeta) -> Self {
@@ -87,6 +79,13 @@ impl Comparability {
             compliance_notes: vec!["Open-source leaderboard runs mandate text-embedding-v4; this stack uses local bge-small-en-v1.5 embeddings.".to_owned()],
         }
     }
+}
+
+/// Refresh the protocol narrative from the finalized owner's metadata.
+pub fn finalize_repetitions(mut comparison: Comparability, meta: &BenchmarkMeta) -> Comparability {
+    comparison.repetitions = meta.repetitions;
+    comparison.verdict = verdict_from_meta(meta);
+    comparison
 }
 
 #[derive(Clone, Copy)]
@@ -353,18 +352,22 @@ mod comparability_tests {
             Vec::new(),
             Vec::new(),
             Vec::new(),
-        );
+        )
+        .expect("raw fixture assembly");
         assert!(report.is_cross_comparable());
         assert!(report.comparability.verdict.starts_with("cross-comparable"));
 
-        let meta = meta.with_max_questions(Some(10));
+        let meta = meta
+            .with_max_questions(Some(10))
+            .expect("raw fixture assembly");
         let capped = BenchmarkReport::build(
             meta,
             compute_full_metrics(&[], &[]),
             Vec::new(),
             Vec::new(),
             Vec::new(),
-        );
+        )
+        .expect("raw fixture assembly");
         assert!(!capped.is_cross_comparable());
         assert!(
             capped.comparability.verdict.contains("question-capped"),
@@ -393,8 +396,9 @@ mod comparability_tests {
 
     #[test]
     fn comparability_records_the_applied_top_k() {
-        let meta =
-            BenchmarkMeta::new("test", "Test", "", "heuristic", 0).with_repeat_and_top_k(1, 100);
+        let meta = BenchmarkMeta::new("test", "Test", "", "heuristic", 0)
+            .with_repeat_and_top_k(1, 100)
+            .expect("raw fixture assembly");
         assert_eq!(Comparability::from_meta(&meta).top_k, 100);
     }
 }

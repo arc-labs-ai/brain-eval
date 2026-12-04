@@ -279,16 +279,25 @@ fn map_category(category: &str) -> QuestionType {
     }
 }
 
-/// BEAM anchors use `Month-day-year`; LoCoMo supplies the date arithmetic and
-/// deliberately returns `None` for malformed anchors.
+/// BEAM anchors contain an English month token and decimal day/year.
+/// Shared parsing owns month names, Gregorian validity and timestamp range.
 fn parse_beam_time_anchor(anchor: &str) -> Option<u64> {
     let mut parts = anchor.split('-');
-    let month = parts.next()?;
-    let day = parts.next()?;
-    let year = parts.next()?;
-    if parts.next().is_some() {
+    let month = parts.next()?.trim();
+    let day = parts.next()?.trim();
+    let year = parts.next()?.trim();
+    if parts.next().is_some()
+        || month.is_empty()
+        || !month.bytes().all(|byte| byte.is_ascii_alphabetic())
+        || day.is_empty()
+        || !day.bytes().all(|byte| byte.is_ascii_digit())
+        || year.is_empty()
+        || !year.bytes().all(|byte| byte.is_ascii_digit())
+    {
         return None;
     }
+    let day: u32 = day.parse().ok()?;
+    let year: i64 = year.parse().ok()?;
     parse_locomo_datetime(&format!("{day} {month} {year}"))
 }
 
@@ -834,5 +843,65 @@ mod tests {
                 instances.len()
             );
         });
+    }
+
+    fn anchor_row(anchor: &str) -> serde_json::Value {
+        let mut row = identity_row("anchor", "unused", true);
+        row["sessions"] = serde_json::json!([[{
+            "role": "user", "content": "opening", "time_anchor": anchor
+        }, {"role": "user", "content": "inherits the opening anchor"}]]);
+        row
+    }
+
+    #[test]
+    fn malformed_anchor_grammar_stays_undated() {
+        for anchor in [
+            "Feb-30-2023 on 9 June 2024",
+            "February-30-2023 on 2 May 2024",
+            "February-31-2024 on 2 May, 2024",
+            "February on 2 May 2024-30-2023",
+            "February-30 on 2 May 2024-2023",
+            "10:00 am on May-8-2023",
+            "May-+8-2023",
+            "May-8-+2023",
+            "May-8.0-2023",
+            "May-٨-2023",
+            "May,-8-2023",
+            "May--2023",
+            "May-8-",
+            "May-8-2023-extra",
+            "Feb-30-2023",
+            "February-29-2023",
+        ] {
+            with_direct_dataset(&anchor_row(anchor).to_string(), |root| {
+                let instances = BeamBenchmark.load(root).unwrap();
+                let turns = &instances[0].sessions[0].turns;
+                assert_eq!(turns[0].occurred_at_unix_nanos, None, "{anchor}");
+                assert_eq!(turns[1].occurred_at_unix_nanos, None, "{anchor}");
+            });
+        }
+    }
+
+    #[test]
+    fn supported_anchor_grammar_preserves_dates_and_inheritance() {
+        for (anchor, expected) in [
+            ("May-8-2023", 1_683_504_000_000_000_000),
+            ("may-08-2023", 1_683_504_000_000_000_000),
+            ("MAY-008-02023", 1_683_504_000_000_000_000),
+            ("February-29-2024", 1_709_164_800_000_000_000),
+            ("Feb-29-2024", 1_709_164_800_000_000_000),
+            ("  fEb - 029 - 002024  ", 1_709_164_800_000_000_000),
+            (
+                "Sept-1-2024",
+                parse_locomo_datetime("1 September 2024").unwrap(),
+            ),
+        ] {
+            with_direct_dataset(&anchor_row(anchor).to_string(), |root| {
+                let instances = BeamBenchmark.load(root).unwrap();
+                let turns = &instances[0].sessions[0].turns;
+                assert_eq!(turns[0].occurred_at_unix_nanos, Some(expected), "{anchor}");
+                assert_eq!(turns[1].occurred_at_unix_nanos, Some(expected), "{anchor}");
+            });
+        }
     }
 }

@@ -124,14 +124,6 @@ impl TaskCompleteness {
         self.repetition_evidence.as_ref()
     }
 
-    /// Finalize eligibility from observed whole-series evidence.
-    #[must_use]
-    pub fn with_repetition_evidence(mut self, evidence: RepetitionEvidence) -> Self {
-        self.meets_publication_bar = evidence.permits_publication();
-        self.repetition_evidence = Some(evidence);
-        self
-    }
-
     /// Derive task, ingest and derivation evidence with one publication decision.
     #[must_use]
     pub fn from_observations(
@@ -180,6 +172,16 @@ impl TaskCompleteness {
                 && incomplete_derivation == 0,
         }
     }
+}
+
+/// Finalize one validated raw task value with its own series observations.
+pub fn finalize_repetitions(
+    mut task: TaskCompleteness,
+    evidence: RepetitionEvidence,
+) -> TaskCompleteness {
+    task.meets_publication_bar = evidence.permits_publication();
+    task.repetition_evidence = Some(evidence);
+    task
 }
 
 /// Derive task completeness without additional ingest or derivation observations.
@@ -318,12 +320,14 @@ mod repetition_evidence_tests {
     #[test]
     fn series_failure_changes_global_flag_without_rewriting_first_counters() {
         let first = test_report();
-        let failed = test_report().with_task_completeness(TaskCompleteness::from_observations(
-            &[],
-            &[],
-            IngestObservations::new(1, Some("later ingest".to_owned())),
-            DerivationObservations::default(),
-        ));
+        let failed = test_report()
+            .with_task_completeness(TaskCompleteness::from_observations(
+                &[],
+                &[],
+                IngestObservations::new(1, Some("later ingest".to_owned())),
+                DerivationObservations::default(),
+            ))
+            .expect("raw fixture assembly");
         let summary = build_stability_report(
             &first,
             std::slice::from_ref(&failed),
@@ -332,10 +336,7 @@ mod repetition_evidence_tests {
         );
         let evidence =
             super::super::repetition::observe(&first, &[failed], &summary, RepeatScope::Full);
-        let task = first
-            .meta
-            .task_completeness
-            .with_repetition_evidence(evidence);
+        let task = super::finalize_repetitions(first.meta.task_completeness, evidence);
         assert!(!task.meets_publication_bar);
         assert_eq!(task.ingest_failed_conversations, 0);
         assert_eq!(task.ingest_failure_cause, None);
