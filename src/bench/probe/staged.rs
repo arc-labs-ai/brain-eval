@@ -22,7 +22,6 @@
 //! pure wire client and reports the wire-observable stages.
 
 use std::collections::BTreeMap;
-use std::path::Path;
 use std::time::Duration;
 
 use std::collections::HashSet;
@@ -66,18 +65,25 @@ pub async fn run_staged(
     // The judge grades read answers: the LLM judge when a `live-llm` build
     // has a provider key, else the heuristic substring grader. LoCoMo's
     // temporal/derived golds need the LLM judge to be scored fairly.
-    let judge = crate::bench::score::judge::Judge::from_env();
+    let judge = crate::bench::Judge::from_env();
     println!("  judge    : {}", judge.describe());
     if reuse_space.is_some() {
         println!("  mode     : reads-only (reusing a prior ingest; no write)");
     }
+    // Compiled-in benchmarks (smoke) ignore the datasets dir; file-backed
+    // ones resolve it exactly as a benchmark run does, so a probe and a run
+    // read the same corpus.
+    let datasets_dir = if benchmark.requires_datasets_dir() {
+        let resolved = crate::bench::datasets_dir().map_err(|e| ProbeError::Load(e.to_string()))?;
+        println!("  datasets : {resolved}");
+        resolved.path().to_path_buf()
+    } else {
+        std::path::PathBuf::from(".")
+    };
     println!();
 
-    // Compiled-in benchmarks (smoke) ignore the datasets dir; file-backed
-    // ones would need it, but the staged runner is validated on smoke.
-    let datasets_dir = std::env::var("BRAIN_EVAL_DATASETS_DIR").unwrap_or_default();
     let instances = benchmark
-        .load(Path::new(&datasets_dir))
+        .load(&datasets_dir)
         .map_err(|e| ProbeError::Load(e.to_string()))?;
 
     let groups = group_by_conversation(instances);
@@ -119,7 +125,7 @@ pub async fn run_staged(
 
         // Collect the conversation's user turns — needed for the extraction
         // read-back count whether or not we ingest.
-        let sessions = insts.first().map(|i| i.sessions.as_slice()).unwrap_or(&[]);
+        let sessions = insts.first().map(|i| i.sessions.as_ref()).unwrap_or(&[]);
         let turn_texts: Vec<String> = sessions
             .iter()
             .flat_map(|s| s.turns.iter())
@@ -155,9 +161,16 @@ pub async fn run_staged(
             // metrics plateau, so we count and read a *fully* built graph for
             // every write, not a half-extracted one — the difference between
             // measuring the system and measuring a race.
+            // The verdict is not advisory here: everything below this line
+            // READS. A read issued past an unsettled pipeline measures a
+            // race, and its per-stage report is indistinguishable from one
+            // taken off a fully built graph — so stop instead of publishing
+            // it.
             if let Some(addr) = metrics_addr {
                 println!("  draining write pipeline (waiting for all stages to settle)…");
-                crate::client::drain::wait_for_write_flush(addr, conv.as_str()).await;
+                crate::client::drain::drain_write_path(addr, conv.as_str())
+                    .await
+                    .require_settled()?;
             }
 
             let yld = drain_and_count(&harness, &turn_texts).await?;
@@ -268,7 +281,7 @@ impl ReadRecord {
 /// "the question just doesn't match it".
 async fn focus_read(
     harness: &BrainEvalHarness,
-    judge: &crate::bench::score::judge::Judge,
+    judge: &crate::bench::Judge,
     inst: &EvalInstance,
 ) -> Result<(), ProbeError> {
     let client = harness.client();
@@ -376,9 +389,10 @@ async fn focus_read(
         )
         .await;
     let retrieved: Vec<String> = recall.memories.iter().map(|m| m.text.clone()).collect();
-    let (supported, _why) = judge
+    let supported = judge
         .grade_support(&inst.question, &inst.answer, &retrieved)
-        .await;
+        .await
+        .supported;
     println!();
     println!(
         "  verdict  : {:?} | gold-in-retrieved(support-judge) = {:?}",
@@ -401,7 +415,7 @@ fn subject_hint(question: &str) -> String {
 
 async fn staged_read(
     harness: &BrainEvalHarness,
-    judge: &crate::bench::score::judge::Judge,
+    judge: &crate::bench::Judge,
     inst: &EvalInstance,
 ) -> Result<ReadRecord, ProbeError> {
     let recall = harness.recall(&inst.question, EPISODIC_CAP as u32).await?;
@@ -432,7 +446,7 @@ async fn staged_read(
             match judge
                 .grade_support(&inst.question, &inst.answer, &retrieved)
                 .await
-                .0
+                .supported
             {
                 Some(true) => Some("answer dropped it (gold WAS retrieved)"),
                 Some(false) => Some("retrieval missed the gold"),
@@ -630,5 +644,192 @@ fn write_report(bench_id: &str, body: &str) {
     match std::fs::write(&path, body) {
         Ok(()) => println!("\nreport written: {path}"),
         Err(e) => eprintln!("warning: could not write report to {path}: {e}"),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::bench::core::instance::QuestionType;
+
+    #[tokio::test]
+    async fn extraction_observation_availability_uses_real_scrapes() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        for (body, marker, measured) in [
+            ("", "unobserved", false),
+            ("process_memory_resident_bytes 42\n", "unobserved", false),
+            ("brain_extractor_apply_dropped_total 2\n", "partial", false),
+            (
+                r#"brain_extractor_tier_runs_total{tier="pattern",status="ran"} 0
+brain_extractor_tier_runs_total{tier="classifier",status="ran"} 0
+brain_extractor_tier_runs_total{tier="llm",status="ran"} 0
+brain_extractor_tier_runs_total{tier="llm",status="failed"} 0
+brain_extractor_apply_dropped_total 0
+brain_extractor_drops_total 0
+brain_extractor_schema_filtered_total 0
+brain_extractor_items_written_total{item_kind="entity"} 0
+brain_extractor_items_written_total{item_kind="statement"} 0
+brain_extractor_items_written_total{item_kind="relation"} 0
+"#,
+                "failed=0 | dropped=0",
+                true,
+            ),
+        ] {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+                .await
+                .expect("bind fixture");
+            let address = listener.local_addr().expect("fixture address");
+            let serve = async move {
+                let (mut stream, _) = listener.accept().await.expect("accept scrape");
+                let mut request = Vec::new();
+                while !request.ends_with(b"\r\n\r\n") {
+                    let byte = stream.read_u8().await.expect("read scrape request");
+                    request.push(byte);
+                    assert!(request.len() <= 1024, "bounded metrics request");
+                }
+                assert!(request.starts_with(b"GET /metrics HTTP/1.1"));
+                let response = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    body.len(),
+                    body
+                );
+                stream
+                    .write_all(response.as_bytes())
+                    .await
+                    .expect("write scrape");
+                stream.shutdown().await.expect("close scrape");
+            };
+            let (_, tag) = tokio::time::timeout(std::time::Duration::from_secs(5), async {
+                tokio::join!(serve, extraction_health(address))
+            })
+            .await
+            .expect("bounded fixture roundtrip");
+            assert!(tag.contains(marker), "{tag}");
+            if !measured {
+                assert!(!tag.contains("failed=0"), "{tag}");
+                assert!(!tag.contains("dropped=0"), "{tag}");
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn extraction_observation_availability_rejects_invalid_multiseries() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let controls = r#"brain_extractor_tier_runs_total{tier="pattern",status="ran"} 0
+brain_extractor_tier_runs_total{tier="classifier",status="ran"} 0
+brain_extractor_tier_runs_total{tier="llm",status="ran"} 0
+brain_extractor_tier_runs_total{tier="llm",status="failed"} 0
+brain_extractor_apply_dropped_total 0
+brain_extractor_drops_total 0
+brain_extractor_schema_filtered_total 0
+brain_extractor_items_written_total{item_kind="entity"} 0
+brain_extractor_items_written_total{item_kind="statement"} 0
+brain_extractor_items_written_total{item_kind="relation"} 0
+"#;
+        for selector in [
+            "brain_extractor_drops_total",
+            "brain_extractor_tier_runs_total{tier=\"llm\",status=\"failed\"}",
+            "brain_extractor_items_written_total{item_kind=\"entity\"}",
+            "brain_extractor_apply_dropped_total{reason=\"<invalid>&\"}",
+        ] {
+            for (first, second) in [("-1", "1"), ("0.5", "0.5")] {
+                let body = format!("{controls}{selector} {first}\n{selector} {second}\n");
+                let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+                    .await
+                    .expect("bind fixture");
+                let address = listener.local_addr().expect("fixture address");
+                let serve = async move {
+                    let (mut stream, _) = listener.accept().await.expect("accept scrape");
+                    let mut request = Vec::new();
+                    while !request.ends_with(b"\r\n\r\n") {
+                        request.push(stream.read_u8().await.expect("read request"));
+                        assert!(request.len() <= 1024);
+                    }
+                    assert!(request.starts_with(b"GET /metrics HTTP/1.1"));
+                    let response = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                        body.len(),
+                        body
+                    );
+                    stream
+                        .write_all(response.as_bytes())
+                        .await
+                        .expect("write scrape");
+                    stream.shutdown().await.expect("close scrape");
+                };
+                let (_, tag) = tokio::time::timeout(std::time::Duration::from_secs(5), async {
+                    tokio::join!(serve, extraction_health(address))
+                })
+                .await
+                .expect("bounded fixture roundtrip");
+                assert!(
+                    tag.contains("extraction metrics partial"),
+                    "{selector} {first}/{second}: {tag}"
+                );
+            }
+        }
+    }
+
+    fn instance(question_id: &str, conversation_id: Option<&str>) -> EvalInstance {
+        EvalInstance {
+            question_id: question_id.to_owned(),
+            question: "question".to_owned(),
+            answer: "gold".to_owned(),
+            question_type: QuestionType::SingleHop,
+            dataset_category: None,
+            conversation_id: conversation_id.map(str::to_owned),
+            sessions: Vec::new().into(),
+        }
+    }
+
+    #[test]
+    fn grouping_keeps_shared_conversations_and_question_order() {
+        let groups = group_by_conversation(vec![
+            instance("q2", Some("conversation")),
+            instance("standalone", None),
+            instance("q1", Some("conversation")),
+        ]);
+        assert_eq!(groups.len(), 2);
+        assert_eq!(
+            groups["conversation"]
+                .iter()
+                .map(|q| q.question_id.as_str())
+                .collect::<Vec<_>>(),
+            ["q2", "q1"]
+        );
+        assert_eq!(groups["standalone"][0].question_id, "standalone");
+    }
+
+    #[test]
+    fn rollup_keeps_verdict_scores_and_failure_stage_counts() {
+        let mut rollup = ReadRollup::default();
+        assert_eq!(rollup.score(), 0.0);
+        for (verdict, fail_stage) in [
+            (Verdict::Correct, None),
+            (Verdict::Partial, None),
+            (Verdict::Incorrect, Some("retrieval")),
+            (Verdict::Incorrect, Some("abstention")),
+            (Verdict::Incorrect, Some("answer dropped")),
+            (Verdict::Incorrect, Some("wrong")),
+        ] {
+            rollup.record(&ReadRecord {
+                r8_answered: true,
+                verdict,
+                fail_stage,
+            });
+        }
+        assert_eq!(rollup.total, 6);
+        assert_eq!(rollup.correct, 1);
+        assert_eq!(rollup.partial, 1);
+        assert_eq!(rollup.score(), 0.25);
+        assert_eq!(
+            (
+                rollup.fail_retrieval,
+                rollup.fail_abstention,
+                rollup.fail_answer_drop,
+                rollup.fail_wrong
+            ),
+            (1, 1, 1, 1)
+        );
     }
 }

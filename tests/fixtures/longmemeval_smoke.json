@@ -3,12 +3,15 @@
     "question_id": "smoke-001",
     "question_type": "single-session-user",
     "question": "What city does the user live in?",
+    "question_date": "2023/05/30 (Tue) 23:40",
     "answer": "Berlin",
+    "answer_session_ids": ["s-1"],
     "haystack_session_ids": ["s-1"],
+    "haystack_dates": ["2023/05/20 (Sat) 02:21"],
     "haystack_sessions": [
       [
-        {"role": "user", "content": "I moved to Berlin last month."},
-        {"role": "assistant", "content": "Welcome to Berlin! How are you finding it?"}
+        { "role": "user", "content": "I moved to Berlin last month.", "has_answer": true },
+        { "role": "assistant", "content": "Welcome to Berlin! How are you finding it?" }
       ]
     ]
   },
@@ -16,12 +19,15 @@
     "question_id": "smoke-002",
     "question_type": "single-session-preference",
     "question": "What is the user's favourite cuisine?",
+    "question_date": "2023/05/30 (Tue) 23:40",
     "answer": "Thai",
+    "answer_session_ids": ["s-2"],
     "haystack_session_ids": ["s-2"],
+    "haystack_dates": ["2023/05/21 (Sun) 09:27"],
     "haystack_sessions": [
       [
-        {"role": "user", "content": "I absolutely love Thai food, especially pad see ew."},
-        {"role": "assistant", "content": "Have you tried making it at home?"}
+        { "role": "user", "content": "I absolutely love Thai food, especially pad see ew.", "has_answer": true },
+        { "role": "assistant", "content": "Have you tried making it at home?" }
       ]
     ]
   },
@@ -29,16 +35,19 @@
     "question_id": "smoke-003",
     "question_type": "multi-session",
     "question": "What is the name of the user's project?",
+    "question_date": "2023/05/30 (Tue) 23:40",
     "answer": "auth-rewrite",
+    "answer_session_ids": ["s-3b"],
     "haystack_session_ids": ["s-3a", "s-3b"],
+    "haystack_dates": ["2023/05/22 (Mon) 04:25", "2023/05/23 (Tue) 13:25"],
     "haystack_sessions": [
       [
-        {"role": "user", "content": "I started a new project this week."},
-        {"role": "assistant", "content": "What's it about?"}
+        { "role": "user", "content": "I started a new project this week." },
+        { "role": "assistant", "content": "What's it about?" }
       ],
       [
-        {"role": "user", "content": "We named the auth-rewrite project after the team voted."},
-        {"role": "assistant", "content": "Got it."}
+        { "role": "user", "content": "We named the auth-rewrite project after the team voted.", "has_answer": true },
+        { "role": "assistant", "content": "Got it." }
       ]
     ]
   },
@@ -46,29 +55,90 @@
     "question_id": "smoke-004",
     "question_type": "knowledge-update",
     "question": "Where does the user work now?",
+    "question_date": "2023/05/30 (Tue) 23:40",
     "answer": "Stripe",
-    "haystack_session_ids": ["s-4a", "s-4b"],
+    "answer_session_ids": ["s-4a", "s-4b"],
+    "haystack_session_ids": ["s-4b", "s-4a"],
+    "haystack_dates": ["2023/05/26 (Fri) 22:47", "2023/05/24 (Wed) 13:03"],
     "haystack_sessions": [
       [
-        {"role": "user", "content": "I work at Shopify."},
-        {"role": "assistant", "content": "Nice."}
+        { "role": "user", "content": "I just joined Stripe last Monday.", "has_answer": true },
+        { "role": "assistant", "content": "Congrats on the move." }
       ],
       [
-        {"role": "user", "content": "I just joined Stripe last Monday."},
-        {"role": "assistant", "content": "Congrats on the move."}
+        { "role": "user", "content": "I work at Shopify.", "has_answer": true },
+        { "role": "assistant", "content": "Nice." }
       ]
     ]
   },
   {
-    "question_id": "smoke-005",
-    "question_type": "abstention",
+    "question_id": "smoke-005_abs",
+    "question_type": "single-session-user",
     "question": "What is the user's phone number?",
-    "answer": "",
+    "question_date": "2023/05/30 (Tue) 23:40",
+    "answer": "You did not mention this information. You mentioned going hiking but not your phone number.",
+    "answer_session_ids": ["s-5"],
     "haystack_session_ids": ["s-5"],
+    "haystack_dates": ["2023/05/25 (Thu) 03:27"],
     "haystack_sessions": [
       [
-        {"role": "user", "content": "Today I went hiking."},
-        {"role": "assistant", "content": "How was it?"}
+        { "role": "user", "content": "Today I went hiking." },
+        { "role": "assistant", "content": "How was it?" }
+      ]
+    ]
+  },
+  {
+    "question_id": "smoke-006",
+    "question_type": "temporal-reasoning",
+    "question": "In what order did the user visit the twelve cities?",
+    "question_date": "2023/06/10 (Sat) 08:00",
+    "answer": "Lisbon first, then Porto",
+    "answer_session_ids": ["s-6-01", "s-6-12"],
+    "haystack_session_ids": [
+      "s-6-05", "s-6-01", "s-6-11", "s-6-04", "s-6-09", "s-6-02",
+      "s-6-07", "s-6-06", "s-6-12", "s-6-10", "s-6-03", "s-6-08"
+    ],
+    "haystack_dates": [
+      "2023/05/23 (Tue) 09:00",
+      "2023/05/20 (Sat) 02:21",
+      "2023/05/28 (Sun) 08:00",
+      "2023/05/22 (Mon) 11:21",
+      "2023/05/26 (Fri) 04:41",
+      "2023/05/21 (Sun) 03:24",
+      "2023/05/24 (Wed) 13:03",
+      "2023/05/24 (Wed) 09:03",
+      "2023/05/29 (Mon) 01:39",
+      "2023/05/27 (Sat) 05:50",
+      "2023/05/22 (Mon) 04:25",
+      "2023/05/25 (Thu) 03:27"
+    ],
+    "haystack_sessions": [
+      [{ "role": "user", "content": "stop 5" }],
+      [{ "role": "user", "content": "stop 1" }],
+      [{ "role": "user", "content": "stop 11" }],
+      [{ "role": "user", "content": "stop 4" }],
+      [{ "role": "user", "content": "stop 9" }],
+      [{ "role": "user", "content": "stop 2" }],
+      [{ "role": "user", "content": "stop 7" }],
+      [{ "role": "user", "content": "stop 6" }],
+      [{ "role": "user", "content": "stop 12" }],
+      [{ "role": "user", "content": "stop 10" }],
+      [{ "role": "user", "content": "stop 3" }],
+      [{ "role": "user", "content": "stop 8" }]
+    ]
+  },
+  {
+    "question_id": "smoke-007",
+    "question_type": "single-session-assistant",
+    "question": "Which library did the assistant recommend?",
+    "answer": "serde",
+    "answer_session_ids": ["s-7b"],
+    "haystack_session_ids": ["s-7a", "s-7b"],
+    "haystack_sessions": [
+      [{ "role": "user", "content": "undated first" }],
+      [
+        { "role": "user", "content": "undated second" },
+        { "role": "assistant", "content": "Use serde for that.", "has_answer": true }
       ]
     ]
   }

@@ -1,5 +1,6 @@
 //! Paraphrase-stress — a compiled-in benchmark that scales the
-//! no-overlap idea to ~40 procedurally-generated instances.
+//! no-overlap idea to 39 procedurally-generated instances: six template
+//! families crossed with their value pools (7 + 7 + 7 + 6 + 6 + 6).
 //!
 //! Like [`crate::bench::datasets::lexical_stress`], every instance phrases the
 //! gold fact with vocabulary DISJOINT from the question: the memory says
@@ -28,14 +29,21 @@
 //! - **context-recall + accuracy stay high** — a semantic retriever
 //!   surfaces the right memory and the judges confirm it.
 //!
-//! The ~40 distractor memories (unrelated to any question) make the
-//! retrieval problem non-trivial: a degenerate "return everything"
-//! retriever would drown the answer in noise.
+//! The 40 distractor memories make the retrieval problem non-trivial: a
+//! degenerate "return everything" retriever would drown the answer in noise.
+//! They are NOT unrelated to the questions, though an earlier version of this
+//! note said so: 31 of the 40 reuse a name a question is also about, and only
+//! a `-Dnn` suffix on the entity keeps them apart (`Maria-D09` beside the bare
+//! `Maria` a question asks for). That makes the noise adjacent rather than
+//! orthogonal, so a retriever matching on the name alone has to discriminate.
 
 use std::path::Path;
+use std::sync::Arc;
 
 use crate::bench::core::benchmark::{Benchmark, EvalError};
-use crate::bench::core::instance::{EvalInstance, QuestionType, Session, TurnRecord};
+use crate::bench::core::instance::{EvalInstance, QuestionType, Session};
+use crate::bench::score::metrics::SignalMetric;
+use crate::client::turn::TurnRecord;
 
 /// Compiled-in paraphrase-stress benchmark.
 pub struct ParaphraseStressBenchmark;
@@ -239,10 +247,13 @@ fn generate_triples() -> Vec<Triple> {
     out
 }
 
-/// Distractor memories — plausible, unrelated facts that share no entity
-/// with any question. They pad the corpus so retrieval must discriminate.
-/// Generated deterministically from a small pool crossed with the tail of
-/// the name pool (offset so it never collides with answer-bearing names).
+/// Distractor memories — plausible facts about near-miss entities, NOT (as
+/// this comment claimed until the overlap was measured) facts sharing no
+/// entity with any question: 31 of the 40 reuse a name a question is also
+/// about. They pad the corpus so retrieval must discriminate.
+/// Generated deterministically from a small pool crossed with the name pool;
+/// the `-Dnn` suffix on each distractor entity, not the pool offset, is what
+/// keeps them from colliding with answer-bearing names.
 const DISTRACTOR_TEMPLATES: &[&str] = &[
     "{name} spent the weekend repainting the garden fence a pale green.",
     "{name} finally finished assembling the model railway in the attic.",
@@ -254,13 +265,20 @@ const DISTRACTOR_TEMPLATES: &[&str] = &[
     "{name} reorganized the bookshelf strictly by the colour of the spines.",
 ];
 
-/// Build the distractor memory strings. Uses the same name pool offset by
-/// a fixed stride so distractor entities never coincide with question
-/// entities (which start at index 0 and run for ~40 names).
+/// Build the distractor memory strings, drawing names from the same pool
+/// starting just past the answer-bearing prefix.
+///
+/// That offset does NOT by itself keep the two sets apart, and the comment
+/// here used to claim it did: the pool holds 48 names, the questions consume
+/// the first 39, and 40 distractors starting at index 39 wrap around to reuse
+/// indices 0..=30 — so 31 of the 40 draw a name a question is also about.
+/// What actually keeps them from satisfying a question is the `-Dnn` suffix
+/// appended below, which makes the entity token (`Maria-D09`) distinct from
+/// the bare `Maria` the question asks about.
+/// `distractors_do_not_collide_with_questions` is the check that matters, and
+/// `distractor_names_overlap_the_answer_prefix` pins the wraparound so this
+/// note cannot quietly go stale.
 fn generate_distractors() -> Vec<String> {
-    // Question entities consume the first `answer_count` names; offset the
-    // distractor names past them with wraparound, picking a deterministic
-    // stride that keeps them clear of the answer-bearing prefix.
     let answer_count: usize = FAMILIES.iter().map(|f| f.values.len()).sum();
     let mut out = Vec::new();
     for i in 0..40 {
@@ -296,6 +314,11 @@ impl ParaphraseStressBenchmark {
 }
 
 impl Benchmark for ParaphraseStressBenchmark {
+    /// Answers are entailed by paraphrase, never quoted, so no gold string is
+    /// a verbatim substring of the memory that stores it.
+    fn signal_metric(&self) -> SignalMetric {
+        SignalMetric::ContextRecall
+    }
     fn id(&self) -> &'static str {
         "paraphrase-stress"
     }
@@ -312,16 +335,10 @@ impl Benchmark for ParaphraseStressBenchmark {
         false
     }
 
-    /// Answers are entailed by paraphrase, never quoted, so synthesis is
-    /// required — the heuristic top-K concatenation can't produce them.
-    fn requires_synthesis(&self) -> bool {
-        true
-    }
-
     fn load(&self, _datasets_dir: &Path) -> Result<Vec<EvalInstance>, EvalError> {
         let triples = generate_triples();
         let distractors = generate_distractors();
-        let session = Self::corpus_session(&triples, &distractors);
+        let sessions: Arc<[Session]> = vec![Self::corpus_session(&triples, &distractors)].into();
         let instances = triples
             .iter()
             .map(|t| EvalInstance {
@@ -329,8 +346,9 @@ impl Benchmark for ParaphraseStressBenchmark {
                 question: t.question.clone(),
                 answer: t.gold.clone(),
                 question_type: t.qtype,
+                dataset_category: None,
                 conversation_id: Some(CONVERSATION_ID.to_owned()),
-                sessions: vec![session.clone()],
+                sessions: Arc::clone(&sessions),
             })
             .collect();
         Ok(instances)
@@ -340,6 +358,21 @@ impl Benchmark for ParaphraseStressBenchmark {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn questions_share_one_session_allocation() {
+        let instances = ParaphraseStressBenchmark
+            .load(Path::new("."))
+            .expect("load");
+        assert!(instances.len() > 1);
+        for instance in &instances[1..] {
+            assert!(Arc::ptr_eq(&instances[0].sessions, &instance.sessions));
+            assert_eq!(
+                instances[0].sessions[0].turns[0].content.as_ptr(),
+                instance.sessions[0].turns[0].content.as_ptr()
+            );
+        }
+    }
     use std::collections::HashSet;
 
     /// Generic words that don't count as "content" overlap.
@@ -490,6 +523,13 @@ mod tests {
     /// satisfy a question. Distractor entities carry a `-Dnn` suffix
     /// (e.g. `Maria-D09`), so the entity token is never byte-equal to a
     /// bare answer name like `Maria`.
+    ///
+    /// SCOPE. This checks VERBATIM token identity and nothing more, so it is
+    /// not evidence that the distractors are unrelated to the questions:
+    /// `Maria-D09` passes it while naming the same `Maria` a question asks
+    /// about. Reading it as a no-overlap guarantee is what kept the stale
+    /// "share no entity with any question" claim alive above;
+    /// `distractor_names_overlap_the_answer_prefix` measures the real overlap.
     #[test]
     fn distractors_do_not_collide_with_questions() {
         let triples = generate_triples();
@@ -512,8 +552,70 @@ mod tests {
         }
     }
 
+    /// The distractor name offset wraps back into the answer-bearing prefix,
+    /// so the offset is NOT what separates the two sets — the `-Dnn` suffix is.
+    ///
+    /// Pinned because the comment on [`generate_distractors`] used to claim the
+    /// opposite, and a reader who believed it might drop the suffix as
+    /// redundant. If the pools are ever genuinely made disjoint, this test
+    /// should fail and be deleted along with the note it guards.
+    ///
+    /// The count is measured by intersecting the names in the generated
+    /// distractor strings with the names in the generated questions, so it
+    /// moves when the name-drawing arithmetic moves.
     #[test]
-    fn requires_synthesis_is_true() {
-        assert!(ParaphraseStressBenchmark.requires_synthesis());
+    fn distractor_names_overlap_the_answer_prefix() {
+        let triples = generate_triples();
+        let distractors = generate_distractors();
+
+        // Every distractor carries the suffix that keeps its entity token
+        // distinct from the bare name — and the overlap count below reads the
+        // bare name back out through that suffix, so this has to hold first.
+        for (i, distractor) in distractors.iter().enumerate() {
+            assert!(
+                distractor.contains(&format!("-D{i:02}")),
+                "distractor {i} lost its disambiguating suffix: {distractor:?}",
+            );
+        }
+
+        // The names the questions actually ask about, read off the GENERATED
+        // question text. This test used to assert `answer_count == 39` and
+        // `NAMES.len() == 48` and then recompute the wraparound from those two,
+        // which made 31 arithmetically forced: the test never looked at what
+        // `generate_distractors` does, and dropping its offset entirely left
+        // it passing.
+        //
+        // Split on every non-alphanumeric character rather than on whitespace,
+        // because two families ask "What is {name}'s job?" and a whitespace
+        // token of `Maria's` matches no pool name — that silently drops 13 of
+        // the 39 and the length assertion below is what catches it.
+        let answer_names: HashSet<&str> = triples
+            .iter()
+            .flat_map(|t| t.question.split(|c: char| !c.is_alphanumeric()))
+            .filter(|w| NAMES.contains(w))
+            .collect();
+        assert_eq!(
+            answer_names.len(),
+            triples.len(),
+            "each triple contributes its own name, so the sets are comparable",
+        );
+
+        let mut overlapping = 0_usize;
+        for (i, distractor) in distractors.iter().enumerate() {
+            let suffix = format!("-D{i:02}");
+            let entity = distractor
+                .split_whitespace()
+                .find(|word| word.contains(suffix.as_str()))
+                .expect("the suffix loop above proved every distractor has one");
+            if answer_names.contains(entity.trim_end_matches(suffix.as_str())) {
+                overlapping += 1;
+            }
+        }
+        assert_eq!(
+            overlapping,
+            31,
+            "31 of the {} distractors draw a name a question is also about",
+            distractors.len(),
+        );
     }
 }

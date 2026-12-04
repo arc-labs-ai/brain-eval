@@ -26,7 +26,8 @@ use std::net::SocketAddr;
 use brain_db_sdk::wire::types::{MemoryKindWire, RecallTraceFilterChain};
 use brain_db_sdk::{EncodeBuilder, RecallBuilder};
 
-use super::super::{hex16, ScenarioOutcome};
+use super::super::ScenarioOutcome;
+use crate::blackbox::marker::hex16;
 use crate::client::harness::{BrainEvalHarness, HarnessError};
 
 const NAME: &str = "tg_read_introspection";

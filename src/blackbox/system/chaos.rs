@@ -64,7 +64,7 @@ pub async fn kill_during_write(opts: DockerServerOpts) -> ScenarioOutcome {
 async fn run(opts: DockerServerOpts, _volume: &str) -> Result<ScenarioOutcome, String> {
     // One space id for the whole run → one shard slice on the volume.
     let space_id = new_id();
-    let marker = format!("chaos-{}", super::hex16(space_id));
+    let marker = format!("chaos-{}", crate::blackbox::marker::hex16(space_id));
     let mut acked: Vec<(u128, String)> = Vec::new();
     let mut next_index = 0usize;
 
@@ -191,7 +191,7 @@ async fn write_until_dead(
 /// Count how many of `acked` are still in the durable store after restart.
 ///
 /// Reads MEMORY_LIST rather than RECALL — see
-/// [`super::durable_active_memory_ids`] for why that distinction is the whole
+/// [`super::support::durable_active_memory_ids`] for why that distinction is the whole
 /// point of this scenario.
 async fn count_survivors(
     endpoint: SocketAddr,
@@ -202,7 +202,7 @@ async fn count_survivors(
     let client = BrainClient::connect_with(endpoint, client_config(token))
         .await
         .map_err(|e| e.to_string())?;
-    let present = super::durable_active_memory_ids(&client, marker).await?;
+    let present = super::support::durable_active_memory_ids(&client, marker).await?;
     let survived = acked.iter().filter(|(id, _)| present.contains(id)).count();
     let _ = client.close().await;
     Ok(survived)

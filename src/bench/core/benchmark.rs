@@ -4,14 +4,19 @@
 //! so adding a new dataset is mechanical: define a struct, implement
 //! the trait, drop it into `src/datasets/`.
 
-use std::path::Path;
+use std::collections::BTreeMap;
+use std::path::{Path, PathBuf};
 
 use crate::bench::core::instance::EvalInstance;
+use crate::bench::score::metrics::SignalMetric;
 
 /// Errors that surface during dataset loading or benchmark execution.
 #[derive(Debug, thiserror::Error)]
 #[non_exhaustive]
 pub enum EvalError {
+    /// Filesystem or execution failure with its original typed cause.
+    #[error("I/O error: {0}")]
+    Io(#[from] std::io::Error),
     /// The dataset file or directory was not found.
     #[error("dataset file not found: {path}")]
     DatasetNotFound {
@@ -37,6 +42,9 @@ pub enum EvalError {
     /// Generic pipeline failure with a free-text description.
     #[error("pipeline error: {0}")]
     Pipeline(String),
+    /// The run cannot produce a meaningful benchmark result.
+    #[error("not a result: {0}")]
+    NotAResult(String),
 }
 
 /// A benchmark dataset that can be loaded and evaluated.
@@ -55,6 +63,11 @@ pub trait Benchmark: Send + Sync {
     /// URL to the paper or dataset repository.
     fn url(&self) -> &'static str;
 
+    /// Retrieval metric that carries this benchmark's primary signal.
+    fn signal_metric(&self) -> SignalMetric {
+        SignalMetric::ContextRecall
+    }
+
     /// Load all evaluation instances from `datasets_dir`.
     ///
     /// # Errors
@@ -63,11 +76,21 @@ pub trait Benchmark: Send + Sync {
     /// is missing, [`EvalError::ParseError`] when it can't be parsed.
     fn load(&self, datasets_dir: &Path) -> Result<Vec<EvalInstance>, EvalError>;
 
-    /// When `true`, the runner calls an LLM to synthesize the answer
-    /// from retrieved memories instead of concatenating them. Requires
-    /// the `live-llm` feature; defaults to `false`.
-    fn requires_synthesis(&self) -> bool {
-        false
+    /// Return the source files whose bytes define this dataset. Compiled-in
+    /// benchmarks return no files and are fingerprinted from their loaded rows.
+    fn dataset_files(&self, _datasets_dir: &Path) -> Vec<PathBuf> {
+        Vec::new()
+    }
+
+    /// Dataset-native category counts, when the loader has preserved them.
+    fn category_counts(&self, instances: &[EvalInstance]) -> BTreeMap<String, usize> {
+        let mut counts = BTreeMap::new();
+        for instance in instances {
+            if let Some(category) = &instance.dataset_category {
+                *counts.entry(category.clone()).or_insert(0) += 1;
+            }
+        }
+        counts
     }
 
     /// When `true` (the default), the runner refuses to start unless

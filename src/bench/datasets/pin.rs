@@ -46,7 +46,7 @@ fn instance_digest(inst: &EvalInstance) -> [u8; 32] {
     h.update(b"\x1f");
     h.update(inst.answer.as_bytes());
     h.update(b"\x1f");
-    for session in &inst.sessions {
+    for session in inst.sessions.iter() {
         for turn in &session.turns {
             h.update(turn.role.as_bytes());
             h.update(b"\x1e");
@@ -229,7 +229,8 @@ pub fn contamination_report(instances: &[EvalInstance]) -> ContaminationReport {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::bench::core::instance::{EvalInstance, QuestionType, Session, TurnRecord};
+    use crate::bench::core::instance::{EvalInstance, QuestionType, Session};
+    use crate::client::turn::TurnRecord;
 
     fn turn(role: &str, content: &str) -> TurnRecord {
         TurnRecord {
@@ -245,11 +246,13 @@ mod tests {
             question: q.to_owned(),
             answer: a.to_owned(),
             question_type: QuestionType::SingleHop,
+            dataset_category: None,
             conversation_id: Some("c1".to_owned()),
             sessions: vec![Session {
                 session_id: "s1".to_owned(),
                 turns: vec![turn("user", context)],
-            }],
+            }]
+            .into(),
         }
     }
 

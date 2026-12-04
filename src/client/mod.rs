@@ -9,22 +9,30 @@
 //! - [`admin`]   — a bare-HTTP client for the operator admin plane
 //!   (audit / rebuild routes the SDK does not surface).
 //! - [`harness`] — a connected client + convenience ENCODE/RECALL helpers.
+//! - [`clamp_top_k`] and [`MAX_RECALL_RESULTS`] — the server's RECALL cap,
+//!   applied before recording the configured request depth.
 //! - [`metrics`] — Prometheus `/metrics` scraping.
 //! - [`server`]  — Docker-managed `brain-server` lifecycle.
+//! - [`turn`]    — [`turn::TurnRecord`], the one conversation turn every
+//!   surface writes into the harness.
 
 pub mod admin;
 pub mod auth;
 pub mod drain;
 pub mod harness;
+mod limits;
 mod llm_credential;
 pub mod metrics;
 pub mod server;
+pub mod turn;
 
 pub use admin::{AdminClient, AdminError, AdminResponse};
 pub use auth::{KeyMinter, MintError, Secret};
 pub use harness::{BrainEvalHarness, HarnessError, IngestOutcome, RecallOutcome};
+pub use limits::{clamp_top_k, MAX_RECALL_RESULTS};
 pub use llm_credential::{
     CredentialError, CredentialRegistrar, NamespaceLlmCredential, ProviderDialect,
 };
 pub use metrics::{PrometheusMetrics, DEFAULT_METRICS_PORT, ENV_METRICS_PORT};
 pub use server::{remove_volume, DockerServerOpts, ServerError, ServerHandle};
+pub use turn::TurnRecord;

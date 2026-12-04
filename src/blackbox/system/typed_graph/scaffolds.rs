@@ -45,14 +45,16 @@ use std::net::SocketAddr;
 
 use brain_db_sdk::new_id;
 use brain_db_sdk::wire::types::{
-    EntityCreateRequest, EntityResolveRequest, EvidenceRefWire, SchemaScope, SchemaUploadRequest,
+    EntityResolveRequest, EvidenceRefWire, SchemaScope, SchemaUploadRequest,
     StatementCreateRequest, StatementGetRequest, StatementKindWire, StatementListRequest,
     StatementObjectWire, StatementValueWire,
 };
 use brain_db_sdk::{EncodeBuilder, RecallBuilder};
 
-use super::super::{hex16, ScenarioOutcome};
+use super::super::ScenarioOutcome;
+use super::make_person;
 use super::PERSON_TYPE_ID;
+use crate::blackbox::marker::{hex16, unix_nanos_now};
 use crate::client::harness::{BrainEvalHarness, HarnessError};
 
 /// Run every deferred scaffold against `endpoint`. Sibling of
@@ -67,29 +69,6 @@ pub async fn run_typed_graph_scaffolds(endpoint: SocketAddr) -> Vec<ScenarioOutc
         extraction_tier_observe(endpoint).await,
         extraction_guardrails_observe(endpoint).await,
     ]
-}
-
-fn unix_nanos_now() -> u64 {
-    use std::time::{SystemTime, UNIX_EPOCH};
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| u64::try_from(d.as_nanos()).unwrap_or(u64::MAX))
-        .unwrap_or(0)
-}
-
-async fn make_person(h: &BrainEvalHarness, canonical: &str) -> Result<[u8; 16], HarnessError> {
-    Ok(h.client()
-        .create_entity(&EntityCreateRequest {
-            session_id: 0,
-            entity_type_id: PERSON_TYPE_ID,
-            canonical_name: canonical.to_string(),
-            aliases: Vec::new(),
-            attributes_blob: Vec::new(),
-            request_id: new_id(),
-            act_as: None,
-        })
-        .await?
-        .entity_id)
 }
 
 // ---------------------------------------------------------------------------
@@ -589,4 +568,33 @@ async fn run_guard(endpoint: SocketAddr) -> Result<ScenarioOutcome, HarnessError
          extracted triples are schema-conformant and carry no injected control requires \
          inspecting the extracted graph against the active schema (confirm live).",
     ))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Each scaffold is identified in a report by its name alone, and a live
+    /// run prints all six together: two sharing a name would be
+    /// indistinguishable in the output the observation is read from.
+    #[test]
+    fn scaffold_names_are_distinct() {
+        let names = [T_SCHEMA, T_CONTRA, T_FUZZY, T_CONF, T_EXTRACT, T_GUARD];
+        let mut sorted: Vec<&str> = names.to_vec();
+        sorted.sort_unstable();
+        sorted.dedup();
+        assert_eq!(sorted.len(), names.len());
+    }
+
+    /// The `tg_scaffold_` prefix is what separates an advisory observation
+    /// from a gated typed-graph scenario in a report line.
+    #[test]
+    fn every_scaffold_name_carries_the_scaffold_prefix() {
+        for name in [T_SCHEMA, T_CONTRA, T_FUZZY, T_CONF, T_EXTRACT, T_GUARD] {
+            assert!(
+                name.starts_with("tg_scaffold_"),
+                "{name} is not marked as a scaffold"
+            );
+        }
+    }
 }

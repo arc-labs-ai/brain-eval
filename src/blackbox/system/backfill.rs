@@ -22,7 +22,9 @@ use std::net::SocketAddr;
 
 use brain_db_sdk::EncodeBuilder;
 
-use super::{hex16, ScenarioOutcome};
+use super::support::snippet;
+use super::ScenarioOutcome;
+use crate::blackbox::marker::hex16;
 use crate::client::admin::{AdminClient, AdminError};
 use crate::client::harness::{BrainEvalHarness, HarnessError};
 
@@ -317,11 +319,6 @@ fn parse_backfill_cancel(body: &str, expected_id: &str) -> Result<usize, String>
         }
     }
     Ok(cancelled.len())
-}
-
-/// First 200 chars of a body, for error messages.
-fn snippet(s: &str) -> String {
-    s.chars().take(200).collect()
 }
 
 #[cfg(test)]

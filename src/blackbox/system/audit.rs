@@ -26,6 +26,7 @@ use std::time::Duration;
 
 use brain_db_sdk::EncodeBuilder;
 
+use super::support::snippet;
 use super::ScenarioOutcome;
 use crate::client::admin::{AdminClient, AdminError};
 use crate::client::harness::{BrainEvalHarness, HarnessError};
@@ -216,11 +217,6 @@ fn count_rows(body: &str, expected_kind: &str) -> Result<usize, String> {
         .and_then(serde_json::Value::as_array)
         .ok_or_else(|| "missing array field \"rows\"".to_string())?;
     Ok(rows.len())
-}
-
-/// First 200 chars of a body, for error messages.
-fn snippet(s: &str) -> String {
-    s.chars().take(200).collect()
 }
 
 #[cfg(test)]

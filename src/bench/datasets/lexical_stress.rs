@@ -24,9 +24,12 @@
 //! `no_token_overlap` test guards against exactly that.
 
 use std::path::Path;
+use std::sync::Arc;
 
 use crate::bench::core::benchmark::{Benchmark, EvalError};
-use crate::bench::core::instance::{EvalInstance, QuestionType, Session, TurnRecord};
+use crate::bench::core::instance::{EvalInstance, QuestionType, Session};
+use crate::bench::score::metrics::SignalMetric;
+use crate::client::turn::TurnRecord;
 
 /// Compiled-in lexical-stress benchmark.
 pub struct LexicalStressBenchmark;
@@ -145,6 +148,11 @@ impl LexicalStressBenchmark {
 }
 
 impl Benchmark for LexicalStressBenchmark {
+    /// Answers are entailed, never quoted, so no gold string is a verbatim
+    /// substring of the memory that stores it.
+    fn signal_metric(&self) -> SignalMetric {
+        SignalMetric::ContextRecall
+    }
     fn id(&self) -> &'static str {
         "lexical-stress"
     }
@@ -161,14 +169,8 @@ impl Benchmark for LexicalStressBenchmark {
         false
     }
 
-    /// Answers are entailed, never quoted, so the heuristic top-K
-    /// concatenation would never produce them — synthesis is required.
-    fn requires_synthesis(&self) -> bool {
-        true
-    }
-
     fn load(&self, _datasets_dir: &Path) -> Result<Vec<EvalInstance>, EvalError> {
-        let session = Self::corpus_session();
+        let sessions: Arc<[Session]> = vec![Self::corpus_session()].into();
         let instances = CASES
             .iter()
             .map(|(qid, _memory, question, gold, qtype)| EvalInstance {
@@ -176,8 +178,9 @@ impl Benchmark for LexicalStressBenchmark {
                 question: (*question).to_owned(),
                 answer: (*gold).to_owned(),
                 question_type: *qtype,
+                dataset_category: None,
                 conversation_id: Some(CONVERSATION_ID.to_owned()),
-                sessions: vec![session.clone()],
+                sessions: Arc::clone(&sessions),
             })
             .collect();
         Ok(instances)
@@ -187,6 +190,19 @@ impl Benchmark for LexicalStressBenchmark {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn questions_share_one_session_allocation() {
+        let instances = LexicalStressBenchmark.load(Path::new(".")).expect("load");
+        assert!(instances.len() > 1);
+        for instance in &instances[1..] {
+            assert!(Arc::ptr_eq(&instances[0].sessions, &instance.sessions));
+            assert_eq!(
+                instances[0].sessions[0].turns[0].content.as_ptr(),
+                instance.sessions[0].turns[0].content.as_ptr()
+            );
+        }
+    }
     use std::collections::HashSet;
 
     /// Generic words that don't count as "content" overlap — they carry
@@ -260,7 +276,10 @@ mod tests {
     }
 
     #[test]
-    fn requires_synthesis_is_true() {
-        assert!(LexicalStressBenchmark.requires_synthesis());
+    fn no_overlap_declares_context_recall_as_signal() {
+        assert_eq!(
+            LexicalStressBenchmark.signal_metric(),
+            SignalMetric::ContextRecall
+        );
     }
 }

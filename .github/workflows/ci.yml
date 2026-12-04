@@ -14,9 +14,9 @@ concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
   cancel-in-progress: true
 
-# Least-privilege default: both jobs only ever check out code (the `live`
-# job's cross-repo checkouts use their own explicit token). Neither needs
-# to write anything back to GitHub.
+# Least-privilege default: both jobs only ever check out code (the cross-repo
+# checkouts use their own explicit token). Neither needs to write anything
+# back to GitHub.
 permissions:
   contents: read
 
@@ -31,13 +31,23 @@ jobs:
     runs-on: ubuntu-26.04
     timeout-minutes: 20
     steps:
-      # brain-eval depends only on the published `brain-db-sdk` from
-      # crates.io — no `[patch.crates-io]`, so no sibling SDK checkout is
-      # needed and this job exercises exactly what a bare clone builds.
       - name: Checkout brain-eval
         uses: actions/checkout@v7
         with:
           path: brain-eval
+
+      - name: Test BEAM converter (stdlib)
+        working-directory: brain-eval
+        run: python3 -I scripts/test_convert_beam.py --scratch "$RUNNER_TEMP/beam-converter-tests" -v
+
+      - name: Checkout matching SDK
+        uses: actions/checkout@v7
+        with:
+          repository: arc-labs-ai/brain-sdk
+          ref: 2e0633397261f8c3d12008baaba29f60bba8c6d2
+          path: brain-sdk
+          token: ${{ secrets.BRAIN_REPO_TOKEN || github.token }}
+
 
       - name: Install Rust
         uses: dtolnay/rust-toolchain@stable
@@ -54,11 +64,29 @@ jobs:
 
       - name: Build
         working-directory: brain-eval
-        run: cargo build --all-targets
+        run: cargo build --locked --all-targets
 
       - name: Clippy
         working-directory: brain-eval
-        run: cargo clippy --all-targets -- -D warnings
+        run: cargo clippy --locked --all-targets -- -D warnings
+
+      # The steps above compile the default feature set only, and `cargo doc`
+      # below expands `--all-features` without typechecking function bodies.
+      # So nothing here ever compiled the `live-llm` arms — the LLM judge, the
+      # answer synthesizer, and the token accounting behind them — under the
+      # type checker or clippy, and nothing ran their tests.
+      #
+      # Those tests need no provider: every one of them grades a recorded
+      # reply or drives a closure, and `LlmJudge::from_env` /
+      # `LlmSynthesizer::from_env` return `None` without a key, so no step
+      # here dials an API or needs a secret.
+      - name: Build (live-llm)
+        working-directory: brain-eval
+        run: cargo build --locked --all-targets --all-features
+
+      - name: Clippy (live-llm)
+        working-directory: brain-eval
+        run: cargo clippy --locked --all-targets --all-features -- -D warnings
 
       # docs.rs is where a reader meets this crate and no job invoked rustdoc,
       # so nothing noticed when its links rotted — eight warnings had
@@ -67,23 +95,24 @@ jobs:
       # without which those levels cannot fire.
       - name: Docs (rustdoc links resolve)
         working-directory: brain-eval
-        run: cargo doc --no-deps --all-features
+        run: cargo doc --locked --no-deps --all-features
 
       - name: Test (no-server)
         working-directory: brain-eval
         run: |
-          cargo nextest run
-          cargo test --doc
+          cargo nextest run --locked
+          cargo test --locked --doc
 
-      # Nothing audited dependencies. This crate mints data-plane keys and
-      # talks to a real server, and the sibling SDK, MCP and edge repos all
-      # gate this; here it was the one missing check.
-      #
-      # `cargo audit` exits non-zero on a *vulnerability* and only warns on
-      # `unsound`/`unmaintained`, which is what is wanted: the tree carries two
-      # unsoundness warnings (anyhow's `Error::downcast_mut` and tokio's
-      # `AsyncFd::new`) that no released version fixes yet, and failing on them
-      # would mean pinning the gate open from day one.
+      # The 12 judge-reply parsers in `bench::score::llm_judge` exist only in
+      # a `live-llm` build and are reachable from no other feature set.
+      - name: Test (live-llm, no-server)
+        working-directory: brain-eval
+        run: |
+          cargo nextest run --locked --all-features
+          cargo test --locked --doc --all-features
+
+      # Dependency vulnerabilities fail this gate. Informational unsound or
+      # unmaintained notices remain warnings; keep the audit output visible.
       - name: Install cargo-audit
         uses: taiki-e/install-action@v2
         with:
@@ -111,14 +140,23 @@ jobs:
         uses: actions/checkout@v7
         with:
           path: brain-eval
-      # The server image is built from the brain repo's Dockerfile. If brain
-      # is private, set a repo-scoped PAT in the `BRAIN_REPO_TOKEN` secret;
-      # for a public repo the default checkout suffices.
-      - name: Checkout brain (server, for the image build + model bootstrap)
+
+      - name: Checkout matching SDK
+        uses: actions/checkout@v7
+        with:
+          repository: arc-labs-ai/brain-sdk
+          ref: 2e0633397261f8c3d12008baaba29f60bba8c6d2
+          path: brain-sdk
+          token: ${{ secrets.BRAIN_REPO_TOKEN || github.token }}
+
+      # Cross-repository checkouts need read access through BRAIN_REPO_TOKEN
+      # when the matching repositories are private.
+      - name: Checkout matching brain-db (server and model bootstrap)
         uses: actions/checkout@v7
         with:
           repository: arc-labs-ai/brain-db
-          path: brain
+          ref: 5d28910aa30b24017d78dbfa640d074a6c3770ff
+          path: brain-db
           token: ${{ secrets.BRAIN_REPO_TOKEN || github.token }}
 
       - name: Install Rust
@@ -138,11 +176,11 @@ jobs:
         uses: actions/cache@v4
         with:
           path: ~/.local/share/brain/models
-          key: brain-models-${{ hashFiles('brain/.devcontainer/bootstrap-model.sh') }}
+          key: brain-models-${{ hashFiles('brain-db/.devcontainer/bootstrap-model.sh') }}
       - name: Provision models
         run: |
-          chmod +x brain/.devcontainer/bootstrap-model.sh
-          brain/.devcontainer/bootstrap-model.sh
+          chmod +x brain-db/.devcontainer/bootstrap-model.sh
+          brain-db/.devcontainer/bootstrap-model.sh
       - name: Load models into the brain-models volume
         run: |
           docker volume create brain-models
@@ -156,7 +194,7 @@ jobs:
       - name: Build brain:latest
         uses: docker/build-push-action@v7
         with:
-          context: brain
+          context: brain-db
           load: true
           tags: brain:latest
           cache-from: type=gha
@@ -174,6 +212,18 @@ jobs:
               ;;
           esac
 
+      - name: Require the namespace LLM credential
+        env:
+          BRAIN__LLM__API_KEY: ${{ secrets.BRAIN_LLM_API_KEY }}
+        run: |
+          case "${BRAIN__LLM__API_KEY-}" in
+            *[![:space:]]*) ;;
+            *)
+              echo "::error::Set the BRAIN_LLM_API_KEY repository secret for namespace credential registration."
+              exit 1
+              ;;
+          esac
+
       - name: Live acceptance gates
         working-directory: brain-eval
         env:
@@ -183,7 +233,7 @@ jobs:
           BRAIN__LLM__MODEL: ${{ vars.BRAIN_LLM_MODEL }}
         # The `live` profile pins test-threads=1 (each test boots its own
         # container). --run-ignored ignored-only selects exactly the live tests.
-        run: cargo nextest run --release --profile live --run-ignored ignored-only --no-capture
+        run: cargo nextest run --locked --release --profile live --run-ignored ignored-only --no-capture
 
       - name: Clean up docker
         if: always()

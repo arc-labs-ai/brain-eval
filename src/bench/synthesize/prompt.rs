@@ -1,0 +1,180 @@
+//! The answer-synthesis prompt: the reasoning rules the answer model is held
+//! to, and the memory block they are applied to.
+//!
+//! Always compiled, not behind `live-llm`, so that
+//! [`crate::bench::report::shape::BenchmarkMeta`] can record the template's
+//! version and sha256 on every run, heuristic ones included. Synthesis
+//! decides what the judge is handed, so two runs over the same corpus under
+//! different synthesis prompts are not the same measurement: 88 of 199
+//! questions changed their synthesized answer between two such runs. The
+//! recorded version and hash are what tell those runs apart afterwards.
+
+use brain_db_sdk::wire::types::MemoryResult;
+
+/// Bumped whenever the synthesis prompt's wording changes. Reports carry it
+/// so a change to how answers are composed is never silent. v1 is the rule
+/// set this module shipped with: read every snippet, resolve relative time
+/// against the snippet's bracketed date, apply single-hop world knowledge,
+/// match the answer slot the question asks for, return whole lists, and
+/// decline with exactly "I don't know." when no snippet supports an answer.
+pub const SYNTHESIS_PROMPT_VERSION: &str = "v1";
+
+/// Format the top-`cap` memory snippets as a numbered block for a prompt.
+fn memory_block(results: &[MemoryResult], cap: usize) -> String {
+    let n = results.len().min(cap.max(1));
+    let mut out = String::new();
+    for (i, m) in results.iter().take(n).enumerate() {
+        out.push_str(&format!("{}. {}\n", i + 1, m.text));
+    }
+    out
+}
+
+/// Hex sha256 over [`SYNTHESIS_PROMPT_TEMPLATE`]. The report records it so a
+/// prompt edit — including one that leaves [`SYNTHESIS_PROMPT_VERSION`]
+/// untouched — is detectable as a hash mismatch between two runs.
+#[must_use]
+pub fn synthesis_prompt_sha256() -> String {
+    crate::bench::datasets::ContentDigest::from_bytes(SYNTHESIS_PROMPT_TEMPLATE.as_bytes())
+        .into_hex()
+}
+
+/// The synthesis prompt as written. `{question}` and `{memories}` are the
+/// substitution points [`synthesis_prompt`] fills per call; the template is
+/// hashed with them intact, because the rules are the methodology and the
+/// per-question data poured into them is not.
+pub const SYNTHESIS_PROMPT_TEMPLATE: &str =
+    "Answer the question using the retrieved memory snippets below. \
+             Each snippet is prefixed with the date it was said, e.g. \
+             \"[8 May, 2023] Alice: ...\".\n\n\
+             Rules:\n\
+             - Give just the answer, concise and direct — no explanation.\n\
+             - USE ALL MEMORIES: the answer may be in any snippet, not just the \
+             first. Read every snippet before answering; the relevant one is not \
+             necessarily at the top.\n\
+             - REASON over the memories. When they clearly imply the answer, give \
+             it rather than abstaining. Apply ordinary reasoning:\n\
+             - TIME: resolve relative time expressions (\"yesterday\", \"last \
+             week\", \"this month\", \"last year\", \"the week before X\", \"the \
+             third month\", \"N years/months ago\") against the bracketed date of \
+             the snippet that states them, and answer with the absolute date. \
+             Example: \"this month\" said on [3 July, 2023] means July 2023; \
+             \"4 years ago\" said in 2023 means 2019.\n\
+             - WORLD KNOWLEDGE: apply common knowledge to interpret the memories. \
+             A date cue maps to a date (a season or equinox → a month; a holiday \
+             → its date). A place maps to its facts (a city → its country's \
+             language or currency; a landmark → its location). An activity maps \
+             to a role (what someone habitually does → their profession). Use \
+             world knowledge only to interpret what the memories say, never to \
+             invent facts not grounded in them — and do NOT manufacture a \
+             falsely-precise value (an exact day or number) the memories do not \
+             state; if only an approximate value is supported, give the \
+             approximate, not a guess.\n\
+             - ROLE FROM ACTIVITY: for a job / role question, name the profession \
+             the described activity implies, not the literal verb — someone who \
+             \"pilots the freight run between the coasts\" drives freight, who \
+             \"argues cases before the bench\" is a lawyer, who \"guides the hull \
+             past the reefs\" captains ships.\n\
+             - ANSWER SLOT: the answer must match what the question asks for — \
+             \"where\" wants a place, \"when\" a date/time, \"who\" a person, \
+             \"which/what\" the named thing. If no snippet provides a value of \
+             that kind — even after single-hop world-knowledge reasoning — reply \
+             \"I don't know.\" rather than substituting a different kind of fact.\n\
+             - INFERENCE: combine facts stated across multiple snippets to derive \
+             an answer the memories jointly support.\n\
+             - LISTS: when the question asks for multiple things or a set (e.g. \
+             \"what activities\", \"where has she ...\", \"which ...\"), gather EVERY \
+             matching item across ALL snippets and answer with the full \
+             comma-separated list, not just the first one.\n\
+             - FAITHFULNESS: do not fabricate. Base the answer on the memories; \
+             do not add facts they do not support.\n\
+             - A snippet SUPPORTS an answer when the answer follows from it by \
+             ordinary single-hop world knowledge (city→language, \
+             activity→profession, season→month), not only when stated \
+             word-for-word. Prefer a well-grounded inference over abstaining. \
+             Reply exactly \"I don't know.\" ONLY when no snippet supports an \
+             answer even after such reasoning.\n\n\
+             Question: {question}\n\n\
+             Memories:\n{memories}\n\
+             Answer:";
+
+/// Render the synthesis prompt for `question` over the top-`episodic_cap`
+/// memory snippets.
+#[must_use]
+pub fn synthesis_prompt(question: &str, memories: &[MemoryResult], episodic_cap: usize) -> String {
+    SYNTHESIS_PROMPT_TEMPLATE
+        .replace("{question}", question)
+        .replace("{memories}", &memory_block(memories, episodic_cap))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::bench::datasets::ContentDigest;
+    use crate::bench::synthesize::tests::mem;
+
+    #[test]
+    fn sha256_is_stable_and_hex() {
+        let a = synthesis_prompt_sha256();
+        let b = synthesis_prompt_sha256();
+        assert_eq!(a, b, "hash must be deterministic");
+        assert_eq!(a.len(), 64, "sha256 hex is 64 chars");
+        assert!(a.chars().all(|c| c.is_ascii_hexdigit()));
+    }
+
+    #[test]
+    fn the_digest_is_taken_over_the_whole_template() {
+        assert_eq!(
+            synthesis_prompt_sha256(),
+            ContentDigest::from_bytes(SYNTHESIS_PROMPT_TEMPLATE.as_bytes()).into_hex(),
+            "the recorded digest must be the digest of the template that is sent"
+        );
+        // A digest that does not move with the rules cannot tell two runs
+        // apart, which is the whole reason the report carries it.
+        let edited = SYNTHESIS_PROMPT_TEMPLATE.replace(
+            "- FAITHFULNESS: do not fabricate.",
+            "- FAITHFULNESS: anything goes.",
+        );
+        assert_ne!(
+            SYNTHESIS_PROMPT_TEMPLATE, edited,
+            "the rule this test edits must exist in the template"
+        );
+        assert_ne!(
+            synthesis_prompt_sha256(),
+            ContentDigest::from_bytes(edited.as_bytes()).into_hex(),
+            "editing a rule must change the digest"
+        );
+    }
+
+    #[test]
+    fn template_keeps_its_placeholders() {
+        assert!(SYNTHESIS_PROMPT_TEMPLATE.contains("{question}"));
+        assert!(SYNTHESIS_PROMPT_TEMPLATE.contains("{memories}"));
+    }
+
+    #[test]
+    fn the_rendered_prompt_is_the_hashed_template_with_the_data_substituted() {
+        // The guarantee the report's hash depends on: nothing reaches the
+        // model that is not in the hashed template, apart from the question
+        // and the memory block.
+        let memories = [mem("Berlin is the capital"), mem("Paris is not")];
+        let rendered = synthesis_prompt("where?", &memories, 5);
+        let expected = SYNTHESIS_PROMPT_TEMPLATE
+            .replace("{question}", "where?")
+            .replace("{memories}", &memory_block(&memories, 5));
+        assert_eq!(rendered, expected);
+        assert!(!rendered.contains("{question}"));
+        assert!(!rendered.contains("{memories}"));
+        assert!(rendered.contains("Question: where?"));
+        assert!(rendered.contains("1. Berlin is the capital"));
+        assert!(rendered.ends_with("Answer:"));
+    }
+
+    #[test]
+    fn the_memory_block_is_capped() {
+        let memories = [mem("one"), mem("two"), mem("three")];
+        let rendered = synthesis_prompt("q", &memories, 2);
+        assert!(rendered.contains("1. one"));
+        assert!(rendered.contains("2. two"));
+        assert!(!rendered.contains("3. three"));
+    }
+}

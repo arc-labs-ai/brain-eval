@@ -17,6 +17,7 @@
 
 use brain_db_sdk::{BrainClient, EncodeBuilder, RecallBuilder};
 
+use crate::client::clamp_top_k;
 use crate::client::harness::HarnessError;
 
 /// Targets the substrate commits to (default-tuned index).
@@ -26,10 +27,12 @@ pub struct RecallTargets {
     pub at_1: f64,
     /// Minimum acceptable recall@K.
     pub at_k: f64,
-    /// Advisory floor for MRR (mean reciprocal rank). Informative, not a
-    /// hard gate — see [`RecallQualityReport::pass`].
+    /// Advisory floor for MRR (mean reciprocal rank). Reported as a separate
+    /// verdict by [`RecallQualityReport::to_text`]; never gates
+    /// [`RecallQualityReport::pass`].
     pub mrr: f64,
-    /// Advisory floor for nDCG@K. Informative, not a hard gate.
+    /// Advisory floor for nDCG@K. Reported, never gated — as
+    /// [`mrr`](Self::mrr).
     pub ndcg: f64,
 }
 
@@ -81,18 +84,21 @@ impl RecallQualityReport {
         self.recall_at_1 >= self.target_at_1 && self.recall_at_k >= self.target_at_k
     }
 
-    /// True iff both advisory ranking floors (MRR, nDCG@K) are met. Purely
-    /// informative — not part of [`pass`](Self::pass).
+    /// True iff both advisory ranking floors (MRR, nDCG@K) are met. Reported
+    /// by [`to_text`](Self::to_text); never part of [`pass`](Self::pass), so
+    /// a ranking wobble is visible without failing the run.
     #[must_use]
     pub fn meets_ranking_advisories(&self) -> bool {
         self.mrr >= self.target_mrr && self.ndcg_at_k >= self.target_ndcg
     }
 
-    /// One-line human-readable summary.
+    /// One-line human-readable summary: the hard verdict from
+    /// [`pass`](Self::pass), then whether the advisory ranking floors were
+    /// met. The two are reported separately because only the first gates.
     #[must_use]
     pub fn to_text(&self) -> String {
         format!(
-            "recall quality ({} queries, top_k={}): recall@1 {:.3} (≥ {:.2})  recall@{} {:.3} (≥ {:.2})  MRR {:.3} (≥ {:.2}~)  nDCG@{} {:.3} (≥ {:.2}~)  [{}]",
+            "recall quality ({} queries, top_k={}): recall@1 {:.3} (≥ {:.2})  recall@{} {:.3} (≥ {:.2})  MRR {:.3} (≥ {:.2}~)  nDCG@{} {:.3} (≥ {:.2}~)  [{}]  ranking advisory {}",
             self.queries,
             self.top_k,
             self.recall_at_1,
@@ -106,6 +112,11 @@ impl RecallQualityReport {
             self.ndcg_at_k,
             self.target_ndcg,
             if self.pass() { "PASS" } else { "FAIL" },
+            if self.meets_ranking_advisories() {
+                "met"
+            } else {
+                "MISSED (reported, not gated)"
+            },
         )
     }
 }
@@ -166,6 +177,14 @@ pub async fn run_recall_quality(
     salt: &str,
     targets: &RecallTargets,
 ) -> Result<RecallQualityReport, HarnessError> {
+    // An over-cap `top_k` is CLAMPED by the server, not refused — the
+    // `TopKOutOfRange` refusal was deleted. Clamping here too is what keeps
+    // the report honest: this one value labels `recall@K` / `nDCG@K` and
+    // sizes the ideal DCG, so an unclamped `k` would advertise a cut-off the
+    // server never applied and understate recall with no error raised.
+    // `0` means "server default" and passes through untouched.
+    let top_k = clamp_top_k(top_k);
+
     // Encode N memories, each carrying its own nonce. ENCODE acks on the
     // durable WAL sync (`WaitMode::Ack`) *before* async derivation runs, so a
     // plain encode-then-recall races the index: the just-written vector may not
@@ -344,5 +363,39 @@ mod tests {
         r.ndcg_at_k = 0.80;
         assert!(r.pass());
         assert!(!r.meets_ranking_advisories());
+    }
+
+    /// The MRR / nDCG floors are reported, so the report carries a verdict
+    /// against them — the "right memory in top-K but never #1" regression
+    /// the two metrics exist to catch is only caught if a reader is told the
+    /// floor was missed. That verdict is rendered beside the hard one and
+    /// moves independently of it: neither can be read off the other.
+    #[test]
+    fn to_text_reports_the_advisory_verdict_beside_the_hard_one() {
+        let mut r = report(0.98, 0.96);
+        let both_met = r.to_text();
+        assert!(both_met.contains("[PASS]"), "{both_met}");
+        assert!(both_met.contains("ranking advisory met"), "{both_met}");
+
+        // Hard gate met, advisory floors missed.
+        r.mrr = 0.80;
+        r.ndcg_at_k = 0.80;
+        let advisory_missed = r.to_text();
+        assert!(advisory_missed.contains("[PASS]"), "{advisory_missed}");
+        assert!(
+            advisory_missed.contains("ranking advisory MISSED (reported, not gated)"),
+            "{advisory_missed}"
+        );
+
+        // Hard gate missed, advisory floors met — the other direction.
+        let mut r = report(0.90, 0.96);
+        r.mrr = 0.99;
+        r.ndcg_at_k = 0.99;
+        let hard_failed = r.to_text();
+        assert!(hard_failed.contains("[FAIL]"), "{hard_failed}");
+        assert!(
+            hard_failed.contains("ranking advisory met"),
+            "{hard_failed}"
+        );
     }
 }

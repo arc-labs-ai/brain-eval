@@ -15,7 +15,7 @@ use brain_db_sdk::wire::types::{
 
 use super::super::ScenarioOutcome;
 use super::PERSON_TYPE_ID;
-use crate::blackbox::system::hex16;
+use crate::blackbox::marker::hex16;
 use crate::client::harness::{BrainEvalHarness, HarnessError};
 
 const NAME: &str = "tg_entity_lifecycle";

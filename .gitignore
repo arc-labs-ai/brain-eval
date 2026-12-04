@@ -21,7 +21,13 @@
 *~
 
 # reports
-reports/
+# `reports/*`, not `reports/`: git does not descend into an excluded
+# directory, so a negation below it would never be consulted. The run
+# artifacts are generated output and stay out; the index that says which
+# run is which, and what each one's numbers do and do not support, is
+# documentation the root README links to.
+reports/*
+!reports/README.md
 
 # OS noise
 .DS_Store

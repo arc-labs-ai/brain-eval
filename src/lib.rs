@@ -20,7 +20,7 @@
 //! | [`client`]    | Shared adapter layer: connects to and drives a `brain-server` (auth, harness, metrics, the Docker-managed server handle). Used by both surfaces below. |
 //! | [`mod@bench`] | Surface (A): per-question dataset benchmarking — datasets, scoring, reporting, run orchestration. |
 //! | [`blackbox`]  | Surface (B): whole-server black-box suites — scale/load, durability + chaos scenarios, the v1.0 acceptance gate, long-running soak. |
-//! | [`llm`] (feature `live-llm`) | Shared LLM HTTP client backing the `live-llm` judge + answer synthesis. |
+//! | [`llm`]      | Shared LLM HTTP client, compiled unconditionally: the runner and the server lifecycle resolve the configured model and its provider whether or not the `live-llm` feature is on. The feature gates the judge and answer synthesis. |
 //!
 //! ## Quick start
 //!
@@ -36,7 +36,10 @@
 //! let config = RunConfig::default_for(endpoint);
 //! let runner = EvalRunner::new(config, dmr_competitor_baselines);
 //! let report = runner.run(&DmrBenchmark).await?;
-//! println!("accuracy: {:.3}", report.metrics.accuracy);
+//! match report.metrics.accuracy {
+//!     Some(accuracy) => println!("accuracy: {accuracy:.3}"),
+//!     None => println!("accuracy: not measured"),
+//! }
 //! # Ok(()) }
 //! ```
 
@@ -57,6 +60,6 @@
 pub mod bench;
 pub mod blackbox;
 pub mod client;
-/// Shared LLM HTTP client for the `live-llm` synthesis + judge paths.
-#[cfg(feature = "live-llm")]
+/// Shared LLM configuration and HTTP client backing credential provisioning,
+/// the `live-llm` judge, and answer synthesis paths.
 pub mod llm;

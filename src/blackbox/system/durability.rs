@@ -54,7 +54,10 @@ async fn run_restart_recovery(
     // One space id, reused across the restart so the second connection
     // queries the same shard slice the first wrote to.
     let space_id = brain_db_sdk::new_id();
-    let marker = format!("recovery-marker-{}", super::hex16(space_id));
+    let marker = format!(
+        "recovery-marker-{}",
+        crate::blackbox::marker::hex16(space_id)
+    );
 
     {
         let h =
@@ -91,8 +94,8 @@ async fn run_restart_recovery(
         // async derivation a recall depends on, so asking RECALL whether a
         // write survived reports durable rows as lost — it failed here at
         // 24/25 against a server that had lost nothing. See
-        // [`super::durable_active_memory_ids`].
-        let hits = super::durable_active_memory_ids(h.client(), &marker)
+        // [`super::support::durable_active_memory_ids`].
+        let hits = super::support::durable_active_memory_ids(h.client(), &marker)
             .await
             .map_err(|e| format!("memory list after restart: {e}"))?
             .len();
@@ -161,7 +164,7 @@ async fn run_graceful_drain(
         .map_err(|e| format!("first boot: {e}"))?;
 
     let space_id = brain_db_sdk::new_id();
-    let marker = format!("drain-marker-{}", super::hex16(space_id));
+    let marker = format!("drain-marker-{}", crate::blackbox::marker::hex16(space_id));
     {
         let h =
             BrainEvalHarness::connect_minted(&server1.key_minter(), server1.endpoint(), space_id)

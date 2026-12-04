@@ -51,6 +51,7 @@ use brain_db_sdk::wire::types::{
 use brain_db_sdk::BrainError;
 
 use super::ScenarioOutcome;
+use crate::blackbox::marker::short_hex;
 use crate::client::harness::{BrainEvalHarness, HarnessError};
 
 /// The slot-version field occupies bits 32..64 of the 16-byte `MemoryId`
@@ -414,15 +415,6 @@ async fn recall_contains(
 ) -> Result<bool, HarnessError> {
     let out = h.recall(cue, 20).await?;
     Ok(out.memories.iter().any(|m| m.memory_id == target))
-}
-
-/// First 12 hex chars of a 16-byte id — a unique per-run marker.
-fn short_hex(id: [u8; 16]) -> String {
-    let mut s = String::with_capacity(12);
-    for b in id.iter().take(6) {
-        s.push_str(&format!("{b:02x}"));
-    }
-    s
 }
 
 #[cfg(test)]
