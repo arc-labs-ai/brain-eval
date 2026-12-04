@@ -192,6 +192,14 @@ impl ExtractionHealth {
             self.dropped.description(), observed(self.tier_failed), observed(self.tier_ran_llm)))
     }
 
+    /// Labeled apply-pass reasons cover a subset of drops. A missing count is unobserved.
+    pub fn apply_drop_reasons(&self) -> impl Iterator<Item = (&str, Option<u64>)> + '_ {
+        self.dropped_by_reason
+            .iter()
+            .filter(|(reason, _)| !reason.is_empty())
+            .map(|(reason, count)| (reason.as_str(), *count))
+    }
+
     /// Apply-pass reasons remain a subset of the independently observed drops.
     #[must_use]
     pub fn drop_reason_note(&self) -> Option<String> {
@@ -275,7 +283,7 @@ brain_extractor_items_written_total{item_kind=\"relation\"} 0\n"
                 assert!(health.caveat().is_some());
                 assert!(health.health_tag().contains("partial"));
                 if selector.contains("apply_dropped") {
-                    assert_eq!(health.dropped_by_reason.get("invalid"), Some(&None));
+                    assert_eq!(health.apply_drop_reasons().next(), Some(("invalid", None)));
                     assert!(health
                         .drop_reason_note()
                         .unwrap()
@@ -315,6 +323,10 @@ brain_extractor_items_written_total{item_kind=\"relation\"} 0\n"
         ));
         assert!(health.health_tag().contains("at least 2"));
         assert!(health.caveat().unwrap().contains("partially observed"));
+        assert_eq!(
+            health.apply_drop_reasons().next(),
+            Some(("subject_unresolved", Some(2)))
+        );
         assert!(health
             .drop_reason_note()
             .unwrap()
@@ -326,8 +338,20 @@ brain_extractor_items_written_total{item_kind=\"relation\"} 0\n"
     }
 
     #[test]
+    fn apply_drop_reasons_preserve_measured_zero() {
+        let health = ExtractionHealth::from_metrics(&PrometheusMetrics::parse(
+            "brain_extractor_apply_dropped_total 0\n\
+             brain_extractor_apply_dropped_total{reason=\"subject_unresolved\"} 0\n",
+        ));
+        let mut reasons = health.apply_drop_reasons();
+        assert_eq!(reasons.next(), Some(("subject_unresolved", Some(0))));
+        assert_eq!(reasons.next(), None);
+    }
+
+    #[test]
     fn measured_zero_is_clean_and_serializes_as_observed() {
         let health = ExtractionHealth::from_metrics(&PrometheusMetrics::parse(full_zero()));
+        assert_eq!(health.apply_drop_reasons().next(), None);
         assert!(health.complete());
         assert!(health.caveat().is_none());
         assert!(health.health_tag().contains("failed=0 | dropped=0"));

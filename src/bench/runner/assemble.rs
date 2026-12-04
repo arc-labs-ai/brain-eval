@@ -45,7 +45,7 @@ pub fn write_reports(
         let result: std::io::Result<()> = match kind {
             ReporterKind::Json => JsonReporter.write(report, &path),
             ReporterKind::Text => TextReporter.write(report, &path),
-            ReporterKind::Html => HtmlReporter.write(report, &path),
+            ReporterKind::Html => HtmlReporter.write_complete(report, run_report, &path),
         };
         if let Err(ref e) = result {
             warn!(reporter = ?kind, error = %e, "reporter failed");
@@ -61,29 +61,87 @@ pub fn write_reports(
     Ok(())
 }
 
+#[cfg(test)]
+mod report_write_tests {
+    use super::{write_reports, BenchmarkReport, EvalRunner, ReporterKind, RunReport};
+    use crate::bench::config::RunConfig;
+    use crate::bench::report::run_report::{
+        PlanTrace, QuestionRecord, ReadReport, RunMetadata, RunMode, WriteReport,
+    };
+
+    #[test]
+    fn html_write_failure_still_writes_run_json() {
+        let output = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../.work/scratchpad/099-brain-eval-shareable-report")
+            .join(format!("eval-reporter-{}", uuid::Uuid::now_v7()));
+        let config = RunConfig::default_for("127.0.0.1:9090".parse().expect("test endpoint"))
+            .with_output_dir(output.clone())
+            .with_reporters(vec![ReporterKind::Html]);
+        let report = BenchmarkReport::measured_repetition_fixture();
+        let run_report = RunReport::new(
+            RunMetadata::from_parts(
+                &report.meta,
+                &config,
+                RunMode::Ingest,
+                report.meta.run_started_unix_nanos + 1,
+            ),
+            WriteReport {
+                summary: report.metrics.write_quality.clone(),
+                ..WriteReport::default()
+            },
+            ReadReport {
+                per_question: vec![QuestionRecord {
+                    result: report.per_question[0].clone(),
+                    retrieved: Vec::new(),
+                    fail_stage: None,
+                    plan_trace: Some(PlanTrace {
+                        trace_text: "fixture query trace".to_owned(),
+                        total_latency_ms: 1.0,
+                    }),
+                }],
+                ..ReadReport::default()
+            },
+            report.metrics.clone(),
+            report.competitors.clone(),
+        );
+        let runner = EvalRunner::new(config, Vec::new);
+        let stem = format!(
+            "{}-{}",
+            report.meta.benchmark_id, report.meta.run_started_unix_nanos
+        );
+        let blocked_destination = output.join(format!("{stem}.html"));
+        std::fs::create_dir_all(&blocked_destination).expect("block the HTML file path");
+
+        let result = write_reports(&runner, &report, &run_report);
+        let sidecar = std::fs::read(output.join(format!("{stem}.run.json")));
+        let html_is_blocked = blocked_destination.is_dir();
+        std::fs::remove_dir_all(output).expect("remove test output");
+
+        result.expect("HTML failure must preserve the report writer's success status");
+        assert!(html_is_blocked);
+        let written: serde_json::Value =
+            serde_json::from_slice(&sidecar.expect("exhaustive sidecar must still be written"))
+                .expect("parse the complete sidecar");
+        assert_eq!(
+            written,
+            serde_json::to_value(&run_report).expect("serialize the expected run report")
+        );
+    }
+}
+
 pub fn memory_lifecycle_report(
     lifecycle: &crate::client::harness::MemoryWriteLifecycle,
 ) -> MemoryLifecycle {
     let synchronous_latency_us = lifecycle
         .stages
         .iter()
-        .filter(|stage| {
-            matches!(
-                stage.name.as_str(),
-                "validate" | "embed" | "reserve" | "persist"
-            )
-        })
+        .filter(|stage| MemoryLifecycleStage::is_synchronous(&stage.name))
         .map(|stage| stage.latency_us)
         .sum();
     let async_latency_us = lifecycle
         .stages
         .iter()
-        .filter(|stage| {
-            !matches!(
-                stage.name.as_str(),
-                "validate" | "embed" | "reserve" | "persist"
-            )
-        })
+        .filter(|stage| !MemoryLifecycleStage::is_synchronous(&stage.name))
         .map(|stage| stage.latency_us)
         .sum();
     // The server reports durations, not stage clock times. These timestamps are

@@ -67,3 +67,15 @@ pub struct MemoryLifecycleStage {
     /// Server-reported duration.
     pub latency_us: u64,
 }
+
+impl MemoryLifecycleStage {
+    /// Whether the stage contributes to the synchronous encode subtotal.
+    pub fn is_synchronous(name: &str) -> bool {
+        matches!(name, "validate" | "embed" | "reserve" | "persist")
+    }
+
+    /// A timeout has no observed completion duration.
+    pub fn measured_latency_us(&self) -> Option<u64> {
+        (self.status != "timeout").then_some(self.latency_us)
+    }
+}

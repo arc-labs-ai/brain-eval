@@ -463,6 +463,22 @@ removes the container after the run. The default smoke run grades three
 questions once and writes HTML, text, JSON, and diagnostic artifacts under
 `./eval-reports`. The default build uses the heuristic judge.
 
+The `.html` artifact is the shareable report: one self-contained page that
+opens locally without a server or network access. It keeps the summary and
+adds the detailed run evidence for review: run configuration and provenance,
+question-by-question answers and verdicts, retrieved memories and scores,
+write conversations and memory lifecycles, extraction and drain observations,
+and any captured query traces or graph evidence. An embedded structured-data
+view preserves the underlying records for audit. Optional evidence that was
+not captured stays identified as unavailable; it is not treated as zero.
+
+The HTML includes question text, ground truth, generated answers, and retrieved
+memory text. Review its contents before sharing it outside the intended
+audience. The sibling `.json` is the compact `BenchmarkReport` for scripts and
+dashboards; `.run.json` is the exhaustive machine-readable `RunReport`. Keep
+the JSON artifacts alongside the HTML when downstream tools or exact
+machine-readable inspection are needed.
+
 Start Docker and make the compatible `brain:latest` image and its model files
 available first. For an image or model volume with a different name, pass
 `--image-tag` or `--models-volume`.
@@ -930,7 +946,7 @@ still correct even where it no longer names a file.
 | `BRAIN_EVAL_RETRIEVAL_ONLY` | _(unset = off)_ | Truthy (`1`/`true`) skips answer synthesis and both judges — zero LLM calls per question. Verdicts come back `NotJudged`, accuracy is scored over graded questions only, and the retrieval metrics (recall@k, nDCG@k, MRR) carry the signal. See [Retrieval-only runs](#retrieval-only-runs). |
 | `BRAIN_EVAL_ARMS` | `measured` | Comma-separated retrieval arms: `none` (floor), `oracle` (ceiling), and `shuffled` (wrong-memory mutation), alongside the always-present measured arm. |
 | `BRAIN_EVAL_OUTPUT_DIR` | `target/eval-reports` | Where reports land. |
-| `BRAIN_EVAL_FORMATS` | `json,text,html` | Comma list of `json` / `text` (or `txt`) / `html`. Unrecognised names are dropped, and a list that names nothing recognised falls back to all three rather than writing no report. The `*.run.json` sidecar is written regardless. |
+| `BRAIN_EVAL_FORMATS` | `json,text,html` | Comma list of `json` / `text` (or `txt`) / `html`. Unrecognised names are dropped, and a list that names nothing recognised falls back to all three rather than writing no report. HTML is the self-contained shareable report with detailed run evidence; `*.run.json` remains the exhaustive machine-readable sidecar and is written regardless of this setting. |
 | `BRAIN_EVAL_QUESTION_TYPES` | _(unset = all)_ | Comma list restricting the run to specific question-type tags (e.g. `single_hop`). |
 | `BRAIN_EVAL_PERSIST_SPACES` | _(unset)_ | Write the per-conversation `space_id` manifest here during an ingesting run. The manifest carries a corpus fingerprint (benchmark, namespace, dataset-file hash, instance selector, instance count, ingest repetitions), and the write is refused without one — as is overwriting a path that already holds a manifest for a different corpus, so give each corpus its own path. Publication runs off the async worker. Success confirms the complete snapshot was synced; an error can occur after rename, so a new snapshot may already be visible without confirmed durability. Reserved `.brn0-pub-` artifact names in the destination directory are not valid manifest destinations. |
 | `BRAIN_EVAL_READ_ONLY_SPACES` | _(unset)_ | Skip ingest; reconnect to the spaces in this manifest and only retrieve/judge. **The manifest's corpus fingerprint is checked against this run's inputs first, and the run is refused if it does not match**; missing or null fingerprints are refused while loading the manifest. A *changed* fingerprint is refused outright, with the differing field and both values named; re-ingest the corpus under a new `BRAIN_EVAL_PERSIST_SPACES` path rather than deleting the old manifest, which is the only record of what its spaces hold. |
