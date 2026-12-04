@@ -652,6 +652,66 @@ mod tests {
     use super::*;
     use crate::bench::core::instance::QuestionType;
 
+    #[tokio::test]
+    async fn extraction_observation_availability_uses_real_scrapes() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        for (body, marker, measured) in [
+            ("", "unobserved", false),
+            ("process_memory_resident_bytes 42\n", "unobserved", false),
+            ("brain_extractor_apply_dropped_total 2\n", "partial", false),
+            (
+                r#"brain_extractor_tier_runs_total{tier="pattern",status="ran"} 0
+brain_extractor_tier_runs_total{tier="classifier",status="ran"} 0
+brain_extractor_tier_runs_total{tier="llm",status="ran"} 0
+brain_extractor_tier_runs_total{tier="llm",status="failed"} 0
+brain_extractor_apply_dropped_total 0
+brain_extractor_drops_total 0
+brain_extractor_schema_filtered_total 0
+brain_extractor_items_written_total{item_kind="entity"} 0
+brain_extractor_items_written_total{item_kind="statement"} 0
+brain_extractor_items_written_total{item_kind="relation"} 0
+"#,
+                "failed=0 | dropped=0",
+                true,
+            ),
+        ] {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+                .await
+                .expect("bind fixture");
+            let address = listener.local_addr().expect("fixture address");
+            let serve = async move {
+                let (mut stream, _) = listener.accept().await.expect("accept scrape");
+                let mut request = Vec::new();
+                while !request.ends_with(b"\r\n\r\n") {
+                    let byte = stream.read_u8().await.expect("read scrape request");
+                    request.push(byte);
+                    assert!(request.len() <= 1024, "bounded metrics request");
+                }
+                assert!(request.starts_with(b"GET /metrics HTTP/1.1"));
+                let response = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    body.len(),
+                    body
+                );
+                stream
+                    .write_all(response.as_bytes())
+                    .await
+                    .expect("write scrape");
+                stream.shutdown().await.expect("close scrape");
+            };
+            let (_, tag) = tokio::time::timeout(std::time::Duration::from_secs(5), async {
+                tokio::join!(serve, extraction_health(address))
+            })
+            .await
+            .expect("bounded fixture roundtrip");
+            assert!(tag.contains(marker), "{tag}");
+            if !measured {
+                assert!(!tag.contains("failed=0"), "{tag}");
+                assert!(!tag.contains("dropped=0"), "{tag}");
+            }
+        }
+    }
+
     fn instance(question_id: &str, conversation_id: Option<&str>) -> EvalInstance {
         EvalInstance {
             question_id: question_id.to_owned(),

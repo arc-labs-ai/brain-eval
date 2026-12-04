@@ -23,8 +23,8 @@ pub use arms::{measured_at_or_below_floor, ArmReport, CapabilityBracket, Capabil
 pub use assembly::{AssemblyRefusal, AssemblyRefusalReason};
 pub use comparability::{Comparability, ProtocolBlockReason};
 pub use completeness::{
-    task_completeness, top_k_violation, ContractEvidence, DerivationObservations,
-    IngestObservations, TaskCompleteness,
+    task_completeness, top_k_violation, ContractEvidence, DerivationCountError,
+    DerivationObservations, IngestObservations, TaskCompleteness,
 };
 pub use meta::{BenchmarkMeta, ContextBudget, DatasetBundle, QuestionCounts};
 pub use repetition::{RepeatedReportError, RepetitionBlockReason, RepetitionEvidence, RunBlocker};
@@ -291,6 +291,7 @@ impl BenchmarkReport {
     /// #     build_profile: "release".into(),
     /// #     ..BenchmarkMeta::new("fixture", "Fixture", "", "llm:fixture", 1)
     /// # }.with_repeat_scope(RepeatScope::Full).expect("raw protocol")
+    /// # .with_server_version(Some("fixture-build".into())).expect("known fixture handshake")
     /// # .with_task_completeness(TaskCompleteness::from_observations(
     /// #     &["q1".into()], &results,
     /// #     IngestObservations::new(usize::from(failed_ingest), failed_ingest.then(|| "middle failed".into())),
@@ -382,6 +383,11 @@ impl BenchmarkReport {
     #[cfg(test)]
     pub fn measured_repetition_fixture() -> Self {
         repetition::test_report()
+    }
+
+    /// The arm supplying headline metrics, or direct question metrics when absent.
+    pub fn headline_arm(&self) -> Option<crate::bench::config::EvalArm> {
+        ArmReport::headline(&self.arms).map(|arm| arm.arm)
     }
 
     /// Whether the report contains a figure that must not be quoted.
@@ -587,7 +593,7 @@ mod publication_finalize_tests {
             &[],
             &[],
             IngestObservations::default(),
-            DerivationObservations::new(0, 0, 1),
+            DerivationObservations::new(0, 0, 1).expect("representable derivation counts"),
         );
         let report = base()
             .with_task_completeness(derivation)
@@ -704,8 +710,8 @@ mod repeated_series_tests {
     #[test]
     fn later_derivation_and_all_unsettled_drain_reasons_refuse() {
         for derivation in [
-            DerivationObservations::new(1, 0, 0),
-            DerivationObservations::new(0, 0, 1),
+            DerivationObservations::new(1, 0, 0).expect("representable derivation counts"),
+            DerivationObservations::new(0, 0, 1).expect("representable derivation counts"),
         ] {
             let failed = clean()
                 .with_task_completeness(TaskCompleteness::from_observations(
@@ -750,13 +756,20 @@ mod repeated_series_tests {
 
     #[test]
     fn pure_live_timeout_is_not_counted_twice_as_incomplete() {
-        let timeout = clean()
-            .with_task_completeness(TaskCompleteness::from_observations(
-                &[],
-                &[],
-                IngestObservations::default(),
-                DerivationObservations::new(0, 1, 0),
-            ))
+        let raw = clean();
+        let expected = raw
+            .per_question
+            .iter()
+            .map(|result| result.question_id.clone())
+            .collect::<Vec<_>>();
+        let completeness = TaskCompleteness::from_observations(
+            &expected,
+            &raw.per_question,
+            IngestObservations::default(),
+            DerivationObservations::new(0, 1, 0).expect("representable derivation counts"),
+        );
+        let timeout = raw
+            .with_task_completeness(completeness)
             .expect("raw fixture assembly");
         assert!(finalized(vec![clean(), timeout, clean()]).meets_publication_bar());
     }

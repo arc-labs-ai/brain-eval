@@ -76,7 +76,7 @@ impl Comparability {
             repetitions: meta.repetitions,
             verdict,
             leaderboard_limit: "The leaderboard's Overall weighting, denominator rules, judge settings, rubric, and capability derivation are undisclosed. Per-dataset metrics can be compared only under a stated protocol; overall and per-capability figures here are our aggregation, not a leaderboard-comparable score.".to_owned(),
-            compliance_notes: vec!["Open-source leaderboard runs mandate text-embedding-v4; this stack uses local bge-small-en-v1.5 embeddings.".to_owned()],
+            compliance_notes: Vec::new(),
         }
     }
 }
@@ -392,6 +392,13 @@ mod comparability_tests {
         assert!(!verdict.contains("heuristic"));
         assert!(!verdict.contains("ack ingest"));
         assert!(!verdict.contains("read-scope"));
+    }
+
+    #[test]
+    fn unobserved_embedding_backend_has_no_claim() {
+        let meta = BenchmarkMeta::new("test", "Test", "", "heuristic", 0);
+        let comparison = Comparability::from_meta(&meta);
+        assert!(comparison.compliance_notes.is_empty());
     }
 
     #[test]

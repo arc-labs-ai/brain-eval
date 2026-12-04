@@ -82,6 +82,12 @@ pub enum RepetitionBlockReason {
         /// Typed protocol condition that failed.
         reason: ProtocolBlockReason,
     },
+    /// The declared selected-question identity was unavailable or invalid.
+    UnobservedQuestionSelection,
+    /// Available result rows do not establish the declared selected population.
+    IncompleteQuestionPopulation,
+    /// No contributing handshake supplied this run's server build identity.
+    UnobservedBuild,
     /// The declared signal has no measured population.
     MissingSignal {
         /// Signal metric declared by the benchmark.
@@ -111,6 +117,9 @@ impl std::fmt::Display for RepetitionBlockReason {
             Self::UnsettledDrain { verdict } => write!(f, "write path not settled: {}",
                 verdict.map_or("verdict not recorded", DrainVerdict::as_str)),
             Self::Protocol { reason } => f.write_str(reason.description()),
+            Self::UnobservedQuestionSelection => f.write_str("selected question population was not observed"),
+            Self::IncompleteQuestionPopulation => f.write_str("result question population is incomplete or inconsistent"),
+            Self::UnobservedBuild => f.write_str("server build was not observed"),
             Self::MissingSignal { .. } => f.write_str("declared measured signal missing"),
             Self::NonfiniteSignal { .. } => f.write_str("declared measured signal nonfinite"),
         }
@@ -229,11 +238,14 @@ impl RepetitionEvidence {
                     timed_out: task.incomplete_derivation_timed_out,
                 });
             }
-            if task.incomplete_derivation
-                != task
-                    .incomplete_derivation_failed
-                    .saturating_add(task.incomplete_derivation_unobserved)
-            {
+            if match super::DerivationObservations::new(
+                task.incomplete_derivation_failed,
+                task.incomplete_derivation_timed_out,
+                task.incomplete_derivation_unobserved,
+            ) {
+                Ok(observations) => observations.incomplete_count() != task.incomplete_derivation,
+                Err(_) => true,
+            } {
                 push(RepetitionBlockReason::UnknownCompleteness);
             }
             if !task.meets_publication_bar
@@ -256,6 +268,22 @@ impl RepetitionEvidence {
                 protocol_blockers(repeated_protocol_inputs(&report.meta, repetitions, scope))
             {
                 push(RepetitionBlockReason::Protocol { reason });
+            }
+            match task.selected_question_population_id(report.meta.instance_count) {
+                None => push(RepetitionBlockReason::UnobservedQuestionSelection),
+                Some(selected) if !clean_complete_population(report) => {
+                    if actual_question_population(report)
+                        .as_ref()
+                        .map(|p| p.digest())
+                        != Some(selected)
+                    {
+                        push(RepetitionBlockReason::IncompleteQuestionPopulation);
+                    }
+                }
+                Some(_) => {}
+            }
+            if report.meta.observed_server_version().is_none() {
+                push(RepetitionBlockReason::UnobservedBuild);
             }
             match measured_signal(report) {
                 None => push(RepetitionBlockReason::MissingSignal {
@@ -326,6 +354,22 @@ fn measured_signal(report: &BenchmarkReport) -> Option<f64> {
     }
 }
 
+fn clean_complete_population(report: &BenchmarkReport) -> bool {
+    report.meta.task_completeness.meets_publication_bar
+        && report.per_question.len() == report.meta.instance_count
+}
+
+fn actual_question_population(
+    report: &BenchmarkReport,
+) -> Option<super::completeness::QuestionPopulationIdentity> {
+    super::completeness::question_population(
+        report
+            .per_question
+            .iter()
+            .map(|row| row.question_id.as_str()),
+    )
+}
+
 /// Validate declared identity, excluding per-run execution observations.
 pub fn validate(
     first: &BenchmarkReport,
@@ -336,6 +380,15 @@ pub fn validate(
     if !tolerance.is_finite() || tolerance < 0.0 {
         return Err(RepeatedReportError::InvalidTolerance);
     }
+    let known_server = std::iter::once(first)
+        .chain(rest)
+        .find_map(|report| report.meta.observed_server_version());
+    let selected_population = std::iter::once(first).chain(rest).find_map(|report| {
+        report
+            .meta
+            .task_completeness
+            .selected_question_population_id(report.meta.instance_count)
+    });
     for (index, report) in std::iter::once(first).chain(rest).enumerate() {
         if report.stability.is_some()
             || report
@@ -346,6 +399,45 @@ pub fn validate(
         {
             return Err(RepeatedReportError::AlreadyRepeated {
                 run_index: index + 1,
+            });
+        }
+        if let (Some(reference), Some(observed)) =
+            (known_server, report.meta.observed_server_version())
+        {
+            if reference != observed {
+                return Err(RepeatedReportError::IncompatibleRun {
+                    run_index: index + 1,
+                    field: "build provenance",
+                });
+            }
+        }
+        if let Some(selected) = report
+            .meta
+            .task_completeness
+            .selected_question_population_id(report.meta.instance_count)
+        {
+            if selected_population.is_some_and(|reference| selected != reference) {
+                return Err(RepeatedReportError::IncompatibleRun {
+                    run_index: index + 1,
+                    field: "selected question population",
+                });
+            }
+            if clean_complete_population(report)
+                && actual_question_population(report)
+                    .as_ref()
+                    .map(|p| p.digest())
+                    != Some(selected)
+            {
+                return Err(RepeatedReportError::IncompatibleRun {
+                    run_index: index + 1,
+                    field: "actual question population",
+                });
+            }
+        }
+        if report.headline_arm() != first.headline_arm() {
+            return Err(RepeatedReportError::IncompatibleRun {
+                run_index: index + 1,
+                field: "headline arm",
             });
         }
         let mismatch = if report.meta.repeat_scope != scope {
@@ -397,7 +489,6 @@ fn identity_mismatch(a: &BenchmarkMeta, b: &BenchmarkMeta) -> Option<&'static st
         return Some("judge protocol");
     }
     if a.build_profile != b.build_profile
-        || a.server_version != b.server_version
         || a.brain_eval_version != b.brain_eval_version
         || a.pipeline_code.git_commit != b.pipeline_code.git_commit
         || a.pipeline_code.dirty != b.pipeline_code.dirty
@@ -459,6 +550,8 @@ pub fn test_report_with_signal(context_supported: Option<bool>) -> BenchmarkRepo
     let results = vec![result];
     let meta = BenchmarkMeta::new("fixture", "Fixture", "", "llm:fixture", 1)
         .repetition_fixture(RepeatScope::Full, 1)
+        .with_server_version(Some("fixture-build".to_owned()))
+        .expect("known fixture handshake")
         .with_task_completeness(task_completeness(&["q1".to_owned()], &results))
         .expect("raw fixture assembly");
     BenchmarkReport::build(
@@ -572,5 +665,324 @@ mod tests {
             validate(&first, &[different], 0.0, RepeatScope::Full),
             Err(RepeatedReportError::IncompatibleRun { run_index: 2, .. })
         ));
+    }
+}
+
+#[cfg(test)]
+mod observed_build_tests {
+    use super::super::{DerivationObservations, IngestObservations, TaskCompleteness};
+    use super::*;
+
+    fn raw(build: Option<&str>, failed: bool) -> BenchmarkReport {
+        let report = test_report();
+        let tasks = TaskCompleteness::from_observations(
+            &["q1".to_owned()],
+            &report.per_question,
+            IngestObservations::new(
+                usize::from(failed),
+                failed.then(|| "connect to space failed".to_owned()),
+            ),
+            DerivationObservations::default(),
+        );
+        let meta = BenchmarkMeta::new("fixture", "Fixture", "", "llm:fixture", 1)
+            .repetition_fixture(RepeatScope::Full, 1)
+            .with_server_version(build.map(str::to_owned))
+            .unwrap()
+            .with_task_completeness(tasks)
+            .unwrap();
+        BenchmarkReport::build(
+            meta,
+            report.metrics,
+            report.competitors,
+            report.per_question,
+            report.arms,
+        )
+        .unwrap()
+    }
+
+    #[test]
+    fn unobserved_handshake_preserves_failure_at_every_input_index() {
+        for failed_index in 0..3 {
+            let runs = (0..3)
+                .map(|i| {
+                    if i == failed_index {
+                        raw(None, true)
+                    } else {
+                        raw(Some("known-build"), false)
+                    }
+                })
+                .collect();
+            let report = BenchmarkReport::from_repetitions(runs, 0.0, RepeatScope::Full).unwrap();
+            assert!(!report.meets_publication_bar());
+            assert!(!report.meta.task_completeness.meets_publication_bar);
+            assert!(report.comparability.verdict.contains(&format!(
+                "run {}: 1 conversation(s) failed ingest: connect to space failed",
+                failed_index + 1
+            )));
+            assert!(report
+                .meta
+                .task_completeness
+                .repetition_evidence()
+                .unwrap()
+                .blockers()
+                .iter()
+                .any(|b| b.run_index() == failed_index + 1
+                    && matches!(b.reason(), RepetitionBlockReason::UnobservedBuild)));
+        }
+    }
+
+    #[test]
+    fn distinct_known_builds_refuse_both_orders_using_first_known_reference() {
+        for (a, b) in [("build-a", "build-b"), ("build-b", "build-a")] {
+            assert!(matches!(
+                BenchmarkReport::from_repetitions(
+                    vec![raw(Some(a), false), raw(Some(b), false)],
+                    0.0,
+                    RepeatScope::Full
+                ),
+                Err(RepeatedReportError::IncompatibleRun {
+                    run_index: 2,
+                    field: "build provenance"
+                })
+            ));
+        }
+        assert!(matches!(
+            BenchmarkReport::from_repetitions(
+                vec![
+                    raw(None, true),
+                    raw(Some("build-a"), false),
+                    raw(Some("build-b"), false)
+                ],
+                0.0,
+                RepeatScope::Full
+            ),
+            Err(RepeatedReportError::IncompatibleRun {
+                run_index: 3,
+                field: "build provenance"
+            })
+        ));
+    }
+
+    #[test]
+    fn known_clean_control_passes_but_unknown_clean_evidence_cannot_publish() {
+        assert!(BenchmarkReport::from_repetitions(
+            vec![raw(Some("known"), false), raw(Some("known"), false)],
+            0.0,
+            RepeatScope::Full
+        )
+        .unwrap()
+        .meets_publication_bar());
+        let report = BenchmarkReport::from_repetitions(
+            vec![raw(None, false), raw(None, false)],
+            0.0,
+            RepeatScope::Full,
+        )
+        .unwrap();
+        assert!(!report.meets_publication_bar());
+        assert!(report
+            .comparability
+            .verdict
+            .contains("server build was not observed"));
+    }
+}
+
+#[cfg(test)]
+mod selected_population_tests {
+    use super::super::{DerivationObservations, IngestObservations, TaskCompleteness};
+    use super::*;
+    use crate::bench::core::outcome::QuestionResult;
+    use crate::bench::score::metrics::compute_full_metrics;
+
+    fn raw(actual: &[&str], selected: &[&str], failed: bool) -> BenchmarkReport {
+        let prototype = test_report().per_question.into_iter().next().unwrap();
+        let results: Vec<_> = actual
+            .iter()
+            .map(|id| QuestionResult {
+                question_id: (*id).to_owned(),
+                ..prototype.clone()
+            })
+            .collect();
+        let expected: Vec<_> = selected.iter().map(|id| (*id).to_owned()).collect();
+        let tasks = TaskCompleteness::from_observations(
+            &expected,
+            &results,
+            IngestObservations::new(
+                usize::from(failed),
+                failed.then(|| "original ingest cause".to_owned()),
+            ),
+            DerivationObservations::default(),
+        );
+        let meta = BenchmarkMeta::new("fixture", "Fixture", "", "llm:fixture", selected.len())
+            .repetition_fixture(RepeatScope::Full, 1)
+            .with_server_version(Some("fixture-build".to_owned()))
+            .unwrap()
+            .with_task_completeness(tasks)
+            .unwrap();
+        BenchmarkReport::build(
+            meta,
+            compute_full_metrics(&results, &[]),
+            Vec::new(),
+            results,
+            Vec::new(),
+        )
+        .unwrap()
+    }
+
+    #[test]
+    fn equal_counts_with_distinct_selected_ids_refuse_both_orders() {
+        for (a, b) in [("left", "right"), ("right", "left")] {
+            assert!(matches!(
+                BenchmarkReport::from_repetitions(
+                    vec![raw(&[a], &[a], false), raw(&[b], &[b], false)],
+                    0.0,
+                    RepeatScope::Full
+                ),
+                Err(RepeatedReportError::IncompatibleRun {
+                    run_index: 2,
+                    field: "selected question population"
+                })
+            ));
+        }
+    }
+
+    #[test]
+    fn reordered_matching_population_remains_publishable() {
+        let report = BenchmarkReport::from_repetitions(
+            vec![
+                raw(&["a", "b"], &["a", "b"], false),
+                raw(&["b", "a"], &["b", "a"], false),
+            ],
+            0.0,
+            RepeatScope::Full,
+        )
+        .unwrap();
+        assert!(report.meets_publication_bar());
+        assert_eq!(report.per_question[0].question_id, "a");
+    }
+
+    #[test]
+    fn available_actual_rows_must_match_their_declared_clean_identity_both_orders() {
+        for bad_first in [false, true] {
+            let selected = raw(&["left"], &["left"], false);
+            let actual = raw(&["right"], &["right"], false);
+            let inconsistent = BenchmarkReport::build(
+                selected.meta,
+                actual.metrics,
+                actual.competitors,
+                actual.per_question,
+                actual.arms,
+            )
+            .unwrap();
+            let runs = if bad_first {
+                vec![inconsistent, raw(&["left"], &["left"], false)]
+            } else {
+                vec![raw(&["left"], &["left"], false), inconsistent]
+            };
+            assert!(
+                matches!(BenchmarkReport::from_repetitions(runs, 0.0, RepeatScope::Full),
+                Err(RepeatedReportError::IncompatibleRun {run_index, field: "actual question population"}) if run_index == if bad_first {1} else {2})
+            );
+        }
+    }
+
+    #[test]
+    fn missing_or_duplicate_actual_rows_keep_indexed_failure_instead_of_becoming_new_selection() {
+        for actual in [vec!["a"], vec!["a", "a"]] {
+            let report = BenchmarkReport::from_repetitions(
+                vec![
+                    raw(&["a", "b"], &["a", "b"], false),
+                    raw(&actual, &["a", "b"], true),
+                ],
+                0.0,
+                RepeatScope::Full,
+            )
+            .unwrap();
+            assert!(!report.meets_publication_bar());
+            assert!(report
+                .comparability
+                .verdict
+                .contains("run 2: 1 conversation(s) failed ingest: original ingest cause"));
+            assert!(report
+                .comparability
+                .verdict
+                .contains("result question population is incomplete"));
+        }
+    }
+
+    #[test]
+    fn duplicate_selected_ids_are_unknown_and_never_publish() {
+        let report = BenchmarkReport::from_repetitions(
+            vec![
+                raw(&["a", "b"], &["a", "b"], false),
+                raw(&["a", "b"], &["a", "a"], false),
+            ],
+            0.0,
+            RepeatScope::Full,
+        )
+        .unwrap();
+        assert!(!report.meets_publication_bar());
+        assert!(report
+            .comparability
+            .verdict
+            .contains("run 2: selected question population was not observed"));
+    }
+}
+
+#[cfg(test)]
+mod headline_population_tests {
+    use super::super::ArmReport;
+    use super::*;
+    use crate::bench::config::EvalArm;
+
+    fn raw(arm: Option<EvalArm>) -> BenchmarkReport {
+        let report = test_report();
+        let arms = arm
+            .into_iter()
+            .map(|arm| ArmReport {
+                arm,
+                metrics: report.metrics.clone(),
+                brackets: Vec::new(),
+            })
+            .collect();
+        BenchmarkReport::build(
+            report.meta,
+            report.metrics,
+            report.competitors,
+            report.per_question,
+            arms,
+        )
+        .unwrap()
+    }
+
+    #[test]
+    fn incompatible_headline_sources_refuse_in_both_orders() {
+        for (a, b) in [
+            (Some(EvalArm::Measured), Some(EvalArm::Oracle)),
+            (Some(EvalArm::Oracle), Some(EvalArm::Measured)),
+            (None, Some(EvalArm::Measured)),
+            (Some(EvalArm::Measured), None),
+        ] {
+            assert!(matches!(
+                BenchmarkReport::from_repetitions(vec![raw(a), raw(b)], 0.0, RepeatScope::Full),
+                Err(RepeatedReportError::IncompatibleRun {
+                    run_index: 2,
+                    field: "headline arm"
+                })
+            ));
+        }
+    }
+
+    #[test]
+    fn matching_direct_measured_and_control_sources_keep_first_points() {
+        for arm in [None, Some(EvalArm::Measured), Some(EvalArm::Oracle)] {
+            let first = raw(arm);
+            let accuracy = first.metrics.accuracy;
+            let report =
+                BenchmarkReport::from_repetitions(vec![first, raw(arm)], 0.0, RepeatScope::Full)
+                    .unwrap();
+            assert_eq!(report.headline_arm(), arm);
+            assert_eq!(report.metrics.accuracy, accuracy);
+            assert!(report.meets_publication_bar());
+        }
     }
 }

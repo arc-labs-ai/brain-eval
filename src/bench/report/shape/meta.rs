@@ -15,6 +15,10 @@ use super::assembly::{self, AssemblyRefusal};
 use super::completeness::{ContractEvidence, TaskCompleteness};
 use super::repetition::RepetitionEvidence;
 
+const UNOBSERVED_SERVER_BUILD: &str =
+    "unknown (server handshake did not provide a build identifier)";
+const UNRECORDED_SERVER_BUILD: &str = "unknown (server build was not recorded)";
+
 /// Run metadata. Stable shape; downstream dashboards parse this.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct BenchmarkMeta {
@@ -223,7 +227,7 @@ fn default_build_profile() -> String {
 }
 
 fn default_server_version() -> String {
-    "unknown (server build was not recorded)".to_owned()
+    UNRECORDED_SERVER_BUILD.to_owned()
 }
 
 fn default_brain_eval_version() -> String {
@@ -272,8 +276,7 @@ impl BenchmarkMeta {
             run_started_unix_nanos,
             instance_count,
             max_questions: None,
-            server_version: "unknown (server handshake did not provide a build identifier)"
-                .to_owned(),
+            server_version: UNOBSERVED_SERVER_BUILD.to_owned(),
             brain_eval_version: env!("CARGO_PKG_VERSION").to_owned(),
             full_instance_count: None,
             // Defaults to sequential; the runner stamps the real value via
@@ -332,6 +335,19 @@ impl BenchmarkMeta {
         )?;
         self.max_questions = max_questions;
         Ok(self)
+    }
+
+    /// A build actually observed by a handshake; absent records remain unknown.
+    pub fn observed_server_version(&self) -> Option<&str> {
+        let version = self.server_version.as_str();
+        if version.trim().is_empty()
+            || version == UNOBSERVED_SERVER_BUILD
+            || version == UNRECORDED_SERVER_BUILD
+        {
+            None
+        } else {
+            Some(version)
+        }
     }
 
     /// Record the server build identifier from the live handshake.

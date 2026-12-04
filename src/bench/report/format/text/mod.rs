@@ -661,7 +661,6 @@ mod stability_presentation_tests {
 
 #[cfg(test)]
 mod write_path_caveat_tests {
-    use std::collections::BTreeMap;
 
     use super::*;
     use crate::bench::report::format::Reporter;
@@ -672,6 +671,59 @@ mod write_path_caveat_tests {
 
     /// The smallest report that renders: a read-only run with nothing to say
     /// about the write path, which each test then gives one fact to.
+    #[test]
+    fn extraction_availability_is_not_promoted_to_zero() {
+        for (index, (scrape, expected)) in [
+            ("", Some("unknown")),
+            ("process_memory_resident_bytes 42\n", Some("unknown")),
+            (
+                "brain_extractor_apply_dropped_total 2\n",
+                Some("partially observed"),
+            ),
+            (
+                r#"brain_extractor_tier_runs_total{tier="pattern",status="ran"} 0
+brain_extractor_tier_runs_total{tier="classifier",status="ran"} 0
+brain_extractor_tier_runs_total{tier="llm",status="ran"} 0
+brain_extractor_tier_runs_total{tier="llm",status="failed"} 0
+brain_extractor_apply_dropped_total 0
+brain_extractor_drops_total 0
+brain_extractor_schema_filtered_total 0
+brain_extractor_items_written_total{item_kind="entity"} 0
+brain_extractor_items_written_total{item_kind="statement"} 0
+brain_extractor_items_written_total{item_kind="relation"} 0
+"#,
+                None,
+            ),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let health = ExtractionHealth::from_metrics(
+                &crate::client::metrics::PrometheusMetrics::parse(scrape),
+            );
+            let report = sample_report()
+                .with_extraction(Some(health))
+                .expect("raw availability fixture");
+            let output = render(&report, &format!("availability-{index}"));
+            if let Some(expected) = expected {
+                assert!(output.contains(expected), "case {index}: {output}");
+                assert!(
+                    !output.contains("0 tier failure(s)"),
+                    "case {index}: {output}"
+                );
+            } else {
+                assert!(
+                    !output.contains("extraction metrics"),
+                    "case {index}: {output}"
+                );
+                assert!(
+                    !output.contains("item(s) dropped"),
+                    "case {index}: {output}"
+                );
+            }
+        }
+    }
+
     fn sample_report() -> BenchmarkReport {
         let meta = BenchmarkMeta::new("locomo", "LoCoMo", "", "heuristic", 1);
         BenchmarkReport::build(
@@ -878,22 +930,22 @@ mod write_path_caveat_tests {
     #[test]
     fn dropped_extraction_items_warn_in_the_summary() {
         let mut report = sample_report();
-        let observed_write_path = Some(ExtractionHealth {
-            tier_ran_pattern: 419,
-            tier_ran_classifier: 419,
-            tier_ran_llm: 419,
-            tier_failed: 0,
-            dropped: 65,
-            dropped_by_reason: [
-                ("clause_object".to_owned(), 32),
-                ("subject_unresolved".to_owned(), 33),
-            ]
-            .into_iter()
-            .collect(),
-            entities: 179,
-            statements: 370,
-            relations: 126,
-        });
+        let observed_write_path = Some(ExtractionHealth::from_metrics(
+            &crate::client::metrics::PrometheusMetrics::parse(
+                r#"brain_extractor_tier_runs_total{tier="pattern",status="ran"} 419
+brain_extractor_tier_runs_total{tier="classifier",status="ran"} 419
+brain_extractor_tier_runs_total{tier="llm",status="ran"} 419
+brain_extractor_tier_runs_total{tier="llm",status="failed"} 0
+brain_extractor_apply_dropped_total{reason="clause_object"} 32
+brain_extractor_apply_dropped_total{reason="subject_unresolved"} 33
+brain_extractor_drops_total 0
+brain_extractor_schema_filtered_total 0
+brain_extractor_items_written_total{item_kind="entity"} 179
+brain_extractor_items_written_total{item_kind="statement"} 370
+brain_extractor_items_written_total{item_kind="relation"} 126
+"#,
+            ),
+        ));
         report = report
             .with_extraction(observed_write_path)
             .expect("raw fixture assembly");
@@ -913,17 +965,21 @@ mod write_path_caveat_tests {
     #[test]
     fn clean_extraction_is_silent() {
         let mut report = sample_report();
-        let observed_write_path = Some(ExtractionHealth {
-            tier_ran_pattern: 419,
-            tier_ran_classifier: 419,
-            tier_ran_llm: 419,
-            tier_failed: 0,
-            dropped: 0,
-            dropped_by_reason: BTreeMap::new(),
-            entities: 179,
-            statements: 370,
-            relations: 126,
-        });
+        let observed_write_path = Some(ExtractionHealth::from_metrics(
+            &crate::client::metrics::PrometheusMetrics::parse(
+                r#"brain_extractor_tier_runs_total{tier="pattern",status="ran"} 419
+brain_extractor_tier_runs_total{tier="classifier",status="ran"} 419
+brain_extractor_tier_runs_total{tier="llm",status="ran"} 419
+brain_extractor_tier_runs_total{tier="llm",status="failed"} 0
+brain_extractor_apply_dropped_total 0
+brain_extractor_drops_total 0
+brain_extractor_schema_filtered_total 0
+brain_extractor_items_written_total{item_kind="entity"} 179
+brain_extractor_items_written_total{item_kind="statement"} 370
+brain_extractor_items_written_total{item_kind="relation"} 126
+"#,
+            ),
+        ));
         report = report
             .with_extraction(observed_write_path)
             .expect("raw fixture assembly");

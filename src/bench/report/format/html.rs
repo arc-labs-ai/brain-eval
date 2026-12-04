@@ -381,33 +381,11 @@ fn run_integrity(h: &mut String, report: &BenchmarkReport) {
     }
 
     if let Some(extraction) = report.extraction.as_ref() {
-        if extraction.dropped > 0 || extraction.tier_failed > 0 {
-            caution(
-                h,
-                "extraction",
-                &esc(&format!(
-                    "{} item(s) dropped and {} tier failure(s) over {} LLM-tier run(s); dropped \
-                     input never became retrievable graph, which caps recall before the read path \
-                     is reached.",
-                    extraction.dropped, extraction.tier_failed, extraction.tier_ran_llm
-                )),
-            );
+        if let Some(caveat) = extraction.caveat() {
+            caution(h, "extraction", &esc(&caveat));
         }
-        // Named as a subset: `dropped` also sums enqueue and schema-filter
-        // drops, which carry no `reason` label, so these need not add up to it.
-        if !extraction.dropped_by_reason.is_empty() {
-            let reasons = extraction
-                .dropped_by_reason
-                .iter()
-                .map(|(reason, count)| format!("{reason} {count}"))
-                .collect::<Vec<_>>()
-                .join(", ");
-            let _ = write!(
-                h,
-                "<div class=\"note\">apply-pass drop reasons: {} (a subset of the dropped total; \
-                 enqueue and schema-filter drops carry no reason label)</div>",
-                esc(&reasons)
-            );
+        if let Some(note) = extraction.drop_reason_note() {
+            let _ = write!(h, "<div class=\"note\">{}</div>", esc(&note));
         }
     }
     // A read-only run's figures are bounded by an ingest it did not perform,
@@ -1807,7 +1785,6 @@ mod stability_presentation_tests {
 /// reader before the number does — and has to be impossible to skim past.
 #[cfg(test)]
 mod honesty_tests {
-    use std::collections::BTreeMap;
 
     use super::render;
     use super::stability_presentation_tests::{repeated_report, repeated_report_with_observations};
@@ -1823,6 +1800,59 @@ mod honesty_tests {
 
     /// The smallest report that renders: a heuristic, read-scope, unrepeated
     /// run, which is the canary shape most runs actually have.
+    #[test]
+    fn extraction_availability_is_not_promoted_to_zero() {
+        for (index, (scrape, expected)) in [
+            ("", Some("unknown")),
+            ("process_memory_resident_bytes 42\n", Some("unknown")),
+            (
+                "brain_extractor_apply_dropped_total 2\n",
+                Some("partially observed"),
+            ),
+            (
+                r#"brain_extractor_tier_runs_total{tier="pattern",status="ran"} 0
+brain_extractor_tier_runs_total{tier="classifier",status="ran"} 0
+brain_extractor_tier_runs_total{tier="llm",status="ran"} 0
+brain_extractor_tier_runs_total{tier="llm",status="failed"} 0
+brain_extractor_apply_dropped_total 0
+brain_extractor_drops_total 0
+brain_extractor_schema_filtered_total 0
+brain_extractor_items_written_total{item_kind="entity"} 0
+brain_extractor_items_written_total{item_kind="statement"} 0
+brain_extractor_items_written_total{item_kind="relation"} 0
+"#,
+                None,
+            ),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let health = ExtractionHealth::from_metrics(
+                &crate::client::metrics::PrometheusMetrics::parse(scrape),
+            );
+            let report = canary_report()
+                .with_extraction(Some(health))
+                .expect("raw availability fixture");
+            let output = render(&report);
+            if let Some(expected) = expected {
+                assert!(output.contains(expected), "case {index}: {output}");
+                assert!(
+                    !output.contains("0 tier failure(s)"),
+                    "case {index}: {output}"
+                );
+            } else {
+                assert!(
+                    !output.contains("extraction metrics"),
+                    "case {index}: {output}"
+                );
+                assert!(
+                    !output.contains("item(s) dropped"),
+                    "case {index}: {output}"
+                );
+            }
+        }
+    }
+
     fn canary_report() -> BenchmarkReport {
         BenchmarkReport::build(
             BenchmarkMeta::new("locomo", "LoCoMo", "", "heuristic", 1),
@@ -1952,22 +1982,22 @@ mod honesty_tests {
     /// the read path is reached — and the reasons matter more than the total.
     #[test]
     fn dropped_extraction_items_are_reported_with_their_reasons() {
-        let observed_write_path = Some(ExtractionHealth {
-            tier_ran_pattern: 419,
-            tier_ran_classifier: 419,
-            tier_ran_llm: 419,
-            tier_failed: 0,
-            dropped: 65,
-            dropped_by_reason: [
-                ("clause_object".to_owned(), 32),
-                ("subject_unresolved".to_owned(), 33),
-            ]
-            .into_iter()
-            .collect(),
-            entities: 179,
-            statements: 370,
-            relations: 126,
-        });
+        let observed_write_path = Some(ExtractionHealth::from_metrics(
+            &crate::client::metrics::PrometheusMetrics::parse(
+                r#"brain_extractor_tier_runs_total{tier="pattern",status="ran"} 419
+brain_extractor_tier_runs_total{tier="classifier",status="ran"} 419
+brain_extractor_tier_runs_total{tier="llm",status="ran"} 419
+brain_extractor_tier_runs_total{tier="llm",status="failed"} 0
+brain_extractor_apply_dropped_total{reason="clause_object"} 32
+brain_extractor_apply_dropped_total{reason="subject_unresolved"} 33
+brain_extractor_drops_total 0
+brain_extractor_schema_filtered_total 0
+brain_extractor_items_written_total{item_kind="entity"} 179
+brain_extractor_items_written_total{item_kind="statement"} 370
+brain_extractor_items_written_total{item_kind="relation"} 126
+"#,
+            ),
+        ));
         let report = repeated_report_with_observations(None, observed_write_path);
         let html = render(&report);
         assert!(html.contains("65 item(s) dropped"), "{html}");
@@ -1986,17 +2016,21 @@ mod honesty_tests {
     /// A clean extraction earns no line either.
     #[test]
     fn clean_extraction_is_silent() {
-        let observed_write_path = Some(ExtractionHealth {
-            tier_ran_pattern: 419,
-            tier_ran_classifier: 419,
-            tier_ran_llm: 419,
-            tier_failed: 0,
-            dropped: 0,
-            dropped_by_reason: BTreeMap::new(),
-            entities: 179,
-            statements: 370,
-            relations: 126,
-        });
+        let observed_write_path = Some(ExtractionHealth::from_metrics(
+            &crate::client::metrics::PrometheusMetrics::parse(
+                r#"brain_extractor_tier_runs_total{tier="pattern",status="ran"} 419
+brain_extractor_tier_runs_total{tier="classifier",status="ran"} 419
+brain_extractor_tier_runs_total{tier="llm",status="ran"} 419
+brain_extractor_tier_runs_total{tier="llm",status="failed"} 0
+brain_extractor_apply_dropped_total 0
+brain_extractor_drops_total 0
+brain_extractor_schema_filtered_total 0
+brain_extractor_items_written_total{item_kind="entity"} 179
+brain_extractor_items_written_total{item_kind="statement"} 370
+brain_extractor_items_written_total{item_kind="relation"} 126
+"#,
+            ),
+        ));
         let report = repeated_report_with_observations(None, observed_write_path);
         assert!(!render(&report).contains("item(s) dropped"));
     }

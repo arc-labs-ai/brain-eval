@@ -1,150 +1,376 @@
-//! Server-side extraction health, scraped from the extractor metrics.
-
-use std::collections::BTreeMap;
-
-use serde::{Deserialize, Serialize};
+//! Server-wide extraction observations and their metric availability.
 
 use crate::client::metrics::PrometheusMetrics;
+use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
 
-/// Server-side extraction health, scraped from the extractor metrics.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(tag = "availability", rename_all = "snake_case")]
+enum DropObservation {
+    #[default]
+    Unobserved,
+    Partial {
+        known: u64,
+        observed_families: usize,
+    },
+    Measured {
+        value: u64,
+    },
+    Unrepresentable {
+        families: [Option<u64>; 3],
+    },
+}
+
+impl DropObservation {
+    fn from_families(families: [Option<u64>; 3]) -> Self {
+        let observed = families.iter().flatten().count();
+        let Some(value) = families
+            .iter()
+            .flatten()
+            .try_fold(0_u64, |sum, value| sum.checked_add(*value))
+        else {
+            return Self::Unrepresentable { families };
+        };
+        match observed {
+            0 => Self::Unobserved,
+            3 => Self::Measured { value },
+            _ => Self::Partial {
+                known: value,
+                observed_families: observed,
+            },
+        }
+    }
+
+    fn is_measured(&self) -> bool {
+        matches!(self, Self::Measured { .. })
+    }
+
+    fn is_observed(&self) -> bool {
+        !matches!(self, Self::Unobserved)
+    }
+
+    fn is_unrepresentable(&self) -> bool {
+        matches!(self, Self::Unrepresentable { .. })
+    }
+
+    fn positive(&self) -> bool {
+        match self {
+            Self::Unobserved => false,
+            Self::Partial { known, .. } => *known > 0,
+            Self::Measured { value } => *value > 0,
+            Self::Unrepresentable { families } => families.iter().flatten().any(|value| *value > 0),
+        }
+    }
+
+    fn description(&self) -> String {
+        match self {
+            Self::Unobserved => "unobserved".to_owned(),
+            Self::Partial {
+                known,
+                observed_families,
+            } => {
+                format!("at least {known} (partial: {observed_families}/3 drop families observed)")
+            }
+            Self::Measured { value } => value.to_string(),
+            Self::Unrepresentable { families } => format!(
+                "unrepresentable (drop total overflow; apply={}, enqueue={}, schema={})",
+                observed(families[0]),
+                observed(families[1]),
+                observed(families[2])
+            ),
+        }
+    }
+}
+
+/// A single scrape's extraction counters, with missing observations retained.
 ///
-/// The tier / drop counters are cumulative and server-wide: exact for a
-/// fresh single-conversation run, a coarse upper bound across many
-/// conversations in one process. Computed from a single `/metrics` scrape.
+/// Counters are cumulative and server-wide, not per-conversation deltas.
+/// Missing series are unknown; a measured zero requires an explicit sample.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct ExtractionHealth {
-    /// Memories the pattern tier ran on.
-    pub tier_ran_pattern: u64,
-    /// Memories the classifier tier ran on.
-    pub tier_ran_classifier: u64,
-    /// Memories the LLM tier ran on.
-    pub tier_ran_llm: u64,
-    /// Tier runs that failed (any tier).
-    pub tier_failed: u64,
-    /// Candidates dropped: the sum of three unrelated families —
-    /// `apply_dropped_total` (an extracted item the apply pass refused to
-    /// persist, keyed by `reason`), `drops_total` (a memory shed at
-    /// encode-side enqueue because the extractor channel was full), and
-    /// `schema_filtered_total`.
-    ///
-    /// The third term is **always zero today**: the server defines
-    /// `inc_schema_filtered` but calls it from nothing but its own tests, so
-    /// no production path increments it. It stays in the sum so that wiring it
-    /// up server-side starts counting without a change here, and is named
-    /// explicitly because the previous one-line doc read as though all three
-    /// contributed.
-    ///
-    /// A non-zero `dropped` beside `tier_failed: 0` is not a contradiction:
-    /// a drop is downstream of the tiers. All three tiers ran clean and
-    /// emitted candidates, and the apply pass then refused some of them. It
-    /// is a filter decision, not a failure — which is why [`Self::dropped_by_reason`]
-    /// matters more than this total.
-    pub dropped: u64,
-    /// `apply_dropped_total` broken out by the server's `reason` label.
-    ///
-    /// The scalar above cannot distinguish a corpus the schema rejects from
-    /// one a new normalisation rule prunes. Two July 2026 runs of the same
-    /// 419-turn conversation reported 15 and 65 dropped, and establishing
-    /// that the difference was a new clause-object gate (not
-    /// nondeterminism, not a cumulative counter) took a forensic
-    /// reconstruction from the stored graph rows. The reasons were on the
-    /// metric the whole time and the scrape discarded them.
-    ///
-    /// Empty when the family is absent.
+    tier_ran_pattern: Option<u64>,
+    tier_ran_classifier: Option<u64>,
+    tier_ran_llm: Option<u64>,
+    tier_failed: Option<u64>,
     #[serde(default)]
-    pub dropped_by_reason: BTreeMap<String, u64>,
-    /// Entity rows persisted.
-    pub entities: u64,
-    /// Statement rows persisted.
-    pub statements: u64,
-    /// Relation rows persisted.
-    pub relations: u64,
+    dropped: DropObservation,
+    #[serde(default)]
+    dropped_by_reason: BTreeMap<String, u64>,
+    entities: Option<u64>,
+    statements: Option<u64>,
+    relations: Option<u64>,
+}
+
+fn count(value: Option<f64>) -> Option<u64> {
+    value
+        .filter(|value| {
+            value.is_finite() && *value >= 0.0 && value.fract() == 0.0 && *value < u64::MAX as f64
+        })
+        .map(|value| value as u64)
+}
+
+fn observed(value: Option<u64>) -> String {
+    value.map_or_else(|| "unobserved".to_owned(), |value| value.to_string())
 }
 
 impl ExtractionHealth {
     const TIER_RUNS: &'static str = "brain_extractor_tier_runs_total";
     const ITEMS_WRITTEN: &'static str = "brain_extractor_items_written_total";
 
-    /// Compute health from a parsed `/metrics` scrape. The single shared
-    /// helper both the dataset runner and the staged probe read from, so a
-    /// change to which counters count "health" lives in one place.
+    /// Project one parsed scrape without replacing missing series with zero.
     #[must_use]
-    pub fn from_metrics(m: &PrometheusMetrics) -> Self {
+    pub fn from_metrics(metrics: &PrometheusMetrics) -> Self {
         let ran = |tier: &str| {
-            m.sum_where(Self::TIER_RUNS, &format!("tier=\"{tier}\",status=\"ran\""))
-                .unwrap_or(0.0) as u64
+            count(metrics.sum_where(Self::TIER_RUNS, &format!("tier=\"{tier}\",status=\"ran\"")))
         };
         let item = |kind: &str| {
-            m.sum_where(Self::ITEMS_WRITTEN, &format!("item_kind=\"{kind}\""))
-                .unwrap_or(0.0) as u64
+            count(metrics.sum_where(Self::ITEMS_WRITTEN, &format!("item_kind=\"{kind}\"")))
         };
-        let tier_failed = m
-            .sum_where(Self::TIER_RUNS, "status=\"failed\"")
-            .unwrap_or(0.0) as u64;
-        let dropped = (m.sum("brain_extractor_apply_dropped_total").unwrap_or(0.0)
-            + m.sum("brain_extractor_drops_total").unwrap_or(0.0)
-            + m.sum("brain_extractor_schema_filtered_total")
-                .unwrap_or(0.0)) as u64;
-        // Keep the `reason` label the scalar above collapses. Only the
-        // apply-dropped family carries one; the other two terms are a single
-        // unlabeled line each, so there is nothing to break out for them.
-        let dropped_by_reason = m
-            .sum_by_label("brain_extractor_apply_dropped_total", "reason")
-            .into_iter()
-            .map(|(reason, count)| (reason, count as u64))
-            .collect();
         Self {
-            dropped_by_reason,
             tier_ran_pattern: ran("pattern"),
             tier_ran_classifier: ran("classifier"),
             tier_ran_llm: ran("llm"),
-            tier_failed,
-            dropped,
+            tier_failed: count(metrics.sum_where(Self::TIER_RUNS, "status=\"failed\"")),
+            dropped: DropObservation::from_families([
+                count(metrics.sum("brain_extractor_apply_dropped_total")),
+                count(metrics.sum("brain_extractor_drops_total")),
+                count(metrics.sum("brain_extractor_schema_filtered_total")),
+            ]),
+            dropped_by_reason: metrics
+                .sum_by_label("brain_extractor_apply_dropped_total", "reason")
+                .into_iter()
+                .filter_map(|(reason, value)| count(Some(value)).map(|value| (reason, value)))
+                .collect(),
             entities: item("entity"),
             statements: item("statement"),
             relations: item("relation"),
         }
     }
 
-    /// The one-line health tag the staged probe appends to a WRITE row.
-    #[must_use]
-    pub fn health_tag(&self) -> String {
-        format!(
-            " | tiers ran pattern={} classifier={} llm={}; failed={} | dropped={}",
+    fn leaves(&self) -> [Option<u64>; 7] {
+        [
             self.tier_ran_pattern,
             self.tier_ran_classifier,
             self.tier_ran_llm,
             self.tier_failed,
-            self.dropped,
+            self.entities,
+            self.statements,
+            self.relations,
+        ]
+    }
+
+    fn complete(&self) -> bool {
+        self.leaves().iter().all(Option::is_some) && self.dropped.is_measured()
+    }
+
+    fn any_observed(&self) -> bool {
+        self.leaves().iter().any(Option::is_some) || self.dropped.is_observed()
+    }
+
+    /// Shared summary caveat; complete healthy observations need no warning.
+    #[must_use]
+    pub fn caveat(&self) -> Option<String> {
+        if !self.any_observed() {
+            return Some(
+                "extraction metrics were not observed; extraction health is unknown".to_owned(),
+            );
+        }
+        if self.complete() && !self.dropped.positive() && self.tier_failed == Some(0) {
+            return None;
+        }
+        let availability = if self.complete() {
+            ""
+        } else if self.dropped.is_unrepresentable() {
+            "extraction metrics incomplete; "
+        } else {
+            "extraction metrics partially observed; "
+        };
+        Some(format!("{availability}{} item(s) dropped and {} tier failure(s) over {} LLM-tier run(s); \
+            dropped input never became retrievable graph, which caps recall before the read path is reached",
+            self.dropped.description(), observed(self.tier_failed), observed(self.tier_ran_llm)))
+    }
+
+    /// Apply-pass reasons remain a subset of the independently observed drops.
+    #[must_use]
+    pub fn drop_reason_note(&self) -> Option<String> {
+        if self.dropped_by_reason.is_empty() {
+            return None;
+        }
+        let reasons = self
+            .dropped_by_reason
+            .iter()
+            .map(|(reason, count)| format!("{reason} {count}"))
+            .collect::<Vec<_>>()
+            .join(", ");
+        Some(format!("apply-pass drop reasons: {reasons} (a subset of the dropped total; enqueue and schema-filter drops carry no reason label)"))
+    }
+
+    /// The staged WRITE health tag, distinguishing unknown and measured zero.
+    #[must_use]
+    pub fn health_tag(&self) -> String {
+        if !self.any_observed() {
+            return " | extraction metrics unobserved".to_owned();
+        }
+        let availability = if self.complete() {
+            ""
+        } else if self.dropped.is_unrepresentable() {
+            " | extraction metrics incomplete"
+        } else {
+            " | extraction metrics partial"
+        };
+        format!(
+            " | tiers ran pattern={} classifier={} llm={}; failed={} | dropped={}{}",
+            observed(self.tier_ran_pattern),
+            observed(self.tier_ran_classifier),
+            observed(self.tier_ran_llm),
+            observed(self.tier_failed),
+            self.dropped.description(),
+            availability
         )
     }
 }
 
 #[cfg(test)]
 mod tests {
-    use super::{ExtractionHealth, PrometheusMetrics};
+    use super::*;
+
+    fn full_zero() -> &'static str {
+        "brain_extractor_tier_runs_total{tier=\"pattern\",status=\"ran\"} 0\n\
+brain_extractor_tier_runs_total{tier=\"classifier\",status=\"ran\"} 0\n\
+brain_extractor_tier_runs_total{tier=\"llm\",status=\"ran\"} 0\n\
+brain_extractor_tier_runs_total{tier=\"llm\",status=\"failed\"} 0\n\
+brain_extractor_apply_dropped_total 0\nbrain_extractor_drops_total 0\nbrain_extractor_schema_filtered_total 0\n\
+brain_extractor_items_written_total{item_kind=\"entity\"} 0\n\
+brain_extractor_items_written_total{item_kind=\"statement\"} 0\n\
+brain_extractor_items_written_total{item_kind=\"relation\"} 0\n"
+    }
+
+    #[test]
+    fn missing_and_unrelated_scrapes_remain_unobserved() {
+        for scrape in ["", "process_memory_resident_bytes 42\n"] {
+            let health = ExtractionHealth::from_metrics(&PrometheusMetrics::parse(scrape));
+            assert!(!health.any_observed());
+            assert!(health.caveat().unwrap().contains("unknown"));
+            assert!(!health.health_tag().contains("=0"));
+            let json = serde_json::to_value(&health).unwrap();
+            assert!(json["tier_failed"].is_null());
+            assert_eq!(json["dropped"]["availability"], "unobserved");
+        }
+    }
+
+    #[test]
+    fn partial_drop_total_is_an_explicit_lower_bound() {
+        let health = ExtractionHealth::from_metrics(&PrometheusMetrics::parse(
+            "brain_extractor_apply_dropped_total{reason=\"subject_unresolved\"} 2\n",
+        ));
+        assert!(matches!(
+            health.dropped,
+            DropObservation::Partial {
+                known: 2,
+                observed_families: 1
+            }
+        ));
+        assert!(health.health_tag().contains("at least 2"));
+        assert!(health.caveat().unwrap().contains("partially observed"));
+        assert!(health
+            .drop_reason_note()
+            .unwrap()
+            .contains("subject_unresolved 2"));
+        assert_eq!(
+            serde_json::to_value(&health).unwrap()["dropped"]["availability"],
+            "partial"
+        );
+    }
+
+    #[test]
+    fn measured_zero_is_clean_and_serializes_as_observed() {
+        let health = ExtractionHealth::from_metrics(&PrometheusMetrics::parse(full_zero()));
+        assert!(health.complete());
+        assert!(health.caveat().is_none());
+        assert!(health.health_tag().contains("failed=0 | dropped=0"));
+        let json = serde_json::to_value(&health).unwrap();
+        assert_eq!(json["tier_failed"], 0);
+        assert_eq!(json["dropped"]["availability"], "measured");
+        let restored: ExtractionHealth = serde_json::from_value(json).unwrap();
+        assert!(restored.caveat().is_none());
+    }
+
+    #[test]
+    fn unrepresentable_drop_totals_preserve_partial_and_full_components() {
+        for (scrape, families) in [
+            ("brain_extractor_apply_dropped_total 9223372036854775808\nbrain_extractor_drops_total 9223372036854775808\n",
+             [Some(1_u64 << 63), Some(1_u64 << 63), None]),
+            ("brain_extractor_apply_dropped_total 9223372036854775808\nbrain_extractor_drops_total 9223372036854775808\nbrain_extractor_schema_filtered_total 1\n",
+             [Some(1_u64 << 63), Some(1_u64 << 63), Some(1)]),
+        ] {
+            let health = ExtractionHealth::from_metrics(&PrometheusMetrics::parse(scrape));
+            assert!(matches!(health.dropped, DropObservation::Unrepresentable { families: actual } if actual == families));
+            assert!(health.caveat().unwrap().contains("incomplete"));
+            assert!(health.health_tag().contains("unrepresentable"));
+            let json = serde_json::to_value(&health).unwrap();
+            assert_eq!(json["dropped"]["availability"], "unrepresentable");
+            assert_eq!(json["dropped"]["families"], serde_json::json!(families));
+            let restored: ExtractionHealth = serde_json::from_value(json.clone()).unwrap();
+            assert_eq!(serde_json::to_value(restored).unwrap(), json);
+        }
+        assert!(matches!(
+            DropObservation::from_families([Some(u64::MAX), Some(1), None]),
+            DropObservation::Unrepresentable {
+                families: [Some(u64::MAX), Some(1), None]
+            }
+        ));
+    }
+
+    #[test]
+    fn invalid_counter_values_are_unobserved_not_zero() {
+        for invalid in [
+            f64::NAN,
+            f64::INFINITY,
+            f64::NEG_INFINITY,
+            -1.0,
+            0.5,
+            u64::MAX as f64,
+        ] {
+            assert_eq!(count(Some(invalid)), None);
+            let scrape = format!("brain_extractor_tier_runs_total{{tier=\"pattern\",status=\"ran\"}} {invalid}\nbrain_extractor_apply_dropped_total {invalid}\n");
+            let health = ExtractionHealth::from_metrics(&PrometheusMetrics::parse(&scrape));
+            assert_eq!(health.tier_ran_pattern, None);
+            assert!(matches!(health.dropped, DropObservation::Unobserved));
+            assert!(!health.health_tag().contains("=0"));
+        }
+        assert_eq!(count(Some(0.0)), Some(0));
+        assert_eq!(count(Some(u64::MAX as f64 - 2048.0)), Some(u64::MAX - 2047));
+    }
 
     #[test]
     fn extraction_health_reads_labeled_counters() {
-        let text = "\
-brain_extractor_tier_runs_total{shard=\"0\",tier=\"pattern\",status=\"ran\"} 4
-brain_extractor_tier_runs_total{shard=\"0\",tier=\"classifier\",status=\"ran\"} 2
-brain_extractor_tier_runs_total{shard=\"0\",tier=\"llm\",status=\"ran\"} 3
-brain_extractor_tier_runs_total{shard=\"0\",tier=\"llm\",status=\"failed\"} 1
-brain_extractor_apply_dropped_total{shard=\"0\",reason=\"subject_unresolved\"} 2
-brain_extractor_items_written_total{shard=\"0\",item_kind=\"entity\"} 7
-brain_extractor_items_written_total{shard=\"0\",item_kind=\"statement\"} 5
-brain_extractor_items_written_total{shard=\"0\",item_kind=\"relation\"} 1
-";
-        let m = PrometheusMetrics::parse(text);
-        let h = ExtractionHealth::from_metrics(&m);
-        assert_eq!(h.tier_ran_pattern, 4);
-        assert_eq!(h.tier_ran_classifier, 2);
-        assert_eq!(h.tier_ran_llm, 3);
-        assert_eq!(h.tier_failed, 1);
-        assert_eq!(h.dropped, 2);
-        assert_eq!(h.entities, 7);
-        assert_eq!(h.statements, 5);
-        assert_eq!(h.relations, 1);
+        let scrape = full_zero()
+            .replace(
+                "tier=\"pattern\",status=\"ran\"} 0",
+                "tier=\"pattern\",status=\"ran\"} 4",
+            )
+            .replace(
+                "tier=\"classifier\",status=\"ran\"} 0",
+                "tier=\"classifier\",status=\"ran\"} 2",
+            )
+            .replace(
+                "tier=\"llm\",status=\"ran\"} 0",
+                "tier=\"llm\",status=\"ran\"} 3",
+            )
+            .replace("status=\"failed\"} 0", "status=\"failed\"} 1")
+            .replace(
+                "brain_extractor_apply_dropped_total 0",
+                "brain_extractor_apply_dropped_total{reason=\"subject_unresolved\"} 2",
+            );
+        let health = ExtractionHealth::from_metrics(&PrometheusMetrics::parse(&scrape));
+        assert_eq!(health.tier_ran_pattern, Some(4));
+        assert_eq!(health.tier_ran_classifier, Some(2));
+        assert_eq!(health.tier_ran_llm, Some(3));
+        assert_eq!(health.tier_failed, Some(1));
+        assert!(matches!(
+            health.dropped,
+            DropObservation::Measured { value: 2 }
+        ));
+        assert!(health.caveat().unwrap().contains("2 item(s) dropped"));
     }
 }

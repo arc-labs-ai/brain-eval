@@ -131,30 +131,11 @@ pub fn comparability_block(f: &mut File, report: &BenchmarkReport) -> std::io::R
         }
     }
     if let Some(extraction) = report.extraction.as_ref() {
-        if extraction.dropped > 0 || extraction.tier_failed > 0 {
-            writeln!(
-                f,
-                "EXTRACTION   : {} item(s) dropped and {} tier failure(s) over {} LLM-tier \
-                 run(s); dropped input never became retrievable graph, which caps recall \
-                 before the read path is reached",
-                extraction.dropped, extraction.tier_failed, extraction.tier_ran_llm
-            )?;
+        if let Some(caveat) = extraction.caveat() {
+            writeln!(f, "EXTRACTION   : {caveat}")?;
         }
-        // The per-reason breakdown, when the scrape kept it. Named as a
-        // subset: `dropped` also sums enqueue and schema-filter drops,
-        // which carry no `reason` label, so these need not add up to it.
-        if !extraction.dropped_by_reason.is_empty() {
-            let reasons = extraction
-                .dropped_by_reason
-                .iter()
-                .map(|(reason, count)| format!("{reason} {count}"))
-                .collect::<Vec<_>>()
-                .join(", ");
-            writeln!(
-                f,
-                "  apply-pass drop reasons: {reasons} (a subset of the dropped total; \
-                 enqueue and schema-filter drops carry no reason label)"
-            )?;
+        if let Some(note) = extraction.drop_reason_note() {
+            writeln!(f, "  {note}")?;
         }
     }
     // A read-only run's figures are bounded by an ingest it did not

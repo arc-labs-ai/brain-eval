@@ -53,6 +53,7 @@ mod caveats;
 mod fingerprint;
 mod hex;
 mod mismatch;
+mod publication;
 
 #[cfg(test)]
 mod fixtures;
@@ -186,17 +187,17 @@ impl SpaceManifest {
                     .to_owned(),
             ));
         }
-        let mut owner: BTreeMap<&str, &str> = BTreeMap::new();
+        let mut owner: BTreeMap<WireUuid, &str> = BTreeMap::new();
         for (key, hex) in &self.spaces {
-            if unhex16(hex).is_none() {
-                return Err(bad(format!(
+            let id = unhex16(hex).ok_or_else(|| {
+                bad(format!(
                     "conversation {key:?} has a malformed space id {hex:?} (want 32 hex chars)"
-                )));
-            }
+                ))
+            })?;
             // Two conversations in one space breaks the isolation the
             // per-conversation space exists for: a question could retrieve
             // the other conversation's turns and score as correct.
-            if let Some(other) = owner.insert(hex.as_str(), key.as_str()) {
+            if let Some(other) = owner.insert(id, key.as_str()) {
                 return Err(bad(format!(
                     "conversations {other:?} and {key:?} share space id {hex:?}; each \
                      conversation must own its space or a question can retrieve another's turns"
@@ -213,24 +214,23 @@ impl SpaceManifest {
         Ok(())
     }
 
-    /// Write the manifest as pretty JSON, creating parent dirs.
+    /// Publish pretty JSON under an exclusive, fail-fast destination lock.
     ///
-    /// Writes a sibling temp file and renames it over `path`, so a crash or
-    /// a full disk mid-write leaves the previous manifest intact instead of
-    /// a truncated one. The rename is atomic within a filesystem, which is
-    /// also what keeps a concurrent reader from seeing half a file.
+    /// The corpus check, uniquely created sibling write, file sync, rename and
+    /// parent-directory sync share one guard. A busy writer returns WouldBlock;
+    /// same-corpus refresh remains allowed. Corrupt or unverifiable existing
+    /// manifests are never overwritten. The stable lock sidecar is retained.
     ///
-    /// Refuses two cases rather than producing an unusable artifact: a
-    /// manifest with no fingerprint (nothing could ever check it), and
-    /// overwriting a manifest whose recorded corpus differs from ours —
-    /// two runs sharing one `persist_spaces` path otherwise silently
-    /// last-writer-wins, and the next read-only run reuses whichever
-    /// corpus finished last.
+    /// Pre-rename failures preserve the previous manifest. A directory-sync
+    /// error after rename can leave the complete new manifest visible, without
+    /// confirming durable success. Unsupported filesystem operations propagate.
+    /// Owned temporary cleanup is attempted on returned errors and unwinding;
+    /// abrupt process termination can leave an ignored unique sibling.
     ///
     /// # Errors
     ///
-    /// Any filesystem error, or [`std::io::ErrorKind::InvalidData`] for the
-    /// two refusals and for a manifest that fails [`Self::validate`].
+    /// Filesystem errors retain their causes, including WouldBlock. InvalidData
+    /// refuses missing/different corpus identity or invalid manifest contents.
     pub fn save(&self, path: &Path) -> std::io::Result<()> {
         self.validate()?;
         if self.corpus.is_none() {
@@ -240,35 +240,37 @@ impl SpaceManifest {
                  read-only run could not tell whether its questions match these spaces",
             ));
         }
-        if let Some(existing) = Self::load(path).ok().and_then(|m| m.corpus) {
-            if self.corpus.as_ref() != Some(&existing) {
-                return Err(std::io::Error::new(
-                    std::io::ErrorKind::InvalidData,
-                    format!(
-                        "{} already holds a manifest for a different corpus \
-                         (dataset_sha256 {}, selector {}); refusing to overwrite it — give \
-                         this run its own BRAIN_EVAL_PERSIST_SPACES path",
-                        path.display(),
-                        existing.dataset_sha256,
-                        existing.selector
-                    ),
-                ));
-            }
-        }
-        if let Some(parent) = path.parent() {
-            std::fs::create_dir_all(parent)?;
-        }
         let json = serde_json::to_string_pretty(self)
             .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
-        let tmp = tmp_sibling(path);
-        std::fs::write(&tmp, json)?;
-        match std::fs::rename(&tmp, path) {
-            Ok(()) => Ok(()),
-            Err(e) => {
-                let _ = std::fs::remove_file(&tmp);
-                Err(e)
-            }
+        publication::publish(path, json.as_bytes(), |target| self.check_existing(target))
+    }
+
+    fn check_existing(&self, path: &Path) -> std::io::Result<()> {
+        let existing = match Self::load(path) {
+            Ok(manifest) => manifest,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+            Err(error) => return Err(error),
+        };
+        let existing = existing.corpus.ok_or_else(|| {
+            std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                "refusing to overwrite a space manifest with unverifiable corpus identity",
+            )
+        })?;
+        if self.corpus.as_ref() != Some(&existing) {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                format!(
+                    "{} already holds a manifest for a different corpus \
+                     (dataset_sha256 {}, selector {}); refusing to overwrite it — give \
+                     this run its own BRAIN_EVAL_PERSIST_SPACES path",
+                    path.display(),
+                    existing.dataset_sha256,
+                    existing.selector
+                ),
+            ));
         }
+        Ok(())
     }
 
     /// Load a manifest written by a prior `--persist-spaces` run.
@@ -284,21 +286,6 @@ impl SpaceManifest {
         manifest.validate()?;
         Ok(manifest)
     }
-}
-
-/// Temp path beside `path` — same directory, so the rename stays within one
-/// filesystem. The pid keeps two concurrent runs from sharing a temp file
-/// even when they target the same manifest.
-fn tmp_sibling(path: &Path) -> std::path::PathBuf {
-    let name = path.file_name().map_or_else(
-        || "manifest".to_owned(),
-        |n| n.to_string_lossy().into_owned(),
-    );
-    let tmp = format!(".{name}.tmp.{}", std::process::id());
-    path.parent().map_or_else(
-        || std::path::PathBuf::from(&tmp),
-        |parent| parent.join(&tmp),
-    )
 }
 
 #[cfg(test)]
@@ -455,8 +442,87 @@ mod tests {
     fn saving_leaves_no_temp_file() {
         let path = temp_path("atomic");
         manifest().save(&path).unwrap();
-        assert!(!super::tmp_sibling(&path).exists());
+        assert!(std::fs::read_dir(path.parent().unwrap())
+            .unwrap()
+            .all(|entry| {
+                !entry
+                    .unwrap()
+                    .file_name()
+                    .to_string_lossy()
+                    .contains(".tmp.")
+            }));
         assert!(SpaceManifest::load(&path).is_ok());
         let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn case_variant_space_aliases_refuse_load_and_publication() {
+        let path = temp_path("case_alias");
+        let mut value = serde_json::to_value(manifest()).unwrap();
+        value["spaces"] = serde_json::json!({
+            "one": "abababababababababababababababab",
+            "two": "ABABABABABABABABABABABABABABABAB"
+        });
+        let bytes = serde_json::to_vec(&value).unwrap();
+        std::fs::write(&path, &bytes).unwrap();
+        let error = SpaceManifest::load(&path).unwrap_err();
+        assert_eq!(error.kind(), std::io::ErrorKind::InvalidData);
+        assert!(error.to_string().contains("one") && error.to_string().contains("two"));
+        let invalid: SpaceManifest = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(
+            invalid.validate().unwrap_err().kind(),
+            std::io::ErrorKind::InvalidData
+        );
+        assert_eq!(
+            invalid.save(&path).unwrap_err().kind(),
+            std::io::ErrorKind::InvalidData
+        );
+        assert_eq!(std::fs::read(&path).unwrap(), bytes);
+        let _ = std::fs::remove_file(&path);
+        assert!(invalid.save(&path).is_err());
+        assert!(!path.exists());
+    }
+
+    #[test]
+    fn distinct_space_ids_keep_mixed_case_spellings() {
+        let path = temp_path("distinct_case");
+        let value = serde_json::json!({"benchmark":"beam", "endpoint":"e", "spaces":{
+            "one":"ABABABABABABABABABABABABABABABAB",
+            "two":"cdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcd"}});
+        std::fs::write(&path, serde_json::to_vec(&value).unwrap()).unwrap();
+        let loaded = SpaceManifest::load(&path).unwrap();
+        assert_eq!(loaded.space_for("one"), Some([0xab; 16]));
+        assert_eq!(loaded.space_for("two"), Some([0xcd; 16]));
+        assert_eq!(
+            serde_json::to_value(&loaded).unwrap()["spaces"],
+            value["spaces"]
+        );
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn corrupt_or_unverifiable_existing_manifest_is_preserved() {
+        for bytes in [
+            b"{broken".as_slice(),
+            br#"{"benchmark":"beam","endpoint":"e","spaces":{"one":"abababababababababababababababab"}}"#.as_slice(),
+        ] {
+            let path = temp_path("refuse_unknown");
+            std::fs::write(&path, bytes).unwrap();
+            let error = manifest().save(&path).unwrap_err();
+            assert_eq!(error.kind(), std::io::ErrorKind::InvalidData);
+            assert_eq!(std::fs::read(&path).unwrap(), bytes);
+            assert!(std::fs::read_dir(path.parent().unwrap()).unwrap().all(|entry| !entry.unwrap().file_name().to_string_lossy().contains(".tmp.")));
+        }
+    }
+
+    #[test]
+    fn existing_read_error_is_not_treated_as_absence() {
+        let path = temp_path("read_error");
+        std::fs::create_dir(&path).unwrap();
+        std::fs::write(path.join("sentinel"), b"retained").unwrap();
+        let error = manifest().save(&path).unwrap_err();
+        assert_ne!(error.kind(), std::io::ErrorKind::NotFound);
+        assert!(path.is_dir());
+        assert_eq!(std::fs::read(path.join("sentinel")).unwrap(), b"retained");
     }
 }

@@ -19,6 +19,14 @@ pub struct ArmReport {
 }
 
 impl ArmReport {
+    /// The measured headline when available, otherwise the first configured arm.
+    /// An empty arm list uses the direct question aggregate.
+    pub fn headline(arms: &[Self]) -> Option<&Self> {
+        arms.iter()
+            .find(|arm| arm.arm == EvalArm::Measured)
+            .or_else(|| arms.first())
+    }
+
     /// Record the completed floor/measured/ceiling observations for this arm.
     pub fn record_capability_brackets(&mut self, brackets: Vec<CapabilityBracket>) {
         self.brackets = brackets;
@@ -69,5 +77,34 @@ mod bracket_tests {
         assert!(measured_at_or_below_floor(0.4, 0.4));
         assert!(measured_at_or_below_floor(0.2, 0.4));
         assert!(!measured_at_or_below_floor(0.5, 0.4));
+    }
+}
+
+#[cfg(test)]
+mod headline_tests {
+    use super::*;
+    use crate::bench::score::metrics::compute_full_metrics;
+    fn arm(arm: EvalArm) -> ArmReport {
+        ArmReport {
+            arm,
+            metrics: compute_full_metrics(&[], &[]),
+            brackets: Vec::new(),
+        }
+    }
+    #[test]
+    fn measured_precedes_fallback_and_empty_uses_direct_metrics() {
+        assert_eq!(
+            ArmReport::headline(&[arm(EvalArm::Oracle), arm(EvalArm::Measured)])
+                .unwrap()
+                .arm,
+            EvalArm::Measured
+        );
+        assert_eq!(
+            ArmReport::headline(&[arm(EvalArm::Oracle), arm(EvalArm::None)])
+                .unwrap()
+                .arm,
+            EvalArm::Oracle
+        );
+        assert!(ArmReport::headline(&[]).is_none());
     }
 }

@@ -1111,14 +1111,10 @@ impl EvalRunner {
                 });
             }
         }
-        let metrics = arm_reports
-            .iter()
-            .find(|a| a.arm == EvalArm::Measured)
-            .or_else(|| arm_reports.first())
-            .map_or_else(
-                || compute_full_metrics(&question_results, &conversation_write_counts),
-                |a| a.metrics.clone(),
-            );
+        let metrics = ArmReport::headline(&arm_reports).map_or_else(
+            || compute_full_metrics(&question_results, &conversation_write_counts),
+            |a| a.metrics.clone(),
+        );
         let contract = ContractEvidence::from_results(&question_results, self.config.max_results);
         let expected_ids = instances
             .iter()
@@ -1133,7 +1129,10 @@ impl EvalRunner {
                 derivation.failed(),
                 derivation.timed_out(),
                 derivation.unobserved(),
-            ),
+            )
+            .map_err(|error| {
+                EvalError::Pipeline(format!("derivation observations refused: {error}"))
+            })?,
         );
         meta = meta
             .with_execution_evidence(contract, completeness)
