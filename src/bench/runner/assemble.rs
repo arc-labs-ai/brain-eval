@@ -4,12 +4,12 @@
 
 use std::collections::BTreeMap;
 use std::fs::File;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 use tracing::warn;
 
-use super::EvalRunner;
-use crate::bench::config::ReporterKind;
+use crate::bench::config::{ReporterKind, RunConfig};
 use crate::bench::core::benchmark::{Benchmark, EvalError};
 use crate::bench::core::instance::EvalInstance;
 use crate::bench::core::outcome::QuestionResult;
@@ -26,57 +26,84 @@ use crate::bench::report::shape::{
 use crate::bench::score::metrics::{compute_full_metrics, ConversationWriteCounts};
 use brain_db_sdk::wire::types::{StageKind, StageOutcome};
 
-pub fn write_reports(
-    runner: &EvalRunner,
+pub async fn publish_reports(
+    config: &RunConfig,
+    report: BenchmarkReport,
+    run_report: RunReport,
+) -> Result<BenchmarkReport, EvalError> {
+    let output_dir = config.output_dir.clone();
+    let reporters = config.reporters.clone();
+    let report = Arc::new(report);
+    let worker_report = Arc::clone(&report);
+    let span = tracing::Span::current();
+    let capability_block = tokio::task::spawn_blocking(move || {
+        span.in_scope(|| {
+            write_reports(&output_dir, &reporters, &worker_report, &run_report)?;
+            Ok::<_, std::io::Error>(TextReporter::capability_block(&worker_report))
+        })
+    })
+    .await
+    .map_err(std::io::Error::other)??;
+    let report = Arc::into_inner(report).expect("publication job released its report");
+    println!("{capability_block}");
+    Ok(report)
+}
+
+fn write_reports(
+    output_dir: &Path,
+    reporters: &[ReporterKind],
     report: &BenchmarkReport,
     run_report: &RunReport,
 ) -> std::io::Result<()> {
-    std::fs::create_dir_all(&runner.config.output_dir)?;
+    std::fs::create_dir_all(output_dir)?;
     let stem = format!(
         "{}-{}",
         report.meta.benchmark_id, report.meta.run_started_unix_nanos
     );
-    for kind in &runner.config.reporters {
-        let path = match kind {
-            ReporterKind::Json => runner.config.output_dir.join(format!("{stem}.json")),
-            ReporterKind::Text => runner.config.output_dir.join(format!("{stem}.txt")),
-            ReporterKind::Html => runner.config.output_dir.join(format!("{stem}.html")),
+    let mut first_error = None;
+    for kind in reporters {
+        let extension = match kind {
+            ReporterKind::Json => "json",
+            ReporterKind::Text => "txt",
+            ReporterKind::Html => "html",
         };
-        let result: std::io::Result<()> = match kind {
+        let path = output_dir.join(format!("{stem}.{extension}"));
+        let result = match kind {
             ReporterKind::Json => JsonReporter.write(report, &path),
             ReporterKind::Text => TextReporter.write(report, &path),
             ReporterKind::Html => HtmlReporter.write_complete(report, run_report, &path),
         };
-        if let Err(ref e) = result {
-            warn!(reporter = ?kind, error = %e, "reporter failed");
+        if let Err(error) = result {
+            warn!(format = extension, %error, "summary report write failed");
+            first_error.get_or_insert(error);
         }
     }
 
     // The exhaustive run report is always written (independent of the
     // configured summary reporters) — it is the lossless artifact.
-    let run_path = runner.config.output_dir.join(format!("{stem}.run.json"));
-    if let Err(ref e) = JsonRunReporter.write(run_report, &run_path) {
-        warn!(error = %e, "run-report write failed");
+    let run_path = output_dir.join(format!("{stem}.run.json"));
+    if let Err(error) = JsonRunReporter.write(run_report, &run_path) {
+        warn!(%error, "run-report write failed");
+        first_error.get_or_insert(error);
     }
-    Ok(())
+    first_error.map_or(Ok(()), Err)
 }
 
 #[cfg(test)]
 mod report_write_tests {
-    use super::{write_reports, BenchmarkReport, EvalRunner, ReporterKind, RunReport};
-    use crate::bench::config::RunConfig;
+    use super::{publish_reports, BenchmarkReport, EvalError, ReporterKind, RunConfig, RunReport};
     use crate::bench::report::run_report::{
         PlanTrace, QuestionRecord, ReadReport, RunMetadata, RunMode, WriteReport,
     };
 
-    #[test]
-    fn html_write_failure_still_writes_run_json() {
+    #[tokio::test]
+    async fn html_write_failure_is_returned_after_remaining_reports_are_written() {
         let output = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-            .join("../.work/scratchpad/099-brain-eval-shareable-report")
+            .join("../.work/scratchpad/113-brain-eval-runtime-separation")
             .join(format!("eval-reporter-{}", uuid::Uuid::now_v7()));
         let config = RunConfig::default_for("127.0.0.1:9090".parse().expect("test endpoint"))
             .with_output_dir(output.clone())
-            .with_reporters(vec![ReporterKind::Html]);
+            .with_reporters(vec![ReporterKind::Html, ReporterKind::Text]);
         let report = BenchmarkReport::measured_repetition_fixture();
         let run_report = RunReport::new(
             RunMetadata::from_parts(
@@ -104,7 +131,6 @@ mod report_write_tests {
             report.metrics.clone(),
             report.competitors.clone(),
         );
-        let runner = EvalRunner::new(config, Vec::new);
         let stem = format!(
             "{}-{}",
             report.meta.benchmark_id, report.meta.run_started_unix_nanos
@@ -112,20 +138,26 @@ mod report_write_tests {
         let blocked_destination = output.join(format!("{stem}.html"));
         std::fs::create_dir_all(&blocked_destination).expect("block the HTML file path");
 
-        let result = write_reports(&runner, &report, &run_report);
+        let expected =
+            serde_json::to_value(&run_report).expect("serialize the expected run report");
+        let result = publish_reports(&config, report, run_report).await;
         let sidecar = std::fs::read(output.join(format!("{stem}.run.json")));
+        let text = std::fs::read(output.join(format!("{stem}.txt")));
         let html_is_blocked = blocked_destination.is_dir();
         std::fs::remove_dir_all(output).expect("remove test output");
 
-        result.expect("HTML failure must preserve the report writer's success status");
+        assert!(matches!(
+            result,
+            Err(EvalError::Io(error)) if error.kind() == std::io::ErrorKind::IsADirectory
+        ));
         assert!(html_is_blocked);
+        assert!(!text
+            .expect("remaining summary must still be written")
+            .is_empty());
         let written: serde_json::Value =
             serde_json::from_slice(&sidecar.expect("exhaustive sidecar must still be written"))
                 .expect("parse the complete sidecar");
-        assert_eq!(
-            written,
-            serde_json::to_value(&run_report).expect("serialize the expected run report")
-        );
+        assert_eq!(written, expected);
     }
 }
 

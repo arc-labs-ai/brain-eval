@@ -30,8 +30,8 @@ use crate::client::auth::{
     KeyMinter, Secret, DEFAULT_ADMIN_PORT, DEFAULT_NAMESPACE, ENV_ADMIN_PORT, ENV_ADMIN_SECRET,
     ENV_NAMESPACE,
 };
-use crate::client::clamp_top_k;
 use crate::client::server::ServerHandle;
+use crate::client::{clamp_top_k, MAX_RECALL_RESULTS};
 
 use env::ENV_RETRIEVAL_ONLY;
 
@@ -44,6 +44,7 @@ pub struct RunConfig {
     pub endpoint: SocketAddr,
     drain_metrics_port: Option<u16>,
     require_write_drain: bool,
+    full_trace: bool,
     datasets_dir: Option<PathBuf>,
     question_ids: Option<Vec<String>>,
     question_offset: usize,
@@ -179,6 +180,178 @@ pub struct RunConfig {
     pub repeat_scope: RepeatScope,
 }
 
+/// Maximum number of passes in a delegated benchmark run.
+pub const MAX_DELEGATED_REPETITIONS: usize = 1_000;
+
+#[derive(Debug, Clone)]
+enum DelegatedManifest {
+    Fresh,
+    Persist(PathBuf),
+    Replay(PathBuf),
+}
+
+/// Validated manifest and repetition policy for a delegated run.
+#[derive(Debug, Clone)]
+pub struct DelegatedRunSettings {
+    manifest: DelegatedManifest,
+    repetitions: usize,
+    repeat_scope: RepeatScope,
+    stability_tolerance: f64,
+}
+
+impl DelegatedRunSettings {
+    /// Resolve a single manifest mode and validate the repetition policy.
+    pub fn new(
+        persist_spaces: Option<PathBuf>,
+        read_only_spaces: Option<PathBuf>,
+        repetitions: usize,
+        repeat_scope: RepeatScope,
+        stability_tolerance: f64,
+    ) -> Result<Self, DelegatedRunSettingsError> {
+        use DelegatedRunSettingsError as Error;
+
+        let (manifest, field) = match (persist_spaces, read_only_spaces) {
+            (Some(_), Some(_)) => return Err(Error::ManifestConflict),
+            (Some(path), None) => (DelegatedManifest::Persist(path), Some("persist_spaces")),
+            (None, Some(path)) => (DelegatedManifest::Replay(path), Some("read_only_spaces")),
+            (None, None) => (DelegatedManifest::Fresh, None),
+        };
+        if repetitions == 0 {
+            return Err(Error::ZeroRepetitions);
+        }
+        if repetitions > MAX_DELEGATED_REPETITIONS {
+            return Err(Error::TooManyRepetitions);
+        }
+        if !stability_tolerance.is_finite() || stability_tolerance < 0.0 {
+            return Err(Error::InvalidTolerance);
+        }
+        if let Some(field) = field.filter(|_| repetitions > 1 && repeat_scope == RepeatScope::Full)
+        {
+            return Err(Error::FullScopeManifest { field });
+        }
+        Ok(Self {
+            manifest,
+            repetitions,
+            repeat_scope,
+            stability_tolerance,
+        })
+    }
+}
+
+/// Invalid retrieval or concurrency settings for a delegated run.
+#[derive(Debug, PartialEq, Eq, thiserror::Error)]
+pub enum DelegatedExecutionError {
+    /// The requested result cap must fit in one recall.
+    #[error("top_k must be between 1 and {}", MAX_RECALL_RESULTS)]
+    InvalidTopK,
+    /// At least one conversation can execute at a time.
+    #[error("concurrency must be positive")]
+    ZeroConcurrency,
+}
+
+/// Runner config built from validated delegated settings.
+#[derive(Debug, Clone)]
+pub struct DelegatedRunConfig(RunConfig);
+
+impl DelegatedRunConfig {
+    /// Bind validated settings to an endpoint and namespace for a measured run.
+    #[must_use]
+    pub fn new(endpoint: SocketAddr, namespace: String, settings: DelegatedRunSettings) -> Self {
+        let mut config = RunConfig::execution_defaults(endpoint, namespace);
+        config.arms = vec![EvalArm::Measured];
+        match settings.manifest {
+            DelegatedManifest::Fresh => {}
+            DelegatedManifest::Persist(path) => config.persist_spaces = Some(path),
+            DelegatedManifest::Replay(path) => config.read_only_spaces = Some(path),
+        }
+        config.repetitions = settings.repetitions;
+        config.repeat_scope = settings.repeat_scope;
+        config.stability_tolerance = settings.stability_tolerance;
+        Self(config)
+    }
+
+    /// Apply the resolved dataset selection.
+    #[must_use]
+    pub fn with_selection(
+        self,
+        only_conversation: Option<String>,
+        question_ids: Option<Vec<String>>,
+        question_types: Option<Vec<String>>,
+        offset: usize,
+        max_questions: Option<usize>,
+    ) -> Self {
+        let mut config = self.0.with_question_window(question_ids, offset);
+        config.only_conversation = only_conversation;
+        config.question_types = question_types;
+        config.max_questions = max_questions;
+        Self(config)
+    }
+
+    /// Apply resolved retrieval and execution options.
+    #[must_use]
+    pub fn with_execution(
+        mut self,
+        top_k: u32,
+        concurrency: usize,
+        retrieval_only: bool,
+        full_trace: bool,
+    ) -> Result<Self, DelegatedExecutionError> {
+        if !(1..=MAX_RECALL_RESULTS).contains(&top_k) {
+            return Err(DelegatedExecutionError::InvalidTopK);
+        }
+        if concurrency == 0 {
+            return Err(DelegatedExecutionError::ZeroConcurrency);
+        }
+        self.0.max_results = top_k;
+        self.0.concurrency = concurrency;
+        self.0.retrieval_only = retrieval_only;
+        Ok(Self(self.0.with_full_trace(full_trace)))
+    }
+
+    /// Apply resolved dataset and report paths.
+    #[must_use]
+    pub fn with_paths(mut self, datasets_dir: Option<PathBuf>, output_dir: PathBuf) -> Self {
+        self.0.datasets_dir = datasets_dir;
+        self.0.output_dir = output_dir;
+        self
+    }
+
+    /// Read the effective settings for dataset selection and reporting.
+    #[must_use]
+    pub fn as_run_config(&self) -> &RunConfig {
+        &self.0
+    }
+
+    /// Consume the delegated config and hand its settings to the runner.
+    #[must_use]
+    pub fn into_run_config(self) -> RunConfig {
+        self.0
+    }
+}
+
+/// Invalid persistence or repetition settings for a delegated run.
+#[derive(Debug, PartialEq, Eq, thiserror::Error)]
+pub enum DelegatedRunSettingsError {
+    /// Persistence and replay require separate runs.
+    #[error("persist_spaces conflicts with read_only_spaces")]
+    ManifestConflict,
+    /// Each Full-scope repetition ingests a fresh corpus.
+    #[error("{field} conflicts with repeat_scope = full when repetitions exceeds 1")]
+    FullScopeManifest {
+        /// The conflicting manifest setting.
+        field: &'static str,
+    },
+    /// At least one run is required.
+    #[error("repetitions must be positive")]
+    ZeroRepetitions,
+    /// Delegated passes must fit within the run limit.
+    #[error("repetitions must be at most {}", MAX_DELEGATED_REPETITIONS)]
+    TooManyRepetitions,
+    /// The spread threshold must be finite and nonnegative.
+    #[error("stability_tolerance requires a nonnegative finite number")]
+    InvalidTolerance,
+}
+
 impl RunConfig {
     /// Sensible defaults for the given endpoint.
     ///
@@ -204,28 +377,12 @@ impl RunConfig {
 
         Self {
             arms: parse_arms(std::env::var("BRAIN_EVAL_ARMS").ok().as_deref()),
-            endpoint,
             drain_metrics_port: drain_metrics_port_from_env(),
-            require_write_drain: false,
-            datasets_dir: None,
-            question_ids: None,
-            question_offset: 0,
-            max_questions: None,
-            max_results: 100,
+            admin_secret,
+            admin_port,
             retrieval_only: std::env::var(ENV_RETRIEVAL_ONLY)
                 .ok()
                 .is_some_and(|v| v == "1" || v.eq_ignore_ascii_case("true")),
-            output_dir: PathBuf::from("target/eval-reports"),
-            reporters: vec![ReporterKind::Json, ReporterKind::Text, ReporterKind::Html],
-            question_types: None,
-            persist_spaces: None,
-            read_only_spaces: None,
-            namespace: DEFAULT_NAMESPACE.to_string(),
-            admin_secret,
-            admin_port,
-            only_conversation: None,
-            verify_memory_list: false,
-            concurrency: DEFAULT_CONCURRENCY,
             ingest_wait: parse_ingest_wait(std::env::var("BRAIN_EVAL_INGEST_WAIT").ok().as_deref()),
             repetitions: std::env::var("BRAIN_EVAL_REPETITIONS")
                 .ok()
@@ -240,6 +397,40 @@ impl RunConfig {
             repeat_scope: parse_repeat_scope(
                 std::env::var("BRAIN_EVAL_REPEAT_SCOPE").ok().as_deref(),
             ),
+            ..Self::execution_defaults(endpoint, DEFAULT_NAMESPACE.to_owned())
+        }
+    }
+
+    /// Build Eval execution defaults without consulting the environment.
+    #[must_use]
+    fn execution_defaults(endpoint: SocketAddr, namespace: String) -> Self {
+        Self {
+            arms: parse_arms(None),
+            endpoint,
+            drain_metrics_port: None,
+            require_write_drain: false,
+            full_trace: false,
+            datasets_dir: None,
+            question_ids: None,
+            question_offset: 0,
+            max_questions: None,
+            max_results: 100,
+            retrieval_only: false,
+            output_dir: PathBuf::from("target/eval-reports"),
+            reporters: vec![ReporterKind::Json, ReporterKind::Text, ReporterKind::Html],
+            question_types: None,
+            persist_spaces: None,
+            read_only_spaces: None,
+            namespace,
+            admin_secret: None,
+            admin_port: DEFAULT_ADMIN_PORT,
+            only_conversation: None,
+            verify_memory_list: false,
+            concurrency: DEFAULT_CONCURRENCY,
+            ingest_wait: IngestWaitMode::default(),
+            repetitions: DEFAULT_REPETITIONS,
+            stability_tolerance: DEFAULT_STABILITY_TOLERANCE,
+            repeat_scope: RepeatScope::default(),
         }
     }
 
@@ -291,6 +482,19 @@ impl RunConfig {
     pub fn with_drain_metrics_port(mut self, port: u16) -> Self {
         self.drain_metrics_port = Some(port);
         self
+    }
+
+    /// Select per-read trace and graph capture for a delegated run.
+    #[must_use]
+    pub fn with_full_trace(mut self, enabled: bool) -> Self {
+        self.full_trace = enabled;
+        self
+    }
+
+    /// Whether the resolved run requests per-read trace and graph capture.
+    #[must_use]
+    pub fn full_trace(&self) -> bool {
+        self.full_trace
     }
 
     /// Use an explicit dataset root for loading and report provenance.
@@ -456,6 +660,7 @@ impl RunConfig {
             endpoint,
             drain_metrics_port: drain_metrics_port_from_env(),
             require_write_drain: false,
+            full_trace: false,
             datasets_dir: None,
             question_ids: None,
             question_offset: 0,
@@ -492,13 +697,19 @@ impl RunConfig {
         subrun
     }
 
-    /// Configure one read repetition against an existing recorded corpus.
+    /// Configure one read repetition, carrying the effective wait of a corpus
+    /// written by this run.
     #[must_use]
-    pub fn for_read_subrun(&self, manifest: &std::path::Path) -> Self {
+    pub fn for_read_subrun(
+        &self,
+        manifest: &std::path::Path,
+        corpus_wait: Option<IngestWaitMode>,
+    ) -> Self {
         let mut subrun = self.clone();
         subrun.repetitions = 1;
         subrun.persist_spaces = None;
         subrun.read_only_spaces = Some(manifest.to_path_buf());
+        subrun.ingest_wait = corpus_wait.unwrap_or(self.ingest_wait);
         subrun
     }
 
@@ -575,7 +786,89 @@ fn drain_metrics_port_from_env() -> Option<u16> {
 
 #[cfg(test)]
 mod tests {
-    use super::RunConfig;
+    use super::{
+        DelegatedRunConfig, DelegatedRunSettings, DelegatedRunSettingsError, Path, RepeatScope,
+        RunConfig, MAX_DELEGATED_REPETITIONS,
+    };
+
+    #[test]
+    fn delegated_run_settings_reject_invalid_combinations() {
+        let manifest = Some(Path::new("corpus.json"));
+        let settings =
+            |persist: Option<&Path>, replay: Option<&Path>, repetitions, scope, tolerance| {
+                DelegatedRunSettings::new(
+                    persist.map(Path::to_path_buf),
+                    replay.map(Path::to_path_buf),
+                    repetitions,
+                    scope,
+                    tolerance,
+                )
+            };
+
+        use DelegatedRunSettingsError as Error;
+        assert_eq!(
+            settings(manifest, manifest, 1, RepeatScope::Read, 0.0).err(),
+            Some(Error::ManifestConflict)
+        );
+        for (persist, replay, field) in [
+            (manifest, None, "persist_spaces"),
+            (None, manifest, "read_only_spaces"),
+        ] {
+            assert_eq!(
+                settings(persist, replay, 2, RepeatScope::Full, 0.0).err(),
+                Some(Error::FullScopeManifest { field })
+            );
+            assert!(settings(persist, replay, 1, RepeatScope::Full, 0.0).is_ok());
+        }
+        assert_eq!(
+            settings(None, None, 0, RepeatScope::Read, 0.0).err(),
+            Some(Error::ZeroRepetitions)
+        );
+        for count in [1, MAX_DELEGATED_REPETITIONS] {
+            assert!(settings(None, None, count, RepeatScope::Read, 0.0).is_ok());
+        }
+        for count in [MAX_DELEGATED_REPETITIONS + 1, usize::MAX] {
+            assert_eq!(
+                settings(None, None, count, RepeatScope::Read, 0.0).err(),
+                Some(Error::TooManyRepetitions)
+            );
+        }
+        for tolerance in [-0.1, f64::INFINITY, f64::NAN] {
+            assert_eq!(
+                settings(None, None, 1, RepeatScope::Read, tolerance).err(),
+                Some(Error::InvalidTolerance)
+            );
+        }
+    }
+
+    #[test]
+    fn delegated_run_settings_expose_runner_values() {
+        let endpoint = "127.0.0.1:8080".parse().unwrap();
+        let manifest = Some(Path::new("corpus.json"));
+        for (persist, replay, repetitions, scope, full_trace) in [
+            (manifest, None, 3, RepeatScope::Read, true),
+            (None, manifest, 1, RepeatScope::Full, false),
+        ] {
+            let settings = DelegatedRunSettings::new(
+                persist.map(Path::to_path_buf),
+                replay.map(Path::to_path_buf),
+                repetitions,
+                scope,
+                0.25,
+            )
+            .unwrap();
+            let config = DelegatedRunConfig::new(endpoint, "eval".to_owned(), settings)
+                .with_execution(10, 1, false, full_trace)
+                .unwrap()
+                .into_run_config();
+            assert_eq!(config.persist_spaces.as_deref(), persist);
+            assert_eq!(config.read_only_spaces.as_deref(), replay);
+            assert_eq!(config.repetitions, repetitions);
+            assert_eq!(config.repeat_scope, scope);
+            assert_eq!(config.stability_tolerance, 0.25);
+            assert_eq!(config.full_trace(), full_trace);
+        }
+    }
 
     #[test]
     fn default_top_k_is_the_formal_leaderboard_cap() {
@@ -637,9 +930,10 @@ mod tests {
         .with_drain_metrics_port(19091);
         let manifest = std::path::Path::new("chosen-corpus.json");
         let ingest = config.for_ingest_subrun(manifest);
-        let read = config.for_read_subrun(manifest);
+        let read = config.for_read_subrun(manifest, Some(super::IngestWaitMode::Ack));
+        let replay = config.for_read_subrun(manifest, None);
         let full = config.for_full_subrun();
-        for subrun in [&ingest, &read, &full] {
+        for subrun in [&ingest, &read, &replay, &full] {
             assert_eq!(subrun.repetitions, 1);
             assert_eq!(subrun.repeat_scope, config.repeat_scope);
             assert_eq!(subrun.concurrency, 7);
@@ -655,6 +949,11 @@ mod tests {
         assert!(ingest.read_only_spaces.is_none());
         assert_eq!(read.read_only_spaces.as_deref(), Some(manifest));
         assert!(read.persist_spaces.is_none());
+        assert_eq!(read.ingest_wait, super::IngestWaitMode::Ack);
+        assert_eq!(config.ingest_wait, super::IngestWaitMode::Derived);
+        assert_eq!(replay.read_only_spaces.as_deref(), Some(manifest));
+        assert!(replay.persist_spaces.is_none());
+        assert_eq!(replay.ingest_wait, config.ingest_wait);
         assert!(full.persist_spaces.is_none());
         assert!(full.read_only_spaces.is_none());
         assert_eq!(config.repetitions, 3);

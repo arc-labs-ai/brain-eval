@@ -52,6 +52,26 @@ pub async fn load_space_manifest(
         .map_err(|error| EvalError::Io(error.into_io()))
 }
 
+/// Load a delegated snapshot and verify its corpus before opening workers.
+pub async fn load_delegated_manifest(
+    path: PathBuf,
+    corpus: CorpusFingerprint,
+) -> Result<SpaceManifest, EvalError> {
+    let span = tracing::Span::current();
+    tokio::task::spawn_blocking(move || {
+        span.in_scope(|| {
+            let manifest = SpaceManifest::load_delegated(&path, &corpus.namespace)?;
+            manifest
+                .verify_for(&corpus)
+                .map_err(|error| std::io::Error::new(std::io::ErrorKind::InvalidData, error))?;
+            Ok::<_, std::io::Error>(manifest)
+        })
+    })
+    .await
+    .map_err(std::io::Error::other)?
+    .map_err(EvalError::Io)
+}
+
 /// Publish an owned snapshot off the async worker, failing on uncertain completion.
 ///
 /// An IO or join error can occur after rename: a new snapshot may already be
@@ -163,6 +183,12 @@ fn loopback_registration_refusal_message(namespace: &str) -> String {
     format!(
         "namespace '{namespace}' has no credential and I could not register one from here: Brain only admits credential registration over TLS, mTLS, or loopback. Use confidential transport, a host-local brain, or the Docker harness's in-container loopback relay. A published Docker data port alone does not establish a loopback peer in the engine's network-namespace. This is a network-namespace restriction, not evidence that the key is bad."
     )
+}
+
+pub fn delegated_credential_refusal(namespace: &str) -> EvalError {
+    EvalError::NotAResult(format!(
+        "Brain refused ENCODE because namespace '{namespace}' has no LLM credential. Ask the Brain operator to provision the namespace LLM credential before running Eval."
+    ))
 }
 
 pub fn is_missing_llm_credential(error: &HarnessError) -> bool {

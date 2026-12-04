@@ -77,6 +77,9 @@
 //! alone and the same verdicts it always got.
 
 use std::net::SocketAddr;
+use std::time::{Duration, Instant};
+
+use reqwest::{Client, Url};
 
 use tracing::warn;
 
@@ -100,6 +103,7 @@ pub use verdict::{
 /// The metric family every extractor write lands in, including the HyPE
 /// question vectors the refresh sweep regenerates.
 const ITEMS_WRITTEN: &str = "brain_extractor_items_written_total";
+const ROWS_EMBEDDED: &str = "brain_statement_embed_rows_embedded_total";
 
 /// The `item_kind` label HyPE question vectors are counted under
 /// (`brain-ops/src/metrics/histograms.rs`: `ITEM_KIND_LABELS`).
@@ -149,6 +153,79 @@ pub async fn drain_write_path_declared(
     declared: Option<&DeclaredStageLedger>,
 ) -> DrainOutcome {
     drain_write_path_with(metrics_addr, conv, DrainLimits::DEFAULT, declared).await
+}
+
+/// Observe the write path using the run's resolved metrics URL.
+///
+/// Returns settlement evidence for callers that do not collect scrape projections.
+pub async fn observe_write_path(
+    metrics_url: Option<&Url>,
+    conv: &str,
+    declared: Option<&DeclaredStageLedger>,
+) -> DrainOutcome {
+    observe_write_path_with_scrapes(metrics_url, conv, declared, |_| {}).await
+}
+
+/// Observe settlement and deliver each parsed scrape before checking its drain inputs.
+pub async fn observe_write_path_with_scrapes(
+    metrics_url: Option<&Url>,
+    conv: &str,
+    declared: Option<&DeclaredStageLedger>,
+    on_scrape: impl FnMut(&PrometheusMetrics),
+) -> DrainOutcome {
+    let started = Instant::now();
+    let Some(url) = metrics_url else {
+        return DrainOutcome::unobserved(started.elapsed());
+    };
+    let Ok(client) = Client::builder()
+        .redirect(reqwest::redirect::Policy::none())
+        .no_proxy()
+        .build()
+    else {
+        return DrainOutcome::unobserved(started.elapsed());
+    };
+
+    drain_with_source(
+        MetricsSource::Resolved { client, url },
+        conv,
+        DrainLimits::DEFAULT,
+        declared,
+        on_scrape,
+    )
+    .await
+}
+
+enum MetricsSource<'a> {
+    Socket(SocketAddr),
+    Resolved { client: Client, url: &'a Url },
+}
+
+impl MetricsSource<'_> {
+    async fn scrape(&self, remaining: Duration) -> Option<PrometheusMetrics> {
+        match self {
+            Self::Socket(addr) => PrometheusMetrics::scrape(*addr).await.ok(),
+            Self::Resolved { client, url } => {
+                const MAX_SCRAPE_BYTES: usize = 8 * 1024 * 1024;
+                let mut response = client
+                    .get((*url).clone())
+                    .timeout(remaining.min(Duration::from_secs(5)))
+                    .send()
+                    .await
+                    .ok()?;
+                if !response.status().is_success() {
+                    return None;
+                }
+                let mut body = Vec::new();
+                while let Some(chunk) = response.chunk().await.ok()? {
+                    if chunk.len() > MAX_SCRAPE_BYTES - body.len() {
+                        return None;
+                    }
+                    body.extend_from_slice(&chunk);
+                }
+                Some(PrometheusMetrics::parse(std::str::from_utf8(&body).ok()?))
+            }
+        }
+    }
 }
 
 /// Wait for the write pipeline under an explicit [`DrainLimits`].
@@ -210,13 +287,27 @@ pub async fn drain_write_path_with(
     limits: DrainLimits,
     declared: Option<&DeclaredStageLedger>,
 ) -> DrainOutcome {
-    let started = std::time::Instant::now();
+    drain_with_source(
+        MetricsSource::Socket(metrics_addr),
+        conv,
+        limits,
+        declared,
+        |_| {},
+    )
+    .await
+}
+
+async fn drain_with_source(
+    source: MetricsSource<'_>,
+    conv: &str,
+    limits: DrainLimits,
+    declared: Option<&DeclaredStageLedger>,
+    mut on_scrape: impl FnMut(&PrometheusMetrics),
+) -> DrainOutcome {
+    let started = Instant::now();
     let mut stable: u32 = 0;
-    // `None` until a scrape succeeds. These used to start at zero, which a
-    // give-up then reported as a reading — so an unreachable metrics
-    // endpoint and a server that wrote nothing left identical stats.
-    let mut last_ex: Option<u64> = None;
-    let mut last_em: Option<u64> = None;
+    let resolved = matches!(&source, MetricsSource::Resolved { .. });
+    let mut counters = (None, None);
     let mut scrapes_ok: u64 = 0;
     // Plateau-fallback state, used only on polls where the gauge is absent.
     let mut plateau_last: i64 = -1;
@@ -235,21 +326,32 @@ pub async fn drain_write_path_with(
     let event_proof = declared.is_some_and(DeclaredStageLedger::proves_completion);
     let declared_unreported = declared.is_some_and(DeclaredStageLedger::has_unreported);
 
-    while started.elapsed() < limits.max_wait {
-        // A scrape failure is transient: skip the poll without resetting
-        // progress, exactly as the previous implementation did.
-        let Some(m) = PrometheusMetrics::scrape(metrics_addr).await.ok() else {
+    while let Some(remaining) = limits.max_wait.checked_sub(started.elapsed()) {
+        let Some(m) = source.scrape(remaining).await else {
+            if resolved {
+                return DrainOutcome::unobserved(started.elapsed());
+            }
             tokio::time::sleep(limits.interval).await;
             continue;
         };
+        on_scrape(&m);
+        let pending = pending_write_work(&m);
+        if resolved {
+            counters = (
+                m.counter(ITEMS_WRITTEN).value(),
+                m.counter(ROWS_EMBEDDED).value(),
+            );
+            if pending.is_none() && counters == (None, None) {
+                return DrainOutcome::unobserved(started.elapsed());
+            }
+        }
         scrapes_ok += 1;
 
         let ex = m.sum(ITEMS_WRITTEN).unwrap_or(0.0) as u64;
-        let em = m
-            .sum("brain_statement_embed_rows_embedded_total")
-            .unwrap_or(0.0) as u64;
-        last_ex = Some(ex);
-        last_em = Some(em);
+        let em = m.sum(ROWS_EMBEDDED).unwrap_or(0.0) as u64;
+        if !resolved {
+            counters = (Some(ex), Some(em));
+        }
 
         // An absent `hype` series reads as 0 and therefore as quiescent: a
         // server that never writes HyPE must not be made to wait for it.
@@ -263,7 +365,6 @@ pub async fn drain_write_path_with(
         }
         hype_last = Some(hype_written);
 
-        let pending = pending_write_work(&m);
         pending_at_end = pending;
         busy_workers = if pending.is_some() {
             pending_by_worker(&m)
@@ -362,19 +463,14 @@ pub async fn drain_write_path_with(
                     "the server went quiet with this run's declared stages outstanding"
                 );
             }
-            return DrainOutcome {
-                stats: DrainBarrierStats {
-                    extractor_items_written: Some(ex),
-                    statement_rows_embedded: Some(em),
-                    flushed: verdict.settled(),
-                    verdict: Some(verdict),
-                },
+            return DrainOutcome::new(
                 verdict,
+                counters,
                 waited_ms,
-                pending_at_end: pending,
+                pending,
                 busy_workers,
                 hype_written,
-            };
+            );
         }
 
         tokio::time::sleep(limits.interval).await;
@@ -385,6 +481,9 @@ pub async fn drain_write_path_with(
     // three "repeat" reads of one corpus.
     let queues_empty = pending_at_end.is_some_and(|p| p == 0.0);
     let verdict = if scrapes_ok == 0 {
+        if resolved {
+            return DrainOutcome::unobserved(started.elapsed());
+        }
         DrainVerdict::NeverScraped
     } else if queues_empty && hype_quiet < limits.hype_quiet_polls {
         DrainVerdict::HypeStillRefreshing
@@ -406,19 +505,14 @@ pub async fn drain_write_path_with(
         hype_quiet_polls = hype_quiet,
         "write-flush wait hit max; proceeding"
     );
-    DrainOutcome {
-        stats: DrainBarrierStats {
-            extractor_items_written: last_ex,
-            statement_rows_embedded: last_em,
-            flushed: false,
-            verdict: Some(verdict),
-        },
+    DrainOutcome::new(
         verdict,
+        counters,
         waited_ms,
         pending_at_end,
         busy_workers,
         hype_written,
-    }
+    )
 }
 
 /// The give-up paths, exercised against a stub `/metrics` listener.
@@ -897,5 +991,159 @@ mod drain_verdict_tests {
             ..DrainLimits::DEFAULT
         };
         assert_eq!(plateau_polls(&nonadvancing), u32::MAX);
+    }
+}
+
+#[cfg(test)]
+mod resolved_metrics_tests {
+    use super::*;
+    use crate::bench::report::run_report::ExtractionHealth;
+    use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+
+    const GAUGE: &str = "brain_worker_pending_work{worker=\"extractor\"} 0\n";
+    const LLM: &str = "brain_extractor_tier_runs_total{tier=\"llm\",status=\"ran\"} 7\n";
+    const EXACT: u64 = 9_007_199_254_740_993;
+
+    async fn observe_responses<const N: usize>(
+        responses: [(&str, &str); N],
+    ) -> (DrainOutcome, Option<ExtractionHealth>) {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind metrics stub");
+        let addr = listener.local_addr().expect("metrics stub address");
+        let url = Url::parse(&format!("http://{addr}/eval-metrics")).expect("metrics URL");
+        let serve = async {
+            for (status, body) in responses {
+                let (stream, _) = listener.accept().await.expect("accept scrape");
+                let mut stream = BufReader::new(stream);
+                let mut line = String::new();
+                stream.read_line(&mut line).await.expect("request line");
+                assert_eq!(line, "GET /eval-metrics HTTP/1.1\r\n");
+                loop {
+                    line.clear();
+                    assert_ne!(stream.read_line(&mut line).await.expect("header"), 0);
+                    if line == "\r\n" {
+                        break;
+                    }
+                }
+                let response = format!(
+                    "HTTP/1.1 {status}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len(),
+                );
+                stream
+                    .get_mut()
+                    .write_all(response.as_bytes())
+                    .await
+                    .expect("reply to scrape");
+            }
+        };
+        let mut extraction = None;
+        let observe = drain_with_source(
+            MetricsSource::Resolved {
+                client: Client::builder()
+                    .no_proxy()
+                    .build()
+                    .expect("metrics client"),
+                url: &url,
+            },
+            "test",
+            DrainLimits {
+                interval: Duration::from_millis(1),
+                stable_polls: 2,
+                min_wait: Duration::ZERO,
+                max_wait: Duration::from_secs(5),
+                plateau_window: Duration::from_millis(20),
+                hype_quiet_polls: 2,
+            },
+            None,
+            |sample| ExtractionHealth::record_observation(&mut extraction, sample),
+        );
+        let ((), outcome) = tokio::time::timeout(Duration::from_secs(6), async {
+            tokio::join!(serve, observe)
+        })
+        .await
+        .expect("finish the finite metrics exchange");
+        (outcome, extraction)
+    }
+
+    #[tokio::test]
+    async fn settled_observation_keeps_exact_counts_from_the_terminal_scrape() {
+        let body = format!(
+            "{GAUGE}brain_extractor_items_written_total{{item_kind=\"entity\"}} {EXACT}\n\
+             brain_statement_embed_rows_embedded_total 0\n"
+        );
+        let initial = format!("{GAUGE}{LLM}");
+        let (outcome, health) = observe_responses([("200 OK", &initial), ("200 OK", &body)]).await;
+        assert_eq!(outcome.verdict, DrainVerdict::QueuesEmpty);
+        assert!(outcome.stats.flushed);
+        assert_eq!(outcome.stats.extractor_items_written, Some(EXACT));
+        assert_eq!(outcome.stats.statement_rows_embedded, Some(0));
+        let health = health.expect("terminal extraction");
+        let health = serde_json::to_value(health).expect("serialize extraction health");
+        assert_eq!(health["entities"], EXACT);
+        assert!(health["statements"].is_null());
+        assert!(health["tier_ran_llm"].is_null());
+    }
+
+    #[tokio::test]
+    async fn gauge_only_terminal_scrape_settles_and_preserves_extraction() {
+        let initial =
+            format!("{GAUGE}brain_extractor_items_written_total{{item_kind=\"entity\"}} 0\n");
+        let (outcome, health) = observe_responses([("200 OK", &initial), ("200 OK", GAUGE)]).await;
+        assert_eq!(outcome.verdict, DrainVerdict::QueuesEmpty);
+        assert!(outcome.stats.flushed);
+        let stats = serde_json::to_value(&outcome.stats).expect("serialize drain");
+        assert!(stats["extractor_items_written"].is_null());
+        assert!(stats["statement_rows_embedded"].is_null());
+        let health = health.expect("earlier extraction");
+        let health = serde_json::to_value(health).expect("serialize extraction health");
+        assert_eq!(health["entities"], 0);
+    }
+
+    #[tokio::test]
+    async fn failed_followup_leaves_settlement_unobserved_and_keeps_the_usable_sample() {
+        let initial =
+            format!("{GAUGE}brain_extractor_items_written_total{{item_kind=\"entity\"}} 2\n");
+        let (outcome, health) =
+            observe_responses([("200 OK", &initial), ("503 Service Unavailable", "")]).await;
+        assert_eq!(outcome.verdict, DrainVerdict::Unobserved);
+        assert!(!outcome.stats.flushed);
+        assert_eq!(outcome.stats.extractor_items_written, None);
+        let health = health.expect("earlier extraction");
+        let health = serde_json::to_value(health).expect("serialize extraction health");
+        assert_eq!(health["entities"], 2);
+    }
+
+    #[tokio::test]
+    async fn extraction_only_response_preserves_health_without_settlement() {
+        let (outcome, health) = observe_responses([("200 OK", LLM)]).await;
+        assert_eq!(outcome.verdict, DrainVerdict::Unobserved);
+        assert!(!outcome.stats.flushed);
+        assert_eq!(outcome.stats.extractor_items_written, None);
+        assert_eq!(outcome.stats.statement_rows_embedded, None);
+        let health = serde_json::to_value(health.expect("LLM extraction observation"))
+            .expect("serialize extraction health");
+        assert_eq!(health["tier_ran_llm"], 7);
+    }
+
+    #[tokio::test]
+    async fn irrelevant_followup_leaves_settlement_unobserved_and_preserves_extraction() {
+        let initial = format!("{GAUGE}{LLM}");
+        let (outcome, health) =
+            observe_responses([("200 OK", &initial), ("200 OK", "unrelated_metric 1\n")]).await;
+        assert_eq!(outcome.verdict, DrainVerdict::Unobserved);
+        let health = serde_json::to_value(health.expect("earlier extraction"))
+            .expect("serialize extraction health");
+        assert_eq!(health["tier_ran_llm"], 7);
+    }
+
+    #[tokio::test]
+    async fn successful_response_without_write_metrics_is_unobserved() {
+        let (outcome, health) = observe_responses([("200 OK", "unrelated_metric 1\n")]).await;
+        assert_eq!(outcome.verdict, DrainVerdict::Unobserved);
+        assert!(!outcome.stats.flushed);
+        assert_eq!(outcome.stats.extractor_items_written, None);
+        assert_eq!(outcome.stats.statement_rows_embedded, None);
+        assert!(health.is_none());
     }
 }

@@ -57,6 +57,8 @@ pub async fn run_staged(
     benchmark: &dyn Benchmark,
     max_questions: Option<usize>,
 ) -> Result<bool, ProbeError> {
+    let judge = crate::bench::Judge::from_env()
+        .map_err(|error| ProbeError::Load(format!("judge configuration: {error}")))?;
     println!(
         "brain-eval :: staged probe — per-stage want-vs-got over `{}`",
         benchmark.id()
@@ -65,7 +67,6 @@ pub async fn run_staged(
     // The judge grades read answers: the LLM judge when a `live-llm` build
     // has a provider key, else the heuristic substring grader. LoCoMo's
     // temporal/derived golds need the LLM judge to be scored fairly.
-    let judge = crate::bench::Judge::from_env();
     println!("  judge    : {}", judge.describe());
     if reuse_space.is_some() {
         println!("  mode     : reads-only (reusing a prior ingest; no write)");
@@ -651,6 +652,47 @@ fn write_report(bench_id: &str, body: &str) {
 mod tests {
     use super::*;
     use crate::bench::core::instance::QuestionType;
+
+    #[cfg(feature = "live-llm")]
+    #[test]
+    fn staged_probe_refuses_invalid_judge_configuration() {
+        use crate::bench::datasets::smoke::SmokeBenchmark;
+        use std::process::Command;
+
+        const CASE: &str = "BRAIN_EVAL_STAGED_POLICY_TEST";
+        const TEST: &str =
+            "bench::probe::staged::tests::staged_probe_refuses_invalid_judge_configuration";
+        if std::env::var_os(CASE).is_some() {
+            let endpoint = ([127, 0, 0, 1], 0).into();
+            let minter = KeyMinter::from_external_env(endpoint);
+            let runtime = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .unwrap();
+            let result = runtime.block_on(run_staged(
+                &minter,
+                endpoint,
+                None,
+                None,
+                &SmokeBenchmark,
+                Some(1),
+            ));
+            assert!(matches!(result, Err(ProbeError::Load(message))
+                if message.starts_with("judge configuration: Eval requires a GPT-6")));
+            return;
+        }
+
+        let output = Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", TEST, "--nocapture"])
+            .env(CASE, "1")
+            .env("BRAIN_EVAL_JUDGE_MODEL", "gpt-4o-mini")
+            .env_remove("BRAIN__LLM__API_KEY")
+            .output()
+            .unwrap();
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        assert!(output.status.success() && stdout.contains("1 passed"));
+        assert!(!stdout.contains("brain-eval :: staged probe"));
+    }
 
     #[tokio::test]
     async fn extraction_observation_availability_uses_real_scrapes() {

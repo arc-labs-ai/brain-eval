@@ -21,7 +21,7 @@
 //! blockers below point at it rather than restating it.
 
 use crate::bench::report::run_report::DrainBarrierStats;
-use crate::bench::report::shape::BenchmarkReport;
+use crate::bench::report::shape::{BenchmarkReport, RepetitionBlockReason};
 use crate::bench::score::stats::ConfidenceInterval;
 // Not re-exported beside `DrainBarrierStats`, so it comes from the barrier's
 // own module.
@@ -397,6 +397,14 @@ impl CompetitorComparison {
 /// observed to do, and nothing in it is markup.
 pub fn drain_caveat(drain: &DrainBarrierStats) -> String {
     match drain.verdict {
+        Some(DrainVerdict::DeclaredStagesUnconfirmedAtRead) => format!(
+            "{}. Accuracy figures are unattested.",
+            DrainVerdict::DeclaredStagesUnconfirmedAtRead.as_str()
+        ),
+        Some(DrainVerdict::Unobserved) => format!(
+            "{}. No complete metrics observation was available, so every accuracy figure below is unattested.",
+            DrainVerdict::Unobserved.as_str()
+        ),
         // No scrape succeeded, so the pipeline was not observed slow — it was
         // not observed. "A floor, not a measurement" would be a claim this run
         // cannot make either way.
@@ -424,6 +432,60 @@ pub fn drain_caveat(drain: &DrainBarrierStats) -> String {
     }
 }
 
+/// Explains a publication refusal using the recorded evidence.
+pub fn publication_bar_refusal(report: &BenchmarkReport) -> Option<String> {
+    if report.meets_publication_bar() {
+        return None;
+    }
+    const UNATTESTED: &str = "write-path settlement was unattested";
+    let task = &report.meta.task_completeness;
+    if let Some(evidence) = task.repetition_evidence() {
+        if let Some(refusal) = evidence.refusal() {
+            let settlement = if evidence.blockers().iter().any(|blocker| {
+                matches!(
+                    blocker.reason(),
+                    RepetitionBlockReason::UnsettledDrain {
+                        verdict: Some(DrainVerdict::Unobserved | DrainVerdict::NeverScraped),
+                    }
+                )
+            }) {
+                format!("{UNATTESTED}; {refusal}")
+            } else {
+                refusal
+            };
+            return Some(format!("does not meet the publication bar; {settlement}"));
+        }
+    }
+    let cause = if task.failed > 0
+        || task.missing > 0
+        || task.duplicated > 0
+        || task.ingest_failed_conversations > 0
+    {
+        "every task must succeed"
+    } else if task.incomplete_derivation > 0
+        || task.incomplete_derivation_failed > 0
+        || task.incomplete_derivation_unobserved > 0
+    {
+        "HyPE derivation was incomplete"
+    } else if let Some(drain) = report.drain.as_ref().filter(|drain| !drain.flushed) {
+        match drain.verdict {
+            Some(
+                DrainVerdict::StagesUnreported
+                | DrainVerdict::QueuesNotEmpty
+                | DrainVerdict::HypeStillRefreshing
+                | DrainVerdict::CountersStillMoving,
+            ) => "the write path was never proven settled, so every figure is a floor",
+            Some(DrainVerdict::Unobserved | DrainVerdict::NeverScraped) | None => UNATTESTED,
+            Some(verdict) => verdict.as_str(),
+        }
+    } else if report.stability.is_none() && !task.meets_publication_bar {
+        "task completeness was not proven; every task must succeed"
+    } else {
+        "publication evidence was incomplete"
+    };
+    Some(format!("does not meet the publication bar; {cause}"))
+}
+
 /// What the drain counters are allowed to say, which is less than they look.
 ///
 /// Both fields are cumulative per-process Prometheus counters read absolutely,
@@ -432,11 +494,8 @@ pub fn drain_caveat(drain: &DrainBarrierStats) -> String {
 /// processes. Attributing either figure to this run would manufacture a
 /// per-run measurement out of a server-lifetime total.
 ///
-/// A counter no scrape ever read is `None` rather than `0`, so there is no
-/// ambiguous zero to explain away: the only caller that can reach the
-/// unobserved arm is a verdict-less archived report, since
-/// [`DrainVerdict::NeverScraped`] is handled above and every other verdict
-/// implies a scrape succeeded.
+/// An absent counter stays unknown. Verdicts that describe unavailable
+/// settlement evidence have their own wording.
 fn drain_counter_clause(drain: &DrainBarrierStats) -> String {
     let (Some(items), Some(rows)) = (drain.extractor_items_written, drain.statement_rows_embedded)
     else {
@@ -694,6 +753,65 @@ mod tests {
         );
     }
 
+    fn assert_unobserved(outcome: crate::client::drain::DrainOutcome) {
+        assert_eq!(outcome.verdict, DrainVerdict::Unobserved);
+        assert!(!outcome.settled());
+        assert!(!outcome.proved());
+        let serialized = serde_json::to_value(&outcome.stats).expect("serialize observation");
+        assert_eq!(
+            serialized,
+            serde_json::json!({
+                "verdict": "unobserved",
+                "flushed": false,
+                "extractor_items_written": null,
+                "statement_rows_embedded": null,
+            })
+        );
+        let caveat = drain_caveat(&outcome.stats);
+        assert!(caveat.contains("settlement was unobserved"), "{caveat}");
+        assert!(caveat.contains("unattested"), "{caveat}");
+        assert!(!caveat.contains("floor"), "{caveat}");
+    }
+
+    #[tokio::test]
+    async fn missing_metrics_url_is_unobserved() {
+        assert_unobserved(crate::client::drain::observe_write_path(None, "test", None).await);
+    }
+
+    #[tokio::test]
+    async fn unsuccessful_metrics_response_is_unobserved() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind metrics stub");
+        let addr = listener.local_addr().expect("metrics stub address");
+        let url = reqwest::Url::parse(&format!("http://{addr}/custom-metrics?job=eval"))
+            .expect("metrics URL");
+        let serve = async {
+            let (mut stream, _) = listener.accept().await.expect("accept scrape");
+            let mut request_line = vec![0; b"GET /custom-metrics?job=eval HTTP/1.1\r\n".len()];
+            stream
+                .read_exact(&mut request_line)
+                .await
+                .expect("read metrics request");
+            assert_eq!(request_line, b"GET /custom-metrics?job=eval HTTP/1.1\r\n");
+            stream
+                .write_all(b"HTTP/1.1 503 Service Unavailable\r\nContent-Length: 0\r\n\r\n")
+                .await
+                .expect("reply unavailable");
+        };
+        let ((), outcome) = tokio::time::timeout(std::time::Duration::from_secs(10), async {
+            tokio::join!(
+                serve,
+                crate::client::drain::observe_write_path(Some(&url), "test", None),
+            )
+        })
+        .await
+        .expect("metrics request completed");
+        assert_unobserved(outcome);
+    }
+
     /// Every other give-up observed the pipeline still working, which is what
     /// makes the figures below a lower bound — and its counters are the
     /// server's lifetime totals, not this run's.
@@ -882,6 +1000,18 @@ mod shared_judgement_tests {
         comparable_with_drain(observed_write_path)
     }
 
+    /// A failed scrape with no complete observation says settlement is
+    /// unattested, not that the figures form a measured lower bound.
+    fn unobserved() -> BenchmarkReport {
+        let drain = Some(DrainBarrierStats {
+            extractor_items_written: None,
+            statement_rows_embedded: None,
+            flushed: false,
+            verdict: Some(DrainVerdict::Unobserved),
+        });
+        comparable_with_drain(drain)
+    }
+
     /// Renderings so far in this process. Two tests in this module render the
     /// same fixture under the same name, and they run in parallel in one
     /// process, so the path is made unique per CALL rather than per fixture:
@@ -909,7 +1039,7 @@ mod shared_judgement_tests {
     }
 
     #[test]
-    fn real_repeated_report_names_later_ingest_refusal_in_text_and_html() {
+    fn real_repeated_report_names_later_execution_failures_in_text_and_html() {
         use crate::bench::report::shape::{
             DerivationObservations, IngestObservations, RepetitionBlockReason, TaskCompleteness,
         };
@@ -917,14 +1047,26 @@ mod shared_judgement_tests {
         let clean = BenchmarkReport::measured_repetition_fixture();
         let first_accuracy = clean.metrics.accuracy;
         let cause = "later <ingest> refused & unsafe";
-        let failed = BenchmarkReport::measured_repetition_fixture()
+        let later = BenchmarkReport::measured_repetition_fixture();
+        let mut results = later.per_question;
+        results[0].retrieval_failed = true;
+        let meta = later
+            .meta
             .with_task_completeness(TaskCompleteness::from_observations(
-                &[],
-                &[],
+                &["q1".to_owned()],
+                &results,
                 IngestObservations::new(1, Some(cause.to_owned())),
                 DerivationObservations::default(),
             ))
-            .expect("raw fixture assembly");
+            .expect("raw task observations");
+        let failed = BenchmarkReport::build(
+            meta,
+            compute_full_metrics(&results, &[]),
+            Vec::new(),
+            results,
+            Vec::new(),
+        )
+        .expect("raw fixture assembly");
         let report = BenchmarkReport::from_repetitions(
             vec![
                 clean,
@@ -952,15 +1094,72 @@ mod shared_judgement_tests {
         }));
         let (text, html) = render_both(&report, "later-ingest-refusal");
         assert!(text.contains("publication_bar=false"), "{text}");
-        assert!(text.contains("run 2"), "{text}");
+        let refusal = shared_publication_refusal(&text, &html);
+        assert!(refusal.contains("run 2: 1 failed task(s)"), "{refusal}");
+        assert!(
+            refusal.contains("run 2: 1 conversation(s) failed ingest"),
+            "{refusal}"
+        );
         assert!(text.contains(cause), "{text}");
-        assert!(html.contains("does not meet the publication bar"), "{html}");
         assert!(html.contains("run 2"), "{html}");
         assert!(
             html.contains("later &lt;ingest&gt; refused &amp; unsafe"),
             "{html}"
         );
         assert!(!html.contains("<ingest>"), "unescaped cause: {html}");
+    }
+
+    #[test]
+    fn repeated_fresh_runs_report_unattested_settlement() {
+        let runs = (0..3)
+            .map(|_| {
+                BenchmarkReport::measured_repetition_fixture()
+                    .with_drain(Some(DrainBarrierStats {
+                        verdict: Some(DrainVerdict::Unobserved),
+                        ..DrainBarrierStats::default()
+                    }))
+                    .expect("raw fixture drain")
+            })
+            .collect();
+        let report = BenchmarkReport::from_repetitions(runs, 0.0, RepeatScope::Full)
+            .expect("compatible fresh passes");
+        assert_eq!(report.meta.task_completeness.failed, 0);
+        assert!(!report.meets_publication_bar());
+        let (text, html) = render_both(&report, "repeated-unobserved");
+        let refusal = shared_publication_refusal(&text, &html);
+        assert!(refusal.starts_with("write-path settlement was unattested"));
+        assert!(refusal.contains("run 3: write path not settled"));
+        for artifact in [&text, &html] {
+            assert!(!artifact.contains("every task must succeed"), "{artifact}");
+            assert!(!artifact.contains("is a floor"), "{artifact}");
+        }
+    }
+
+    #[test]
+    fn repeated_external_replay_reports_its_protocol_blocker() {
+        let runs = (0..3)
+            .map(|_| {
+                let raw = BenchmarkReport::measured_repetition_fixture();
+                let meta = raw
+                    .meta
+                    .with_repeat_scope(RepeatScope::Read)
+                    .expect("raw read scope")
+                    .with_corpus_caveats(vec!["external corpus evidence".to_owned()])
+                    .expect("raw corpus caveats");
+                BenchmarkReport::build(meta, raw.metrics, Vec::new(), raw.per_question, Vec::new())
+                    .expect("raw replay fixture")
+            })
+            .collect();
+        let report = BenchmarkReport::from_repetitions(runs, 0.0, RepeatScope::Read)
+            .expect("compatible replay passes");
+        assert_eq!(report.meta.task_completeness.failed, 0);
+        assert!(report.drain.is_none());
+        assert!(!report.meets_publication_bar());
+        let (text, html) = render_both(&report, "external-replay");
+        let refusal = shared_publication_refusal(&text, &html);
+        assert!(refusal.contains("run 1: read-scope"), "{refusal}");
+        assert!(!refusal.contains("write"), "{refusal}");
+        assert!(!refusal.contains("task"), "{refusal}");
     }
 
     #[test]
@@ -1030,25 +1229,67 @@ mod shared_judgement_tests {
         }
     }
 
-    /// A `NeverScraped` run's figures are unattested; every other give-up
-    /// makes them a floor. Both surfaces have to carry the same one.
+    fn assert_publication_refusal(text: &str, html: &str, cause: &str) {
+        assert_eq!(shared_publication_refusal(text, html), cause);
+    }
+
+    fn shared_publication_refusal<'a>(text: &'a str, html: &str) -> &'a str {
+        let wording = text
+            .lines()
+            .find_map(|line| line.strip_prefix("PUBLICATION  : "))
+            .expect("text publication refusal");
+        assert!(
+            html.contains(&format!(
+                "<span class=\"tag\">publication</span>{}</div>",
+                esc(wording)
+            )),
+            "{html}"
+        );
+        wording
+            .strip_prefix("does not meet the publication bar; ")
+            .expect("publication refusal prefix")
+    }
+
     #[test]
     fn both_reporters_state_the_same_drain_caveat() {
-        for (label, report) in [
-            ("unsettled", unsettled_drain()),
-            ("unscraped", never_scraped()),
+        let floor = "the write path was never proven settled, so every figure is a floor";
+        let unattested = "write-path settlement was unattested";
+        for (label, report, cause) in [
+            ("unsettled", unsettled_drain(), floor),
+            ("unscraped", never_scraped(), unattested),
+            ("unobserved", unobserved(), unattested),
         ] {
+            assert!(report.meta.task_completeness.meets_publication_bar);
+            assert!(!report.meets_publication_bar());
             let drain = report.drain.as_ref().expect("the fixture carries a drain");
             let caveat = drain_caveat(drain);
             let (text, html) = render_both(&report, label);
-            assert!(
-                text.contains(&caveat),
-                "{label}: the text report states a drain caveat this module did not reach: {text}"
-            );
-            assert!(
-                html.contains(&esc(&caveat)),
-                "{label}: the HTML page states a drain caveat this module did not reach: {html}"
-            );
+            assert!(text.contains(&caveat), "{label}: {text}");
+            assert!(html.contains(&esc(&caveat)), "{label}: {html}");
+            assert_publication_refusal(&text, &html, cause);
+            if cause == unattested {
+                assert!(!text.contains("is a floor"), "{label}: {text}");
+                assert!(!html.contains("is a floor"), "{label}: {html}");
+            }
+        }
+    }
+
+    #[test]
+    fn unconfirmed_ack_completion_is_unattested_at_read_time_in_both_formats() {
+        let drain = DrainBarrierStats::declared_stages_unconfirmed_at_read();
+        let report = comparable_with_drain(Some(drain));
+        assert!(!report.meets_publication_bar());
+        let (text, html) = render_both(&report, "unconfirmed-ack");
+        let cause = "write-path completion was unattested when reads started";
+        assert_publication_refusal(
+            &text,
+            &html,
+            DrainVerdict::DeclaredStagesUnconfirmedAtRead.as_str(),
+        );
+        for artifact in [&text, &html] {
+            assert!(artifact.contains(cause));
+            assert!(artifact.contains("Accuracy figures are unattested."));
+            assert!(!artifact.contains("is a floor"));
         }
     }
 

@@ -8,12 +8,14 @@
 //! reason.
 //!
 //! Compiled only under the `live-llm` feature; without a provider key
-//! [`LlmJudge::from_env`] returns `None` and the runner stays on the
-//! heuristic judge. A failed call (or unparseable reply) falls back to the
-//! heuristic for that one question and prints a one-time stderr warning so
+//! [`LlmJudge::from_env`] returns `Ok(None)` for a valid model and the
+//! runner uses the heuristic judge. Invalid configuration returns an error.
+//! A failed call (or unparseable reply) falls back to the
+//! heuristic for that one question and emits a one-time warning so
 //! a credit-less / wrong key can't masquerade as LLM-judged.
 
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::Arc;
 
 use tracing::warn;
 
@@ -23,7 +25,7 @@ use crate::bench::score::judge::judge_answer_heuristic;
 use crate::bench::score::judge_prompt::{
     verdict_type_guidance, JUDGE_PROMPT_VERSION, SUPPORT_PROMPT_TEMPLATE, VERDICT_PROMPT_TEMPLATE,
 };
-use crate::llm::{truncate, LlmClient};
+use crate::llm::{LlmClient, LlmClientConfigError, ProviderBinding};
 
 /// Token budget for the verdict JSON. Generous so a verbose `reasoning`
 /// can't get truncated mid-object (which would leave the JSON unclosed and
@@ -77,9 +79,9 @@ fn support_schema() -> serde_json::Value {
 
 /// A configured LLM grader.
 pub struct LlmJudge {
-    client: LlmClient,
+    client: Arc<LlmClient>,
     /// Set once we've surfaced a judge failure, so the "falling back to
-    /// heuristic" warning prints to stderr exactly once per run.
+    /// heuristic" warning is emitted once per scoring pass.
     warned: AtomicBool,
     /// How many times [`Self::judge`] silently substituted a heuristic
     /// grade because the LLM call failed or returned an unparseable reply.
@@ -99,18 +101,38 @@ pub struct LlmJudge {
 }
 
 impl LlmJudge {
-    /// Build from the environment, or `None` if no provider key is set.
+    /// Build from the environment. A valid model without a provider key returns `Ok(None)`.
     /// The model is overridable via `BRAIN_EVAL_JUDGE_MODEL`.
-    #[must_use]
-    pub fn from_env() -> Option<Self> {
-        Some(Self {
-            client: LlmClient::from_env("BRAIN_EVAL_JUDGE_MODEL")?,
+    pub fn from_env() -> Result<Option<Self>, LlmClientConfigError> {
+        Ok(LlmClient::from_env("BRAIN_EVAL_JUDGE_MODEL")?
+            .map(|client| Self::with_client(Arc::new(client))))
+    }
+
+    /// Build from resolved configuration. An absent binding selects heuristic grading.
+    pub fn from_binding(
+        binding: Option<&ProviderBinding>,
+    ) -> Result<Option<Self>, LlmClientConfigError> {
+        Ok(binding
+            .cloned()
+            .map(LlmClient::from_binding)
+            .transpose()?
+            .map(|client| Self::with_client(Arc::new(client))))
+    }
+
+    /// Share the configured client with a fresh set of grading counters.
+    pub fn for_pass(&self) -> Self {
+        Self::with_client(Arc::clone(&self.client))
+    }
+
+    fn with_client(client: Arc<LlmClient>) -> Self {
+        Self {
+            client,
             warned: AtomicBool::new(false),
             heuristic_fallbacks: AtomicUsize::new(0),
             tokens: AtomicU64::new(0),
             metered_calls: AtomicUsize::new(0),
             unmetered_calls: AtomicUsize::new(0),
-        })
+        }
     }
 
     /// `llm:<provider>:<model>@<prompt-version>` identity for the report
@@ -150,7 +172,7 @@ impl LlmJudge {
                 self.record_spend(tokens);
                 parse_verdict(question_id, &out.text, tokens).unwrap_or_else(|| {
                     self.heuristic_fallbacks.fetch_add(1, Ordering::Relaxed);
-                    self.warn_once(&format!("unparseable reply: {}", truncate(&out.text, 800)));
+                    self.warn_once("unparseable verdict reply");
                     // The grade is the heuristic's, but the COST is this call's:
                     // the model generated and billed a reply we could not read.
                     // Leaving the heuristic's `Some(0)` would report the
@@ -237,7 +259,7 @@ impl LlmJudge {
     ///
     /// The returned [`SupportGrade`] carries `supported: None` on a failed call
     /// or unparseable reply (so the caller records the question as unjudged
-    /// rather than guessing) and surfaces the failure on stderr once, matching
+    /// rather than guessing) and emits a warning once, matching
     /// `judge`'s fallback honesty. An empty retrieved set short-circuits to
     /// `Some(false)`: nothing was retrieved, so nothing can support the answer
     /// — no reason to spend a judge call.
@@ -281,10 +303,7 @@ impl LlmJudge {
                         grading_tokens: tokens,
                     },
                     None => {
-                        self.warn_once(&format!(
-                            "unparseable support reply: {}",
-                            truncate(&out.text, 800)
-                        ));
+                        self.warn_once("unparseable support reply");
                         SupportGrade {
                             supported: None,
                             reasoning: String::new(),
@@ -306,16 +325,12 @@ impl LlmJudge {
         }
     }
 
-    /// Surface the first judge failure on stderr (brain-eval installs no
-    /// tracing subscriber, so a silent fallback would otherwise hide a bad
-    /// key / no credit / wrong model behind heuristic scores).
-    fn warn_once(&self, message: &str) {
-        warn!(error = %message, "llm judge failed; heuristic fallback");
+    /// Surface the first judge failure with its error classification.
+    fn warn_once(&self, error_kind: &str) {
         if !self.warned.swap(true, Ordering::Relaxed) {
-            eprintln!(
-                "warning: LLM judge call failed ({message}). Falling back to the HEURISTIC \
-                 judge for ungraded questions — reported accuracy is NOT LLM-judged. Check the \
-                 API key / credit balance, or set BRAIN_EVAL_JUDGE_MODEL."
+            warn!(
+                error_kind,
+                "LLM judge failed, resulting in a heuristic verdict or an unjudged support grade"
             );
         }
     }
@@ -434,9 +449,286 @@ fn parse_verdict(question_id: &str, reply: &str, tokens: Option<u64>) -> Option<
     })
 }
 
+/// Judge tests and shared HTTP fixtures for judge and synthesis tests.
 #[cfg(test)]
-mod tests {
+pub mod tests {
     use super::*;
+
+    use std::io::Write;
+    use std::sync::Mutex;
+    use std::time::Duration;
+
+    use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
+    use tokio::net::TcpListener;
+
+    use crate::llm::ValidatedModel;
+
+    const FAKE_KEY: &str = "scoring-key-sentinel";
+    /// Marker embedded in test replies to check that response content stays out of logs.
+    pub const REPLY_SENTINEL: &str = "scoring-reply-sentinel";
+
+    struct WarningWriter(Arc<Mutex<Vec<u8>>>);
+
+    impl Write for WarningWriter {
+        fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+            Write::write(&mut *self.0.lock().unwrap(), bytes)
+        }
+
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    /// Run a scoring callback against a loopback OpenAI-compatible endpoint
+    /// that serves one response with the supplied HTTP status and body.
+    ///
+    /// Returns the callback result and captured logs after checking that the
+    /// logs contain neither the test API key nor the reply marker.
+    pub async fn with_scoring_reply<T, F>(
+        status: &str,
+        body: &str,
+        score: impl FnOnce(ProviderBinding) -> F,
+    ) -> (T, String)
+    where
+        F: std::future::Future<Output = T>,
+    {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}/proxy/v1", listener.local_addr().unwrap());
+        let binding = ProviderBinding::new(
+            ValidatedModel::parse("gpt-6.2-sol").unwrap(),
+            &base,
+            FAKE_KEY,
+        )
+        .unwrap();
+        let logs = Arc::new(Mutex::new(Vec::new()));
+        let writer_logs = Arc::clone(&logs);
+        let subscriber = tracing_subscriber::fmt()
+            .with_ansi(false)
+            .with_max_level(tracing::Level::WARN)
+            .with_writer(move || WarningWriter(Arc::clone(&writer_logs)))
+            .finish();
+        let _guard = tracing::subscriber::set_default(subscriber);
+        let serve = async {
+            let (socket, _) = listener.accept().await.unwrap();
+            let mut stream = BufReader::new(socket);
+            let mut line = String::new();
+            stream.read_line(&mut line).await.unwrap();
+            assert_eq!(line, "POST /proxy/v1/chat/completions HTTP/1.1\r\n");
+            let mut length = None;
+            let mut has_expected_auth = false;
+            loop {
+                line.clear();
+                assert_ne!(stream.read_line(&mut line).await.unwrap(), 0);
+                if line == "\r\n" {
+                    break;
+                }
+                let (name, value) = line.split_once(':').unwrap();
+                if name.eq_ignore_ascii_case("content-length") {
+                    length = Some(value.trim().parse::<usize>().unwrap());
+                }
+                if name.eq_ignore_ascii_case("authorization") {
+                    has_expected_auth = value.trim().strip_prefix("Bearer ") == Some(FAKE_KEY);
+                }
+            }
+            assert!(has_expected_auth);
+            stream
+                .read_exact(&mut vec![0; length.unwrap()])
+                .await
+                .unwrap();
+            let response = format!(
+                "HTTP/1.1 {status}\r\nConnection: close\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}",
+                body.len()
+            );
+            stream
+                .get_mut()
+                .write_all(response.as_bytes())
+                .await
+                .unwrap();
+        };
+        let (result, ()) = tokio::time::timeout(Duration::from_secs(5), async {
+            tokio::join!(score(binding), serve)
+        })
+        .await
+        .unwrap();
+        let logs = String::from_utf8(logs.lock().unwrap().clone()).unwrap();
+        assert!(!logs.contains(REPLY_SENTINEL));
+        assert!(!logs.contains(FAKE_KEY));
+        (result, logs)
+    }
+
+    #[tokio::test]
+    async fn malformed_scoring_reply_is_classified_and_preserves_usage() {
+        assert!(LlmJudge::from_binding(None).unwrap().is_none());
+        let body = serde_json::json!({
+            "choices": [{"message": {"content": REPLY_SENTINEL}}],
+            "usage": {"prompt_tokens": 2, "completion_tokens": 3},
+        })
+        .to_string();
+        let ((verdict, fallbacks), logs) =
+            with_scoring_reply("200 OK", &body, |binding| async move {
+                let judge = LlmJudge::from_binding(Some(&binding)).unwrap().unwrap();
+                let verdict = judge
+                    .judge("q", QuestionType::SingleHop, "Where?", "Berlin", "Berlin")
+                    .await;
+                (verdict, judge.heuristic_fallback_count())
+            })
+            .await;
+        assert_eq!(verdict.verdict, Verdict::Correct);
+        assert_eq!(verdict.grading_tokens, Some(5));
+        assert_eq!(fallbacks, 1);
+        assert!(logs.contains("unparseable verdict reply"));
+
+        let (support, logs) = with_scoring_reply("200 OK", &body, |binding| async move {
+            let judge = LlmJudge::from_binding(Some(&binding)).unwrap().unwrap();
+            judge
+                .judge_support("Where?", "Berlin", &["Berlin".to_owned()])
+                .await
+        })
+        .await;
+        assert_eq!(support.supported, None);
+        assert_eq!(support.grading_tokens, Some(5));
+        assert!(logs.contains("unparseable support reply"));
+    }
+
+    #[tokio::test]
+    async fn provider_rejection_leaves_scoring_usage_unknown() {
+        let body = serde_json::json!({"error": REPLY_SENTINEL}).to_string();
+        let ((verdict, fallbacks), logs) =
+            with_scoring_reply("401 Unauthorized", &body, |binding| async move {
+                let judge = LlmJudge::from_binding(Some(&binding)).unwrap().unwrap();
+                let verdict = judge
+                    .judge("q", QuestionType::SingleHop, "Where?", "Berlin", "Berlin")
+                    .await;
+                (verdict, judge.heuristic_fallback_count())
+            })
+            .await;
+        assert_eq!(verdict.verdict, Verdict::Correct);
+        assert_eq!(verdict.grading_tokens, None);
+        assert_eq!(fallbacks, 1);
+        assert!(logs.contains("HTTP 401"));
+
+        let (support, logs) = with_scoring_reply("401 Unauthorized", &body, |binding| async move {
+            let judge = LlmJudge::from_binding(Some(&binding)).unwrap().unwrap();
+            judge
+                .judge_support("Where?", "Berlin", &["Berlin".to_owned()])
+                .await
+        })
+        .await;
+        assert_eq!(support.supported, None);
+        assert_eq!(support.grading_tokens, None);
+        assert!(logs.contains("HTTP 401"));
+    }
+
+    // Each case runs in its own process so it can exercise the production
+    // environment readers without changing the test harness environment.
+    #[test]
+    fn evaluator_model_configuration() {
+        use std::process::Command;
+
+        const CASE: &str = "BRAIN_EVAL_MODEL_TEST_CASE";
+        const TEST: &str = "bench::score::llm_judge::tests::evaluator_model_configuration";
+        if let Ok(case) = std::env::var(CASE) {
+            check_evaluator_model_configuration(&case);
+            return;
+        }
+
+        for (case, judge, synth) in [
+            ("judge", "gpt-5-2025-08-07", "gpt-6.2-sol"),
+            ("synth", "gpt-6.2-sol", "gpt-4o-mini"),
+            ("missing-key", "gpt-6.2-sol", "claude-sonnet-4-6"),
+        ] {
+            let output = Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", TEST, "--nocapture"])
+                .env(CASE, case)
+                .env("BRAIN_EVAL_JUDGE_MODEL", judge)
+                .env("BRAIN_EVAL_SYNTH_MODEL", synth)
+                .env_remove("BRAIN__LLM__API_KEY")
+                .env_remove("BRAIN__LLM__MODEL")
+                .output()
+                .unwrap();
+            let stdout = String::from_utf8_lossy(&output.stdout);
+            assert!(
+                output.status.success() && stdout.contains("1 passed"),
+                "{case}: {stdout}{}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+        }
+    }
+
+    fn check_evaluator_model_configuration(case: &str) {
+        use std::{path::Path, sync::Arc};
+
+        use crate::bench::core::benchmark::{Benchmark, EvalError};
+        use crate::bench::core::instance::EvalInstance;
+        use crate::bench::datasets::smoke::SmokeBenchmark;
+        use crate::bench::runner::PreparedDataset;
+        use crate::bench::synthesize::LlmSynthesizer;
+        use crate::bench::{EvalRunner, Judge, RunConfig};
+
+        if case == "missing-key" {
+            assert!(matches!(Judge::from_env(), Ok(Judge::Heuristic)));
+            assert!(matches!(LlmSynthesizer::from_env(), Ok(None)));
+            return;
+        }
+
+        let result = if case == "judge" {
+            Judge::from_env().map(|_| ())
+        } else {
+            LlmSynthesizer::from_env().map(|_| ())
+        };
+        assert!(matches!(result, Err(LlmClientConfigError::Model(_))));
+
+        struct UnreachableBenchmark;
+
+        impl Benchmark for UnreachableBenchmark {
+            fn id(&self) -> &'static str {
+                panic!("invalid scoring setup must precede dataset work");
+            }
+
+            fn display_name(&self) -> &'static str {
+                unreachable!()
+            }
+
+            fn url(&self) -> &'static str {
+                unreachable!()
+            }
+
+            fn load(&self, _: &Path) -> Result<Vec<EvalInstance>, EvalError> {
+                unreachable!()
+            }
+
+            fn requires_datasets_dir(&self) -> bool {
+                false
+            }
+        }
+
+        fn assert_model_error(
+            result: Result<crate::bench::report::shape::BenchmarkReport, EvalError>,
+        ) {
+            let Err(EvalError::Io(error)) = result else {
+                panic!("expected invalid model configuration");
+            };
+            assert_eq!(error.kind(), std::io::ErrorKind::InvalidInput);
+            let cause = error
+                .get_ref()
+                .and_then(|cause| cause.downcast_ref::<Arc<LlmClientConfigError>>());
+            assert!(matches!(
+                cause.map(Arc::as_ref),
+                Some(LlmClientConfigError::Model(_))
+            ));
+        }
+
+        let config = RunConfig::default_for("127.0.0.1:9090".parse().unwrap());
+        let prepared = PreparedDataset::load(&SmokeBenchmark, &config).unwrap();
+        let runner = EvalRunner::new(config, Vec::new);
+        tokio::runtime::Builder::new_current_thread()
+            .build()
+            .unwrap()
+            .block_on(async {
+                assert_model_error(runner.run(&UnreachableBenchmark).await);
+                assert_model_error(runner.run_prepared(&UnreachableBenchmark, &prepared).await);
+            });
+    }
 
     #[test]
     fn parses_clean_json() {

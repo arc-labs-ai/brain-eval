@@ -11,7 +11,7 @@ use crate::bench::report::run_report::{FailStage, PlanTrace, QuestionRecord, Ret
 use crate::bench::synthesize::SynthOutput;
 use crate::client::harness::{BrainEvalHarness, RecallOutcome};
 use brain_db_sdk::wire::types::{
-    AnswerShapeWire, MemoryListDirWire, MemoryListRequest, MemoryListSortWire,
+    permissions, AnswerShapeWire, MemoryListDirWire, MemoryListRequest, MemoryListSortWire,
     MemoryListTimeAxisWire,
 };
 
@@ -333,7 +333,7 @@ pub fn shuffled_index(index: usize, instance_count: usize) -> Option<usize> {
 /// summary. Best-effort: a failed page is logged and stops the walk, never
 /// aborts the run. `stored` is what ingest reported writing for this
 /// conversation, used for a MATCH/MISMATCH cross-check.
-pub async fn verify_memory_list(client: &brain_db_sdk::BrainClient, conv_key: &str, stored: u64) {
+pub async fn verify_memory_list(harness: &BrainEvalHarness, conv_key: &str, stored: u64) {
     const PAGE: u32 = 100;
     let mut cursor: Vec<u8> = Vec::new();
     let mut texts: Vec<String> = Vec::new();
@@ -352,9 +352,9 @@ pub async fn verify_memory_list(client: &brain_db_sdk::BrainClient, conv_key: &s
             salience_min: 0.0,
             salience_max: 1.0,
             text_contains: String::new(),
-            act_as: None,
+            act_as: harness.act_as(permissions::RECALL),
         };
-        let frames = match client.memory_list_frames(&request).await {
+        let frames = match harness.client().memory_list_frames(&request).await {
             Ok(f) => f,
             Err(e) => {
                 warn!(
@@ -362,7 +362,7 @@ pub async fn verify_memory_list(client: &brain_db_sdk::BrainClient, conv_key: &s
                     error = %e,
                     "MEMORY_LIST verify :: page request failed; stopping walk",
                 );
-                break;
+                return;
             }
         };
         let mut next_cursor: Vec<u8> = Vec::new();

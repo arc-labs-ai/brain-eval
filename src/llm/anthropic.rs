@@ -4,11 +4,10 @@
 use serde::Deserialize;
 
 use super::usage::{cost_of, salvage, AttemptCost, TokenUsage};
-use super::{http_err, net_err, parse_err, CallError, LlmClient};
+use super::{parse_err, CallError, LlmClient};
 
 /// Tool name used to force structured output on Anthropic.
 const JSON_TOOL: &str = "emit_json";
-const ANTHROPIC_URL: &str = "https://api.anthropic.com/v1/messages";
 
 pub async fn call_anthropic(
     client: &LlmClient,
@@ -17,7 +16,7 @@ pub async fn call_anthropic(
     json_mode: Option<&serde_json::Value>,
 ) -> Result<(String, AttemptCost), CallError> {
     let mut body = serde_json::json!({
-        "model": client.model,
+        "model": client.binding.model.model(),
         "max_tokens": max_tokens,
         // Deterministic grading/synthesis for reproducible eval numbers.
         "temperature": 0,
@@ -46,20 +45,13 @@ pub async fn call_anthropic(
         }]);
         body["tool_choice"] = serde_json::json!({ "type": "tool", "name": JSON_TOOL });
     }
-    let resp = client
+    let request = client
         .client
-        .post(ANTHROPIC_URL)
-        .header("x-api-key", &client.api_key)
+        .post(client.binding.endpoint.clone())
+        .header("x-api-key", client.binding.credential.clone())
         .header("anthropic-version", "2023-06-01")
-        .json(&body)
-        .send()
-        .await
-        .map_err(net_err)?;
-    let status = resp.status();
-    let text = resp.text().await.map_err(net_err)?;
-    if !status.is_success() {
-        return Err(http_err("anthropic", status, &text));
-    }
+        .json(&body);
+    let text = client.response_text(request).await?;
     parse_anthropic_body(&text)
 }
 
@@ -88,7 +80,7 @@ pub fn parse_anthropic_body(body: &str) -> Result<(String, AttemptCost), CallErr
         input: Option<serde_json::Value>,
     }
     let parsed: Resp =
-        serde_json::from_str(body).map_err(|e| parse_err(e, salvage(body, anthropic_usage)))?;
+        serde_json::from_str(body).map_err(|_| parse_err(salvage(body, anthropic_usage)))?;
     let cost = cost_of(parsed.usage.as_ref().and_then(anthropic_usage));
     // Tool arguments win: when the tool was forced, any text block beside
     // it is commentary, and taking that instead is what handed the parser

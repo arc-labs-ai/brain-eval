@@ -4,7 +4,7 @@
 use std::fs::File;
 use std::io::Write;
 
-use crate::bench::report::format::honesty::drain_caveat;
+use crate::bench::report::format::honesty::{drain_caveat, publication_bar_refusal};
 use crate::bench::report::shape::BenchmarkReport;
 
 pub fn comparability_block(f: &mut File, report: &BenchmarkReport) -> std::io::Result<()> {
@@ -85,19 +85,8 @@ pub fn comparability_block(f: &mut File, report: &BenchmarkReport) -> std::io::R
         report.meta.task_completeness.incomplete_derivation_timed_out,
         report.meets_publication_bar()
     )?;
-    // The bar is task completeness AND a settled write path, so the line
-    // has to name which half failed: "every task succeeded" is not the
-    // same claim as "the corpus the tasks read was finished".
-    if !report.meets_publication_bar() {
-        let cause = if report.meta.task_completeness.meets_publication_bar {
-            "the write path was never proven settled, so every figure is a floor"
-        } else {
-            "every task must succeed"
-        };
-        writeln!(
-            f,
-            "PUBLICATION  : does not meet the publication bar; {cause}"
-        )?;
+    if let Some(message) = publication_bar_refusal(report) {
+        writeln!(f, "PUBLICATION  : {message}")?;
     }
     if report.meta.task_completeness.incomplete_derivation > 0 {
         writeln!(f, "INCOMPLETE   : {} fresh memor{} lack successful HyPE derivation (failed {} never observed {}); this run is not clean",

@@ -149,6 +149,14 @@ impl ExtractionHealth {
         }
     }
 
+    /// Replace the snapshot when the scrape contains extraction evidence.
+    pub fn record_observation(latest: &mut Option<Self>, metrics: &PrometheusMetrics) {
+        let health = Self::from_metrics(metrics);
+        if health.any_observed() {
+            *latest = Some(health);
+        }
+    }
+
     fn leaves(&self) -> [Option<u64>; 7] {
         [
             self.tier_ran_pattern,

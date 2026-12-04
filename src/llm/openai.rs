@@ -4,9 +4,7 @@
 use serde::Deserialize;
 
 use super::usage::{cost_of, salvage, AttemptCost, TokenUsage};
-use super::{http_err, net_err, parse_err, CallError, LlmClient};
-
-const OPENAI_URL: &str = "https://api.openai.com/v1/chat/completions";
+use super::{parse_err, CallError, LlmClient};
 
 pub async fn call_openai(
     client: &LlmClient,
@@ -15,7 +13,7 @@ pub async fn call_openai(
     json_mode: bool,
 ) -> Result<(String, AttemptCost), CallError> {
     let mut body = serde_json::json!({
-        "model": client.model,
+        "model": client.binding.model.model(),
         "max_tokens": max_tokens,
         "temperature": 0,
         "messages": [{ "role": "user", "content": prompt }],
@@ -25,19 +23,15 @@ pub async fn call_openai(
         // grader never has to salvage a verdict from prose.
         body["response_format"] = serde_json::json!({ "type": "json_object" });
     }
-    let resp = client
+    let request = client
         .client
-        .post(OPENAI_URL)
-        .bearer_auth(&client.api_key)
-        .json(&body)
-        .send()
-        .await
-        .map_err(net_err)?;
-    let status = resp.status();
-    let text = resp.text().await.map_err(net_err)?;
-    if !status.is_success() {
-        return Err(http_err("openai", status, &text));
-    }
+        .post(client.binding.endpoint.clone())
+        .header(
+            reqwest::header::AUTHORIZATION,
+            client.binding.credential.clone(),
+        )
+        .json(&body);
+    let text = client.response_text(request).await?;
     parse_openai_body(&text)
 }
 
@@ -60,7 +54,7 @@ pub fn parse_openai_body(body: &str) -> Result<(String, AttemptCost), CallError>
         content: String,
     }
     let parsed: Resp =
-        serde_json::from_str(body).map_err(|e| parse_err(e, salvage(body, openai_usage)))?;
+        serde_json::from_str(body).map_err(|_| parse_err(salvage(body, openai_usage)))?;
     let cost = cost_of(parsed.usage.as_ref().and_then(openai_usage));
     Ok((
         parsed

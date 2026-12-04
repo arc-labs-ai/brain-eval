@@ -20,6 +20,7 @@ mod lanes;
 mod meta_judge;
 mod run;
 mod run_args;
+mod run_config;
 
 use std::net::SocketAddr;
 use std::process::ExitCode;
@@ -53,6 +54,32 @@ use crate::meta_judge::meta_judge_cmd;
 pub const DEFAULT_ENDPOINT: &str = "127.0.0.1:9090";
 
 fn main() -> ExitCode {
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    dispatch(&args)
+}
+
+fn dispatch(args: &[String]) -> ExitCode {
+    let plan = match args {
+        [command, input @ ..] if command == "run" => {
+            if matches!(input, [flag] if matches!(flag.as_str(), "--help" | "-h")) {
+                print!("{}", run_args::RUN_USAGE);
+                return ExitCode::SUCCESS;
+            }
+            match run_config::resolve(input) {
+                Ok(plan) if plan.offline() => {
+                    println!("{}", plan.safe_projection());
+                    return ExitCode::SUCCESS;
+                }
+                Ok(plan) => Some(plan),
+                Err(error) => {
+                    eprintln!("error: {error}\nSee brain-eval run --help.");
+                    return ExitCode::from(2);
+                }
+            }
+        }
+        _ => None,
+    };
+
     init_tracing();
 
     let rt = match tokio::runtime::Builder::new_multi_thread()
@@ -65,7 +92,14 @@ fn main() -> ExitCode {
             return ExitCode::from(1);
         }
     };
-    rt.block_on(async_main())
+    let status = match plan {
+        Some(plan) => rt.block_on(run::run_command(plan)),
+        None => rt.block_on(dispatch_async(args)),
+    };
+    if status == ExitCode::from(130) {
+        rt.shutdown_background();
+    }
+    status
 }
 
 /// Install the tracing subscriber. Without this, every `tracing::warn!`/
@@ -86,7 +120,7 @@ fn init_tracing() {
 
 /// A subcommand that is not a dataset benchmark.
 ///
-/// Split out of [`async_main`]'s dispatch so the name → command mapping is a
+/// Split out of [`dispatch_async`]'s dispatch so the name → command mapping is a
 /// unit-testable function rather than a `match` arm reachable only by running
 /// the whole binary. A command that is wired but unreachable (the state
 /// `meta-judge` was in: implemented, re-exported, and callable from nowhere)
@@ -132,7 +166,7 @@ fn system_command(name: &str) -> Option<SystemCommand> {
 /// Resolve a benchmark name to its implementation and its competitor table.
 /// `None` ⇒ no such benchmark.
 ///
-/// Split out of [`async_main`]'s dispatch for the same reason
+/// Split out of [`dispatch_async`]'s dispatch for the same reason
 /// [`system_command`] was: every name [`print_usage`] advertises has to
 /// resolve here, and a cross-check can only assert that against a function.
 fn resolve_benchmark(name: &str) -> Option<(Box<dyn Benchmark>, CompetitorBaselines)> {
@@ -167,8 +201,7 @@ fn resolve_benchmark(name: &str) -> Option<(Box<dyn Benchmark>, CompetitorBaseli
     })
 }
 
-async fn async_main() -> ExitCode {
-    let args: Vec<String> = std::env::args().skip(1).collect();
+async fn dispatch_async(args: &[String]) -> ExitCode {
     if args.is_empty() || matches!(args[0].as_str(), "-h" | "--help" | "help") {
         print_usage();
         println!("{}", commands::reclaim_usage());
@@ -176,7 +209,6 @@ async fn async_main() -> ExitCode {
     }
 
     match args[0].as_str() {
-        "run" => return run::run_command(&args[1..]).await,
         "--version" | "-V" if args.len() == 1 => {
             println!("brain-eval {}", env!("CARGO_PKG_VERSION"));
             return ExitCode::SUCCESS;
@@ -194,6 +226,12 @@ async fn async_main() -> ExitCode {
             // `probe` alone → single controlled pair; `probe <benchmark>` →
             // staged per-stage run over that benchmark.
             let staged = args.get(1).filter(|a| !a.starts_with("--")).cloned();
+            if staged.is_some() {
+                if let Err(error) = run::validate_model("BRAIN_EVAL_JUDGE_MODEL") {
+                    eprintln!("error: probe judge configuration: {error}");
+                    return ExitCode::from(1);
+                }
+            }
             // Connect to a running server by default (the `just docker-serve`
             // Brain on the persistent `brain-data` volume, at DEFAULT_ENDPOINT
             // 127.0.0.1:9090, or `--endpoint` / BRAIN_EVAL_ENDPOINT). Spinning
@@ -278,6 +316,10 @@ async fn async_main() -> ExitCode {
         config.verify_memory_list = true;
     }
 
+    if let Err(error) = run::validate_scoring_models() {
+        eprintln!("error: evaluator model configuration: {error}");
+        return ExitCode::from(1);
+    }
     let benchmark: Arc<dyn Benchmark> = Arc::from(benchmark);
     let dataset = match run::prepare_dataset(&benchmark, &config).await {
         Ok(dataset) => dataset,
@@ -339,6 +381,78 @@ pub fn not_a_result_exit(message: &str) -> ExitCode {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn run_args_reject_invalid_models_before_work() {
+        use std::process::Command;
+
+        const CASE: &str = "BRAIN_EVAL_CLI_POLICY_TEST_CASE";
+        const TEST: &str = "tests::run_args_reject_invalid_models_before_work";
+        const INVALID: &str = "gpt-5-private-model-marker";
+        if let Ok(case) = std::env::var(CASE) {
+            let args: &[&str] = match case.as_str() {
+                "run" => &[
+                    "run",
+                    "smoke",
+                    "--dry-run",
+                    "--endpoint",
+                    "127.0.0.1:9090",
+                    "--namespace",
+                    "eval",
+                    "--service-space-id",
+                    "00000000-0000-0000-0000-000000000001",
+                    "--data-token-env",
+                    "BRAIN_EVAL_TEST_DATA_TOKEN",
+                    "--retrieval-only",
+                ],
+                "benchmark" => &["smoke", "--endpoint", "127.0.0.1:0"],
+                "probe" => &["probe", "smoke", "--self-boot"],
+                "meta-judge" => &["meta-judge", "missing-gold-for-policy-test.jsonl"],
+                _ => panic!("unknown test case"),
+            };
+            let args = args.iter().map(|arg| (*arg).to_owned()).collect::<Vec<_>>();
+            let status = if case == "run" { 2 } else { 1 };
+            assert_eq!(super::dispatch(&args), ExitCode::from(status));
+            return;
+        }
+
+        for (case, judge, synth) in [
+            ("run", INVALID, "gpt-6.2-sol"),
+            ("run", "claude-sonnet-4-6", INVALID),
+            ("benchmark", INVALID, "gpt-6.2-sol"),
+            ("benchmark", "gpt-6.2-sol", INVALID),
+            ("probe", INVALID, "gpt-6.2-sol"),
+            ("meta-judge", INVALID, "gpt-6.2-sol"),
+        ] {
+            let output = Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", TEST, "--nocapture"])
+                .env(CASE, case)
+                .env("BRAIN_EVAL_TEST_DATA_TOKEN", "fixture-token")
+                .env("BRAIN_EVAL_JUDGE_MODEL", judge)
+                .env("BRAIN_EVAL_SYNTH_MODEL", synth)
+                .env("PATH", "")
+                .env_remove("BRAIN_EVAL_CONFIG")
+                .env_remove("BRAIN_EVAL_ENDPOINT")
+                .env_remove("BRAIN__LLM__API_KEY")
+                .output()
+                .unwrap();
+            let stdout = String::from_utf8_lossy(&output.stdout);
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            assert!(
+                output.status.success() && stdout.contains("1 passed"),
+                "{case}"
+            );
+            assert!(
+                stderr.contains("Eval requires a GPT-6 OpenAI model ID"),
+                "{case}"
+            );
+            assert!(
+                !stderr.contains(INVALID) && !stdout.contains(INVALID),
+                "{case}"
+            );
+            assert!(!stdout.contains("brain-eval "), "{case}");
+        }
+    }
 
     #[test]
     fn meta_judge_is_dispatched_and_benchmarks_are_not_system_commands() {

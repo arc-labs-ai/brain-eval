@@ -1,32 +1,24 @@
 //! Shared LLM HTTP client for the `live-llm` eval paths (answer synthesis
 //! and the answer judge).
 //!
-//! The evaluator reads `BRAIN__LLM__API_KEY` for its judge and synthesizer.
-//! The Docker harness registers the same key as the namespace LLM credential
-//! over a loopback relay, keeping it out of container environment and arguments.
-//! The provider (Anthropic / OpenAI) is derived from the model id. The model
-//! is overridable via a caller-named env var (so the synthesizer and judge
-//! can use different models), falling back to `BRAIN__LLM__MODEL` then a
-//! built-in default. Compiled unconditionally: the runner and the server
-//! lifecycle resolve the configured model and its provider whether or not
-//! the `live-llm` feature is on.
-//!
-//! [`crate::llm::LlmClient::complete`] retries transient failures (5xx / 429 / network)
-//! and fails fast on 4xx (bad key, no credit, unknown model), returning the
-//! error message so the caller can fall back to its non-LLM path and
-//! surface the reason.
+//! Completions retry transient HTTP and network failures and return a
+//! redacted reason when the provider call fails.
 
 mod anthropic;
 mod openai;
 mod provider;
 mod usage;
 
-pub use provider::{configured_model, provider_for_model};
+#[cfg(test)]
+mod proxy_tests;
+
+pub use provider::{configured_model, ModelPolicyError, ValidatedModel, DEFAULT_OPENAI_MODEL};
 
 use crate::client::ProviderDialect;
 pub use usage::{TokenUsage, UsageTally};
 
-use std::time::Duration;
+use reqwest::{header::HeaderValue, Url};
+use std::{ffi::OsString, fmt, time::Duration};
 use usage::AttemptCost;
 use usage::{cost_of, record_attempt};
 
@@ -42,57 +34,213 @@ pub struct CompletionOutput {
     pub usage: UsageTally,
 }
 
+/// A validated model, operation URL, and credential for evaluator calls.
+#[derive(Clone)]
+pub struct ProviderBinding {
+    model: ValidatedModel,
+    endpoint: Url,
+    credential: HeaderValue,
+}
+
+impl fmt::Debug for ProviderBinding {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_struct("ProviderBinding")
+            .field("model", &self.model)
+            .finish_non_exhaustive()
+    }
+}
+
+impl ProviderBinding {
+    /// Resolve a provider base URL and credential without constructing an HTTP client.
+    pub fn new(
+        model: ValidatedModel,
+        base_url: &str,
+        api_key: &str,
+    ) -> Result<Self, LlmClientConfigError> {
+        Self::from_base(model, &ProviderBaseUrl::parse(base_url)?, api_key)
+    }
+
+    /// Bind a validated provider base to the model's operation and credential.
+    pub fn from_base(
+        model: ValidatedModel,
+        base_url: &ProviderBaseUrl,
+        api_key: &str,
+    ) -> Result<Self, LlmClientConfigError> {
+        if api_key.trim().is_empty() {
+            return Err(LlmClientConfigError::MissingCredential);
+        }
+        if !api_key.bytes().all(|byte| byte.is_ascii_graphic()) {
+            return Err(LlmClientConfigError::InvalidCredential);
+        }
+        let mut credential = match model.provider() {
+            ProviderDialect::OpenAi => HeaderValue::from_str(&format!("Bearer {api_key}")),
+            ProviderDialect::Anthropic => HeaderValue::from_str(api_key),
+        }
+        .map_err(|_| LlmClientConfigError::InvalidCredential)?;
+        credential.set_sensitive(true);
+        Ok(Self {
+            endpoint: base_url.endpoint(model.provider()),
+            model,
+            credential,
+        })
+    }
+}
+
+/// An HTTP(S) evaluator provider base with no credentials or operation route.
+#[derive(Clone)]
+pub struct ProviderBaseUrl(Url);
+
+impl ProviderBaseUrl {
+    /// Parse a proxy base without opening an HTTP connection.
+    pub fn parse(base_url: &str) -> Result<Self, LlmClientConfigError> {
+        let invalid = || LlmClientConfigError::InvalidBaseUrl;
+        let (_, authority_and_path) = base_url.split_once("://").ok_or_else(invalid)?;
+        let authority = authority_and_path
+            .split(['/', '?', '#'])
+            .next()
+            .unwrap_or("");
+        if authority.is_empty()
+            || authority.contains('@')
+            || base_url.contains('\\')
+            || base_url
+                .chars()
+                .any(|ch| ch.is_whitespace() || ch.is_ascii_control())
+        {
+            return Err(invalid());
+        }
+        let url = Url::parse(base_url).map_err(|_| invalid())?;
+        if !matches!(url.scheme(), "http" | "https")
+            || !url.has_host()
+            || !url.username().is_empty()
+            || url.password().is_some()
+            || url.port() == Some(0)
+            || url.query().is_some()
+            || url.fragment().is_some()
+        {
+            return Err(invalid());
+        }
+        let path = url.path().trim_end_matches('/');
+        if path.ends_with("/chat/completions") || path.ends_with("/messages") {
+            return Err(invalid());
+        }
+        Ok(Self(url))
+    }
+
+    /// Return the validated base URL without an operation suffix.
+    pub fn as_str(&self) -> &str {
+        self.0.as_str()
+    }
+
+    fn endpoint(&self, dialect: ProviderDialect) -> Url {
+        let mut endpoint = self.0.clone();
+        let path = self.0.path().trim_end_matches('/');
+        let operation = match dialect {
+            ProviderDialect::OpenAi => "chat/completions",
+            ProviderDialect::Anthropic => "messages",
+        };
+        endpoint.set_path(&format!("{path}/{operation}"));
+        endpoint
+    }
+}
+
 /// A configured provider client.
 pub struct LlmClient {
     client: reqwest::Client,
-    provider: ProviderDialect,
-    api_key: String,
-    model: String,
+    binding: ProviderBinding,
 }
 
 /// A single API call's failure, with whether retrying could help.
 #[derive(Debug)]
 struct CallError {
-    message: String,
+    kind: CallErrorKind,
     retryable: bool,
-    /// What the failed attempt cost. A 200 whose body we cannot read was
-    /// still generated and still billed, so dropping its usage would
-    /// under-report precisely the attempt we are complaining about.
+    /// The cost of the failed attempt, including billed replies that could not be decoded.
     cost: AttemptCost,
 }
 
-impl LlmClient {
-    /// Build from the single shared credential `BRAIN__LLM__API_KEY`, or
-    /// `None` if it is unset. The model resolves from `model_override_env`
-    /// (e.g. `BRAIN_EVAL_JUDGE_MODEL`) first, then the shared
-    /// `BRAIN__LLM__MODEL`, then the private `DEFAULT_MODEL`; the provider is derived
-    /// from the resolved model id.
-    #[must_use]
-    pub fn from_env(model_override_env: &str) -> Option<Self> {
-        let api_key = nonempty_env("BRAIN__LLM__API_KEY")?;
-        let model = std::env::var(model_override_env)
-            .ok()
-            .filter(|s| !s.trim().is_empty())
-            .unwrap_or_else(configured_model);
-        let provider = provider_for_model(&model);
+#[derive(Debug, thiserror::Error)]
+enum CallErrorKind {
+    #[error("Eval LLM request timed out")]
+    Timeout,
+    #[error("Eval LLM connection failed")]
+    Connection,
+    #[error("Eval LLM transport failed")]
+    Transport,
+    #[error("{provider} HTTP {status}")]
+    HttpStatus { provider: &'static str, status: u16 },
+    #[error("malformed Eval LLM response JSON")]
+    MalformedResponse,
+}
 
+/// Failure to configure an evaluator LLM client.
+#[derive(Debug, thiserror::Error)]
+pub enum LlmClientConfigError {
+    /// The configured model failed validation.
+    #[error(transparent)]
+    Model(#[from] ModelPolicyError),
+    /// The configured base URL is malformed or includes an operation path.
+    #[error("invalid Eval LLM base URL")]
+    InvalidBaseUrl,
+    /// The credential is absent or blank.
+    #[error("missing Eval LLM credential")]
+    MissingCredential,
+    /// The credential cannot be sent in an HTTP header.
+    #[error("invalid Eval LLM credential")]
+    InvalidCredential,
+    /// The HTTP client could not be initialized.
+    #[error("could not initialize the Eval LLM HTTP client")]
+    HttpClient(#[source] reqwest::Error),
+}
+
+impl LlmClient {
+    /// Validate the model override or shared selection before reading the key.
+    /// A valid selection with no `BRAIN__LLM__API_KEY` returns `Ok(None)`.
+    pub fn from_env(model_override_env: &str) -> Result<Option<Self>, LlmClientConfigError> {
+        Self::from_env_with(model_override_env, |key| std::env::var_os(key))
+    }
+
+    fn from_env_with(
+        model_override_env: &str,
+        read_env: impl Fn(&str) -> Option<OsString>,
+    ) -> Result<Option<Self>, LlmClientConfigError> {
+        let model = provider::resolve_model(Some(model_override_env), &read_env)?;
+        let Some(api_key) = read_env("BRAIN__LLM__API_KEY")
+            .and_then(|value| value.into_string().ok())
+            .filter(|value| !value.trim().is_empty())
+        else {
+            return Ok(None);
+        };
+
+        let base_url = model.provider().base_url();
+        Self::from_binding(ProviderBinding::new(model, base_url, &api_key)?).map(Some)
+    }
+
+    /// Construct the executable transport for a validated binding.
+    pub fn from_binding(binding: ProviderBinding) -> Result<Self, LlmClientConfigError> {
         let client = reqwest::Client::builder()
             .timeout(REQUEST_TIMEOUT)
+            .no_proxy()
+            .redirect(reqwest::redirect::Policy::none())
             .build()
-            .ok()?;
-
-        Some(Self {
-            client,
-            provider,
-            api_key,
-            model,
-        })
+            .map_err(LlmClientConfigError::HttpClient)?;
+        Ok(Self { client, binding })
     }
 
     /// `<provider>:<model>` identity for report headers.
     #[must_use]
     pub fn describe(&self) -> String {
-        format!("{}:{}", self.provider.kind(), self.model)
+        let model = &self.binding.model;
+        format!("{}:{}", model.provider().kind(), model.model())
+    }
+
+    async fn response_text(&self, request: reqwest::RequestBuilder) -> Result<String, CallError> {
+        let response = request.send().await.map_err(net_err)?;
+        let status = response.status();
+        if !status.is_success() {
+            return Err(http_err(self.binding.model.provider(), status));
+        }
+        response.text().await.map_err(net_err)
     }
 
     /// Send `prompt`, returning the model's text reply and what it cost.
@@ -142,7 +290,7 @@ impl LlmClient {
         max_tokens: u32,
         json_mode: Option<&serde_json::Value>,
     ) -> Result<(String, AttemptCost), CallError> {
-        match self.provider {
+        match self.binding.model.provider() {
             ProviderDialect::Anthropic => {
                 anthropic::call_anthropic(self, prompt, max_tokens, json_mode).await
             }
@@ -179,7 +327,7 @@ where
             Err(e) => {
                 record_attempt(&mut usage, e.cost);
                 let retryable = e.retryable;
-                last_err = e.message;
+                last_err = e.kind.to_string();
                 if !retryable {
                     break;
                 }
@@ -188,15 +336,18 @@ where
     }
     Err(last_err)
 }
-fn nonempty_env(key: &str) -> Option<String> {
-    std::env::var(key).ok().filter(|v| !v.trim().is_empty())
-}
 /// Network/transport error — worth a retry. Cost is `Unknown`, not zero: a
 /// timeout is the one failure that can still bill, because the provider may
 /// have generated the whole reply before we gave up on reading it.
 fn net_err(e: reqwest::Error) -> CallError {
     CallError {
-        message: e.to_string(),
+        kind: if e.is_timeout() {
+            CallErrorKind::Timeout
+        } else if e.is_connect() {
+            CallErrorKind::Connection
+        } else {
+            CallErrorKind::Transport
+        },
         retryable: true,
         cost: AttemptCost::Unknown,
     }
@@ -206,9 +357,12 @@ fn net_err(e: reqwest::Error) -> CallError {
 /// unknown model) are not. Neither generated anything, so neither was billed —
 /// and that matters: counting a retried 429 as unknown spend would make a
 /// rate-limited run report its cost as unmeasured.
-fn http_err(provider: &str, status: reqwest::StatusCode, body: &str) -> CallError {
+fn http_err(provider: ProviderDialect, status: reqwest::StatusCode) -> CallError {
     CallError {
-        message: format!("{provider} {status}: {}", truncate(body, 300)),
+        kind: CallErrorKind::HttpStatus {
+            provider: provider.kind(),
+            status: status.as_u16(),
+        },
         retryable: status.is_server_error() || status.as_u16() == 429,
         cost: AttemptCost::NotBilled,
     }
@@ -217,9 +371,9 @@ fn http_err(provider: &str, status: reqwest::StatusCode, body: &str) -> CallErro
 /// Malformed success body — a retry won't change it. The reply was still
 /// generated and billed, so `usage` is salvaged from the body when it is
 /// readable.
-fn parse_err(e: serde_json::Error, usage: Option<TokenUsage>) -> CallError {
+fn parse_err(usage: Option<TokenUsage>) -> CallError {
     CallError {
-        message: e.to_string(),
+        kind: CallErrorKind::MalformedResponse,
         retryable: false,
         cost: cost_of(usage),
     }
@@ -245,29 +399,73 @@ pub fn truncate(s: &str, max: usize) -> String {
 #[cfg(test)]
 mod tests {
     use super::usage::{AttemptCost, TokenUsage};
-    use super::{truncate, with_retries, CallError};
+    use super::{truncate, with_retries, CallError, CallErrorKind};
 
     fn retryable(cost: AttemptCost) -> CallError {
         CallError {
-            message: "transient".to_owned(),
+            kind: CallErrorKind::Transport,
             retryable: true,
             cost,
         }
     }
     #[test]
-    fn describe_uses_the_namespace_provider_dialect() {
+    fn describe_uses_the_validated_model_and_provider() {
         for (model, expected) in [
             ("ClAuDe-sonnet", "anthropic:ClAuDe-sonnet"),
-            ("gpt-4o-mini", "openai:gpt-4o-mini"),
+            ("gpt-6.2-sol", "openai:gpt-6.2-sol"),
         ] {
-            let client = super::LlmClient {
-                client: reqwest::Client::new(),
-                provider: super::provider_for_model(model),
-                api_key: String::new(),
-                model: model.to_owned(),
-            };
+            let client = super::LlmClient::from_env_with("MODEL_OVERRIDE", |key| match key {
+                "MODEL_OVERRIDE" => Some(model.into()),
+                "BRAIN__LLM__MODEL" => panic!("the override must win"),
+                "BRAIN__LLM__API_KEY" => Some("test-key".into()),
+                _ => None,
+            })
+            .unwrap()
+            .unwrap();
             assert_eq!(client.describe(), expected);
         }
+    }
+
+    #[test]
+    fn invalid_model_refuses_client_before_key_lookup() {
+        for variable in ["MODEL_OVERRIDE", "BRAIN__LLM__MODEL"] {
+            let result = super::LlmClient::from_env_with("MODEL_OVERRIDE", |key| match key {
+                "BRAIN__LLM__API_KEY" => panic!("invalid models must fail before key lookup"),
+                key if key == variable => Some("gpt-5.1-2025-11-13".into()),
+                _ => None,
+            });
+            assert!(matches!(
+                result,
+                Err(super::LlmClientConfigError::Model(
+                    super::ModelPolicyError::InvalidModel
+                ))
+            ));
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn non_unicode_model_refuses_client_before_key_lookup() {
+        use std::os::unix::ffi::OsStringExt;
+
+        let result = super::LlmClient::from_env_with("MODEL_OVERRIDE", |key| match key {
+            "MODEL_OVERRIDE" => Some(std::ffi::OsString::from_vec(vec![0xff])),
+            _ => panic!("invalid models must fail before any fallback or key lookup"),
+        });
+        assert!(matches!(
+            result,
+            Err(super::LlmClientConfigError::Model(
+                super::ModelPolicyError::NonUnicodeModel
+            ))
+        ));
+    }
+
+    #[test]
+    fn valid_model_without_key_returns_no_client() {
+        let result = super::LlmClient::from_env_with("MODEL_OVERRIDE", |key| {
+            (key == "BRAIN__LLM__MODEL").then(|| "claude-sonnet".into())
+        });
+        assert!(matches!(result, Ok(None)));
     }
 
     #[test]

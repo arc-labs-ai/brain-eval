@@ -21,6 +21,8 @@ use brain_db_sdk::wire::types::MemoryResult;
 
 use crate::bench::core::instance::QuestionType;
 use crate::client::harness::RecallOutcome;
+#[cfg(feature = "live-llm")]
+use crate::llm::{LlmClient, LlmClientConfigError, ProviderBinding};
 
 /// Sentinel answer for "no answer available".
 const DONT_KNOW: &str = "I don't know.";
@@ -77,20 +79,40 @@ fn numbered_block(results: &[MemoryResult], cap: usize) -> String {
 /// (the stored value / honest decline is already the answer).
 #[cfg(feature = "live-llm")]
 pub struct LlmSynthesizer {
-    client: crate::llm::LlmClient,
+    client: std::sync::Arc<LlmClient>,
     warned: std::sync::atomic::AtomicBool,
 }
 
 #[cfg(feature = "live-llm")]
 impl LlmSynthesizer {
-    /// Build from the environment, or `None` if no provider key is set.
+    /// Build from the environment. A valid model without a provider key returns `Ok(None)`.
     /// Model overridable via `BRAIN_EVAL_SYNTH_MODEL`.
-    #[must_use]
-    pub fn from_env() -> Option<Self> {
-        Some(Self {
-            client: crate::llm::LlmClient::from_env("BRAIN_EVAL_SYNTH_MODEL")?,
+    pub fn from_env() -> Result<Option<Self>, LlmClientConfigError> {
+        Ok(LlmClient::from_env("BRAIN_EVAL_SYNTH_MODEL")?
+            .map(|client| Self::with_client(std::sync::Arc::new(client))))
+    }
+
+    /// Build from resolved configuration. An absent binding selects heuristic synthesis.
+    pub fn from_binding(
+        binding: Option<&ProviderBinding>,
+    ) -> Result<Option<Self>, LlmClientConfigError> {
+        Ok(binding
+            .cloned()
+            .map(LlmClient::from_binding)
+            .transpose()?
+            .map(|client| Self::with_client(std::sync::Arc::new(client))))
+    }
+
+    /// Share the configured client with fresh warning state.
+    pub fn for_pass(&self) -> Self {
+        Self::with_client(std::sync::Arc::clone(&self.client))
+    }
+
+    fn with_client(client: std::sync::Arc<LlmClient>) -> Self {
+        Self {
+            client,
             warned: std::sync::atomic::AtomicBool::new(false),
-        })
+        }
     }
 
     /// `llm:<provider>:<model>` identity for logging.
@@ -144,14 +166,12 @@ impl LlmSynthesizer {
         }
     }
 
-    fn warn_once(&self, message: &str) {
+    fn warn_once(&self, error_kind: &str) {
         use std::sync::atomic::Ordering;
-        tracing::warn!(error = %message, "llm synthesizer failed; heuristic fallback");
         if !self.warned.swap(true, Ordering::Relaxed) {
-            eprintln!(
-                "warning: LLM synthesizer call failed ({message}). Falling back to the \
-                 raw top-K concatenation for episodic answers. Check the API key / \
-                 credit balance, or set BRAIN_EVAL_SYNTH_MODEL."
+            tracing::warn!(
+                error_kind,
+                "LLM synthesizer failed, using heuristic synthesis"
             );
         }
     }
@@ -205,6 +225,38 @@ mod tests {
             shape: AnswerShapeWire::Empty,
             memories: Vec::new(),
             latency_ms: 0,
+        }
+    }
+
+    #[cfg(feature = "live-llm")]
+    #[tokio::test]
+    async fn provider_failure_and_empty_reply_use_heuristic_synthesis() {
+        use crate::bench::score::llm_judge::tests::{with_scoring_reply, REPLY_SENTINEL};
+
+        assert!(LlmSynthesizer::from_binding(None).unwrap().is_none());
+        let failed_body = serde_json::json!({"error": REPLY_SENTINEL}).to_string();
+        let empty_body = serde_json::json!({
+            "choices": [{"message": {"content": " "}}],
+            "usage": {"prompt_tokens": 2, "completion_tokens": 3},
+        })
+        .to_string();
+        for (status, body, error_kind, tokens) in [
+            ("401 Unauthorized", &failed_body, "HTTP 401", None),
+            ("200 OK", &empty_body, "empty reply", Some(5)),
+        ] {
+            let (result, logs) = with_scoring_reply(status, body, |binding| async move {
+                let synth = LlmSynthesizer::from_binding(Some(&binding))
+                    .unwrap()
+                    .unwrap();
+                let outcome = memories(AnswerShapeWire::Singular, &["Berlin"]);
+                synth
+                    .synthesize("Where?", &outcome, QuestionType::SingleHop, 1)
+                    .await
+            })
+            .await;
+            assert_eq!(result.answer, "1. Berlin");
+            assert_eq!(result.tokens, tokens);
+            assert!(logs.contains(error_kind));
         }
     }
 

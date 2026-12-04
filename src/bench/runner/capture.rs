@@ -17,8 +17,8 @@ use crate::bench::report::run_report::{
 };
 use crate::client::harness::BrainEvalHarness;
 use brain_db_sdk::wire::types::{
-    GraphEdge, GraphFetchRequest, GraphFetchResponseFrame, GraphNode, QueryRequest,
-    QueryTraceRequest, RetrieverSelectionWire,
+    permissions, ActAs, GraphEdge, GraphFetchRequest, GraphFetchResponseFrame, GraphNode,
+    QueryRequest, QueryTraceRequest, RetrieverSelectionWire,
 };
 use brain_db_sdk::RecallBuilder;
 
@@ -31,7 +31,7 @@ pub async fn capture_plan_trace(
 ) -> Option<PlanTrace> {
     let req = QueryTraceRequest {
         query: trace_query_request(&instance.question, runner.config.max_results),
-        act_as: None,
+        act_as: harness.act_as(permissions::RECALL),
     };
     match harness.client().query_trace(&req).await {
         Ok(resp) => Some(PlanTrace::from_wire(&resp)),
@@ -55,11 +55,12 @@ pub async fn attach_retrieved_graph(
     instance: &EvalInstance,
     retrieved: &mut [RetrievedMemory],
 ) {
-    let req = RecallBuilder::new(instance.question.as_str())
+    let mut req = RecallBuilder::new(instance.question.as_str())
         .max_results(runner.config.max_results)
         .include_graph(true)
         .include_text(true)
         .build();
+    req.act_as = harness.act_as(permissions::RECALL);
     let enriched = match harness.client().recall(&req).await {
         Ok(a) => a,
         Err(e) => {
@@ -120,7 +121,7 @@ pub async fn capture_conversation_graph(harness: &BrainEvalHarness) -> GraphCapt
     let mut cursor = Vec::new();
 
     for _ in 0..GRAPH_FETCH_MAX_PAGES {
-        let request = graph_fetch_request(cursor);
+        let request = graph_fetch_request(cursor, harness.act_as(permissions::RECALL));
         let frames = match harness.client().graph_fetch_frames(&request).await {
             Ok(frames) => frames,
             Err(error) => {
@@ -155,7 +156,7 @@ pub async fn capture_conversation_graph(harness: &BrainEvalHarness) -> GraphCapt
     collector.finish()
 }
 
-fn graph_fetch_request(cursor: Vec<u8>) -> GraphFetchRequest {
+fn graph_fetch_request(cursor: Vec<u8>, act_as: Option<ActAs>) -> GraphFetchRequest {
     GraphFetchRequest {
         limit: GRAPH_FETCH_PAGE_SIZE,
         cursor,
@@ -164,7 +165,7 @@ fn graph_fetch_request(cursor: Vec<u8>) -> GraphFetchRequest {
         // The SDK/server reject this flag unless memories are included.
         include_memory_edges: false,
         include_tombstoned: false,
-        act_as: None,
+        act_as,
     }
 }
 
@@ -624,7 +625,7 @@ mod graph_capture_tests {
 
     #[test]
     fn memory_edges_are_never_requested_without_memories() {
-        let request = graph_fetch_request(Vec::new());
+        let request = graph_fetch_request(Vec::new(), None);
         assert!(!request.include_memories);
         assert!(!request.include_memory_edges);
     }

@@ -18,7 +18,7 @@ use super::gauges::busy_label;
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct DrainBarrierStats {
     /// `brain_extractor_items_written_total` at the plateau (all item
-    /// kinds), or `None` when no scrape ever succeeded.
+    /// kinds). For resolved metrics, `None` denotes an absent or invalid counter.
     ///
     /// All kinds: this is the whole metric family, while
     /// `ExtractionHealth` filters on `item_kind=` and reports three of them.
@@ -26,24 +26,11 @@ pub struct DrainBarrierStats {
     /// read 5315 against 675 entity + statement + relation rows on the same
     /// LoCoMo run in `reports/conv26-final`. They are not comparable
     /// figures, however adjacent a report prints them.
-    ///
-    /// `None`, not `0`: a wait that never reached the metrics endpoint has
-    /// not measured an idle server, it has measured nothing, and the zero
-    /// this field used to carry read in a report as the former.
     pub extractor_items_written: Option<u64>,
-    /// `brain_statement_embed_rows_embedded_total` at the plateau, or `None`
-    /// when no scrape ever succeeded.
+    /// `brain_statement_embed_rows_embedded_total` at the plateau.
     ///
-    /// A different counter from a different scrape than
-    /// `ExtractionHealth::statements`, and strictly behind it in the
-    /// pipeline (a statement is persisted, then embedded). The two are only
-    /// equal once the pipeline is idle, so a gap between them asks whether
-    /// this wait ended early. It does NOT count unembeddable statements,
-    /// and it does not explain a change in statement COUNT between runs:
-    /// those move with the extractor's own code.
-    ///
-    /// Set from the same scrape as [`Self::extractor_items_written`], so the
-    /// two are `Some` and `None` together.
+    /// Sampled alongside [`Self::extractor_items_written`]. Each resolved
+    /// counter is reported only when its own measurement is available.
     pub statement_rows_embedded: Option<u64>,
     /// `true` if the pipeline was observed settled; `false` if the wait
     /// stopped for any other reason — which one is [`Self::verdict`],
@@ -60,6 +47,17 @@ pub struct DrainBarrierStats {
     ///
     /// [`drain_write_path_with`]: super::drain_write_path_with
     pub verdict: Option<DrainVerdict>,
+}
+
+impl DrainBarrierStats {
+    /// Record an Ack completion gap at the read boundary without scrape counters.
+    #[must_use]
+    pub fn declared_stages_unconfirmed_at_read() -> Self {
+        Self {
+            verdict: Some(DrainVerdict::DeclaredStagesUnconfirmedAtRead),
+            ..Self::default()
+        }
+    }
 }
 
 /// Poll cadence. The barrier now reads a queue depth rather than guessing
@@ -168,11 +166,7 @@ impl Default for DrainLimits {
 
 /// Why a wait stopped waiting.
 ///
-/// The distinction `flushed: bool` cannot carry. Three of these are
-/// settlements of different strength and five are give-ups with different
-/// causes and different fixes — and a report that prints only `flushed:
-/// false` sends its reader looking for a slow extractor when the real
-/// answer may be a metrics port that was never listening.
+/// Distinguishes measured settlement, a failed wait, and absent observation.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum DrainVerdict {
@@ -215,6 +209,8 @@ pub enum DrainVerdict {
     /// Replaces [`Self::QueuesEmpty`] or [`Self::CounterPlateau`] only. It
     /// never displaces a give-up, which names something the ledger cannot.
     StagesUnreported,
+    /// An accepted Ack declared a stage whose completion was unconfirmed when reads started.
+    DeclaredStagesUnconfirmedAtRead,
     /// Gave up: the gauge was readable and the queues still held work at the
     /// cap. The honest reading of a run that continues past this is that its
     /// reads raced extraction.
@@ -236,6 +232,8 @@ pub enum DrainVerdict {
     /// wrong metrics address rather than a slow server, and because the zero
     /// counters that accompany it are an absence of data, not a measurement.
     NeverScraped,
+    /// The run had no configured endpoint or could not complete observation.
+    Unobserved,
 }
 
 impl DrainVerdict {
@@ -270,6 +268,10 @@ impl DrainVerdict {
                  had still not reported a completion, so the declared derivation cannot be \
                  shown to have finished"
             }
+            Self::DeclaredStagesUnconfirmedAtRead => {
+                "write-path completion was unattested when reads started because declared Ack \
+                 stages remained unconfirmed"
+            }
             Self::QueuesEmpty => "every write-path queue was empty",
             Self::CounterPlateau => "the progress counters stopped moving (no queue-depth gauge)",
             Self::QueuesNotEmpty => "the write-path queues still held work",
@@ -279,6 +281,7 @@ impl DrainVerdict {
             }
             Self::CountersStillMoving => "the progress counters were still moving",
             Self::GaugeLost => "the queue-depth gauge stopped being published mid-wait",
+            Self::Unobserved => "write-path settlement was unobserved",
             Self::NeverScraped => "the metrics endpoint never answered a single scrape",
         }
     }
@@ -311,6 +314,42 @@ pub struct DrainOutcome {
 }
 
 impl DrainOutcome {
+    /// Record the final verdict and its drain evidence.
+    pub fn new(
+        verdict: DrainVerdict,
+        counters: (Option<u64>, Option<u64>),
+        waited_ms: u64,
+        pending_at_end: Option<f64>,
+        busy_workers: Vec<(&'static str, f64)>,
+        hype_written: u64,
+    ) -> Self {
+        Self {
+            stats: DrainBarrierStats {
+                extractor_items_written: counters.0,
+                statement_rows_embedded: counters.1,
+                flushed: verdict.settled(),
+                verdict: Some(verdict),
+            },
+            verdict,
+            waited_ms,
+            pending_at_end,
+            busy_workers,
+            hype_written,
+        }
+    }
+
+    /// Record unavailable settlement with unknown terminal counters.
+    pub fn unobserved(waited: Duration) -> Self {
+        Self::new(
+            DrainVerdict::Unobserved,
+            (None, None),
+            waited.as_millis() as u64,
+            None,
+            Vec::new(),
+            0,
+        )
+    }
+
     /// Whether the pipeline was observed settled.
     #[must_use]
     pub const fn settled(&self) -> bool {

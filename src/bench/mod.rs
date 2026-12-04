@@ -52,13 +52,22 @@ mod grading {
     }
 
     impl Judge {
-        /// The LLM judge when configured, else the heuristic.
-        pub fn from_env() -> Self {
+        /// Select the grader, propagating errors from live LLM configuration.
+        pub fn from_env() -> Result<Self, crate::llm::LlmClientConfigError> {
             #[cfg(feature = "live-llm")]
-            if let Some(llm) = super::score::llm_judge::LlmJudge::from_env() {
-                return Self::Llm(llm);
+            if let Some(llm) = super::score::llm_judge::LlmJudge::from_env()? {
+                return Ok(Self::Llm(llm));
             }
-            Self::Heuristic
+            Ok(Self::Heuristic)
+        }
+
+        /// Keep the grading strategy and initialize per-pass state.
+        pub fn for_pass(&self) -> Self {
+            match self {
+                Self::Heuristic => Self::Heuristic,
+                #[cfg(feature = "live-llm")]
+                Self::Llm(judge) => Self::Llm(judge.for_pass()),
+            }
         }
 
         /// `llm:<provider>:<model>@<version>` when the LLM judge is active, else

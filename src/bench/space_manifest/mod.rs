@@ -40,12 +40,13 @@
 //!   samples by construction; they are only as independent as that floor
 //!   makes them.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
+use std::io;
 use std::path::Path;
 
 use serde::{Deserialize, Serialize};
 
-use brain_db_sdk::wire::types::WireUuid;
+use brain_db_sdk::{derive_space_id, wire::types::WireUuid};
 
 use crate::bench::report::run_report::DrainBarrierStats;
 
@@ -79,6 +80,59 @@ pub struct ConversationIngest {
     pub failed: bool,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(tag = "version", rename_all = "snake_case")]
+enum DelegatedIdentity {
+    V1 {
+        namespace: String,
+        selectors: BTreeMap<String, String>,
+    },
+}
+
+/// A delegated space manifest cannot identify the conversations to replay.
+#[derive(Debug, PartialEq, Eq, thiserror::Error)]
+pub enum ManifestIdentityError {
+    /// The operation requires a supported delegated identity.
+    #[error("unsupported space manifest identity: delegated identity is required")]
+    UnsupportedIdentity,
+    /// The namespace must be 1 to 64 ASCII bytes, start with a lowercase
+    /// letter or digit, and contain only lowercase letters, digits, underscores, or hyphens.
+    #[error("delegated manifest namespace must be a lowercase namespace of up to 64 bytes")]
+    InvalidNamespace,
+    /// The recorded delegated namespace differs from the corpus namespace or the requested namespace.
+    #[error("delegated manifest namespace must match the corpus and requested namespace")]
+    NamespaceMismatch,
+    /// A delegated conversation selector is empty or contains only whitespace.
+    #[error("delegated conversation selector must be nonempty")]
+    EmptySelector,
+    /// Two conversations use the same delegated selector.
+    #[error("delegated conversation selectors must be unique")]
+    DuplicateSelector,
+    /// The selector and space maps contain different sets of conversation keys.
+    #[error("delegated conversation selectors must cover exactly the recorded spaces")]
+    SelectorCoverage,
+    /// A recorded space ID cannot be decoded or differs from the ID derived from
+    /// its namespace and selector.
+    #[error("delegated conversation space id must match its namespace and selector")]
+    SpaceMismatch,
+}
+
+/// Validate the namespace syntax shared by Eval runs and delegated manifests.
+///
+/// # Errors
+/// Returns [`ManifestIdentityError::InvalidNamespace`] for invalid syntax.
+pub fn validate_delegated_namespace(namespace: &str) -> Result<(), ManifestIdentityError> {
+    let mut bytes = namespace.bytes();
+    let initial = |byte: u8| byte.is_ascii_lowercase() || byte.is_ascii_digit();
+    if namespace.len() > 64
+        || !bytes.next().is_some_and(initial)
+        || !bytes.all(|byte| initial(byte) || matches!(byte, b'_' | b'-'))
+    {
+        return Err(ManifestIdentityError::InvalidNamespace);
+    }
+    Ok(())
+}
+
 /// Persisted `conversation_key → space_id` map plus the context it was
 /// captured in (so a mismatched reuse is at least visible).
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -90,6 +144,8 @@ pub struct SpaceManifest {
     pub endpoint: String,
     /// Required identity of the corpus whose spaces are recorded here.
     pub corpus: CorpusFingerprint,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    delegated_identity: Option<DelegatedIdentity>,
     /// The ingesting run's drain verdict. Carried because a read-only run
     /// has no write phase and therefore records `write.drain = null` in its
     /// own report: without this, a corpus whose ingest never settled hands
@@ -112,10 +168,62 @@ impl SpaceManifest {
             benchmark: corpus.benchmark.clone(),
             endpoint: endpoint.into(),
             corpus,
+            delegated_identity: None,
             ingest_drain: None,
             ingest: BTreeMap::new(),
             spaces: BTreeMap::new(),
         }
+    }
+
+    /// Start a delegated manifest in the namespace of its corpus.
+    ///
+    /// # Errors
+    /// Refuses an invalid delegated namespace.
+    pub fn new_delegated(
+        endpoint: impl Into<String>,
+        corpus: CorpusFingerprint,
+    ) -> Result<Self, ManifestIdentityError> {
+        validate_delegated_namespace(&corpus.namespace)?;
+        let identity = DelegatedIdentity::V1 {
+            namespace: corpus.namespace.clone(),
+            selectors: BTreeMap::new(),
+        };
+        let mut manifest = Self::new(endpoint, corpus);
+        manifest.delegated_identity = Some(identity);
+        Ok(manifest)
+    }
+
+    /// Record a conversation's delegated selector and its SDK-derived space id.
+    ///
+    /// # Errors
+    /// Refuses a direct-space manifest or a blank selector. Selector uniqueness
+    /// across conversations is checked by manifest validation.
+    pub fn record_delegated(
+        &mut self,
+        conversation_key: &str,
+        selector: String,
+    ) -> Result<WireUuid, ManifestIdentityError> {
+        let Some(DelegatedIdentity::V1 {
+            namespace,
+            selectors,
+        }) = &mut self.delegated_identity
+        else {
+            return Err(ManifestIdentityError::UnsupportedIdentity);
+        };
+        if selector.trim().is_empty() {
+            return Err(ManifestIdentityError::EmptySelector);
+        }
+        let id = derive_space_id(namespace, &selector);
+        selectors.insert(conversation_key.to_owned(), selector);
+        self.record(conversation_key, id);
+        Ok(id)
+    }
+
+    /// The selector to use for a recorded conversation in a validated delegated manifest.
+    #[must_use]
+    pub fn selector_for(&self, conversation_key: &str) -> Option<&str> {
+        let DelegatedIdentity::V1 { selectors, .. } = self.delegated_identity.as_ref()?;
+        selectors.get(conversation_key).map(String::as_str)
     }
 
     /// Record the space a conversation's haystack was ingested under.
@@ -164,6 +272,8 @@ impl SpaceManifest {
     /// [`std::io::ErrorKind::InvalidData`] with the specific defect,
     /// retaining a typed [`CorpusMismatch`] for invalid identity.
     pub fn validate(&self) -> std::io::Result<()> {
+        self.validate_delegated_records()
+            .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))?;
         fingerprint::validate_corpus(self)
             .map_err(|error| std::io::Error::new(std::io::ErrorKind::InvalidData, error))?;
         let bad = |msg: String| std::io::Error::new(std::io::ErrorKind::InvalidData, msg);
@@ -196,6 +306,40 @@ impl SpaceManifest {
                 return Err(bad(format!(
                     "ingest outcome recorded for conversation {key:?}, which has no space id"
                 )));
+            }
+        }
+        Ok(())
+    }
+
+    fn validate_delegated_records(&self) -> Result<(), ManifestIdentityError> {
+        let Some(DelegatedIdentity::V1 {
+            namespace,
+            selectors,
+        }) = &self.delegated_identity
+        else {
+            return Ok(());
+        };
+        validate_delegated_namespace(namespace)?;
+        if namespace != &self.corpus.namespace {
+            return Err(ManifestIdentityError::NamespaceMismatch);
+        }
+        if self.spaces.len() != selectors.len() {
+            return Err(ManifestIdentityError::SelectorCoverage);
+        }
+        let mut unique = BTreeSet::new();
+        for (key, selector) in selectors {
+            if selector.trim().is_empty() {
+                return Err(ManifestIdentityError::EmptySelector);
+            }
+            if !unique.insert(selector.as_str()) {
+                return Err(ManifestIdentityError::DuplicateSelector);
+            }
+            let space = self
+                .spaces
+                .get(key)
+                .ok_or(ManifestIdentityError::SelectorCoverage)?;
+            if unhex16(space) != Some(derive_space_id(namespace, selector)) {
+                return Err(ManifestIdentityError::SpaceMismatch);
             }
         }
         Ok(())
@@ -264,12 +408,183 @@ impl SpaceManifest {
         manifest.validate()?;
         Ok(manifest)
     }
+
+    /// Load a validated manifest for delegated replay in the configured namespace.
+    ///
+    /// # Errors
+    /// Propagates load errors and refuses unsupported identities or a namespace mismatch.
+    pub fn load_delegated(path: &Path, namespace: &str) -> io::Result<Self> {
+        let manifest = Self::load(path)?;
+        let identity_error = |error| io::Error::new(io::ErrorKind::InvalidData, error);
+        validate_delegated_namespace(namespace).map_err(identity_error)?;
+        let Some(DelegatedIdentity::V1 {
+            namespace: recorded,
+            ..
+        }) = &manifest.delegated_identity
+        else {
+            return Err(identity_error(ManifestIdentityError::UnsupportedIdentity));
+        };
+        if recorded != namespace {
+            return Err(identity_error(ManifestIdentityError::NamespaceMismatch));
+        }
+        Ok(manifest)
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::fixtures::{bundle, fingerprint, manifest, temp_path};
     use super::*;
+
+    fn delegated_manifest() -> SpaceManifest {
+        let mut manifest = SpaceManifest::new_delegated("127.0.0.1:9090", fingerprint()).unwrap();
+        manifest.record_delegated("one", "run/one".into()).unwrap();
+        manifest.record_delegated("two", "run/two".into()).unwrap();
+        manifest
+    }
+
+    fn assert_identity_error(error: io::Error, expected: ManifestIdentityError) {
+        assert_eq!(error.kind(), io::ErrorKind::InvalidData);
+        assert_eq!(
+            error
+                .get_ref()
+                .and_then(|cause| cause.downcast_ref::<ManifestIdentityError>()),
+            Some(&expected)
+        );
+    }
+
+    #[test]
+    fn delegated_manifest_round_trip_preserves_selectors_and_derived_ids() {
+        let path = temp_path("delegated-round-trip");
+        let manifest = delegated_manifest();
+        manifest.save(&path).unwrap();
+        let loaded = SpaceManifest::load_delegated(&path, &manifest.corpus.namespace).unwrap();
+        for key in ["one", "two"] {
+            let selector = format!("run/{key}");
+            let space = derive_space_id(&manifest.corpus.namespace, &selector);
+            assert_eq!(loaded.selector_for(key), Some(selector.as_str()));
+            assert_eq!(manifest.space_for(key), Some(space));
+            assert_eq!(loaded.space_for(key), Some(space));
+        }
+        assert_ne!(loaded.space_for("one"), loaded.space_for("two"));
+        let value = serde_json::to_value(&loaded).unwrap();
+        assert_eq!(value["delegated_identity"]["version"], "v1");
+    }
+
+    #[test]
+    fn delegated_namespace_at_byte_limit_round_trips() {
+        let namespace = format!("0a_-{}", "z".repeat(60));
+        let corpus = CorpusFingerprint::new(
+            "locomo",
+            namespace.as_str(),
+            &[bundle("locomo/locomo10.json", "aa")],
+            &CorpusSelector::default(),
+            199,
+            1,
+        );
+        let mut manifest = SpaceManifest::new_delegated("127.0.0.1:9090", corpus).unwrap();
+        manifest.record_delegated("one", "run/one".into()).unwrap();
+        let path = temp_path("delegated-namespace-byte-limit");
+        manifest.save(&path).unwrap();
+        SpaceManifest::load_delegated(&path, &namespace).unwrap();
+    }
+
+    #[test]
+    fn invalid_delegated_records_refuse_replay_and_publication() {
+        use ManifestIdentityError::*;
+        let too_long = "a".repeat(65);
+        let cases = [
+            ("/delegated_identity/namespace", "", InvalidNamespace),
+            ("/delegated_identity/namespace", "Eval", InvalidNamespace),
+            ("/delegated_identity/namespace", "-eval", InvalidNamespace),
+            ("/delegated_identity/namespace", "e.val", InvalidNamespace),
+            ("/delegated_identity/namespace", &too_long, InvalidNamespace),
+            ("/delegated_identity/namespace", "other", NamespaceMismatch),
+            ("/delegated_identity/selectors/two", "", EmptySelector),
+            ("/delegated_identity/selectors/two", " \t", EmptySelector),
+            (
+                "/delegated_identity/selectors/two",
+                "run/one",
+                DuplicateSelector,
+            ),
+            (
+                "/delegated_identity/selectors/two",
+                "run/elsewhere",
+                SpaceMismatch,
+            ),
+            (
+                "/spaces/two",
+                "00000000000000000000000000000000",
+                SpaceMismatch,
+            ),
+        ];
+        let manifest = delegated_manifest();
+        let path = temp_path("invalid-delegation");
+        for (pointer, replacement, expected) in cases {
+            let mut value = serde_json::to_value(&manifest).unwrap();
+            *value.pointer_mut(pointer).unwrap() = replacement.into();
+            let bytes = serde_json::to_vec(&value).unwrap();
+            std::fs::write(&path, &bytes).unwrap();
+            let invalid: SpaceManifest = serde_json::from_value(value).unwrap();
+            assert_eq!(
+                invalid.save(&path).unwrap_err().kind(),
+                io::ErrorKind::InvalidData
+            );
+            assert_identity_error(
+                SpaceManifest::load_delegated(&path, &manifest.corpus.namespace).unwrap_err(),
+                expected,
+            );
+            assert_eq!(std::fs::read(&path).unwrap(), bytes);
+        }
+
+        let mut value = serde_json::to_value(&manifest).unwrap();
+        value["delegated_identity"]["selectors"] = serde_json::json!({"one": "run/one"});
+        std::fs::write(&path, serde_json::to_vec(&value).unwrap()).unwrap();
+        assert_identity_error(
+            SpaceManifest::load_delegated(&path, &manifest.corpus.namespace).unwrap_err(),
+            SelectorCoverage,
+        );
+    }
+
+    #[test]
+    fn delegated_replay_refuses_direct_identity_and_wrong_requested_namespace() {
+        let direct = manifest();
+        let direct_path = temp_path("direct-replay");
+        direct.save(&direct_path).unwrap();
+        assert_identity_error(
+            SpaceManifest::load_delegated(&direct_path, &direct.corpus.namespace).unwrap_err(),
+            ManifestIdentityError::UnsupportedIdentity,
+        );
+
+        let delegated = delegated_manifest();
+        let delegated_path = temp_path("wrong-replay-namespace");
+        delegated.save(&delegated_path).unwrap();
+        for (namespace, expected) in [
+            ("other", ManifestIdentityError::NamespaceMismatch),
+            ("", ManifestIdentityError::InvalidNamespace),
+        ] {
+            assert_identity_error(
+                SpaceManifest::load_delegated(&delegated_path, namespace).unwrap_err(),
+                expected,
+            );
+        }
+    }
+
+    #[test]
+    fn delegated_replay_refuses_unknown_identity_version() {
+        let manifest = delegated_manifest();
+        let path = temp_path("unknown-delegated-version");
+        let mut value = serde_json::to_value(&manifest).unwrap();
+        value["delegated_identity"]["version"] = "v2".into();
+        std::fs::write(&path, serde_json::to_vec(&value).unwrap()).unwrap();
+        let error = SpaceManifest::load_delegated(&path, &manifest.corpus.namespace).unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::InvalidData);
+        let cause = error
+            .get_ref()
+            .and_then(|cause| cause.downcast_ref::<serde_json::Error>())
+            .unwrap();
+        assert_eq!(cause.classify(), serde_json::error::Category::Data);
+    }
 
     #[test]
     fn manifest_record_and_lookup() {

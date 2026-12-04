@@ -27,14 +27,15 @@ mod read;
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use tracing::warn;
 
 use self::assemble::{
     bracket_metric, bracket_value, file_bundles, generated_bundle, incomplete_derivation_counts,
-    memory_lifecycle_report, metrics_for_arm, question_counts, restore_instance_order,
-    write_reports,
+    memory_lifecycle_report, metrics_for_arm, publish_reports, question_counts,
+    restore_instance_order,
 };
 use self::capture::capture_conversation_graph;
 use self::guards::guard_repetitions;
@@ -43,21 +44,21 @@ use self::ingest::{
 };
 use self::progress::IncrementalTracker;
 use self::provision::{
-    ensure_namespace_credential, load_space_manifest, mint_or_cached,
-    missing_llm_credential_message, save_space_manifest,
+    delegated_credential_refusal, ensure_namespace_credential, load_delegated_manifest,
+    load_space_manifest, mint_or_cached, missing_llm_credential_message, save_space_manifest,
 };
 use self::read::{shuffled_index, verify_memory_list, GradingSpend};
 use self::selection::SelectedInstances;
 use crate::bench::config::{
-    pipeline_code_provenance, EvalArm, IngestWaitMode, RepeatScope, RunConfig,
+    pipeline_code_provenance, DelegatedRunConfig, EvalArm, IngestWaitMode, RepeatScope, RunConfig,
 };
 use crate::bench::core::benchmark::{Benchmark, EvalError};
 use crate::bench::core::instance::{EvalInstance, QuestionType};
 use crate::bench::core::outcome::{JudgeResult, QuestionResult, SupportGrade};
 use crate::bench::report::baselines::CompetitorBaselines;
 use crate::bench::report::run_report::{
-    ConversationWrite, DrainBarrierStats, ExtractionHealth, FailureAttribution, MemoryExtraction,
-    QuestionRecord, ReadReport, RunMetadata, RunMode, RunReport, WriteReport,
+    ConversationWrite, ExtractionHealth, FailureAttribution, MemoryExtraction, QuestionRecord,
+    ReadReport, RunMetadata, RunMode, RunReport, WriteReport,
 };
 use crate::bench::report::shape::{
     measured_at_or_below_floor, ArmReport, BenchmarkMeta, BenchmarkReport, BenchmarkSeries,
@@ -70,12 +71,18 @@ use crate::bench::space_manifest::{
     ConversationIngest, CorpusFingerprint, CorpusSelector, SpaceManifest,
 };
 use crate::bench::synthesize::{synthesize_answer, SynthOutput};
-use crate::client::drain::{drain_write_path_declared, merge_declared_stages, DeclaredStageLedger};
-use crate::client::harness::{BrainEvalHarness, RecallOutcome};
+use crate::client::drain::{
+    drain_write_path_declared, merge_declared_stages, observe_write_path_with_scrapes,
+    DeclaredStageLedger, DrainBarrierStats,
+};
+use crate::client::harness::{
+    BrainEvalHarness, CheckedService, HarnessError, MemoryWriteLifecycle, RecallOutcome,
+};
 use crate::client::metrics::PrometheusMetrics;
 use brain_db_sdk::wire::types::WaitMode;
 
 use crate::bench::Judge;
+use crate::llm::{LlmClientConfigError, ProviderBinding};
 
 /// Validated dataset section shared by preflight and every repetition.
 pub struct PreparedDataset {
@@ -151,10 +158,17 @@ struct SynthSlot {
 }
 
 impl SynthSlot {
-    fn from_env() -> Self {
+    fn from_env() -> Result<Self, LlmClientConfigError> {
+        Ok(Self {
+            #[cfg(feature = "live-llm")]
+            synth: crate::bench::synthesize::LlmSynthesizer::from_env()?,
+        })
+    }
+
+    fn for_pass(&self) -> Self {
         Self {
             #[cfg(feature = "live-llm")]
-            synth: crate::bench::synthesize::LlmSynthesizer::from_env(),
+            synth: self.synth.as_ref().map(|synth| synth.for_pass()),
         }
     }
 
@@ -184,47 +198,208 @@ impl SynthSlot {
     }
 }
 
+struct Scoring {
+    judge: Judge,
+    synth: SynthSlot,
+}
+
+#[cfg(not(feature = "live-llm"))]
+#[derive(Debug, thiserror::Error)]
+#[error("configured scoring requires the live-llm build feature")]
+struct LiveScoringUnavailable;
+
+impl Scoring {
+    fn from_env() -> Result<Self, LlmClientConfigError> {
+        Ok(Self {
+            judge: Judge::from_env()?,
+            synth: SynthSlot::from_env()?,
+        })
+    }
+
+    fn from_bindings(
+        _judge: Option<&ProviderBinding>,
+        _synth: Option<&ProviderBinding>,
+    ) -> std::io::Result<Self> {
+        #[cfg(not(feature = "live-llm"))]
+        if _judge.is_some() || _synth.is_some() {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                LiveScoringUnavailable,
+            ));
+        }
+        #[cfg(feature = "live-llm")]
+        let invalid_input = |error| std::io::Error::new(std::io::ErrorKind::InvalidInput, error);
+        let judge = Judge::Heuristic;
+        #[cfg(feature = "live-llm")]
+        let judge = crate::bench::score::llm_judge::LlmJudge::from_binding(_judge)
+            .map_err(invalid_input)?
+            .map_or(judge, Judge::Llm);
+        Ok(Self {
+            judge,
+            synth: SynthSlot {
+                #[cfg(feature = "live-llm")]
+                synth: crate::bench::synthesize::LlmSynthesizer::from_binding(_synth)
+                    .map_err(invalid_input)?,
+            },
+        })
+    }
+
+    fn for_pass(&self) -> Self {
+        Self {
+            judge: self.judge.for_pass(),
+            synth: self.synth.for_pass(),
+        }
+    }
+}
+
+#[cfg(all(test, not(feature = "live-llm")))]
+mod delegated_scoring_tests {
+    use super::*;
+    use crate::llm::{ValidatedModel, DEFAULT_OPENAI_MODEL};
+
+    #[test]
+    fn refuses_either_live_binding_and_accepts_heuristic_scoring() {
+        let binding = ProviderBinding::new(
+            ValidatedModel::parse(DEFAULT_OPENAI_MODEL).unwrap(),
+            "http://127.0.0.1:1/v1",
+            "synthetic-provider-key",
+        )
+        .unwrap();
+        for (judge, synth) in [(Some(&binding), None), (None, Some(&binding))] {
+            let error = Scoring::from_bindings(judge, synth).err().unwrap();
+            assert_eq!(error.kind(), std::io::ErrorKind::InvalidInput);
+            assert!(error
+                .get_ref()
+                .and_then(|cause| cause.downcast_ref::<LiveScoringUnavailable>())
+                .is_some());
+        }
+        let scoring = Scoring::from_bindings(None, None).unwrap();
+        assert!(matches!(scoring.judge, Judge::Heuristic));
+    }
+}
+
+#[derive(Clone)]
+enum RunAccess {
+    Direct,
+    Delegated {
+        service: CheckedService,
+        metrics_url: Option<reqwest::Url>,
+    },
+}
+
+enum ConversationAccess<'a> {
+    Direct {
+        space_id: [u8; 16],
+        token: String,
+    },
+    Delegated {
+        service: &'a CheckedService,
+        selector: String,
+    },
+}
+
+impl ConversationAccess<'_> {
+    async fn connect(
+        &self,
+        endpoint: std::net::SocketAddr,
+    ) -> Result<BrainEvalHarness, HarnessError> {
+        match self {
+            Self::Direct { space_id, token } => {
+                BrainEvalHarness::connect_with_token(endpoint, *space_id, token.clone()).await
+            }
+            Self::Delegated { service, selector } => {
+                service.connect_conversation(selector.clone()).await
+            }
+        }
+    }
+}
+
 /// Drives a benchmark to completion and produces a [`BenchmarkReport`].
 pub struct EvalRunner {
     config: RunConfig,
     competitor_fn: CompetitorBaselines,
-    judge: Judge,
-    synth: SynthSlot,
+    scoring: Result<Scoring, Arc<LlmClientConfigError>>,
     manifest_publisher: ManifestPublisher,
+    access: RunAccess,
 }
 
 impl EvalRunner {
     /// New runner with explicit config and competitor table.
     #[must_use]
     pub fn new(config: RunConfig, competitor_fn: CompetitorBaselines) -> Self {
-        Self::with_manifest_publisher(config, competitor_fn, ManifestPublisher::new())
-    }
-
-    fn with_manifest_publisher(
-        config: RunConfig,
-        competitor_fn: CompetitorBaselines,
-        manifest_publisher: ManifestPublisher,
-    ) -> Self {
         Self {
             config,
             competitor_fn,
-            judge: Judge::from_env(),
-            synth: SynthSlot::from_env(),
-            manifest_publisher,
+            scoring: Scoring::from_env().map_err(Arc::new),
+            access: RunAccess::Direct,
+            manifest_publisher: ManifestPublisher::new(),
         }
+    }
+
+    /// Bind a run to its checked service and resolved evaluator settings.
+    pub fn new_delegated(
+        config: DelegatedRunConfig,
+        competitor_fn: CompetitorBaselines,
+        service: CheckedService,
+        judge: Option<&ProviderBinding>,
+        synth: Option<&ProviderBinding>,
+        metrics_url: Option<reqwest::Url>,
+    ) -> Result<Self, EvalError> {
+        let config = config.into_run_config();
+        if config.namespace != service.namespace() {
+            return Err(EvalError::Pipeline(
+                "configured namespace differs from checked service namespace".into(),
+            ));
+        }
+        let scoring = Scoring::from_bindings(judge, synth)?;
+        Ok(Self {
+            config,
+            competitor_fn,
+            scoring: Ok(scoring),
+            manifest_publisher: ManifestPublisher::new(),
+            access: RunAccess::Delegated {
+                service,
+                metrics_url,
+            },
+        })
+    }
+
+    fn for_pass(&self, config: RunConfig, scoring: &Scoring) -> Self {
+        Self {
+            config,
+            competitor_fn: self.competitor_fn,
+            scoring: Ok(scoring.for_pass()),
+            manifest_publisher: self.manifest_publisher.clone(),
+            access: self.access.clone(),
+        }
+    }
+
+    fn scoring(&self) -> Result<&Scoring, EvalError> {
+        self.scoring.as_ref().map_err(|error| {
+            std::io::Error::new(std::io::ErrorKind::InvalidInput, Arc::clone(error)).into()
+        })
+    }
+
+    /// Read helpers run only after `run_once` has checked scoring.
+    fn active_scoring(&self) -> &Scoring {
+        self.scoring
+            .as_ref()
+            .expect("run_once requires configured scoring")
     }
 
     /// Compose an answer from a RECALL outcome.
     async fn synth_answer(&self, instance: &EvalInstance, outcome: &RecallOutcome) -> SynthOutput {
         let cap = self.config.max_results as usize;
-        self.synth
+        self.active_scoring()
+            .synth
             .synthesize(&instance.question, outcome, instance.question_type, cap)
             .await
     }
 
     /// Score one answer.
     async fn judge_answer(&self, instance: &EvalInstance, system_answer: &str) -> JudgeResult {
-        self.judge
+        self.active_scoring()
+            .judge
             .grade(
                 &instance.question_id,
                 instance.question_type,
@@ -237,7 +412,8 @@ impl EvalRunner {
 
     /// Answer-supporting context recall — see [`Judge::grade_support`].
     async fn judge_support(&self, instance: &EvalInstance, retrieved: &[String]) -> SupportGrade {
-        self.judge
+        self.active_scoring()
+            .judge
             .grade_support(&instance.question, &instance.answer, retrieved)
             .await
     }
@@ -248,6 +424,8 @@ impl EvalRunner {
     ///
     /// # Errors
     ///
+    /// - [`EvalError::Io`] with `InvalidInput` for invalid live scoring configuration.
+    /// - [`EvalError::Io`] if report publication fails.
     /// - [`EvalError::DatasetsDirNotSet`] when `BRAIN_EVAL_DATASETS_DIR`
     ///   is not set and no absolute home directory exists to default from.
     /// - [`EvalError::DatasetNotFound`] / [`EvalError::ParseError`]
@@ -255,18 +433,34 @@ impl EvalRunner {
     /// - [`EvalError::Harness`] for SDK / network errors that prevent
     ///   the run from making progress at all.
     pub async fn run(&self, benchmark: &dyn Benchmark) -> Result<BenchmarkReport, EvalError> {
-        guard_repetitions(&self.config)?;
+        self.scoring()?;
+        if matches!(&self.access, RunAccess::Direct) {
+            guard_repetitions(&self.config)?;
+        }
+        if matches!(&self.access, RunAccess::Delegated { .. })
+            && benchmark.requires_datasets_dir()
+            && self.config.datasets_dir_override().is_none()
+        {
+            return Err(EvalError::Pipeline(
+                "delegated run requires a resolved datasets directory".into(),
+            ));
+        }
         let dataset = PreparedDataset::load(benchmark, &self.config)?;
         self.run_prepared(benchmark, &dataset).await
     }
 
     /// Run the section resolved during preflight.
+    /// Invalid live scoring configuration is returned before inspecting the section.
+    /// Report publication failures are returned as [`EvalError::Io`].
     pub async fn run_prepared(
         &self,
         benchmark: &dyn Benchmark,
         dataset: &PreparedDataset,
     ) -> Result<BenchmarkReport, EvalError> {
-        guard_repetitions(&self.config)?;
+        let scoring = self.scoring()?;
+        if matches!(&self.access, RunAccess::Direct) {
+            guard_repetitions(&self.config)?;
+        }
         if benchmark.id() != dataset.benchmark_id
             || CorpusSelector::from_config(&self.config).section_identity()
                 != dataset.selection_identity
@@ -279,15 +473,10 @@ impl EvalRunner {
                 "prepared dataset does not match the requested benchmark and selection".into(),
             ));
         }
+        let ingest_wait = self.resolve_ingest_wait();
         if self.config.repetitions <= 1 {
-            let (report, run_report) = self.run_once(benchmark, dataset).await?;
-            write_reports(self, &report, &run_report)
-                .map_err(|e| EvalError::Pipeline(format!("report write failed: {e}")))?;
-            println!(
-                "{}",
-                crate::bench::report::format::text::TextReporter::capability_block(&report)
-            );
-            return Ok(report);
+            let (report, run_report) = self.run_once(benchmark, dataset, ingest_wait).await?;
+            return publish_reports(&self.config, report, run_report).await;
         }
 
         let mut reports = BenchmarkSeries::default();
@@ -325,27 +514,25 @@ impl EvalRunner {
                 // corpus there is no ingest pass to take them from.
                 let mut first: Option<RunReport> = None;
 
-                if reuse.is_none() {
+                let corpus_wait = if reuse.is_none() {
                     let ingest_config = self.config.for_ingest_subrun(&manifest_path);
-                    let ingest_runner = Self::with_manifest_publisher(
-                        ingest_config,
-                        self.competitor_fn,
-                        self.manifest_publisher.clone(),
-                    );
-                    let (report, run_report) = ingest_runner.run_once(benchmark, dataset).await?;
+                    let ingest_runner = self.for_pass(ingest_config, scoring);
+                    let (report, run_report) = ingest_runner
+                        .run_once(benchmark, dataset, ingest_wait)
+                        .await?;
                     reports.push(report);
                     first = Some(run_report);
-                }
+                    Some(ingest_wait)
+                } else {
+                    None
+                };
 
                 while reports.len() < self.config.repetitions {
-                    let read_config = self.config.for_read_subrun(&manifest_path);
-                    let read_runner = Self::with_manifest_publisher(
-                        read_config,
-                        self.competitor_fn,
-                        self.manifest_publisher.clone(),
-                    );
-                    let (read_report, read_run_report) =
-                        read_runner.run_once(benchmark, dataset).await?;
+                    let read_config = self.config.for_read_subrun(&manifest_path, corpus_wait);
+                    let read_runner = self.for_pass(read_config, scoring);
+                    let (read_report, read_run_report) = read_runner
+                        .run_once(benchmark, dataset, read_runner.config.ingest_wait)
+                        .await?;
                     reports.push(read_report);
                     if first.is_none() {
                         first = Some(read_run_report);
@@ -359,13 +546,10 @@ impl EvalRunner {
                 let mut run_report = None;
                 for _ in 0..self.config.repetitions {
                     let full_config = self.config.for_full_subrun();
-                    let full_runner = Self::with_manifest_publisher(
-                        full_config,
-                        self.competitor_fn,
-                        self.manifest_publisher.clone(),
-                    );
-                    let (full_report, full_run_report) =
-                        full_runner.run_once(benchmark, dataset).await?;
+                    let full_runner = self.for_pass(full_config, scoring);
+                    let (full_report, full_run_report) = full_runner
+                        .run_once(benchmark, dataset, ingest_wait)
+                        .await?;
                     if run_report.is_none() {
                         run_report = Some(full_run_report);
                     }
@@ -378,27 +562,44 @@ impl EvalRunner {
         let report = reports
             .finish(self.config.stability_tolerance, self.config.repeat_scope)
             .map_err(|error| EvalError::Pipeline(format!("repeated report refused: {error}")))?;
-        write_reports(self, &report, &run_report)
-            .map_err(|e| EvalError::Pipeline(format!("report write failed: {e}")))?;
-        println!(
-            "{}",
-            crate::bench::report::format::text::TextReporter::capability_block(&report)
-        );
-        Ok(report)
+        publish_reports(&self.config, report, run_report).await
+    }
+
+    fn resolve_ingest_wait(&self) -> IngestWaitMode {
+        let RunAccess::Delegated { service, .. } = &self.access else {
+            return self.config.ingest_wait;
+        };
+        if self.config.read_only_spaces.is_some() {
+            return self.config.ingest_wait;
+        }
+        let configured_wait = match self.config.ingest_wait {
+            IngestWaitMode::Derived => WaitMode::Derived,
+            IngestWaitMode::Ack => WaitMode::Ack,
+        };
+        match service.effective_encode_wait(configured_wait) {
+            WaitMode::Derived => IngestWaitMode::Derived,
+            WaitMode::Ack => IngestWaitMode::Ack,
+        }
     }
 
     async fn run_once(
         &self,
         benchmark: &dyn Benchmark,
         dataset: &PreparedDataset,
+        ingest_wait: IngestWaitMode,
     ) -> Result<(BenchmarkReport, RunReport), EvalError> {
+        let scoring = self.scoring()?;
         let instances = dataset.instances();
         let groups = &dataset.selected.groups;
         let concurrency = dataset.concurrency(self.config.concurrency);
+        let encode_wait = match ingest_wait {
+            IngestWaitMode::Derived => WaitMode::Derived,
+            IngestWaitMode::Ack => WaitMode::Ack,
+        };
 
         // Reflects the judge that actually ran, not just the feature —
         // `live-llm` with no API key still scores on the heuristic.
-        let judge_type = self.judge.describe();
+        let judge_type = scoring.judge.describe();
         let mut meta = BenchmarkMeta::new(
             benchmark.id(),
             benchmark.display_name(),
@@ -420,7 +621,7 @@ impl EvalRunner {
         .map_err(|error| EvalError::Pipeline(format!("raw report assembly refused: {error}")))?
         .with_repeat_scope(self.config.repeat_scope)
         .map_err(|error| EvalError::Pipeline(format!("raw report assembly refused: {error}")))?
-        .with_ingest_wait(self.config.ingest_wait)
+        .with_ingest_wait(ingest_wait)
         .map_err(|error| EvalError::Pipeline(format!("raw report assembly refused: {error}")))?
         .with_corpus_provenance(
             pipeline_code_provenance(),
@@ -451,10 +652,6 @@ impl EvalRunner {
         let mut ingest_failed_conversations = 0usize;
         let mut ingest_failure_cause: Option<String> = None;
         let mut question_records: Vec<QuestionRecord> = Vec::with_capacity(instances.len());
-        // The most recent drain plateau — extraction counters are cumulative
-        // and server-wide, so the last conversation's plateau is the most
-        // complete snapshot for the run.
-        let mut last_drain: Option<DrainBarrierStats> = None;
         // What this run's writes declared outstanding at ENCODE and how much
         // of it the completion stream reported, accumulated over every
         // conversation. This is the only evidence keyed to the memories this
@@ -465,16 +662,194 @@ impl EvalRunner {
         // judge). The connection is deliberately NOT carried: phase 2
         // reconnects on the cached token, so a run of N conversations never
         // holds N sockets at once.
-        struct Prepared {
+        struct Prepared<'a> {
             conv_key: String,
             idxs: Vec<usize>,
-            space_id: [u8; 16],
+            access: ConversationAccess<'a>,
             cw: ConvWrite,
         }
-        let mut prepared: Vec<Prepared> = Vec::with_capacity(groups.len());
+        let mut prepared: Vec<Prepared<'_>> = Vec::with_capacity(groups.len());
         // Whether any conversation actually wrote. A read-only run ingests
         // nothing, so it has no write-side extraction health to scrape.
         let mut ingested_any = false;
+
+        let delegated = matches!(&self.access, RunAccess::Delegated { .. });
+        if delegated
+            && self.config.read_only_spaces.is_some()
+            && self.config.persist_spaces.is_some()
+        {
+            return Err(EvalError::Pipeline(
+                "delegated replay cannot also publish an ingest manifest".into(),
+            ));
+        }
+
+        // Read-only mode: reconnect to the spaces a prior `--persist-spaces`
+        // run recorded and SKIP ingest entirely, so the read path can be
+        // re-measured against the already-populated store with no write cost.
+        let (read_only, persist_corpus) = match (
+            &self.config.read_only_spaces,
+            &self.config.persist_spaces,
+        ) {
+            (Some(path), persist_path) => {
+                let persist_corpus = persist_path.as_ref().map(|_| corpus.clone());
+                let m = if delegated {
+                    load_delegated_manifest(path.clone(), corpus).await?
+                } else {
+                    let m =
+                        load_space_manifest(&self.manifest_publisher, path.clone(), corpus).await?;
+                    if groups.keys().any(|key| m.selector_for(key).is_some()) {
+                        return Err(EvalError::Pipeline(
+                            "read-only: delegated spaces require a delegated service connection"
+                                .into(),
+                        ));
+                    }
+                    m
+                };
+                println!(
+                    "eval: read-only mode — reusing {} spaces from {} (no ingest)",
+                    m.len(),
+                    path.display()
+                );
+                // A read-only run has no write phase, so its own report
+                // records `write.drain = null` and `write` counts of zero.
+                // Whatever bounds the ingesting run observed can only reach
+                // this run's reader through the manifest.
+                let caveats = m.reuse_caveats();
+                for caveat in &caveats {
+                    println!("eval: reused-corpus caveat — {caveat}");
+                    if !delegated {
+                        warn!(manifest = %path.display(), caveat = %caveat, "reused corpus caveat");
+                    }
+                }
+                // Into the report as well as onto stdout: a reader of the
+                // saved artifact never saw this run's console, and a read-only
+                // report that says nothing about the ingest behind its numbers
+                // is how runs get published with no provenance at all.
+                meta = meta.with_corpus_caveats(caveats).map_err(|error| {
+                    EvalError::Pipeline(format!("raw report assembly refused: {error}"))
+                })?;
+                (Some(m), persist_corpus)
+            }
+            (None, Some(_)) => (None, Some(corpus)),
+            (None, None) => (None, None),
+        };
+        // Persist mode: record each conversation's space id so a later
+        // read-only run can reuse it. Only meaningful on an ingesting run.
+        let mut persist = match persist_corpus {
+            Some(corpus) if delegated => Some(
+                SpaceManifest::new_delegated(self.config.endpoint.to_string(), corpus)
+                    .map_err(|error| std::io::Error::new(std::io::ErrorKind::InvalidData, error))?,
+            ),
+            Some(corpus) => Some(SpaceManifest::new(self.config.endpoint.to_string(), corpus)),
+            None => None,
+        };
+
+        let full_trace = if delegated {
+            self.config.full_trace()
+        } else {
+            full_trace_enabled()
+        };
+        let drain_metrics_addr = (!delegated
+            && (self.config.requires_write_drain() || !env_truthy("BRAIN_EVAL_NO_DRAIN")))
+        .then(|| self.config.drain_metrics());
+
+        struct Planned<'a> {
+            conv_key: String,
+            idxs: Vec<usize>,
+            access: Result<ConversationAccess<'a>, &'static str>,
+        }
+        let mut planned = Vec::with_capacity(groups.len());
+        match &self.access {
+            RunAccess::Delegated { service, .. } => {
+                let corpus_id = uuid::Uuid::from_bytes(brain_db_sdk::new_id());
+                for (ordinal, (conv_key, idxs)) in groups.iter().enumerate() {
+                    let selector = if let Some(manifest) = &read_only {
+                        manifest
+                            .selector_for(conv_key)
+                            .ok_or_else(|| {
+                                EvalError::Pipeline(format!(
+                                "read-only manifest has no selector for conversation '{conv_key}'"
+                            ))
+                            })?
+                            .to_owned()
+                    } else {
+                        let selector = format!("eval:{corpus_id}:{ordinal}");
+                        if let Some(manifest) = &mut persist {
+                            manifest
+                                .record_delegated(conv_key, selector.clone())
+                                .map_err(|error| {
+                                    std::io::Error::new(std::io::ErrorKind::InvalidData, error)
+                                })?;
+                        }
+                        selector
+                    };
+                    planned.push(Planned {
+                        conv_key: conv_key.clone(),
+                        idxs: idxs.clone(),
+                        access: Ok(ConversationAccess::Delegated { service, selector }),
+                    });
+                }
+            }
+            RunAccess::Direct => {
+                let minter = self.config.key_minter();
+                if let Err(e) = minter.mint(brain_db_sdk::new_id()).await {
+                    return Err(EvalError::Pipeline(format!(
+                        "preflight: cannot mint data-plane keys via the admin plane — {e}. \
+                         The docker-boot harness sets the admin secret automatically; for an \
+                         external server set BRAIN_EVAL_ADMIN_SECRET (and BRAIN_EVAL_ADMIN_PORT \
+                         if the admin listener is not on 9092)."
+                    )));
+                }
+                let mut tokens = BTreeMap::new();
+                for (conv_key, idxs) in groups {
+                    let space = match &read_only {
+                        Some(manifest) => manifest.space_for(conv_key),
+                        None => Some(brain_db_sdk::new_id()),
+                    };
+                    let access = match space {
+                        Some(space_id) => {
+                            match mint_or_cached(&minter, &mut tokens, space_id).await {
+                                Ok(token) => {
+                                    if read_only.is_none() {
+                                        if let Some(manifest) = &mut persist {
+                                            manifest.record(conv_key, space_id);
+                                        }
+                                    }
+                                    Ok(ConversationAccess::Direct { space_id, token })
+                                }
+                                Err(error) => {
+                                    warn!(conversation = %conv_key, %error, "key mint failed");
+                                    Err("data-plane key mint failed")
+                                }
+                            }
+                        }
+                        None => {
+                            warn!(conversation = %conv_key, "read-only conversation has no recorded space");
+                            Err("read-only: no persisted space for conversation")
+                        }
+                    };
+                    planned.push(Planned {
+                        conv_key: conv_key.clone(),
+                        idxs: idxs.clone(),
+                        access,
+                    });
+                }
+                if read_only.is_none() {
+                    if let Some(access) = planned.iter().find_map(|p| p.access.as_ref().ok()) {
+                        let harness = access
+                            .connect(self.config.endpoint)
+                            .await
+                            .map_err(EvalError::Harness)?;
+                        let provisioned =
+                            ensure_namespace_credential(&harness, &self.config.namespace).await;
+                        if let Err(error) = harness.close().await {
+                            warn!(%error, "credential preflight connection close failed");
+                        }
+                        provisioned?;
+                    }
+                }
+            }
+        }
 
         // Incremental tracking: append each result to a JSONL sidecar and
         // print a running tally as we go, so an interrupted or crashed run
@@ -489,166 +864,6 @@ impl EvalRunner {
             tracker.path().display()
         );
 
-        // Read-only mode: reconnect to the spaces a prior `--persist-spaces`
-        // run recorded and SKIP ingest entirely, so the read path can be
-        // re-measured against the already-populated store with no write cost.
-        let (read_only, persist_corpus) =
-            match (&self.config.read_only_spaces, &self.config.persist_spaces) {
-                (Some(path), persist_path) => {
-                    let persist_corpus = persist_path.as_ref().map(|_| corpus.clone());
-                    let m =
-                        load_space_manifest(&self.manifest_publisher, path.clone(), corpus).await?;
-                    println!(
-                        "eval: read-only mode — reusing {} spaces from {} (no ingest)",
-                        m.len(),
-                        path.display()
-                    );
-                    // A read-only run has no write phase, so its own report
-                    // records `write.drain = null` and `write` counts of zero.
-                    // Whatever bounds the ingesting run observed can only reach
-                    // this run's reader through the manifest.
-                    let caveats = m.reuse_caveats();
-                    for caveat in &caveats {
-                        println!("eval: reused-corpus caveat — {caveat}");
-                        warn!(manifest = %path.display(), caveat = %caveat, "reused corpus caveat");
-                    }
-                    // Into the report as well as onto stdout: a reader of the
-                    // saved artifact never saw this run's console, and a read-only
-                    // report that says nothing about the ingest behind its numbers
-                    // is how runs get published with no provenance at all.
-                    meta = meta.with_corpus_caveats(caveats).map_err(|error| {
-                        EvalError::Pipeline(format!("raw report assembly refused: {error}"))
-                    })?;
-                    (Some(m), persist_corpus)
-                }
-                (None, Some(_)) => (None, Some(corpus)),
-                (None, None) => (None, None),
-            };
-        // Persist mode: record each conversation's space id so a later
-        // read-only run can reuse it. Only meaningful on an ingesting run.
-        let mut persist = persist_corpus
-            .map(|corpus| SpaceManifest::new(self.config.endpoint.to_string(), corpus));
-
-        // One minter for the whole run; mint a data-plane key per space and
-        // cache it so a reconnect of the same space reuses its token rather
-        // than minting a fresh one each time.
-        let minter = self.config.key_minter();
-        // Preflight: prove the admin plane can mint BEFORE iterating
-        // conversations. Without this, a misconfigured admin plane (missing
-        // BRAIN_EVAL_ADMIN_SECRET, wrong admin port, unreachable server) makes
-        // every per-conversation mint fail and the run silently records all
-        // questions as "failed" with no obvious cause. Fail fast with one clear
-        // error instead. The throwaway key lands in the eval namespace and is
-        // harmless. The docker-boot harness configures the admin plane itself.
-        if let Err(e) = minter.mint(brain_db_sdk::new_id()).await {
-            return Err(EvalError::Pipeline(format!(
-                "preflight: cannot mint data-plane keys via the admin plane — {e}. \
-                 The docker-boot harness sets the admin secret automatically; for an \
-                 external server set BRAIN_EVAL_ADMIN_SECRET (and BRAIN_EVAL_ADMIN_PORT \
-                 if the admin listener is not on 9092)."
-            )));
-        }
-        let mut tokens: BTreeMap<[u8; 16], String> = BTreeMap::new();
-
-        // Full-trace capture (opt-in): per-read plan trace + graph and
-        // per-stored-memory extraction. Each adds server round-trips, so a
-        // large run can opt out with `BRAIN_EVAL_FULL_TRACE=0`. Read-only runs
-        // still capture reads; only the write-side capture is skipped there.
-        let full_trace = full_trace_enabled();
-        if !full_trace {
-            println!("eval: BRAIN_EVAL_FULL_TRACE off — skipping per-read trace/graph capture");
-        }
-
-        // Extraction-health metrics endpoint — identical for every
-        // conversation, `None` when health polling is opted out. Reused after
-        // reads to record run-level extraction health.
-        let drain_metrics_addr = (self.config.requires_write_drain()
-            || !env_truthy("BRAIN_EVAL_NO_DRAIN"))
-        .then(|| self.config.drain_metrics());
-
-        // ---- phase 0: resolve each conversation's space + token ----
-        //
-        // Minting is an admin-plane round-trip and it mutates the shared
-        // token cache, so it happens once, serially, before any concurrent
-        // work. That leaves the concurrent phase with nothing shared to
-        // contend on and makes phase 2's reconnect a pure cache hit.
-        struct Planned {
-            conv_key: String,
-            idxs: Vec<usize>,
-            /// `None` when this conversation cannot be run at all (read-only
-            /// with no recorded space, or minting failed); `reason` says why.
-            space: Option<([u8; 16], String)>,
-            reason: String,
-        }
-        let mut planned: Vec<Planned> = Vec::with_capacity(groups.len());
-        for (conv_key, idxs) in groups {
-            let (space_id, why) = if let Some(manifest) = &read_only {
-                match manifest.space_for(conv_key) {
-                    Some(space) => (Some(space), String::new()),
-                    None => {
-                        warn!(
-                            conversation = %conv_key,
-                            "read-only: no space recorded for this conversation; recording its questions as failed",
-                        );
-                        (
-                            None,
-                            "read-only: no persisted space for conversation".to_owned(),
-                        )
-                    }
-                }
-            } else {
-                (Some(brain_db_sdk::new_id()), String::new())
-            };
-
-            let space = match space_id {
-                None => None,
-                Some(id) => match mint_or_cached(&minter, &mut tokens, id).await {
-                    Ok(token) => {
-                        // Record the space so a later read-only run can reuse it.
-                        if read_only.is_none() {
-                            if let Some(pp) = persist.as_mut() {
-                                pp.record(conv_key, id);
-                            }
-                        }
-                        Some((id, token))
-                    }
-                    Err(e) => {
-                        warn!(conversation = %conv_key, error = %e, "key mint failed");
-                        None
-                    }
-                },
-            };
-            let reason = if space.is_none() && why.is_empty() {
-                "data-plane key mint failed".to_owned()
-            } else {
-                why
-            };
-            planned.push(Planned {
-                conv_key: conv_key.clone(),
-                idxs: idxs.clone(),
-                space,
-                reason,
-            });
-        }
-
-        // Provision the namespace once, before any conversation can attempt
-        // ENCODE. The first authenticated connection is enough because the
-        // credential belongs to the namespace, not to an individual space.
-        let endpoint = self.config.endpoint;
-        if read_only.is_none() {
-            if let Some((space_id, token)) = planned.iter().find_map(|p| p.space.clone()) {
-                let harness = BrainEvalHarness::connect_with_token(endpoint, space_id, token)
-                    .await
-                    .map_err(EvalError::Harness)?;
-                let provisioned =
-                    ensure_namespace_credential(&harness, &self.config.namespace).await;
-                if let Err(e) = harness.close().await {
-                    warn!(error = %e, "credential preflight connection close failed; continuing");
-                }
-                provisioned?;
-            }
-        }
-
         // ---- phase 1: connect + ingest, bounded-concurrently ----
         //
         // Each conversation writes into its own `SpaceId`, so no ingest can
@@ -658,108 +873,98 @@ impl EvalRunner {
         // defined by write order — the supersession benchmark exists to
         // check exactly that, so parallelising there would be measuring a
         // race instead.
-        struct IngestOutcome {
+        struct IngestOutcome<'a> {
             conv_key: String,
             idxs: Vec<usize>,
-            space_id: Option<[u8; 16]>,
+            access: Option<ConversationAccess<'a>>,
             cw: ConvWrite,
-            /// Set when the conversation could not be established at all.
             failure: Option<String>,
-            /// Set when Brain cannot write any conversation in this run.
-            missing_llm_credential: bool,
             server_version: Option<String>,
         }
 
         let is_read_only = read_only.is_some();
-
-        // Borrow, don't move: the instance list outlives every phase and is
-        // read again by phase 2 and the report.
-        let ingest_futures = planned.into_iter().map(|pl| async move {
-            let Some((space_id, token)) = pl.space else {
-                return IngestOutcome {
-                    conv_key: pl.conv_key,
-                    idxs: pl.idxs,
-                    space_id: None,
-                    cw: ConvWrite::skipped(),
-                    failure: Some(pl.reason),
-                    missing_llm_credential: false,
-                    server_version: None,
-                };
+        let ingest_conversation = |Planned {
+                                       conv_key,
+                                       idxs,
+                                       access,
+                                   }| async move {
+            let (access, cw, failure, server_version) = match access {
+                Err(reason) => (None, ConvWrite::skipped(), Some(reason.to_owned()), None),
+                Ok(access) => match access.connect(self.config.endpoint).await {
+                    Err(error) if delegated => return Err(EvalError::Harness(error)),
+                    Err(error) => {
+                        warn!(conversation = %conv_key, %error, "harness connect failed");
+                        (
+                            None,
+                            ConvWrite::skipped(),
+                            Some(format!("connect failed: {error}")),
+                            None,
+                        )
+                    }
+                    Ok(harness) => {
+                        let cw = if is_read_only {
+                            ConvWrite::skipped()
+                        } else {
+                            let ingest =
+                                ingest_sessions(&harness, &instances[idxs[0]], encode_wait).await;
+                            if ingest.missing_llm_credential() {
+                                return Err(if delegated {
+                                    delegated_credential_refusal(&self.config.namespace)
+                                } else {
+                                    EvalError::NotAResult(missing_llm_credential_message(
+                                        &self.config.namespace,
+                                    ))
+                                });
+                            }
+                            ConvWrite::from_ingest(ingest)
+                        };
+                        let server_version = Some(harness.server_id().to_owned());
+                        if let Err(error) = harness.close().await {
+                            if delegated {
+                                return Err(EvalError::Harness(error));
+                            }
+                            warn!(%error, "harness close failed");
+                        }
+                        (Some(access), cw, None, server_version)
+                    }
+                },
             };
-
-            let harness = match BrainEvalHarness::connect_with_token(endpoint, space_id, token)
-                .await
-            {
-                Ok(h) => h,
-                Err(e) => {
-                    warn!(
-                        conversation = %pl.conv_key,
-                        error = %e,
-                        "harness connect failed; recording every question in this group as failed",
-                    );
-                    return IngestOutcome {
-                        conv_key: pl.conv_key,
-                        idxs: pl.idxs,
-                        space_id: None,
-                        cw: ConvWrite::skipped(),
-                        failure: Some(format!("connect failed: {e}")),
-                        missing_llm_credential: false,
-                        server_version: None,
-                    };
-                }
-            };
-
-            // A read-only reconnect performed no write: there is no ingest
-            // completion policy to apply.
-            let (cw, missing_llm_credential) = if is_read_only {
-                (ConvWrite::skipped(), false)
-            } else {
-                let ingest = ingest_sessions(
-                    &harness,
-                    &instances[pl.idxs[0]],
-                    match self.config.ingest_wait {
-                        IngestWaitMode::Derived => WaitMode::Derived,
-                        IngestWaitMode::Ack => WaitMode::Ack,
-                    },
-                )
-                .await;
-                let missing = ingest.missing_llm_credential();
-                (ConvWrite::from_ingest(ingest), missing)
-            };
-            let server_version = Some(harness.server_id().to_owned());
-
-            // Release the socket before phase 2. Phase 2 reconnects on the
-            // cached token, so this costs a handshake rather than an admin
-            // mint — and it keeps a run of N conversations from holding N
-            // sockets at once, which on a 500-question benchmark is the
-            // difference between working and exhausting the client's
-            // file-descriptor limit.
-            if let Err(e) = harness.close().await {
-                warn!(error = %e, "harness close failed; continuing");
-            }
-
-            IngestOutcome {
-                conv_key: pl.conv_key,
-                idxs: pl.idxs,
-                space_id: Some(space_id),
+            Ok(IngestOutcome {
+                conv_key,
+                idxs,
+                access,
                 cw,
-                failure: None,
-                missing_llm_credential,
+                failure,
                 server_version,
-            }
-        });
+            })
+        };
 
         use futures::StreamExt as _;
-        let mut ingest_stream = futures::stream::iter(ingest_futures).buffer_unordered(concurrency);
+        let mut ingest_futures = planned.into_iter().map(ingest_conversation);
         let mut ingest_outcomes = Vec::new();
-        while let Some(outcome) = ingest_stream.next().await {
-            if outcome.missing_llm_credential {
-                return Err(EvalError::NotAResult(missing_llm_credential_message(
-                    &self.config.namespace,
-                )));
+        // A namespace-wide ENCODE refusal stops before opening concurrent writes.
+        if delegated && !is_read_only {
+            for future in ingest_futures.by_ref() {
+                let outcome = future.await?;
+                let accepted_encode = outcome.cw.attempted() > 0;
+                ingest_outcomes.push(outcome);
+                if accepted_encode {
+                    break;
+                }
             }
-            ingest_outcomes.push(outcome);
         }
+        let mut ingest_stream = futures::stream::iter(ingest_futures).buffer_unordered(concurrency);
+        while let Some(outcome) = ingest_stream.next().await {
+            ingest_outcomes.push(outcome?);
+        }
+
+        let read_time_drain = if delegated && !is_read_only && encode_wait == WaitMode::Ack {
+            ingest_outcomes
+                .iter()
+                .find_map(|outcome| ack_completion_gap(outcome.cw.memory_lifecycles()))
+        } else {
+            None
+        };
 
         // Merge in group order so a failure's questions land where the
         // benchmark put them, not where the scheduler finished them.
@@ -796,15 +1001,15 @@ impl EvalRunner {
                 }
             }
             declared_stages = merge_declared_stages(declared_stages, o.cw.take_declared_stages());
-            match (o.space_id, o.failure) {
-                (Some(space_id), None) => {
+            match (o.access, o.failure) {
+                (Some(access), None) => {
                     if !is_read_only {
                         ingested_any = true;
                     }
                     prepared.push(Prepared {
                         conv_key: o.conv_key,
                         idxs: o.idxs,
-                        space_id,
+                        access,
                         cw: o.cw,
                     });
                 }
@@ -869,11 +1074,8 @@ impl EvalRunner {
         // Only the predicate is needed inside the tasks; capturing the
         // manifest itself would move it out of the enclosing scope.
         let ingesting_run = read_only.is_none();
-        let token_for = |space: [u8; 16]| tokens.get(&space).cloned();
 
         let group_futures = prepared.into_iter().map(|pre| {
-            let space_id = pre.space_id;
-            let cached = token_for(space_id);
             async move {
                 let conv_key = pre.conv_key.as_str();
                 let idxs = pre.idxs.as_slice();
@@ -892,29 +1094,9 @@ impl EvalRunner {
                     grading: GradingSpend::default(),
                 };
 
-                // Phase 1 cached this space's token, so the reconnect is a
-                // handshake with no admin round-trip. A missing token means
-                // phase 1 never got this far, which is already recorded.
-                let Some(token) = cached else {
-                    for &idx in idxs {
-                        let r = failed_question_result(
-                            &instances[idx],
-                            "read-back: no cached data-plane token".to_owned(),
-                            /* ingest_failed = */ false,
-                        );
-                        out.skipped_records.push((idx, failed_record(r)));
-                    }
-                    return out;
-                };
-
-                let harness = match BrainEvalHarness::connect_with_token(
-                    self.config.endpoint,
-                    space_id,
-                    token,
-                )
-                .await
-                {
+                let harness = match pre.access.connect(self.config.endpoint).await {
                     Ok(h) => h,
+                    Err(error) if delegated => return Err(EvalError::Harness(error)),
                     Err(e) => {
                         warn!(
                             conversation = %conv_key,
@@ -929,13 +1111,13 @@ impl EvalRunner {
                             );
                             out.skipped_records.push((idx, failed_record(r)));
                         }
-                        return out;
+                        return Ok(out);
                     }
                 };
 
                 // ---- MEMORY_LIST verification (opt-in) ----
                 if self.config.verify_memory_list {
-                    verify_memory_list(harness.client(), conv_key, cw.stored()).await;
+                    verify_memory_list(&harness, conv_key, cw.stored()).await;
                 }
 
                 // ---- per-question retrieval + judging ----
@@ -1042,10 +1224,13 @@ impl EvalRunner {
                     });
                 }
 
-                if let Err(e) = harness.close().await {
-                    warn!(error = %e, "harness close failed; continuing");
+                if let Err(error) = harness.close().await {
+                    if delegated {
+                        return Err(EvalError::Harness(error));
+                    }
+                    warn!(%error, "harness close failed");
                 }
-                out
+                Ok(out)
             }
         });
 
@@ -1056,7 +1241,8 @@ impl EvalRunner {
         let mut skipped_records = Vec::new();
         let mut arm_results: BTreeMap<EvalArm, Vec<QuestionResult>> = BTreeMap::new();
         let mut grading = GradingSpend::default();
-        while let Some(o) = outcomes.next().await {
+        while let Some(outcome) = outcomes.next().await {
+            let o = outcome?;
             if let Some(cwrite) = o.conversation_write {
                 conversation_writes.push(cwrite);
             }
@@ -1089,63 +1275,32 @@ impl EvalRunner {
             question_results.push(result);
         }
 
-        // This scrape remains a secondary extraction-health signal. Derived
-        // ENCODE waits already make benchmark reads safe; the metrics plateau
-        // is recorded after reads so it cannot gate or change retrieval.
-        if ingested_any {
-            if let Some(addr) = drain_metrics_addr {
-                // The full outcome, not just `flushed`: a wait that stopped
-                // because the metrics endpoint never answered and one that
-                // stopped with the queues full are the same boolean and
-                // different problems, and only the verdict says which.
-                //
-                // The ledger is what lets the verdict speak about THIS run's
-                // writes: a stage one of them declared and never reported
-                // refuses settlement no matter what the server-wide gauge
-                // says, because an empty queue then means the work was
-                // dropped rather than done.
-                let out =
+        let mut delegated_extraction = None;
+        let drain = match &self.access {
+            RunAccess::Delegated { metrics_url, .. } if !is_read_only => Some(
+                observe_write_path_with_scrapes(
+                    metrics_url.as_ref(),
+                    "all-conversations",
+                    declared_stages.as_ref(),
+                    |sample| {
+                        ExtractionHealth::record_observation(&mut delegated_extraction, sample)
+                    },
+                )
+                .await,
+            ),
+            RunAccess::Direct if ingested_any => match drain_metrics_addr {
+                Some(addr) => Some(
                     drain_write_path_declared(addr, "all-conversations", declared_stages.as_ref())
-                        .await;
-                if !out.settled() {
-                    println!(
-                        "eval: write-path drain did not settle — {} (waited {} ms){}",
-                        out.verdict.as_str(),
-                        out.waited_ms,
-                        out.pending_at_end
-                            .map(|p| format!("; {p} item(s) still queued"))
-                            .unwrap_or_default()
-                    );
-                }
-                // Before the save, so the corpus carries its own verdict: a
-                // read-only run off this manifest records `write.drain =
-                // null` and has no other way to learn that the ingest behind
-                // its numbers never settled.
-                if let Some(pp) = persist.as_mut() {
-                    pp.record_drain(out.stats.clone());
-                }
-                last_drain = Some(out.stats);
-            }
-        }
-
-        // Publish the complete snapshot off the async worker. Success confirms
-        // durability; failure can leave a new snapshot visible after rename.
-        if let (Some(manifest), Some(path)) = (persist.take(), self.config.persist_spaces.as_ref())
-        {
-            let receipt =
-                save_space_manifest(&self.manifest_publisher, manifest, path.clone()).await?;
-            println!(
-                "eval: wrote {} spaces to {} (reuse with BRAIN_EVAL_READ_ONLY_SPACES={})",
-                receipt.spaces(),
-                receipt.path().display(),
-                receipt.path().display()
-            );
-        }
-
+                        .await,
+                ),
+                None => None,
+            },
+            _ => None,
+        };
         // Record how many questions the LLM judge graded with its heuristic
         // fallback, so a run where the judge died partway can never look
         // fully LLM-judged in the saved report.
-        meta.judge_heuristic_fallbacks = self.judge.heuristic_fallback_count();
+        meta.judge_heuristic_fallbacks = scoring.judge.heuristic_fallback_count();
         // What grading this report's questions cost, summed from the questions
         // themselves rather than read off the grader.
         //
@@ -1264,11 +1419,11 @@ impl EvalRunner {
         .map_err(|error| EvalError::Pipeline(format!("raw report assembly refused: {error}")))?;
 
         // ---- assemble the exhaustive run report ----
-        // Extraction health is a single run-level snapshot: the extractor
-        // counters are cumulative and server-wide, so one scrape after the
-        // run's reads is the most complete reading. Only on an ingesting run
-        // with a reachable metrics endpoint.
-        let extraction = if read_only.is_none() {
+        // Extraction health is a run-level snapshot of cumulative server-wide
+        // counters. Delegated runs retain the latest scrape with extraction evidence.
+        let extraction = if delegated {
+            delegated_extraction
+        } else if read_only.is_none() {
             match drain_metrics_addr {
                 Some(addr) => PrometheusMetrics::scrape(addr)
                     .await
@@ -1303,28 +1458,17 @@ impl EvalRunner {
             })
             .collect();
         let stage_latency = aggregate_stage_latency(&stage_latency_samples);
-        // Carry the two write-path caveats into the summary report as well as
-        // the sidecar. An unsettled drain or a non-zero `dropped` bounds every
-        // accuracy figure the text report prints, and a reader of the summary
-        // should not have to open the run JSON to learn that.
-        report = report
-            .with_write_stage_latency(stage_latency.clone())
-            .map_err(|error| EvalError::Pipeline(format!("raw report assembly refused: {error}")))?
-            .with_drain(last_drain.clone())
-            .map_err(|error| EvalError::Pipeline(format!("raw report assembly refused: {error}")))?
-            .with_extraction(extraction.clone())
-            .map_err(|error| {
-                EvalError::Pipeline(format!("raw report assembly refused: {error}"))
-            })?;
+        let write = WriteReport {
+            summary: report.metrics.write_quality.clone(),
+            conversations: conversation_writes,
+            extraction,
+            drain: read_time_drain.or_else(|| drain.map(|outcome| outcome.stats)),
+            stage_latency,
+        };
+        report = attach_write_evidence(report, &write, persist.as_mut())?;
         let run_report = RunReport::new(
             run_meta,
-            WriteReport {
-                summary: report.metrics.write_quality.clone(),
-                conversations: conversation_writes,
-                extraction,
-                drain: last_drain,
-                stage_latency,
-            },
+            write,
             ReadReport {
                 per_question: question_records,
                 failure_attribution,
@@ -1333,7 +1477,160 @@ impl EvalRunner {
             competitors,
         );
 
+        if let (Some(manifest), Some(path)) = (persist, self.config.persist_spaces.as_ref()) {
+            let receipt =
+                save_space_manifest(&self.manifest_publisher, manifest, path.clone()).await?;
+            if !delegated {
+                println!(
+                    "eval: wrote {} spaces to {} (reuse with BRAIN_EVAL_READ_ONLY_SPACES={})",
+                    receipt.spaces(),
+                    receipt.path().display(),
+                    receipt.path().display()
+                );
+            }
+        }
+
         Ok((report, run_report))
+    }
+}
+
+fn ack_completion_gap(lifecycles: &[MemoryWriteLifecycle]) -> Option<DrainBarrierStats> {
+    lifecycles
+        .iter()
+        .any(MemoryWriteLifecycle::has_unobserved_pending_stage)
+        .then(DrainBarrierStats::declared_stages_unconfirmed_at_read)
+}
+
+fn attach_write_evidence(
+    report: BenchmarkReport,
+    write: &WriteReport,
+    manifest: Option<&mut SpaceManifest>,
+) -> Result<BenchmarkReport, EvalError> {
+    let report = report
+        .with_write_stage_latency(write.stage_latency.clone())
+        .and_then(|report| report.with_drain(write.drain.clone()))
+        .and_then(|report| report.with_extraction(write.extraction.clone()))
+        .map_err(|error| EvalError::Pipeline(format!("raw report assembly refused: {error}")))?;
+    if let (Some(manifest), Some(stats)) = (manifest, &write.drain) {
+        manifest.record_drain(stats.clone());
+    }
+    Ok(report)
+}
+
+#[cfg(test)]
+mod write_evidence_tests {
+    use super::*;
+    use crate::bench::config::RepeatScope;
+    use crate::bench::report::shape::RepetitionBlockReason;
+    use crate::client::drain::DrainVerdict;
+    use crate::client::harness::MemoryStageCompletion;
+    use brain_db_sdk::wire::types::{StageKind, StageOutcome};
+
+    #[test]
+    fn ack_gap_requires_an_unconfirmed_declaration() {
+        let mut lifecycle = MemoryWriteLifecycle {
+            memory_id: 1,
+            lsn: 7,
+            text_sha256: String::new(),
+            issued_at_unix_nanos: 0,
+            returned_at_unix_nanos: 0,
+            pending_stages: Vec::new(),
+            total_latency_us: None,
+            stages: Vec::new(),
+            observed_completions: Vec::new(),
+        };
+        assert!(ack_completion_gap(&[]).is_none());
+        assert!(ack_completion_gap(std::slice::from_ref(&lifecycle)).is_none());
+
+        lifecycle.pending_stages.push(StageKind::Extractor);
+        let read_time = ack_completion_gap(std::slice::from_ref(&lifecycle))
+            .expect("unconfirmed Extractor declaration");
+        let detailed = assemble::memory_lifecycle_report(&lifecycle);
+        assert_eq!(detailed.pending_stages, [StageKind::Extractor]);
+        assert!(detailed.observed_completions.is_empty());
+        assert!(detailed.fully_written_at_unix_nanos.is_none());
+
+        lifecycle.observed_completions.push(MemoryStageCompletion {
+            stage_kind: StageKind::Extractor,
+            outcome: StageOutcome::Ok,
+            observed_at_unix_nanos: 1,
+        });
+        assert!(ack_completion_gap(&[lifecycle]).is_none());
+        assert_eq!(
+            read_time.verdict,
+            Some(DrainVerdict::DeclaredStagesUnconfirmedAtRead)
+        );
+        assert!(!read_time.flushed);
+    }
+
+    #[test]
+    fn summary_detailed_report_and_manifest_share_unobserved_drain_stats() {
+        assert_shared_drain_stats(DrainBarrierStats {
+            verdict: Some(DrainVerdict::Unobserved),
+            ..DrainBarrierStats::default()
+        });
+    }
+
+    #[test]
+    fn unconfirmed_ack_blocks_fresh_publication_and_preserves_later_extraction_health() {
+        assert_shared_drain_stats(DrainBarrierStats::declared_stages_unconfirmed_at_read());
+    }
+
+    fn assert_shared_drain_stats(drain: DrainBarrierStats) {
+        let verdict = drain.verdict;
+        let report = BenchmarkReport::measured_repetition_fixture();
+        let mut manifest = SpaceManifest::new_delegated(
+            "fixture",
+            CorpusFingerprint {
+                benchmark: "fixture".into(),
+                namespace: "eval".into(),
+                dataset_sha256: String::new(),
+                dataset_paths: Vec::new(),
+                selector: "all".into(),
+                instance_count: 1,
+                ingest_repetitions: 1,
+            },
+        )
+        .expect("valid delegated namespace");
+        let sample = PrometheusMetrics::parse(
+            "brain_extractor_tier_runs_total{tier=\"llm\",status=\"ran\"} 7\n",
+        );
+        let mut extraction = None;
+        ExtractionHealth::record_observation(&mut extraction, &sample);
+        let write = WriteReport {
+            extraction,
+            drain: Some(drain),
+            ..WriteReport::default()
+        };
+
+        let summary = attach_write_evidence(report, &write, Some(&mut manifest))
+            .expect("attach write evidence");
+        assert!(!summary.meets_publication_bar());
+        let repeated = BenchmarkReport::from_repetitions(
+            vec![summary.clone(), summary.clone(), summary.clone()],
+            0.0,
+            RepeatScope::Full,
+        )
+        .expect("compatible fresh passes");
+        let evidence = repeated
+            .meta
+            .task_completeness
+            .repetition_evidence()
+            .expect("repetition evidence");
+        assert!(evidence.blockers().iter().any(|blocker| {
+            matches!(blocker.reason(), RepetitionBlockReason::UnsettledDrain { verdict: recorded }
+                if *recorded == verdict)
+        }));
+        let summary = serde_json::to_value(summary).expect("serialize summary");
+        let detailed = serde_json::to_value(write).expect("serialize detailed write evidence");
+        let manifest = serde_json::to_value(manifest).expect("serialize manifest");
+        assert_eq!(summary["drain"], detailed["drain"]);
+        assert_eq!(summary["drain"], manifest["ingest_drain"]);
+        assert!(summary["drain"]["extractor_items_written"].is_null());
+        assert_eq!(summary["drain"]["flushed"], false);
+        assert_eq!(summary["extraction"], detailed["extraction"]);
+        assert_eq!(summary["extraction"]["tier_ran_llm"], 7);
+        assert!(summary["drain"]["statement_rows_embedded"].is_null());
     }
 }
 

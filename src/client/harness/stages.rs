@@ -164,16 +164,6 @@ impl MemoryWriteLifecycle {
 /// that is not told otherwise observes its own writes.
 pub const ENV_STAGE_SUBSCRIBE: &str = "BRAIN_EVAL_STAGE_SUBSCRIBE";
 
-pub fn stage_subscription_enabled() -> bool {
-    match std::env::var(ENV_STAGE_SUBSCRIBE) {
-        Ok(value) => !matches!(
-            value.trim().to_ascii_lowercase().as_str(),
-            "0" | "false" | "no" | "off"
-        ),
-        Err(_) => true,
-    }
-}
-
 pub fn pending_in_flight(lifecycles: &[MemoryWriteLifecycle]) -> u64 {
     lifecycles
         .iter()

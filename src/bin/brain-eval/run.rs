@@ -1,97 +1,82 @@
-//! Plan and execute a bounded eval with either an owned or external server.
+//! Execute a resolved evaluation against an operator-managed Brain server.
 
-use std::net::SocketAddr;
-use std::path::PathBuf;
 use std::process::ExitCode;
 use std::sync::Arc;
 
-use brain_eval::bench::config::EvalArm;
 use brain_eval::bench::core::benchmark::{Benchmark, EvalError};
 use brain_eval::bench::report::shape::RepetitionBlockReason;
-use brain_eval::bench::report::{BenchmarkReport, CompetitorBaselines};
+use brain_eval::bench::report::BenchmarkReport;
 use brain_eval::bench::runner::PreparedDataset;
 use brain_eval::bench::{EvalRunner, RunConfig};
-use brain_eval::client::auth::DEFAULT_NAMESPACE;
-use brain_eval::client::server::{DockerProviderBinding, DockerServerOpts, ServerHandle};
-use brain_eval::client::Secret;
+use brain_eval::client::drain::DrainVerdict;
+use brain_eval::client::harness::{CheckedService, HarnessOptions};
+use brain_eval::llm::{configured_model, ModelPolicyError, ValidatedModel};
 
-use super::console::{print_cost_preface, print_summary};
-use super::resolve_benchmark;
-use super::run_args::{ExternalArgs, LocalArgs, RunArgs, RunTarget, RUN_USAGE};
+use super::console::print_summary;
+use super::run_config::ResolvedRunPlan;
 
-pub async fn run_command(input: &[String]) -> ExitCode {
-    if input.len() == 1 && matches!(input[0].as_str(), "--help" | "-h") {
-        print!("{RUN_USAGE}");
-        return ExitCode::SUCCESS;
-    }
-    let args = match RunArgs::parse(input) {
-        Ok(args) => args,
-        Err(error) => {
-            eprintln!("error: {error}\nSee brain-eval run --help.");
-            return ExitCode::from(2);
+pub async fn run_command(plan: ResolvedRunPlan) -> ExitCode {
+    let result = tokio::select! {
+        biased;
+        signal = tokio::signal::ctrl_c() => {
+            match signal {
+                Ok(()) => {
+                    eprintln!("eval interrupted");
+                    return ExitCode::from(130);
+                }
+                Err(error) => Err(format!("could not listen for interrupts: {error}")),
+            }
         }
+        result = execute(&plan) => result,
     };
-    let Some((benchmark, competitors)) = resolve_benchmark(args.benchmark()) else {
-        eprintln!("error: unknown benchmark\nSee brain-eval run --help.");
-        return ExitCode::from(2);
-    };
-    match execute(&args, Arc::from(benchmark), competitors).await {
+    match result {
         Ok(()) => ExitCode::SUCCESS,
-        Err(RunError::Interrupted) => {
-            eprintln!("eval interrupted");
-            ExitCode::from(130)
-        }
-        Err(RunError::Failed(message)) => {
-            eprintln!("error: {message}");
+        Err(error) => {
+            eprintln!("error: {error}");
             ExitCode::from(1)
         }
     }
 }
 
-#[derive(Debug, thiserror::Error)]
-enum RunError {
-    #[error("eval interrupted")]
-    Interrupted,
-    #[error("{0}")]
-    Failed(String),
-}
-
-impl From<String> for RunError {
-    fn from(message: String) -> Self {
-        Self::Failed(message)
-    }
-}
-
-async fn execute(
-    args: &RunArgs,
-    benchmark: Arc<dyn Benchmark>,
-    competitors: CompetitorBaselines,
-) -> Result<(), RunError> {
-    let endpoint = match args.target() {
-        RunTarget::External(external) => external.endpoint(),
-        RunTarget::Local(_) => SocketAddr::from(([127, 0, 0, 1], 0)),
-    };
-    let mut config = RunConfig::default_for(endpoint)
-        .requiring_write_drain()
-        .with_question_window(args.question_ids().map(<[String]>::to_vec), args.offset());
-    config.max_questions = args.max_questions();
-    config.max_results = args.top_k();
-    config.only_conversation = args.only_conversation().map(str::to_owned);
-    config.question_types = args.question_types().map(<[String]>::to_vec);
-    config.repetitions = args.repetitions();
-    config.concurrency = args.concurrency();
-    config.arms = vec![EvalArm::Measured];
-    config.retrieval_only = args.retrieval_only();
-    config.output_dir = args
-        .output_dir()
-        .map_or_else(|| PathBuf::from("eval-reports"), PathBuf::from);
-
-    if benchmark.requires_datasets_dir() {
-        if let Some(path) = args.datasets_dir() {
-            config = config.with_datasets_dir(path.to_path_buf());
+pub fn validate_model(override_key: &str) -> Result<(), ModelPolicyError> {
+    match std::env::var_os(override_key) {
+        Some(value) => {
+            ValidatedModel::parse(value.to_str().ok_or(ModelPolicyError::NonUnicodeModel)?)
         }
+        None => configured_model(),
     }
-    let dataset = prepare_dataset(&benchmark, &config)
+    .map(|_| ())
+}
+
+pub fn validate_scoring_models() -> Result<(), ModelPolicyError> {
+    validate_model("BRAIN_EVAL_JUDGE_MODEL")?;
+    validate_model("BRAIN_EVAL_SYNTH_MODEL")
+}
+
+async fn execute(plan: &ResolvedRunPlan) -> Result<(), String> {
+    let config = plan.runner_config();
+    let mode = if plan.read_only_spaces().is_some() {
+        ExecutionMode::ExternalReplay
+    } else {
+        ExecutionMode::Ingest
+    };
+
+    let service = CheckedService::connect(
+        plan.endpoint(),
+        plan.namespace().to_owned(),
+        *plan.service_space_id().as_bytes(),
+        plan.data_token().clone(),
+        plan.require_namespace_schema(),
+    )
+    .await
+    .map_err(|error| format!("Brain service preflight failed: {error}"))?
+    .with_harness_options(HarnessOptions::new(
+        plan.write_trace(),
+        plan.stage_subscribe(),
+    ));
+
+    let benchmark = plan.benchmark();
+    let dataset = prepare_dataset(benchmark, config.as_run_config())
         .await
         .map_err(|error| format!("dataset selection failed: {error}"))?;
     println!(
@@ -99,74 +84,32 @@ async fn execute(
         benchmark.display_name(),
         benchmark.id()
     );
-    match args.target() {
-        RunTarget::Local(local) => {
-            println!(
-                "  server     local Docker, brain:{}",
-                local.image_tag().unwrap_or("latest")
-            );
-        }
-        RunTarget::External(external) => println!("  server     {}", external.endpoint()),
-    }
+    println!("  server     {}", plan.endpoint());
     if let Some(path) = dataset.datasets_path() {
         println!("  datasets   {}", path.display());
     }
-    println!("  reports    {}", config.output_dir.display());
-    print_cost_preface(&dataset, &config);
-    if args.dry_run() {
-        return Ok(());
-    }
+    println!("  reports    {}", plan.output_dir().display());
 
-    match args.target() {
-        RunTarget::Local(local) => {
-            let binding = provider_binding(local)?;
-            let mut opts = DockerServerOpts {
-                container_name: format!("brain-eval-{}", uuid::Uuid::now_v7().simple()),
-                data_port: 0,
-                admin_port: 0,
-                metrics_port: 0,
-                ..DockerServerOpts::default()
-            };
-            if let Some(image_tag) = local.image_tag() {
-                opts.image_tag = image_tag.to_owned();
-            }
-            if let Some(models_volume) = local.models_volume() {
-                opts.models_volume = models_volume.to_owned();
-            }
-            let namespace = args.namespace().unwrap_or(DEFAULT_NAMESPACE).to_owned();
-            let mut start =
-                std::pin::pin!(ServerHandle::start_bound_docker(opts, binding, namespace));
-            let server = tokio::select! {
-                result = &mut start => result.map_err(|error| format!("could not start the local server: {error}"))?,
-                result = tokio::signal::ctrl_c() => {
-                    result.map_err(|error| format!("could not listen for interrupts: {error}"))?;
-                    if let Ok(server) = start.await {
-                        server.stop().await;
-                    }
-                    return Err(RunError::Interrupted);
-                }
-            };
-            println!("  listening  {}", server.endpoint());
-            let result = run_benchmark(
-                config.with_server(&server),
-                benchmark.as_ref(),
-                competitors,
-                &dataset,
-            )
-            .await;
-            let stopped = server.stop_graceful().await;
-            if !stopped {
-                eprintln!("error: local server stop or removal failed");
-                result?;
-                return Err("local server teardown failed".to_owned().into());
-            }
-            result
-        }
-        RunTarget::External(external) => {
-            let config = external_config(config, external, args.namespace())?;
-            run_benchmark(config, benchmark.as_ref(), competitors, &dataset).await
-        }
-    }
+    let runner = EvalRunner::new_delegated(
+        config.clone(),
+        plan.competitors(),
+        service,
+        plan.judge_binding(),
+        plan.synth_binding(),
+        plan.metrics_url().cloned(),
+    )
+    .map_err(|error| format!("could not configure eval runner: {error}"))?;
+    let report = runner
+        .run_prepared(benchmark.as_ref(), &dataset)
+        .await
+        .map_err(|error| format!("eval run failed: {error}"))?;
+    print_summary(&report);
+    verify_run(
+        &report,
+        dataset.instances().len(),
+        plan.retrieval_only(),
+        mode,
+    )
 }
 
 pub async fn prepare_dataset(
@@ -175,70 +118,25 @@ pub async fn prepare_dataset(
 ) -> Result<PreparedDataset, EvalError> {
     let benchmark = Arc::clone(benchmark);
     let config = config.clone();
-    tokio::task::spawn_blocking(move || PreparedDataset::load(benchmark.as_ref(), &config))
-        .await
-        .map_err(|error| EvalError::Pipeline(format!("dataset selection worker failed: {error}")))?
+    let span = tracing::Span::current();
+    tokio::task::spawn_blocking(move || {
+        span.in_scope(|| PreparedDataset::load(benchmark.as_ref(), &config))
+    })
+    .await
+    .map_err(|error| EvalError::Pipeline(format!("dataset selection worker failed: {error}")))?
 }
 
-fn provider_binding(args: &LocalArgs) -> Result<DockerProviderBinding, RunError> {
-    DockerProviderBinding::from_env(
-        args.embed_key_env(),
-        args.llm_key_env(),
-        args.llm_model(),
-        args.embedding_base_url(),
-        args.llm_base_url(),
-    )
-    .map_err(|error| RunError::Failed(error.to_string()))
-}
-
-fn external_config(
-    config: RunConfig,
-    args: &ExternalArgs,
-    namespace: Option<&str>,
-) -> Result<RunConfig, RunError> {
-    let name = args.admin_key_env();
-    let secret = std::env::var(name)
-        .ok()
-        .filter(|value| !value.trim().is_empty() && value.trim() == value)
-        .map(Secret::new)
-        .ok_or_else(|| format!("set {name} to the external server's admin token"))?;
-    let mut config = config.with_server(&ServerHandle::external(args.endpoint()));
-    config.admin_secret = Some(secret);
-    if let Some(port) = args.admin_port() {
-        config.admin_port = port;
-    }
-    if let Some(port) = args.metrics_port() {
-        config = config.with_drain_metrics_port(port);
-    }
-    if let Some(namespace) = namespace {
-        config.namespace = namespace.to_owned();
-    }
-    Ok(config)
-}
-
-async fn run_benchmark(
-    config: RunConfig,
-    benchmark: &dyn Benchmark,
-    competitors: CompetitorBaselines,
-    dataset: &PreparedDataset,
-) -> Result<(), RunError> {
-    let retrieval_only = config.retrieval_only;
-    let runner = EvalRunner::new(config, competitors);
-    let report = tokio::select! {
-        result = runner.run_prepared(benchmark, dataset) => result.map_err(|error| format!("eval run failed: {error}"))?,
-        result = tokio::signal::ctrl_c() => {
-            result.map_err(|error| format!("could not listen for interrupts: {error}"))?;
-            return Err(RunError::Interrupted);
-        }
-    };
-    print_summary(&report);
-    verify_run(&report, dataset.instances().len(), retrieval_only).map_err(RunError::Failed)
+#[derive(Clone, Copy)]
+enum ExecutionMode {
+    Ingest,
+    ExternalReplay,
 }
 
 fn verify_run(
     report: &BenchmarkReport,
     expected: usize,
     retrieval_only: bool,
+    mode: ExecutionMode,
 ) -> Result<(), String> {
     let metrics = &report.metrics;
     let completion = &report.meta.task_completeness;
@@ -252,7 +150,12 @@ fn verify_run(
     {
         return Err("the run did not complete every selected question; see the report".into());
     }
-    if !report.drain.as_ref().is_some_and(|drain| drain.flushed) {
+    if matches!(mode, ExecutionMode::Ingest)
+        && !report
+            .drain
+            .as_ref()
+            .is_some_and(|drain| drain.flushed || drain.verdict == Some(DrainVerdict::Unobserved))
+    {
         return Err("the write pipeline did not settle; see the report".into());
     }
     if completion.incomplete_derivation != 0 {
@@ -262,7 +165,7 @@ fn verify_run(
         evidence
             .blockers()
             .iter()
-            .find(|blocker| execution_failed(blocker.reason()))
+            .find(|blocker| execution_failed(blocker.reason(), mode))
     }) {
         return Err(format!(
             "repetition {} did not complete; see the report",
@@ -275,7 +178,10 @@ fn verify_run(
     Ok(())
 }
 
-fn execution_failed(reason: &RepetitionBlockReason) -> bool {
+fn execution_failed(reason: &RepetitionBlockReason, mode: ExecutionMode) -> bool {
+    if let RepetitionBlockReason::UnsettledDrain { verdict } = reason {
+        return matches!(mode, ExecutionMode::Ingest) && *verdict != Some(DrainVerdict::Unobserved);
+    }
     matches!(
         reason,
         RepetitionBlockReason::FailedTasks { .. }
@@ -283,42 +189,86 @@ fn execution_failed(reason: &RepetitionBlockReason) -> bool {
             | RepetitionBlockReason::DuplicatedTasks { .. }
             | RepetitionBlockReason::FailedIngest { .. }
             | RepetitionBlockReason::IncompleteDerivation { .. }
-            | RepetitionBlockReason::UnsettledDrain { .. }
     )
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use brain_eval::bench::report::shape::BenchmarkMeta;
+    use brain_eval::bench::score::compute_full_metrics;
+    use brain_eval::client::drain::DrainBarrierStats;
 
-    #[tokio::test]
-    async fn dry_run_requires_no_provider_keys() {
-        let args = [
-            "smoke",
-            "--dry-run",
-            "--embed-key-env",
-            "BRAIN_EVAL_TEST_UNUSED_EMBED_KEY",
-            "--llm-key-env",
-            "BRAIN_EVAL_TEST_UNUSED_LLM_KEY",
-        ]
-        .map(str::to_owned);
-        assert_eq!(run_command(&args).await, ExitCode::SUCCESS);
+    fn report(retrieval_errors: usize, drain: Option<DrainBarrierStats>) -> BenchmarkReport {
+        let metrics = brain_eval::bench::score::EvalMetrics {
+            total_questions: 1,
+            graded_questions: 1,
+            retrieval_errors,
+            ..compute_full_metrics(&[], &[])
+        };
+        BenchmarkReport::build(
+            BenchmarkMeta::new("dmr", "DMR", "", "heuristic", 1),
+            metrics,
+            Vec::new(),
+            Vec::new(),
+            Vec::new(),
+        )
+        .expect("raw fixture assembly")
+        .with_drain(drain)
+        .expect("raw fixture drain")
     }
 
-    #[tokio::test]
-    async fn dry_run_fails_when_the_selection_is_empty() {
-        let args = ["smoke", "--dry-run", "--only-conversation", "no-such-id"].map(str::to_owned);
-        assert_eq!(run_command(&args).await, ExitCode::from(1));
+    #[test]
+    fn external_replay_completes_without_a_fresh_drain() {
+        assert!(verify_run(&report(0, None), 1, false, ExecutionMode::ExternalReplay).is_ok());
+    }
+
+    #[test]
+    fn ingest_requires_a_drain_without_observed_unsettled_work() {
+        for drain in [
+            None,
+            Some(DrainBarrierStats {
+                verdict: Some(DrainVerdict::QueuesNotEmpty),
+                ..DrainBarrierStats::default()
+            }),
+        ] {
+            assert_eq!(
+                verify_run(&report(0, drain), 1, false, ExecutionMode::Ingest).unwrap_err(),
+                "the write pipeline did not settle; see the report"
+            );
+        }
+    }
+
+    #[test]
+    fn external_replay_refuses_a_retrieval_failure() {
+        assert_eq!(
+            verify_run(&report(1, None), 1, false, ExecutionMode::ExternalReplay).unwrap_err(),
+            "the run did not complete every selected question; see the report"
+        );
     }
 
     #[test]
     fn repetition_execution_failures_are_distinct_from_comparability() {
-        assert!(execution_failed(&RepetitionBlockReason::FailedTasks {
-            count: 1
-        }));
-        assert!(execution_failed(&RepetitionBlockReason::UnsettledDrain {
-            verdict: None
-        }));
-        assert!(!execution_failed(&RepetitionBlockReason::UnobservedBuild));
+        for mode in [ExecutionMode::Ingest, ExecutionMode::ExternalReplay] {
+            assert!(execution_failed(
+                &RepetitionBlockReason::FailedTasks { count: 1 },
+                mode
+            ));
+            assert!(!execution_failed(
+                &RepetitionBlockReason::UnsettledDrain {
+                    verdict: Some(DrainVerdict::Unobserved),
+                },
+                mode
+            ));
+            assert!(!execution_failed(
+                &RepetitionBlockReason::UnobservedBuild,
+                mode
+            ));
+        }
+        let unsettled = RepetitionBlockReason::UnsettledDrain {
+            verdict: Some(DrainVerdict::QueuesNotEmpty),
+        };
+        assert!(execution_failed(&unsettled, ExecutionMode::Ingest));
+        assert!(!execution_failed(&unsettled, ExecutionMode::ExternalReplay));
     }
 }

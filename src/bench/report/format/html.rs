@@ -16,7 +16,8 @@ use super::{esc, Reporter};
 use crate::bench::config::RepeatScope;
 use crate::bench::core::outcome::{AnswerKind, Verdict};
 use crate::bench::report::format::honesty::{
-    drain_caveat, quotation_refusal, Blocker, BlockerDetail, CompetitorComparison, ScoringRegime,
+    drain_caveat, publication_bar_refusal, quotation_refusal, Blocker, BlockerDetail,
+    CompetitorComparison, ScoringRegime,
 };
 use crate::bench::report::run_report::RunReport;
 use crate::bench::report::shape::{BenchmarkReport, CapabilityBracketMetric};
@@ -360,20 +361,8 @@ fn run_integrity(h: &mut String, report: &BenchmarkReport) {
     } else {
         refusal(h, "do not quote", &verdict);
     }
-    // The bar is task completeness AND a settled write path, so the line has
-    // to name which half failed: "every task succeeded" is not the same claim
-    // as "the corpus the tasks read was finished".
-    if !report.meets_publication_bar() {
-        let cause = if meta.task_completeness.meets_publication_bar {
-            "the write path was never proven settled, so every figure is a floor"
-        } else {
-            "every task must succeed"
-        };
-        refusal(
-            h,
-            "publication",
-            &format!("does not meet the publication bar; {}", esc(cause)),
-        );
+    if let Some(message) = publication_bar_refusal(report) {
+        refusal(h, "publication", &esc(&message));
     }
     if let Some(drain) = report.drain.as_ref() {
         if !drain.flushed {

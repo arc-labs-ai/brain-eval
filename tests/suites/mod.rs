@@ -11,6 +11,7 @@ mod durability;
 mod layering;
 mod longmemeval_loader;
 mod membership_invariants;
+mod run_contract;
 mod runner_e2e;
 mod scale_smoke;
 mod server_boot;

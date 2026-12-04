@@ -171,6 +171,13 @@ pub async fn meta_judge_cmd(rest: &[String]) -> ExitCode {
         }
     };
 
+    if args.target == MetaJudgeTarget::Llm {
+        if let Err(error) = super::run::validate_model("BRAIN_EVAL_JUDGE_MODEL") {
+            eprintln!("error: meta-judge model configuration: {error}");
+            return ExitCode::from(1);
+        }
+    }
+
     let text = match std::fs::read_to_string(&args.gold_path) {
         Ok(text) => text,
         Err(error) => {
@@ -375,12 +382,14 @@ async fn llm_verdicts(
 
     use brain_eval::bench::score::llm_judge::LlmJudge;
 
-    let judge = LlmJudge::from_env().ok_or_else(|| {
-        "no LLM judge is configured: set BRAIN__LLM__API_KEY (and optionally \
+    let judge = LlmJudge::from_env()
+        .map_err(|error| error.to_string())?
+        .ok_or_else(|| {
+            "no LLM judge is configured: set BRAIN__LLM__API_KEY (and optionally \
          BRAIN_EVAL_JUDGE_MODEL), or pass --heuristic to meta-evaluate the heuristic judge \
          offline"
-            .to_owned()
-    })?;
+                .to_owned()
+        })?;
 
     // `buffered`, not `buffer_unordered`: the verdicts are zipped back onto
     // the gold items positionally, so the order is load-bearing.

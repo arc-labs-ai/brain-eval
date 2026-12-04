@@ -15,6 +15,15 @@ impl SpaceManifest {
     pub fn reuse_caveats(&self) -> Vec<String> {
         let mut out = Vec::new();
         match &self.ingest_drain {
+            Some(drain) if drain.verdict == Some(DrainVerdict::DeclaredStagesUnconfirmedAtRead) => {
+                out.push(format!(
+                    "the ingest that filled these spaces recorded that {}",
+                    DrainVerdict::DeclaredStagesUnconfirmedAtRead.as_str()
+                ));
+            }
+            Some(drain) if drain.verdict == Some(DrainVerdict::Unobserved) => {
+                out.push(DrainVerdict::Unobserved.as_str().to_owned());
+            }
             Some(drain) if !drain.flushed => {
                 // `None` counters mean no scrape ever succeeded. Printing `0`
                 // for them re-flattens the exact ambiguity the `Option`s
@@ -131,7 +140,49 @@ mod tests {
         let caveats = m.reuse_caveats();
         assert_eq!(caveats.len(), 1, "{caveats:?}");
         assert!(caveats[0].contains("never proved its write path settled"));
-        assert!(caveats[0].contains("369"));
+        assert!(
+            caveats[0].contains("5315 extractor item(s) written, 369 statement row(s) embedded")
+        );
+        assert!(caveats[0].contains("a floor, not a measurement"));
+    }
+
+    #[test]
+    fn an_unobserved_ingest_drain_reports_only_the_observation_gap() {
+        let mut m = manifest();
+        m.record_drain(DrainBarrierStats {
+            verdict: Some(DrainVerdict::Unobserved),
+            ..DrainBarrierStats::default()
+        });
+        m.record_ingest(
+            "conv-26",
+            ConversationIngest {
+                attempted: 419,
+                stored: 419,
+                failed: false,
+            },
+        );
+        assert_eq!(m.reuse_caveats(), ["write-path settlement was unobserved"]);
+    }
+
+    #[test]
+    fn replay_carries_unconfirmed_ack_completion_as_a_corpus_caveat() {
+        let mut m = manifest();
+        m.record_drain(DrainBarrierStats::declared_stages_unconfirmed_at_read());
+        m.record_ingest(
+            "conv-26",
+            ConversationIngest {
+                attempted: 1,
+                stored: 1,
+                failed: false,
+            },
+        );
+        let serialized = serde_json::to_value(m).expect("serialize manifest");
+        let m: SpaceManifest = serde_json::from_value(serialized).expect("reuse manifest");
+        let caveats = m.reuse_caveats();
+        assert_eq!(caveats.len(), 1);
+        assert!(caveats[0].contains("completion was unattested when reads started"));
+        assert!(caveats[0].contains("declared Ack stages remained unconfirmed"));
+        assert!(!caveats[0].contains("floor"));
     }
 
     /// A wait that never reached the metrics endpoint measured nothing, and
@@ -153,6 +204,7 @@ mod tests {
             .find(|c| c.contains("never proved its write path settled"))
             .unwrap_or_else(|| panic!("{caveats:?}"));
         assert!(unsettled.contains("no counters"), "{unsettled}");
+        assert!(unsettled.contains("a floor, not a measurement"));
         assert!(
             unsettled.contains(DrainVerdict::NeverScraped.as_str()),
             "the verdict is the only thing that distinguishes this from a server \

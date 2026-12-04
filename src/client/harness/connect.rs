@@ -1,16 +1,20 @@
-//! Opening a connection: minting a data-plane key for a space, then driving
-//! the handshake with it.
+//! Authenticate direct and delegated data-plane connections.
 
 use std::net::SocketAddr;
+use std::sync::Arc;
 use std::time::Duration;
 
-use brain_db_sdk::wire::types::WireUuid;
-use brain_db_sdk::{Auth, BrainClient, ClientConfig};
+use brain_db_sdk::wire::types::{
+    permissions, ErrorCodeWire, GetCapabilitiesRequest, SchemaGetRequest, WaitMode, WireUuid,
+};
+use brain_db_sdk::{Auth, BrainClient, BrainError, ClientConfig};
 
-use crate::client::auth::KeyMinter;
+use crate::client::auth::{KeyMinter, Secret};
 use crate::client::CredentialRegistrar;
 
-use super::{BrainEvalHarness, HarnessError};
+use super::{
+    BrainEvalHarness, ConversationIdentity, HarnessError, HarnessIdentity, HarnessOptions,
+};
 
 /// Generous per-request deadline. The eval write path triggers full
 /// server-side extraction (pattern + LLM) on a CPU-only dev box, where a
@@ -18,6 +22,139 @@ use super::{BrainEvalHarness, HarnessError};
 /// the whole session on one slow turn (the dreaded INGEST-FAIL); this gives
 /// ingest headroom so latency, not a timeout, is what we measure.
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(300);
+const PREFLIGHT_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// Operator-supplied service binding that passed identity and delegation preflight.
+#[derive(Clone)]
+pub struct CheckedService {
+    addr: SocketAddr,
+    namespace: String,
+    space_id: WireUuid,
+    token: Arc<Secret>,
+    options: HarnessOptions,
+}
+
+impl CheckedService {
+    /// Authenticate and probe delegation to the planned namespace before benchmark work.
+    pub async fn connect(
+        addr: SocketAddr,
+        namespace: String,
+        space_id: WireUuid,
+        token: Secret,
+        require_namespace_schema: bool,
+    ) -> Result<Self, HarnessError> {
+        let service = Self {
+            addr,
+            namespace,
+            space_id,
+            token: Arc::new(token),
+            options: HarnessOptions::new(true, true),
+        };
+        tokio::time::timeout(
+            PREFLIGHT_TIMEOUT,
+            service.preflight(require_namespace_schema),
+        )
+        .await??;
+        Ok(service)
+    }
+
+    /// Apply the resolved observation settings for conversation connections.
+    #[must_use]
+    pub fn with_harness_options(mut self, options: HarnessOptions) -> Self {
+        self.options = options;
+        self
+    }
+
+    /// Resolve the ENCODE wait used by delegated conversation connections.
+    #[must_use]
+    pub fn effective_encode_wait(&self, configured: WaitMode) -> WaitMode {
+        self.options.delegated_encode_wait(configured)
+    }
+
+    /// The exact namespace used for both principal verification and delegation.
+    #[must_use]
+    pub fn namespace(&self) -> &str {
+        &self.namespace
+    }
+
+    /// Open a worker connection and bind its requests to a conversation selector.
+    pub async fn connect_conversation(
+        &self,
+        selector: String,
+    ) -> Result<BrainEvalHarness, HarnessError> {
+        let identity = ConversationIdentity::new(&self.namespace, selector)?;
+        let client = tokio::time::timeout(PREFLIGHT_TIMEOUT, self.connect_principal()).await??;
+        Ok(BrainEvalHarness {
+            client,
+            identity: HarnessIdentity::Delegated(identity, self.options),
+        })
+    }
+
+    async fn preflight(&self, require_namespace_schema: bool) -> Result<(), HarnessError> {
+        let client = self.connect_principal().await?;
+        let probe_selector = format!(
+            "eval-preflight:{}",
+            uuid::Uuid::from_bytes(brain_db_sdk::new_id()),
+        );
+        let probe = ConversationIdentity::new(&self.namespace, probe_selector)?;
+        client
+            .capabilities(&GetCapabilitiesRequest {
+                act_as: Some(probe.act_as(permissions::ENCODE | permissions::RECALL)),
+            })
+            .await
+            .map_err(HarnessError::DelegationProbe)?;
+        if require_namespace_schema {
+            client
+                .get_schema(&SchemaGetRequest {
+                    namespace: self.namespace.clone(),
+                    version: 0,
+                    act_as: Some(probe.act_as(permissions::RECALL)),
+                })
+                .await
+                .map_err(map_required_schema_error)?;
+        }
+        client
+            .close()
+            .await
+            .map_err(HarnessError::ServiceConnection)
+    }
+
+    async fn connect_principal(&self) -> Result<BrainClient, HarnessError> {
+        let token = self.token.expose_secret().as_bytes().to_vec();
+        let client = connect_data_plane(self.addr, token)
+            .await
+            .map_err(HarnessError::ServiceConnection)?;
+        let principal = client.connection();
+        if principal.namespace != self.namespace || principal.space_id != self.space_id {
+            return Err(HarnessError::ServiceIdentityMismatch);
+        }
+        let permissions = principal.permissions;
+        if !permissions.can_act_as
+            || !permissions.can_encode
+            || !permissions.can_recall
+            || permissions.can_admin
+        {
+            return Err(HarnessError::ServicePermissions);
+        }
+        Ok(client)
+    }
+}
+
+fn map_required_schema_error(error: BrainError) -> HarnessError {
+    match error {
+        BrainError::Server {
+            code: ErrorCodeWire::MemoryNotFound,
+            ..
+        } => HarnessError::MissingSchema(error),
+        _ => HarnessError::RequiredSchema(error),
+    }
+}
+
+async fn connect_data_plane(addr: SocketAddr, token: Vec<u8>) -> Result<BrainClient, BrainError> {
+    let mut config = ClientConfig::new(Auth::Token(token));
+    config.request_timeout = Some(REQUEST_TIMEOUT);
+    BrainClient::connect_with(addr, config).await
+}
 
 impl BrainEvalHarness {
     /// Open a fresh connection with a fresh space id, minting its data-plane
@@ -84,10 +221,11 @@ impl BrainEvalHarness {
         space_id: WireUuid,
         token: String,
     ) -> Result<Self, HarnessError> {
-        let mut config = ClientConfig::new(Auth::Token(token.into_bytes()));
-        config.request_timeout = Some(REQUEST_TIMEOUT);
-        let client = BrainClient::connect_with(addr, config).await?;
-        Ok(Self { client, space_id })
+        let client = connect_data_plane(addr, token.into_bytes()).await?;
+        Ok(Self {
+            client,
+            identity: HarnessIdentity::Direct(space_id),
+        })
     }
 }
 
@@ -95,9 +233,59 @@ impl BrainEvalHarness {
 mod tests {
     use std::process::Command;
 
+    use brain_db_sdk::wire::types::{ErrorCategoryWire, ErrorResponse};
+
     use crate::client::CredentialError;
 
     use super::*;
+
+    #[test]
+    fn checked_service_projects_delegated_encode_wait() {
+        let service = CheckedService {
+            addr: "127.0.0.1:1".parse().unwrap(),
+            namespace: "eval".into(),
+            space_id: [0; 16],
+            token: Arc::new(Secret::new("fixture-token")),
+            options: HarnessOptions::new(true, true),
+        };
+        for (write_trace, expected) in [(false, WaitMode::Ack), (true, WaitMode::Derived)] {
+            for stage_subscribe in [false, true] {
+                let service = service
+                    .clone()
+                    .with_harness_options(HarnessOptions::new(write_trace, stage_subscribe));
+                assert_eq!(service.effective_encode_wait(WaitMode::Derived), expected);
+                assert_eq!(service.effective_encode_wait(WaitMode::Ack), WaitMode::Ack);
+            }
+        }
+    }
+
+    #[test]
+    fn required_schema_errors_follow_sdk_wire_codes() {
+        let server_error = |code, category| {
+            BrainError::from_server(ErrorResponse {
+                code,
+                category,
+                message: String::new(),
+                details: None,
+                retry_after_ms: None,
+            })
+        };
+
+        assert!(matches!(
+            map_required_schema_error(server_error(
+                ErrorCodeWire::MemoryNotFound,
+                ErrorCategoryWire::NotFound,
+            )),
+            HarnessError::MissingSchema(_)
+        ));
+        assert!(matches!(
+            map_required_schema_error(server_error(
+                ErrorCodeWire::PermissionDenied,
+                ErrorCategoryWire::Authorization,
+            )),
+            HarnessError::RequiredSchema(_)
+        ));
+    }
 
     #[test]
     fn connect_in_namespace_reports_missing_credential_key() {

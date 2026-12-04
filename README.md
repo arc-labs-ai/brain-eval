@@ -64,10 +64,10 @@ this repo to run it against — read
 | Layer | Purpose |
 |---|---|
 | `Benchmark` trait | One impl per dataset: `SmokeBenchmark`, `DmrBenchmark`, `LongMemEvalS`, `LocomoBenchmark`, plus the compiled-in `LexicalStressBenchmark` / `ParaphraseStressBenchmark` / `SupersessionStressBenchmark` / `RuleExecutionBenchmark` (no-download anti-overfit sets). `BeamBenchmark` (BEAM-100K, `beam/beam-100K.jsonl`) loads, and a converted file in the local dataset cache holds 20 conversations and 320 graded questions, 16 each — the release carries 400 at 40 per ability, and `scripts/convert-beam.py` drops the 80 `instruction_following` / `preference_following` questions, which ship a rubric instead of a gold string that this harness has no grader for — but its **category mapping is unverified against the release**: BEAM ships as parquet, `scripts/convert-beam.py` has to be pointed at a source by hand, and the eight loaded ability labels are mapped on the strength of their names rather than against per-category evidence counts, which is the check that caught LoCoMo's reversed multi-hop / single-hop pairing. That check is undone here rather than unavailable: the release ships `source_chat_ids` on 360 of its 400 entries and a reference list on 240 more, and the converter now preserves both. Verify the mapping before publishing a per-dimension BEAM figure. |
-| `BrainEvalHarness` | Wraps `brain_db_sdk::BrainClient` with `ingest()` + `recall()` helpers. One harness = one `SpaceId` = full data-level isolation from other questions. Auth is mandatory server-side, so the harness mints its own data-plane key via `KeyMinter` before connecting. |
+| `BrainEvalHarness` | Wraps `brain_db_sdk::BrainClient` with `ingest()` + `recall()` helpers. One harness = one `SpaceId` = full data-level isolation from other questions. The `run` command uses the operator-provisioned service token and delegates to a distinct space per conversation. See [Authentication](#authentication-mandatory). |
 | `EvalRunner` | Loops over instances, drives the harness, calls the judge, aggregates metrics, writes reports. |
 | Heuristic judge | Substring + token-overlap scoring against ground truth. Honest for fact benchmarks; a directional signal for multi-hop. Always available, feature-independent. |
-| `live-llm` feature | A real LLM-as-judge + answer-synthesis path (`src/llm/`, `src/bench/score/llm_judge.rs`, `src/bench/score/judge_prompt.rs`) — not a stub. Off by default (real API calls cost money); falls back to the heuristic judge when disabled or no key is configured. |
+| `live-llm` feature | A real LLM-as-judge + answer-synthesis path (`src/llm/`, `src/bench/score/llm_judge.rs`, `src/bench/score/judge_prompt.rs`) — not a stub. Off by default (real API calls cost money); uses the heuristic judge when the feature is disabled or no live scoring is configured. See [Judges](#judges). |
 | `scale` / `system` / `acceptance` / `soak` (under `blackbox/`) | The black-box suites beyond per-question benchmarking: load/latency probes, behavioural scenarios (isolation, durability, chaos, typed-graph), the v1.0 acceptance gate that composes them, and a sustained-workload soak harness. See [Architecture](#architecture). |
 
 ## Repo layout expected
@@ -98,88 +98,77 @@ checkout before Cargo can build it.
 
 ## Authentication (mandatory)
 
-Brain requires a per-connection API key — there is no anonymous connect,
-for any run, on any judge. The eval **mints** a data-plane key for
-`(namespace, space)` through the server's admin HTTP listener, then
-connects with it. Every command in [Quick start](#quick-start) and
-[Running LongMemEval-S end to end](#running-longmemeval-s-end-to-end)
-below assumes this is set up.
+The Brain operator starts a compatible server independently and supplies its
+SDK data endpoint, a dedicated Eval namespace, and a service token bound to
+that namespace and a known service principal space UUID. Provision the token
+with `ACT_AS` restricted to that **exact namespace**, grant only the data
+permissions the benchmark requires (`ENCODE` and `RECALL`), and omit
+`ADMIN`. Set `service_space_id` to the service principal's UUID. Each
+conversation has its own delegated space.
+[Connection and identity checks](src/client/harness/connect.rs#L63).
 
-- **Docker-boot runs** (the `*_live` tests via `ServerHandle::start_docker`,
-  and the sibling `brain-db` repo's `just docker-serve` path) configure this
-  automatically: the harness sets the server's admin secret + admin
-  address and mints against the loopback admin port. The Docker live tier
-  requires `BRAIN_EMBED_OPENAI_KEY` for embeddings. Its `brain-models` volume
-  supplies GLiNER and the reranker weights used when reranking is enabled.
-  The [Docker harness](src/client/server/mod.rs) also requires
-  `BRAIN__LLM__API_KEY`. It registers the key as the LLM credential for each
-  eval namespace through an in-container loopback relay on one extra
-  published port. If both keys share a value, `docker inspect` can still
-  show that value under the container's `BRAIN_EMBED_OPENAI_KEY`. Normal
-  eval traffic uses the data port directly.
-- **External-server runs** (you boot `brain-server` yourself and point
-  `--endpoint` / `BRAIN_EVAL_ENDPOINT` at it — the common case for the
-  walkthroughs below) must set:
-  - `BRAIN_EVAL_ADMIN_SECRET` — **required.** Must equal the server's own
-    `[admin] token` / `BRAIN__ADMIN__TOKEN` — brain-server refuses to even
-    *start* without that token configured. Without a matching
-    `BRAIN_EVAL_ADMIN_SECRET`, the eval fails fast at startup
-    ("preflight: cannot mint data-plane keys …") instead of silently
-    recording every question as failed.
-  - `BRAIN_EVAL_ADMIN_PORT` — admin listener port on the endpoint host
-    (default `9092`, matching the server's default `admin_addr`).
-  - `BRAIN_EVAL_NAMESPACE` — tenant the run writes under (default `eval`).
+Normal startup verifies the authenticated namespace, service space, and
+permission flags, then probes delegated capabilities for the requested
+namespace before loading the dataset. A refused probe stops the run. The
+SDK exposes the accepted delegation and permission flags. The complete
+`may_act` allowlist and the absence of wildcard delegation or extra grants
+remain the operator's responsibility.
+[Delegation preflight](src/client/harness/connect.rs#L76).
 
-  Register an LLM credential on the external server for each namespace
-  the run writes to.
+The operator owns server lifecycle, embedding and extraction settings, the
+namespace LLM credential, and any schema the dataset needs. Set
+`require_namespace_schema = true` to check for an operator-provisioned schema
+during connectivity preflight. Provider credential presence is a deployment
+prerequisite. If Brain refuses ENCODE with its typed missing-credential error,
+Eval stops and directs you to the operator. The no-write preflight cannot
+establish provider credential presence.
+[Schema check](src/client/harness/connect.rs#L89),
+[credential refusal](src/bench/runner/provision.rs#L188).
 
-  On the *same host* as the server (both walkthroughs below), the
-  server's default loopback-only admin bind is already reachable from the
-  eval process, so only `BRAIN_EVAL_ADMIN_SECRET` is actually required.
-  Rebinding the admin listener to a routable interface
-  (`BRAIN__SERVER__ADMIN_ADDR=0.0.0.0:9092`) is only needed when the eval
-  runs *outside* the server's network namespace — e.g. driving a
-  dockerized server from the host.
+The benchmark uses the SDK data plane for benchmark operations and writes
+report artifacts locally. Admin key minting (`BRAIN_EVAL_ADMIN_SECRET`,
+`BRAIN_EVAL_ADMIN_PORT`), image tags, model volumes, and container lifecycle
+settings belong to separate legacy commands and live test harnesses.
+[Legacy harness](src/client/harness/connect.rs#L142).
 
 ## Judges
 
-- **Heuristic** (default, no key required): **binary** — a case-insensitive
-  substring containment of the reference scores correct, anything else
-  incorrect. Ground-truth token overlap is still measured and written into
-  each question's `reasoning` as a diagnostic, but it cannot change a
-  verdict. Honest for fact-style answers (DMR); a directional signal only
-  for free-form multi-hop answers (LongMemEval, LoCoMo).
-- **LLM-as-judge** (`--features live-llm` + a provider key): a real model
-  grades each answer correct or incorrect (the `v3` verdict prompt never
-  returns partial) — required for
-  cross-comparable LongMemEval / LoCoMo numbers. Uses the **single shared
-  credential** `BRAIN__LLM__API_KEY` (the same variable Brain itself
-  uses to register each namespace's write-time LLM credential, so one
-  key can also drive the eval's judge). Model resolution: `BRAIN_EVAL_JUDGE_MODEL`
-  (judge-specific override) → `BRAIN__LLM__MODEL` → `gpt-4o-mini`; the
-  **provider is derived from the model id** (`gpt-*` ⇒ OpenAI, `claude-*`
-  ⇒ Anthropic — no separate `ANTHROPIC_API_KEY` / `OPENAI_API_KEY`). A
-  transient API failure on one question falls back to the heuristic
-  judge for that question only — the run never aborts.
-  `BenchmarkMeta.judge_type` in the report records which judge actually
-  ran (`llm:openai:<model>@<version>` / `llm:anthropic:<model>@<version>`
-  vs `heuristic`), so a run that partially fell back is never misreported
-  as fully LLM-judged.
-- The answer **synthesizer** (composing a candidate answer from retrieved
-  memories) has the same live/heuristic split, via `BRAIN_EVAL_SYNTH_MODEL`
-  and the same `live-llm` feature + `BRAIN__LLM__API_KEY` gate — see
-  [`bench::synthesize`](src/bench/synthesize/mod.rs).
+The heuristic judge uses case-insensitive reference containment for a binary
+verdict. For live answer judging and synthesis, install with
+`--features live-llm` and configure the Eval provider bindings below. The
+default model when live scoring is configured is `gpt-6.2-sol`. Set
+`judge_model` and `synth_model` independently. Eval's model policy accepts
+GPT-6 OpenAI model IDs and Claude IDs, and the model determines the protocol.
+[Model policy](src/llm/provider.rs#L8),
+[scoring bindings](src/bin/brain-eval/run_config.rs#L354),
+[runner scoring](src/bench/runner/mod.rs#L211).
 
-The judge uses heuristic scoring without `--features live-llm` or an
-evaluator key. Docker boot still requires `BRAIN__LLM__API_KEY` for
-namespace registration, independently of judge selection.
+| Model | Request relative to a `/v1` base | Authentication |
+|---|---|---|
+| OpenAI GPT-6 | `POST /v1/chat/completions` | `Authorization: Bearer …` |
+| Anthropic Claude | `POST /v1/messages` | `x-api-key` and `anthropic-version` |
+
+Each client sends and parses its protocol's payload.
+[Route and credential construction](src/llm/mod.rs#L56),
+[OpenAI requests](src/llm/openai.rs#L10),
+[Anthropic requests](src/llm/anthropic.rs#L14).
+
+Set `proxy_base_url` to the shared API base (for example,
+`https://proxy.example.com/v1`) and `proxy_key_env` to the credential's
+environment variable name. Use `openai_base_url` and `openai_key_env` or
+`anthropic_base_url` and `anthropic_key_env` to override the corresponding
+shared setting for one protocol. The client uses the provider's public base
+when neither URL is set. Use an HTTP(S) base URL without an operation suffix,
+embedded credentials, query, or fragment.
+[URL validation](src/bin/brain-eval/run_config.rs#L282),
+[provider override resolution](src/bin/brain-eval/run_config.rs#L367).
 
 ## Judge meta-evaluation
 
 Every accuracy figure in this repo is a judge's opinion. "The LLM judge
 agrees with itself" is not validation — a judge is only trustworthy once it
 has been measured against labels a human wrote. Until that has been done,
-a headline number like LoCoMo `0.6734` on `conv-26` records what
+a historical score like LoCoMo `0.6734` on `conv-26` records what
 `llm:openai:gpt-4o-mini@v3` thought, and nothing is known about how far
 that tracks a human.
 
@@ -303,6 +292,8 @@ the full run.
 
 ### Reading the output
 
+This historical meta-evaluation output retains the judge identity recorded for that run.
+
 ```text
 === judge meta-evaluation ===
 judge     : llm:openai:gpt-4o-mini@v3
@@ -409,7 +400,7 @@ them on identical retrieval, see [Comparability limit](#comparability-limit) —
 so taking the LLM out of the loop removes the synthesis and judging layers
 stacked on top of it, not the churn itself.
 
-`BRAIN_EVAL_RETRIEVAL_ONLY=1` takes the LLM out of the loop: no answer
+`--retrieval-only` (or `BRAIN_EVAL_RETRIEVAL_ONLY=true`) takes the LLM out of the loop: no answer
 synthesis, no answer judge, no support judge. Three LLM calls per question
 become zero, so a run is free and fast, and no part of the figure is a model's
 opinion. **Retrieval itself is untouched** — same RECALL, same ranking, same
@@ -418,7 +409,7 @@ digit: the churn measured above is in that untouched path, so repetitions still
 earn their place here.
 
 ```bash
-BRAIN_EVAL_RETRIEVAL_ONLY=1 cargo run --bin brain-eval -- dmr
+brain-eval run --config eval.toml --dataset dmr --retrieval-only
 ```
 
 What changes in the report:
@@ -444,100 +435,101 @@ first place.
 
 ## Quick start
 
-### Install and run locally
+### Run against an operator-managed Brain server
 
-With the matching sibling SDK checkout in the layout above, run this from
-the `brain-eval` checkout.
+Make sure your operator has completed the [server and token prerequisites](#authentication-mandatory).
+From the `brain-eval` checkout with the matching sibling SDK, install the
+binary and see the supported flags.
 
 ```bash
 cargo install --locked --path .
-brain-eval --version
 brain-eval run --help
-brain-eval run --dry-run
 ```
 
-`brain-eval run` starts a temporary Brain container on automatically assigned
-loopback ports. It registers the write-time provider credential in the
-selected namespace, mints a scoped data key for each conversation, and
-removes the container after the run. The default smoke run grades three
-questions once and writes HTML, text, JSON, and diagnostic artifacts under
-`./eval-reports`. The default build uses the heuristic judge.
+Save this as `eval.toml`. Substitute the endpoint, namespace, and service
+principal space UUID supplied by the operator. Supply the token to the Eval
+process through `EVAL_DATA_TOKEN` using your secret manager or shell
+environment.
 
-The `.html` artifact is the shareable report: one self-contained page that
-opens locally without a server or network access. It keeps the summary and
-adds the detailed run evidence for review: run configuration and provenance,
-question-by-question answers and verdicts, retrieved memories and scores,
-write conversations and memory lifecycles, extraction and drain observations,
-and any captured query traces or graph evidence. An embedded structured-data
-view preserves the underlying records for audit. Optional evidence that was
-not captured stays identified as unavailable; it is not treated as zero.
-
-The HTML includes question text, ground truth, generated answers, and retrieved
-memory text. Review its contents before sharing it outside the intended
-audience. The sibling `.json` is the compact `BenchmarkReport` for scripts and
-dashboards; `.run.json` is the exhaustive machine-readable `RunReport`. Keep
-the JSON artifacts alongside the HTML when downstream tools or exact
-machine-readable inspection are needed.
-
-Start Docker and make the compatible `brain:latest` image and its model files
-available first. For an image or model volume with a different name, pass
-`--image-tag` or `--models-volume`.
-
-Bind keys by naming environment variables already set in your shell. The
-default names are `BRAIN_EMBED_OPENAI_KEY` and `BRAIN__LLM__API_KEY`. This
-example uses the same OpenAI key for both roles.
+```toml
+endpoint = "127.0.0.1:9090"
+namespace = "eval"
+service_space_id = "12345678-1234-4abc-8def-123456789abc"
+data_token_env = "EVAL_DATA_TOKEN"
+dataset = "smoke"
+max_questions = 3
+top_k = 10
+output_dir = "./eval-reports"
+```
 
 ```bash
-brain-eval run --embed-key-env OPENAI_API_KEY --llm-key-env OPENAI_API_KEY
-brain-eval run locomo --datasets-dir "$HOME/brain-eval-datasets" \
-  --only-conversation conv-30 --max-questions 3 --top-k 10 \
-  --output-dir ./eval-reports/locomo
+brain-eval run --config eval.toml --validate-config
+brain-eval run --config eval.toml --dry-run --max-questions 1
+brain-eval run --config eval.toml
 ```
 
-For custom providers, `--embedding-base-url` and `--llm-base-url` accept
-HTTPS URLs and HTTP loopback endpoints. A loopback URL refers to the
-container's own network namespace. The server's egress policy still applies.
+Settings resolve once in **CLI > environment > TOML > defaults** order.
+Use `--config` or `BRAIN_EVAL_CONFIG` to pick the file. For example,
+`--top-k 5` takes precedence over `BRAIN_EVAL_TOP_K=8` and `top_k = 10`.
+Use underscores in TOML keys and uppercase underscores after
+`BRAIN_EVAL_` in environment overrides. Put only environment variable
+**names** in token and key bindings. Keep secret values in the process
+environment and out of TOML, command arguments, URLs, logs, and reports.
+[Config resolution](src/bin/brain-eval/run_config.rs#L87).
 
-To attach to a running server, supply its data address and the name of an
-environment variable containing its admin token. The namespace needs a
-write-time provider credential and the metrics endpoint must be reachable.
+Both offline flags validate the endpoint, model selections, URLs, active
+credential bindings, run bounds, and dataset selection syntax, then print a
+redacted plan. Invalid config returns a nonzero status with a field
+diagnostic. These flags need the referenced token and any active provider
+keys in the environment. They return before Tokio, network access, and
+dataset loading. A normal run connects and checks delegation first, then
+loads the dataset and checks question membership before any benchmark
+writes or report publication.
+[Offline dispatch](src/bin/brain-eval/main.rs#L69),
+[run ordering](src/bin/brain-eval/run.rs#L57).
 
-```bash
-brain-eval run smoke --endpoint 127.0.0.1:9090 --admin-port 9092 \
-  --metrics-port 9091 --admin-key-env BRAIN_EVAL_ADMIN_SECRET \
-  --namespace eval
+To use a shared proxy for live scoring, install with
+`cargo install --locked --path . --features live-llm`, supply the key in
+`EVAL_PROXY_KEY`, and add these fields to `eval.toml`. Choose model IDs
+served by your proxy.
+
+```toml
+judge_model = "gpt-6.2-sol"
+synth_model = "claude-sonnet-4-6"
+proxy_base_url = "https://proxy.example.com/v1"
+proxy_key_env = "EVAL_PROXY_KEY"
 ```
 
-A failed ingest, retrieval, or write drain exits nonzero and leaves any
-written reports available for inspection.
+Run the same validation and execution commands. See [Judges](#judges) for
+per-provider overrides. These settings configure Eval's calls only.
+
+Set `metrics_url` to a complete read-only metrics URL if the operator
+exposes one. When the endpoint is absent or unavailable, reports mark
+write-path settlement `Unobserved` (`unobserved` in serialized evidence).
+[Metrics observation](src/client/drain/mod.rs#L158).
+
+Eval writes the HTML, text, and JSON reports to the configured output directory.
+The self-contained HTML includes dataset questions, ground truth, generated
+answers, and retrieved memory text. The `.json` report provides the compact
+`BenchmarkReport` and `.run.json` holds detailed run evidence.
+[Report writer](src/bench/runner/assemble.rs#L29).
 
 ### Select a dataset section
 
-Pass the dataset name positionally or through `--dataset`. Use `--dry-run`
-to check the selected section without keys, Docker, or server access.
-
 ```bash
-brain-eval run --dataset locomo --datasets-dir "$HOME/brain-eval-datasets" \
-  --only-conversation conv-30 --offset 5 --max-questions 3 --dry-run
-
-brain-eval run dmr --datasets-dir "$HOME/brain-eval-datasets" \
-  --question-ids valid_1,valid_2 --question-type single_hop \
-  --all-questions --concurrency 2
+brain-eval run --config eval.toml --dataset locomo \
+  --datasets-dir "$HOME/brain-eval-datasets" --only-conversation conv-30 \
+  --offset 5 --max-questions 3
 ```
 
 The conversation, exact question IDs, and normalized question types are
-intersected. Use commas to list multiple IDs or types. Each requested ID
-must match within the conversation and type filters. Matching questions
-retain dataset order. `--offset` skips that many matches, then
-`--max-questions` limits the remainder to three by default. Pass
-`--all-questions` to score every match after the offset.
-
-File-backed datasets are validated through the end of the source. The run
-keeps the full history for each selected conversation. `--concurrency`
-limits active conversations in each phase and defaults to one. Work within
-a conversation stays sequential, so increasing the limit has an effect when
-the section spans multiple conversations.
-
+intersected. Pass comma-separated IDs to `--question-ids` and types to
+`--question-type`. Each requested ID must match within those filters.
+Matching questions retain dataset order. `--offset` skips matches,
+`--max-questions` limits the remainder, and `--all-questions` selects every
+remaining match. `--concurrency` limits active conversations.
+[Selection](src/bench/runner/selection.rs#L1),
+[CLI options](src/bin/brain-eval/run_args.rs#L22).
 
 ### Offline dataset matrix
 
@@ -567,7 +559,7 @@ cargo test --locked -p brain-eval --lib -- bench::datasets::locomo::
 cargo clippy --locked -p brain-eval --all-targets -- -D warnings
 ```
 
-### Run a benchmark against a live server
+### Legacy live integration test against an external server
 
 `brain-server` is Linux-only (Glommio + `io_uring`); run it on a Linux host
 or inside the sibling `brain-db` repo's dev container (`just docker-up`).
@@ -591,148 +583,30 @@ BRAIN_EVAL_ENDPOINT=127.0.0.1:9090 \
 
 ## Running LongMemEval-S end to end
 
-This is the fully wired path — one dataset, end to end:
-
-### Step 1 — start a brain-server (Linux host)
-
-```bash
-# In one terminal — default dev endpoint is 127.0.0.1:9090. The admin
-# token is mandatory; brain-server refuses to start without one (see
-# "Authentication" above).
-BRAIN__ADMIN__TOKEN=eval-admin-secret \
-  cargo run --release --bin brain-server \
-  --manifest-path ../brain-db/Cargo.toml
-```
-
-Keep this running. The eval connects to it over the wire (same path a real client would use).
-
-### Step 2 — fetch the dataset
+Use the same operator-provisioned service identity and `eval.toml` from
+[Quick start](#quick-start). Fetch the dataset from the `brain-eval` checkout
+and start with ten questions.
 
 ```bash
-# In a second terminal
 export BRAIN_EVAL_DATASETS_DIR="$HOME/brain-eval-datasets"
 ./scripts/fetch-datasets.sh
+brain-eval run --config eval.toml --dataset longmemeval-s --max-questions 10 \
+  --output-dir ./eval-reports/longmemeval
 ```
 
-Fetches LoCoMo and LongMemEval-S automatically (re-running is a no-op for
-files already present); DMR is MemGPT's "augmented MSC" set, not published
-in our normalized shape, so it always needs a one-time manual conversion —
-the script prints the source and exact target path
-(`$BRAIN_EVAL_DATASETS_DIR/dmr/dmr.jsonl`). LoCoMo and LongMemEval-S are
-the stronger benchmarks to start with regardless.
-
-### Step 3 — run a smoke pass (10 questions)
-
-```bash
-export BRAIN_EVAL_ENDPOINT=127.0.0.1:9090
-export BRAIN_EVAL_ADMIN_SECRET=eval-admin-secret   # must match BRAIN__ADMIN__TOKEN
-export BRAIN_EVAL_MAX_QUESTIONS=10        # smoke cap; remove to run the full 500
-export BRAIN_EVAL_TOP_K=10
-
-cargo run --release --bin brain-eval -- longmemeval-s
-```
-
-Expected stdout shape — a header, a preflight cost estimate, one line per
-question as it is graded, then the summary. The figures below are illustrative;
-only the line shapes and the `33` memories/min ceiling are from the source:
-
-```
-brain-eval :: LongMemEval (S variant, ICLR 2025) (longmemeval-s)
-  endpoint : 127.0.0.1:9090
-  cost estimate:
-    instances : 10 / 500 (2.0% of benchmark)
-    ingest    : 1000 memories, 10 conversations, wait=derived — estimated 60.6 min (estimate; measured ceiling 33 memories/min)
-    read LLM  : synthesis 30, answer judge 30, support judge 30
-    full trace: off
-
-eval: 10 questions; streaming partial results to target/eval-reports/longmemeval-s-<unix_nanos>.partial.jsonl
-[   1/10] Correct   many       acc=1.000 q=5b6b7b2a
-[   2/10] Incorrect none       acc=0.500 q=1a3f0c91
-...
-=== LongMemEval (S variant, ICLR 2025) ===
-questions : 10
-accuracy  : 0.4000   (4/0/6 correct/partial/incorrect)
-shape     : single 3 (acc 0.667) | many 5 (acc 0.400) | abstained 2 (acc 0.000) | errored 0
-precision : 0.5000   (8 committed answers; fraction never scored incorrect)
-ctx-recall: n/a    (no LLM judge configured — run with --features live-llm)
-recall@k  : @1 0.3000   @5 0.4000   @10 0.5000   (DEPRECATED substring diagnostic)
-mrr       : 0.3625
-latency   : write p50/p95 80 ms/120 ms    read p50/p95 4 ms/8 ms
-```
-
-The `read LLM` counts are `instances × repetitions × arms`, which is why ten
-questions preflight as thirty judge calls on the default
-`BRAIN_EVAL_REPETITIONS=3` — and why the `eval:` line and the per-question
-block above repeat once per repetition (one ingesting pass, then read-only
-passes over the same spaces). A per-capability table is printed between the
-last repetition and the summary. The partial column is always `0` on either
-judge (see [Judges](#judges)); it stays in the line because a
-`Verdict::Partial` arriving from a gold label or the staged probe still has to
-be counted somewhere. The report files themselves are not announced on stdout —
-find them under `BRAIN_EVAL_OUTPUT_DIR` with the stem
-`<benchmark_id>-<unix_nanos>`.
-
-### Step 4 — inspect the report
-
-```bash
-# JSON sidecar (full per-question detail)
-ls target/eval-reports/longmemeval-s-*.json | tail -1 | xargs cat | jq '.meta, .metrics'
-
-# Plain-text summary
-ls target/eval-reports/longmemeval-s-*.txt | tail -1 | xargs cat
-```
-
-### Step 5 — full run
-
-When you're confident the smoke run is healthy, drop the cap and re-run:
-
-```bash
-unset BRAIN_EVAL_MAX_QUESTIONS
-cargo run --release --bin brain-eval -- longmemeval-s
-```
-
-A full 500-question pass with the heuristic judge takes 5–15 minutes depending on hardware (dominated by ingest time — each question carries its own haystack).
-
-### Step 6 — switch on the LLM judge (optional, costs money)
-
-The heuristic judge above is a directional signal only for LongMemEval's
-free-form question types (see [Judges](#judges)). For cross-comparable
-numbers, set `BRAIN__LLM__API_KEY` for the evaluator as described in
-[Judges](#judges) and rebuild with `--features live-llm`.
-
-```bash
-cargo run --release --features live-llm --bin brain-eval -- \
-    longmemeval-s --endpoint 127.0.0.1:9090
-```
-
-Everything else — `BRAIN_EVAL_ADMIN_SECRET`, `BRAIN_EVAL_MAX_QUESTIONS`,
-`BRAIN_EVAL_TOP_K` — carries over unchanged from the steps above. The
-printed report's `judge_type` line now reads `llm:openai:<model>@<version>`
-(or `llm:anthropic:...`) instead of `heuristic` — that's the tell that the
-numbers are the trustworthy ones. `BRAIN_EVAL_JUDGE_MODEL` overrides the
-judge's model specifically (else falls back to `BRAIN__LLM__MODEL`, else
-`gpt-4o-mini`); note the LLM judge bills one API call per question, so
-`BRAIN_EVAL_MAX_QUESTIONS` is worth keeping set until you're ready for a
-full paid run.
+Inspect the HTML, JSON, or text report in `./eval-reports/longmemeval`.
+For a full pass, replace `--max-questions 10` with `--all-questions`.
+For live judging, configure the models and key bindings in
+[Quick start](#quick-start).
 
 ### What the numbers mean
 
 - `metrics.accuracy` is `mean(score)` over the **graded** questions, where a `Verdict::Correct` scores 1.0, a `Verdict::Partial` 0.5 and a `Verdict::Incorrect` 0.0. It is therefore not the `correct / graded` fraction unless no answer took half credit, and the same value means two different things depending on which case produced it. The text report says which: a `scoring regime` line sits directly under the accuracy figure and reads either `binary — no partial credits …` or `PARTIAL CREDIT — …`, and in the partial case it names how many points the partials carry, their share of the figure, and the binary re-score (`a partial counts wrong`) that a binary-scored leaderboard would read. When partials contributed and the benchmark has published baselines, a `WARNING: not apples-to-apples` line is printed above the **Competitor comparison** rows, pointing at the binary re-score instead of the headline. See [Comparability limit](#comparability-limit).
-- `meta.judge_type` records which judge actually scored the run (see [Judges](#judges)). On the default heuristic judge, numbers are cross-comparable for `single-session-user` and `single-session-preference` questions but **directional only** for `multi-session`, `temporal-reasoning`, `knowledge-update`, `abstention`. Use the LLM judge (Step 6) before quoting numbers against [Wu et al.'s published Table 4](https://arxiv.org/abs/2410.10813) or the competitor baselines.
-- The two write-path caveats are carried on the report itself (`drain`, `extraction`) and printed beside the figures they bound, not left in the `*.run.json` sidecar. A `DRAIN` line appears when the write path was **not** proven settled before the first read — the reads may have raced extraction, so every accuracy figure below it is a floor rather than a measurement. An `EXTRACTION` line appears when the extractor tiers dropped candidates or a tier run failed — dropped input never became retrievable graph, which caps recall before the read path is reached. Both print only when there is something to say, so their absence from a clean run is expected. Both are `None` — not zero — on a run that did no ingest or had no `/metrics` endpoint to ask.
+- `meta.judge_type` records which judge actually scored the run (see [Judges](#judges)). On the default heuristic judge, numbers are cross-comparable for `single-session-user` and `single-session-preference` questions but **directional only** for `multi-session`, `temporal-reasoning`, `knowledge-update`, `abstention`. Use the LLM judge before quoting numbers against [Wu et al.'s published Table 4](https://arxiv.org/abs/2410.10813) or the competitor baselines.
+- Review the report’s `drain` and `extraction` evidence before interpreting the figures. `Unobserved` means write-path settlement was unattested. [Report caveats](src/bench/report/format/honesty.rs#L701).
 - `metrics.tokens.*` render as `unavailable` in text and serialize as `null`. Brain's wire protocol carries no token counts on `EncodeResponse`, `EncodeTrace`, `RecallResponseFrame`, or `RecallTrace`, so this is a protocol limitation, not a measurement of zero. Do not report `0 tokens` as a finding.
 - Reports for benchmarks with dataset-native category tags include a **Per-category accuracy** section. LoCoMo uses categories `1`–`5`: multi-hop, temporal, open-domain, single-hop, and adversarial / unanswerable — the 1/4 pairing reads backwards and is settled against the released file's evidence counts, not against the numbering, in [Dataset layout](#dataset-layout). The table reports each category's question count, graded count, and accuracy; untagged benchmarks do not get this section. Its figures are descriptive slices, not permission to quote a category-subset score: the published LoCoMo protocol uses a five-category denominator including adversarial category 5, and a well-known published figure inflated its score by roughly 25 points by dropping category 5 while still counting correct abstentions.
 - `metrics.write_quality.*` reflects the substrate's fingerprint dedupe behaviour (driven by `EncodeBuilder::deduplicate(true)` in the harness).
-
-### Zero-config smoke run (Recall@1 canary)
-
-The fastest real signal — a compiled-in 18-memory corpus + 12 questions, no dataset download. Needs only a running `brain-server` and `BRAIN_EVAL_ADMIN_SECRET` set as in Step 1 above:
-
-```bash
-cargo run --bin brain-eval -- smoke --endpoint 127.0.0.1:9090
-```
-
-Each question's gold answer is a substring unique to exactly one memory, so Recall@1 == 1.0 iff every question's single best hit is the intended memory. Use it as the inner-loop check after substrate changes.
 
 ### Sanity-check without a live server
 
@@ -748,7 +622,7 @@ This covers the dataset loaders (against checked-in fixtures), the judge, metric
 
 ---
 
-A full DMR / LoCoMo run follows the same shape as the smoke run; the dataset-specific `_competitor_baselines()` functions in `src/bench/report/baselines.rs` are the substitution point for those benchmarks.
+A full DMR / LoCoMo run follows the dataset selection example in [Quick start](#quick-start); the dataset-specific `_competitor_baselines()` functions in `src/bench/report/baselines.rs` are the substitution point for those benchmarks.
 
 ## Reclaim latency
 
@@ -935,7 +809,11 @@ before. So a module path quoted anywhere in this file — `bench::synthesize`,
 `bench::score::meta_judge`, `crate::bench::score::metrics::SignalMetric` — is
 still correct even where it no longer names a file.
 
-## Environment variables
+## Environment variables for legacy commands and tests
+
+For the `run` resolver and its defaults, see [Quick start](#quick-start) and
+`brain-eval run --help`. The table below describes the separate legacy entry
+points.
 
 | Variable | Default | Purpose |
 |---|---|---|
@@ -964,10 +842,10 @@ still correct even where it no longer names a file.
 | `BRAIN_EVAL_STAGE_SUBSCRIBE` | _(unset = on)_ | Default ON. Opens a SUBSCRIBE stream during ingest to observe `StageCompleted` events and record fully-written timestamps. If disabled or unavailable, ingest continues and the report marks completion observation incomplete. |
 | `BRAIN_EVAL_RESTART_RECOVERY` | _(unset)_ | `1` enables restart-recovery for the smoke `brain-eval acceptance` configuration. `--full` already includes it. The Docker gates use `brain:latest`, the `brain-models` volume, `BRAIN_EMBED_OPENAI_KEY`, and `BRAIN__LLM__API_KEY`. |
 | `BRAIN_EVAL_SOAK_SECS` | `5` | Soak run duration for `brain-eval soak`. |
-| `BRAIN_EVAL_JUDGE_MODEL` | _(unset)_ | `live-llm` only: override the judge's model (else `BRAIN__LLM__MODEL`, else `gpt-4o-mini`). See [Judges](#judges). |
-| `BRAIN_EVAL_SYNTH_MODEL` | _(unset)_ | `live-llm` only: override the answer synthesizer's model, same fallback chain. |
+| `BRAIN_EVAL_JUDGE_MODEL` | _(unset)_ | Judge model override. Live calls accept GPT-6 IDs for OpenAI and Claude IDs for Anthropic. Falls back to `BRAIN__LLM__MODEL`, then `gpt-6.2-sol`. See [Judges](#judges). |
+| `BRAIN_EVAL_SYNTH_MODEL` | _(unset)_ | Answer synthesizer model override. Uses the same GPT-6 and Claude policy and fallback order as the judge. |
 | `BRAIN__LLM__API_KEY` | _(unset)_ | Required for Docker namespace credential registration before writes, independently of `live-llm`. The harness registers it through a loopback relay. The optional judge and synthesizer also read it and fall back to heuristics without it. External servers require a registered credential for each namespace. |
-| `BRAIN__LLM__MODEL` | `gpt-4o-mini` | Model for namespace credential registration; its ID determines provider, credential kind and base URL. Also the judge/synthesizer fallback under `live-llm`. |
+| `BRAIN__LLM__MODEL` | `gpt-6.2-sol` (Eval judge and synthesis) | Shared fallback when an Eval model override is unset. Requires a GPT-6 or Claude ID for Eval. Legacy Docker namespace credential registration reads the same variable and independently defaults to `gpt-4o-mini`. See [namespace credential binding](src/client/llm_credential.rs#L151). |
 | `BRAIN_EVAL_CONCURRENCY` | `8` | How many conversations the runner drives at once. One cap on connections, in-flight server requests and concurrent judge calls, so it is also the LLM rate-limit control. `1` is strictly sequential; `0` or an unparseable value reads as unset. |
 | `BRAIN_EVAL_ONLY_CONVERSATION` | _(unset = all)_ | Restrict the run to one `conversation_id`, applied before grouping so only that conversation's haystack is ingested. The `--only-conversation <id>` flag overrides it. |
 | `BRAIN_EVAL_VERIFY_MEMORY_LIST` | _(unset = off)_ | Truthy enables a list-only diagnostic. After ingestion, `MEMORY_LIST` enumerates each conversation's stored memories, prints their count, and checks that the count is above zero. This mode skips per-question retrieval and grading. The `--verify-memory-list` flag also enables it. |
