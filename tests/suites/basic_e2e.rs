@@ -1,11 +1,17 @@
 //! Tier-1 end-to-end test: drive a deterministic fixture through the
-//! harness against a real running `brain-server`. Ignored by default —
-//! requires `BRAIN_EVAL_ENDPOINT` to point at a live server. Run with:
+//! harness against a live `brain-server`. External mode uses
+//! `BRAIN_EVAL_ENDPOINT` and a matching admin bearer secret:
 //!
 //! ```bash
-//! BRAIN_EVAL_ENDPOINT=127.0.0.1:7878 \
-//!   cargo test --test basic_e2e -- --ignored
+//! BRAIN_EVAL_ENDPOINT=127.0.0.1:9090 \
+//! BRAIN_EVAL_ADMIN_SECRET=dev-admin-token \
+//! BRAIN_EVAL_ADMIN_PORT=9092 \
+//!   cargo test -p brain-eval --test all suites::basic_e2e:: -- --ignored
 //! ```
+//!
+//! With `BRAIN_EVAL_ENDPOINT` unset, the suite boots `brain:latest`.
+//! Docker mode requires Docker, the image, the `brain-models` volume,
+//! `BRAIN_EMBED_OPENAI_KEY`, and `BRAIN__LLM__API_KEY`.
 //!
 //! The test asserts the full vertical: connect → ingest → recall →
 //! synthesize → judge. Numbers aren't compared against a target —
@@ -18,7 +24,6 @@ use brain_eval::client::server::{DockerServerOpts, ServerHandle};
 use brain_eval::bench::core::instance::{EvalInstance, QuestionType, Session};
 use brain_eval::bench::core::outcome::Verdict;
 use brain_eval::bench::score::judge::judge_answer_heuristic;
-use brain_eval::client::harness::BrainEvalHarness;
 use brain_eval::client::turn::TurnRecord;
 
 /// Three deterministic single-hop fact-retrieval instances. Local to
@@ -66,15 +71,7 @@ fn deterministic_single_hop(n: usize) -> Vec<EvalInstance> {
         .collect()
 }
 
-/// Attach to `BRAIN_EVAL_ENDPOINT` when the operator set one, otherwise boot
-/// a throwaway `brain:<tag>` container for this suite.
-///
-/// This used to return `Option` and the test returned early when it was
-/// `None` — which reported a PASS without contacting a server at all. A suite
-/// that goes green having exercised nothing is worse than one that fails:
-/// it hides every regression it was written to catch. Booting is the same
-/// path the other live suites take, so "no endpoint configured" is now a
-/// slower run rather than a silent skip.
+/// Container defaults for Docker mode.
 fn server_opts() -> DockerServerOpts {
     DockerServerOpts {
         container_name: "brain-eval-basic".to_string(),
@@ -87,14 +84,14 @@ fn server_opts() -> DockerServerOpts {
 }
 
 #[tokio::test(flavor = "current_thread")]
-#[ignore = "requires a running brain-server; set BRAIN_EVAL_ENDPOINT"]
+#[ignore = "external mode requires BRAIN_EVAL_ENDPOINT and its admin secret; Docker mode requires brain:latest, brain-models, and both provider keys"]
 async fn ingest_recall_judge_round_trip() {
     let server = ServerHandle::from_env_or_docker(server_opts())
         .await
         .expect("server should be reachable (external) or boot and become healthy (docker)");
-    let addr = server.endpoint();
 
-    let harness = BrainEvalHarness::connect(addr)
+    let harness = server
+        .connect()
         .await
         .expect("harness should connect to a running brain-server");
 

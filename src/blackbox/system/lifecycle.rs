@@ -1,26 +1,25 @@
 //! A memory's life: written, retrievable, and unreachable once forgotten.
 
-use std::net::SocketAddr;
-
 use brain_db_sdk::{EncodeBuilder, ForgetBuilder};
 
 use super::support::any_text_contains;
 use super::ScenarioOutcome;
 use crate::blackbox::marker::hex16;
-use crate::client::harness::{BrainEvalHarness, HarnessError};
+use crate::client::harness::HarnessError;
+use crate::client::server::ServerHandle;
 
 /// A memory is recallable after ENCODE and gone after FORGET.
-pub async fn encode_recall_forget(endpoint: SocketAddr) -> ScenarioOutcome {
+pub async fn encode_recall_forget(server: &ServerHandle) -> ScenarioOutcome {
     const NAME: &str = "encode_recall_forget";
-    match run_forget(endpoint).await {
+    match run_forget(server).await {
         Ok(outcome) => outcome,
         Err(e) => ScenarioOutcome::fail(NAME, format!("sdk error: {e}")),
     }
 }
 
-async fn run_forget(endpoint: SocketAddr) -> Result<ScenarioOutcome, HarnessError> {
+async fn run_forget(server: &ServerHandle) -> Result<ScenarioOutcome, HarnessError> {
     const NAME: &str = "encode_recall_forget";
-    let h = BrainEvalHarness::connect(endpoint).await?;
+    let h = server.connect().await?;
     let marker = format!("forget-marker-{}", hex16(h.space_id()));
     let text = format!("{marker}: the migration ran at midnight");
 

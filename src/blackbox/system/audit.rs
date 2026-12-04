@@ -6,7 +6,7 @@
 //! row every time the entity resolver decides a candidate. Both are readable
 //! through the operator admin plane (`GET /v1/audit`), which the data-plane SDK
 //! does not surface — so this scenario drives it with the bare-HTTP
-//! [`AdminClient`].
+//! [`AdminClient`](crate::client::admin::AdminClient).
 //!
 //! The flow: ENCODE one memory whose prose carries clear proper nouns (a
 //! person + an organization + a place), so the always-on extractor pipeline
@@ -21,15 +21,15 @@
 //! - `GET /v1/audit?by=resolution` returns resolution-audit rows (per-mention
 //!   resolution decisions were logged and are queryable).
 
-use std::net::SocketAddr;
 use std::time::Duration;
 
 use brain_db_sdk::EncodeBuilder;
 
 use super::support::snippet;
 use super::ScenarioOutcome;
-use crate::client::admin::{AdminClient, AdminError};
-use crate::client::harness::{BrainEvalHarness, HarnessError};
+use crate::client::admin::AdminError;
+use crate::client::harness::HarnessError;
+use crate::client::server::ServerHandle;
 
 const NAME: &str = "audit_derivation_logged";
 
@@ -53,15 +53,15 @@ enum AuditScenarioError {
 
 /// Ingest a memory, then assert its extraction + resolution derivations are
 /// logged and queryable through `GET /v1/audit`.
-pub async fn audit_derivation_logged(endpoint: SocketAddr) -> ScenarioOutcome {
-    match run(endpoint).await {
+pub async fn audit_derivation_logged(server: &ServerHandle) -> ScenarioOutcome {
+    match run(server).await {
         Ok(o) => o,
         Err(e) => ScenarioOutcome::fail(NAME, format!("{e}")),
     }
 }
 
-async fn run(endpoint: SocketAddr) -> Result<ScenarioOutcome, AuditScenarioError> {
-    let admin = AdminClient::from_external_env(endpoint);
+async fn run(server: &ServerHandle) -> Result<ScenarioOutcome, AuditScenarioError> {
+    let admin = server.admin_client();
     if !admin.has_secret() {
         return Ok(ScenarioOutcome::fail(
             NAME,
@@ -70,7 +70,7 @@ async fn run(endpoint: SocketAddr) -> Result<ScenarioOutcome, AuditScenarioError
         ));
     }
 
-    let h = BrainEvalHarness::connect(endpoint).await?;
+    let h = server.connect().await?;
 
     // Prose with unambiguous proper nouns so the always-on extractor pipeline
     // derives entities/statements and the resolver resolves each mention.

@@ -35,7 +35,14 @@
 use std::net::SocketAddr;
 use std::time::Duration;
 
-use crate::client::auth::{KeyMinter, Secret, DEFAULT_NAMESPACE};
+use brain_db_sdk::wire::types::WireUuid;
+
+use crate::client::admin::AdminClient;
+use crate::client::auth::{
+    KeyMinter, Secret, DEFAULT_ADMIN_PORT, DEFAULT_NAMESPACE, ENV_ADMIN_PORT, ENV_ADMIN_SECRET,
+    ENV_NAMESPACE,
+};
+use crate::client::harness::{BrainEvalHarness, HarnessError};
 use crate::client::{CredentialError, CredentialRegistrar, NamespaceLlmCredential};
 
 mod byok;
@@ -45,7 +52,7 @@ mod opts;
 mod secrets;
 
 use byok::{await_relay, parse_relay_endpoint, RELAY_PORT, RELAY_SCRIPT, RELAY_TIMEOUT};
-use docker::{docker_run_args, embedding_env, run_docker};
+use docker::{embedding_env, run_docker, OwnedContainer};
 use health::wait_healthy;
 use secrets::SecretEnvFile;
 
@@ -59,63 +66,20 @@ pub use opts::DockerServerOpts;
 /// host loopback for the test's lifetime.
 const EVAL_ADMIN_SECRET: &str = "eval-admin-secret";
 
-/// How a [`ServerHandle`] obtained its server.
-enum Backing {
-    /// Connected to a server this handle did not start.
-    External,
-    /// Owns a container; removed on drop / [`ServerHandle::stop`].
-    Container { name: String },
-}
-
 /// A live `brain-server` endpoint plus ownership of whatever backs it.
 pub struct ServerHandle {
     endpoint: SocketAddr,
-    relay_endpoint: Option<SocketAddr>,
+    registrar: Option<CredentialRegistrar>,
     /// Where this server publishes `/metrics` and `/healthz`. Stored so a
     /// caller can run the write-drain barrier against the same server it
     /// just wrote to, without re-deriving the port from the environment.
     metrics: SocketAddr,
-    backing: Backing,
-    /// Base URL of the admin plane (`http://host:port`) used to mint keys.
-    admin_base: String,
+    container: Option<OwnedContainer>,
+    admin_port: u16,
     /// Bearer secret for the admin plane.
     admin_secret: Secret,
     /// Tenant namespace minted keys bind to.
     namespace: String,
-    /// When `true`, the container is left running on stop/drop (for
-    /// read-only reuse across runs). The caller then removes it manually.
-    keep: bool,
-}
-
-/// The container a handle in this state must remove, or `None` when it must
-/// remove nothing.
-///
-/// One decision for all three exit paths — [`ServerHandle::stop`],
-/// [`ServerHandle::stop_graceful`] and `Drop` — because a path that forgot
-/// either half would leak silently: a forgotten `keep` check kills a
-/// container a later reads-only run was told it could reuse, and a forgotten
-/// `External` check runs `docker rm` against an operator's own server.
-fn container_to_remove(keep: bool, backing: &Backing) -> Option<&str> {
-    if keep {
-        return None;
-    }
-    match backing {
-        Backing::Container { name } => Some(name.as_str()),
-        Backing::External => None,
-    }
-}
-
-/// `docker` argv removing a container together with the anonymous volumes
-/// the image's `VOLUME` directive created with it.
-///
-/// `-v` is load-bearing and belongs to every exit path: without it each
-/// booted container left two dangling volumes behind, which is how a day of
-/// suite runs accumulated 61 of them. Named volumes — the persistent data
-/// volume the chaos and restart-recovery scenarios reuse across boots — are
-/// explicitly *not* removed by `docker rm -v` and stay the caller's to clean
-/// up through [`remove_volume`].
-fn remove_argv(name: &str) -> [&str; 3] {
-    ["rm", "-fv", name]
 }
 
 /// Errors from booting or probing a docker-backed server.
@@ -183,26 +147,19 @@ impl ServerHandle {
     /// resolved from the environment — see [`KeyMinter::from_external_env`].
     #[must_use]
     pub fn external(endpoint: SocketAddr) -> Self {
-        // Mirror KeyMinter::from_external_env so the handle and a directly
-        // built minter agree on where the admin plane is.
-        let minter = KeyMinter::from_external_env(endpoint);
-        // Reconstruct the parts the handle stores. KeyMinter owns them
-        // privately, so derive them the same way it does.
-        let admin_port = std::env::var(crate::client::auth::ENV_ADMIN_PORT)
+        let admin_port = std::env::var(ENV_ADMIN_PORT)
             .ok()
-            .and_then(|p| p.parse::<u16>().ok())
-            .unwrap_or(crate::client::auth::DEFAULT_ADMIN_PORT);
+            .and_then(|value| value.parse().ok())
+            .unwrap_or(DEFAULT_ADMIN_PORT);
         Self {
             endpoint,
-            relay_endpoint: None,
+            registrar: None,
             metrics: crate::client::metrics::metrics_addr_from_env(endpoint),
-            backing: Backing::External,
-            admin_base: format!("http://{}:{admin_port}", endpoint.ip()),
-            admin_secret: Secret::new(
-                std::env::var(crate::client::auth::ENV_ADMIN_SECRET).unwrap_or_default(),
-            ),
-            namespace: minter.namespace().to_string(),
-            keep: false,
+            container: None,
+            admin_port,
+            admin_secret: Secret::new(std::env::var(ENV_ADMIN_SECRET).unwrap_or_default()),
+            namespace: std::env::var(ENV_NAMESPACE)
+                .unwrap_or_else(|_| DEFAULT_NAMESPACE.to_owned()),
         }
     }
 
@@ -233,9 +190,11 @@ impl ServerHandle {
 
     /// Leave the container running when this handle stops or drops, so a
     /// later read-only run can reuse the already-ingested data. The caller
-    /// owns cleanup (`docker rm -f <container>`) afterward.
+    /// owns cleanup (`docker rm -fv <container>`) afterward.
     pub fn keep_alive(&mut self) {
-        self.keep = true;
+        if let Some(container) = self.container.take() {
+            container.release();
+        }
     }
 
     /// Boot `brain:<tag>` in a container, wait for `healthy`, and return a
@@ -248,94 +207,68 @@ impl ServerHandle {
         } else {
             Some(SecretEnvFile::write_many(&secret_env)?)
         };
-        let args = docker_run_args(&opts, embedding_key_file.as_ref());
-        let args: Vec<&str> = args.iter().map(String::as_str).collect();
-
-        // Best-effort: remove any stale container with the same name.
-        let _ = run_docker(&["rm", "-fv", &opts.container_name]).await;
-
+        let container = OwnedContainer::create(&opts, embedding_key_file).await?;
         let mut handle = Self {
             endpoint: format!("127.0.0.1:{}", opts.data_port)
                 .parse()
                 .expect("invariant: literal 127.0.0.1:port is a valid SocketAddr"),
-            relay_endpoint: None,
+            registrar: None,
             metrics: format!("127.0.0.1:{}", opts.metrics_port)
                 .parse()
                 .expect("invariant: literal 127.0.0.1:port is a valid SocketAddr"),
-            backing: Backing::Container {
-                name: opts.container_name.clone(),
-            },
+            container: Some(container),
             // The admin plane is published on the host loopback at admin_port,
             // gated by the secret we booted with.
-            admin_base: format!("http://127.0.0.1:{}", opts.admin_port),
+            admin_port: opts.admin_port,
             admin_secret: Secret::new(EVAL_ADMIN_SECRET),
             namespace: DEFAULT_NAMESPACE.to_string(),
-            keep: false,
         };
 
-        run_docker(&args).await?;
-        drop(embedding_key_file);
-        let mapping = run_docker(&["port", &opts.container_name, &format!("{RELAY_PORT}/tcp")])
-            .await
-            .map_err(|error| ServerError::RelayNotReady {
-                port: 0,
-                detail: error.to_string(),
-            })?;
-        let relay_endpoint = parse_relay_endpoint(&mapping)?;
-        wait_healthy(&opts.container_name, opts.health_timeout).await?;
-        await_relay(
-            run_docker(&[
-                "exec",
-                &opts.container_name,
-                "perl",
-                "-e",
-                RELAY_SCRIPT,
-                &RELAY_PORT.to_string(),
-                "127.0.0.1",
-                "8080",
-            ]),
-            relay_endpoint.port(),
-            RELAY_TIMEOUT,
-        )
-        .await?;
-        CredentialRegistrar::new(relay_endpoint, credential)
-            .register(&handle.key_minter())
+        let result = async {
+            let id = handle
+                .container
+                .as_ref()
+                .expect("boot owns its container")
+                .id();
+            run_docker(&["start", id]).await?;
+            let mapping = run_docker(&["port", id, &format!("{RELAY_PORT}/tcp")])
+                .await
+                .map_err(|error| ServerError::RelayNotReady {
+                    port: 0,
+                    detail: error.to_string(),
+                })?;
+            let relay_endpoint = parse_relay_endpoint(&mapping)?;
+            wait_healthy(id, opts.health_timeout).await?;
+            await_relay(
+                run_docker(&[
+                    "exec",
+                    id,
+                    "perl",
+                    "-e",
+                    RELAY_SCRIPT,
+                    &RELAY_PORT.to_string(),
+                    "127.0.0.1",
+                    "8080",
+                ]),
+                relay_endpoint.port(),
+                RELAY_TIMEOUT,
+            )
             .await?;
-        handle.relay_endpoint = Some(relay_endpoint);
-        handle.publish_env_credentials(opts.admin_port, opts.metrics_port, relay_endpoint.port());
-        Ok(handle)
-    }
-
-    /// Publish this container's credentials into the process environment so
-    /// the scenario entry points that resolve them ambiently —
-    /// [`KeyMinter::from_external_env`], [`AdminClient::from_external_env`],
-    /// [`crate::client::metrics::metrics_addr_from_env`] — find the server we
-    /// just booted.
-    ///
-    /// Those entry points exist because a scenario is handed only a data-plane
-    /// `SocketAddr`; it has no way to learn the admin secret of a server the
-    /// harness booted, and a docker-booted server's secret lives nowhere but
-    /// this handle. Without this, every such scenario fails with "no admin
-    /// secret configured" the moment a suite boots its own container instead
-    /// of attaching to an operator's.
-    ///
-    /// Scoped to the current process, and only ever called on the docker path:
-    /// [`external`](Self::external) reads these same variables rather than
-    /// writing them, so attaching to an operator's server never overwrites
-    /// what the operator set. Suites run one server per test process under
-    /// nextest, so a single ambient set is unambiguous.
-    fn publish_env_credentials(&self, admin_port: u16, metrics_port: u16, relay_port: u16) {
-        std::env::set_var(
-            CredentialRegistrar::ENV_CREDENTIAL_PORT,
-            relay_port.to_string(),
-        );
-        std::env::set_var(crate::client::auth::ENV_ADMIN_SECRET, EVAL_ADMIN_SECRET);
-        std::env::set_var(crate::client::auth::ENV_ADMIN_PORT, admin_port.to_string());
-        std::env::set_var(crate::client::auth::ENV_NAMESPACE, &self.namespace);
-        std::env::set_var(
-            crate::client::metrics::ENV_METRICS_PORT,
-            metrics_port.to_string(),
-        );
+            let registrar = CredentialRegistrar::new(relay_endpoint, credential);
+            registrar.register(&handle.key_minter()).await?;
+            Ok(registrar)
+        }
+        .await;
+        match result {
+            Ok(registrar) => {
+                handle.registrar = Some(registrar);
+                Ok(handle)
+            }
+            Err(error) => {
+                handle.stop().await;
+                Err(error)
+            }
+        }
     }
 
     /// The data-plane endpoint a client should connect to.
@@ -347,7 +280,13 @@ impl ServerHandle {
     /// The namespace credential relay address. External servers have no relay.
     #[must_use]
     pub fn credential_endpoint(&self) -> Option<SocketAddr> {
-        self.relay_endpoint
+        self.registrar.as_ref().map(CredentialRegistrar::endpoint)
+    }
+
+    /// Whether this handle started a Docker container, including kept containers.
+    #[must_use]
+    pub fn is_docker_backed(&self) -> bool {
+        self.registrar.is_some()
     }
 
     /// The address this server publishes `/metrics` and `/healthz` on.
@@ -366,10 +305,66 @@ impl ServerHandle {
     #[must_use]
     pub fn key_minter(&self) -> KeyMinter {
         KeyMinter::new(
-            self.admin_base.clone(),
+            self.admin_base(),
             self.admin_secret.clone(),
             self.namespace.clone(),
         )
+    }
+
+    fn admin_base(&self) -> String {
+        format!(
+            "http://{}",
+            SocketAddr::new(self.endpoint.ip(), self.admin_port)
+        )
+    }
+
+    /// The bound admin port and token for a runner targeting this server.
+    #[must_use]
+    pub fn admin_settings(&self) -> (u16, Secret) {
+        (self.admin_port, self.admin_secret.clone())
+    }
+
+    /// The tenant namespace bound to the default key minter.
+    #[must_use]
+    pub fn namespace(&self) -> &str {
+        &self.namespace
+    }
+
+    /// An admin client for this server's configured management endpoint.
+    #[must_use]
+    pub fn admin_client(&self) -> AdminClient {
+        AdminClient::new(self.admin_base(), self.admin_secret.clone())
+    }
+
+    /// Connect to a fresh space in this server's default namespace.
+    pub async fn connect(&self) -> Result<BrainEvalHarness, HarnessError> {
+        BrainEvalHarness::connect_minted(&self.key_minter(), self.endpoint, brain_db_sdk::new_id())
+            .await
+    }
+
+    /// Configure and connect to a scenario-owned namespace on this server.
+    pub async fn connect_in_namespace(
+        &self,
+        space_id: WireUuid,
+        namespace: impl Into<String>,
+    ) -> Result<BrainEvalHarness, HarnessError> {
+        let minter = self.namespace_minter(namespace).await?;
+        BrainEvalHarness::connect_minted(&minter, self.endpoint, space_id).await
+    }
+
+    /// Build a namespace-specific minter and register that namespace when this
+    /// server has a credential relay.
+    pub async fn namespace_minter(
+        &self,
+        namespace: impl Into<String>,
+    ) -> Result<KeyMinter, CredentialError> {
+        let minter = self.key_minter().with_namespace(namespace);
+        if let Some(registrar) = &self.registrar {
+            registrar.register(&minter).await?;
+        } else if let Some(registrar) = CredentialRegistrar::from_env(self.endpoint)? {
+            registrar.register(&minter).await?;
+        }
+        Ok(minter)
     }
 
     /// Stop and remove the container (no-op for an external server).
@@ -382,9 +377,15 @@ impl ServerHandle {
     /// the chaos and restart-recovery scenarios reuse across boots — are
     /// explicitly *not* removed by `docker rm -v`; those stay the caller's
     /// to clean up through [`remove_volume`].
-    pub async fn stop(self) {
-        if let Some(name) = container_to_remove(self.keep, &self.backing) {
-            let _ = run_docker(&remove_argv(name)).await;
+    pub async fn stop(mut self) {
+        self.remove_container().await;
+    }
+
+    async fn remove_container(&mut self) {
+        if let Some(container) = self.container.take() {
+            if run_docker(&container.remove_args()).await.is_ok() {
+                container.release();
+            }
         }
     }
 
@@ -395,76 +396,13 @@ impl ServerHandle {
     /// path). Returns whether the graceful `docker stop` reported success; the
     /// subsequent remove is best-effort. A no-op (returns `true`) for external
     /// or kept servers.
-    pub async fn stop_graceful(self) -> bool {
-        let Some(name) = container_to_remove(self.keep, &self.backing) else {
+    pub async fn stop_graceful(mut self) -> bool {
+        let Some(container) = &self.container else {
             return true;
         };
-        let stopped = run_docker(&["stop", name]).await.is_ok();
-        let _ = run_docker(&remove_argv(name)).await;
+        let stopped = run_docker(&["stop", container.id()]).await.is_ok();
+        self.remove_container().await;
         stopped
-    }
-}
-
-impl Drop for ServerHandle {
-    fn drop(&mut self) {
-        if let Some(name) = container_to_remove(self.keep, &self.backing) {
-            // Best-effort synchronous cleanup — Drop can't await.
-            let _ = std::process::Command::new("docker")
-                .args(remove_argv(name))
-                .stdout(std::process::Stdio::null())
-                .stderr(std::process::Stdio::null())
-                .status();
-        }
-    }
-}
-
-#[cfg(test)]
-mod teardown_tests {
-    use super::{container_to_remove, remove_argv, Backing};
-
-    fn owned() -> Backing {
-        Backing::Container {
-            name: "brain-eval-server".to_owned(),
-        }
-    }
-
-    /// A handle that owns a container removes it on every exit path.
-    #[test]
-    fn an_owned_container_is_removed() {
-        assert_eq!(
-            container_to_remove(false, &owned()),
-            Some("brain-eval-server")
-        );
-    }
-
-    /// `keep_alive` is the contract a reads-only re-run depends on: the
-    /// container stays up and the caller removes it. A path that dropped
-    /// this check would destroy the ingest the next run was told to reuse.
-    #[test]
-    fn a_kept_container_is_never_removed() {
-        assert_eq!(container_to_remove(true, &owned()), None);
-    }
-
-    /// An external server belongs to the operator. `docker rm` against it
-    /// would be the harness destroying something it did not create.
-    #[test]
-    fn an_external_server_is_never_removed() {
-        assert_eq!(container_to_remove(false, &Backing::External), None);
-        assert_eq!(container_to_remove(true, &Backing::External), None);
-    }
-
-    /// `-v` takes the anonymous volumes with the container. Without it each
-    /// booted container left two behind and a day of suite runs accumulated
-    /// 61, which is invisible until the disk fills — so it is asserted
-    /// rather than trusted to a comment.
-    #[test]
-    fn the_remove_argv_takes_anonymous_volumes_with_it() {
-        let argv = remove_argv("brain-eval-server");
-        assert_eq!(argv, ["rm", "-fv", "brain-eval-server"]);
-        assert!(
-            argv[1].contains('v'),
-            "docker rm without -v leaks the image's anonymous volumes: {argv:?}"
-        );
     }
 }
 

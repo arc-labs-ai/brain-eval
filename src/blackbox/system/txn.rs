@@ -1,31 +1,28 @@
 //! Transaction visibility: what a txn's own reads see before commit, what
 //! everyone sees after it, and whose space a delegated commit lands in.
 
-use std::net::SocketAddr;
-
-use brain_db_sdk::wire::types::{ActAs, TxnBeginRequest, TxnCommitRequest};
+use brain_db_sdk::wire::types::{permissions, ActAs, TxnBeginRequest, TxnCommitRequest};
 use brain_db_sdk::{new_id, EncodeBuilder, RecallBuilder};
 
 use super::support::{any_text_contains, poll_recall_until};
 use super::ScenarioOutcome;
 use crate::blackbox::marker::hex16;
-use crate::client::auth::KeyMinter;
 use crate::client::harness::{BrainEvalHarness, HarnessError};
-use crate::client::CredentialRegistrar;
+use crate::client::server::ServerHandle;
 
 /// A write buffered in a txn is visible to reads in that txn, and to
 /// everyone after commit.
-pub async fn txn_read_your_writes(endpoint: SocketAddr) -> ScenarioOutcome {
+pub async fn txn_read_your_writes(server: &ServerHandle) -> ScenarioOutcome {
     const NAME: &str = "txn_read_your_writes";
-    match run_txn(endpoint).await {
+    match run_txn(server).await {
         Ok(outcome) => outcome,
         Err(e) => ScenarioOutcome::fail(NAME, format!("sdk error: {e}")),
     }
 }
 
-async fn run_txn(endpoint: SocketAddr) -> Result<ScenarioOutcome, HarnessError> {
+async fn run_txn(server: &ServerHandle) -> Result<ScenarioOutcome, HarnessError> {
     const NAME: &str = "txn_read_your_writes";
-    let h = BrainEvalHarness::connect(endpoint).await?;
+    let h = server.connect().await?;
     let marker = format!("txn-marker-{}", hex16(h.space_id()));
     let text = format!("{marker}: provisional note inside a transaction");
 
@@ -83,18 +80,18 @@ async fn run_txn(endpoint: SocketAddr) -> Result<ScenarioOutcome, HarnessError> 
 /// A transaction begun with `act_as` commits its buffered writes under the
 /// delegated identity — the shared-pool gateway model at the transaction
 /// level. One service-principal connection opens a txn on behalf of a tenant,
-/// buffers a write as its own identity, and commits (TXN_COMMIT carries no
-/// `act_as`); the committed memory must be reachable by the tenant's effective
+/// buffers a write on the same target shard, and commits (TXN_COMMIT carries
+/// no `act_as`); the committed memory must be reachable by the tenant's effective
 /// identity and invisible to the connection's own identity.
-pub async fn delegated_txn(endpoint: SocketAddr) -> ScenarioOutcome {
+pub async fn delegated_txn(server: &ServerHandle) -> ScenarioOutcome {
     const NAME: &str = "delegated_txn";
-    match run_delegated_txn(endpoint).await {
+    match run_delegated_txn(server).await {
         Ok(outcome) => outcome,
         Err(e) => ScenarioOutcome::fail(NAME, format!("sdk error: {e}")),
     }
 }
 
-async fn run_delegated_txn(endpoint: SocketAddr) -> Result<ScenarioOutcome, HarnessError> {
+async fn run_delegated_txn(server: &ServerHandle) -> Result<ScenarioOutcome, HarnessError> {
     const NAME: &str = "delegated_txn";
 
     // A single trusted service principal: ACT_AS grant + STANDARD_SPACE, with a
@@ -108,13 +105,8 @@ async fn run_delegated_txn(endpoint: SocketAddr) -> Result<ScenarioOutcome, Harn
     let marker = format!("delegated-txn-{salt}");
     let text = format!("{marker}: the pager code is 8080");
 
-    if let Some(registrar) = CredentialRegistrar::from_env(endpoint)? {
-        let tenant_minter =
-            KeyMinter::from_external_env(endpoint).with_namespace(delegated_ns.as_str());
-        registrar.register(&tenant_minter).await?;
-    }
-
-    let minter = KeyMinter::from_external_env(endpoint);
+    let minter = server.key_minter();
+    server.namespace_minter(delegated_ns.as_str()).await?;
     let token = minter
         .mint_with_may_act(
             svc_space,
@@ -122,14 +114,15 @@ async fn run_delegated_txn(endpoint: SocketAddr) -> Result<ScenarioOutcome, Harn
             std::slice::from_ref(&delegated_ns),
         )
         .await?;
-    let h = BrainEvalHarness::connect_with_token(endpoint, svc_space, token).await?;
+    let h = BrainEvalHarness::connect_with_token(server.endpoint(), svc_space, token).await?;
     let delegated = ActAs {
         namespace: delegated_ns,
         // 0.4 renamed this and changed its meaning: `space` is a structured,
         // opaque selector the server derives the 16-byte storage id from at
         // ingress, not a pre-derived id. The value here was already a string.
         space: delegated_space,
-        grant: 0,
+        // The delegated BEGIN requires ENCODE and the delegated visibility check requires RECALL.
+        grant: permissions::ENCODE | permissions::RECALL,
         subject: String::new(),
     };
 
@@ -143,11 +136,11 @@ async fn run_delegated_txn(endpoint: SocketAddr) -> Result<ScenarioOutcome, Harn
         })
         .await?;
 
-    // Buffer a write (the encode runs as the connection's own identity — the
-    // delegation fixed at begin steers where the commit lands), then COMMIT
-    // (which carries no act_as of its own).
+    // The selector routes ENCODE to the shard where BEGIN opened the transaction.
+    // COMMIT carries only the transaction ID.
     let mut enc = EncodeBuilder::new(text.as_str()).wait_derived().build();
     enc.txn_id = Some(txn_id);
+    enc.act_as = Some(delegated.clone());
     let mem = h.client().encode(&enc).await?.memory_id;
     h.client().txn_commit(&TxnCommitRequest { txn_id }).await?;
 

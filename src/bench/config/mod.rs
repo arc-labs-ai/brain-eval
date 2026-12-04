@@ -31,6 +31,7 @@ use crate::client::auth::{
     ENV_NAMESPACE,
 };
 use crate::client::clamp_top_k;
+use crate::client::server::ServerHandle;
 
 use env::ENV_RETRIEVAL_ONLY;
 
@@ -41,6 +42,7 @@ pub struct RunConfig {
     pub arms: Vec<EvalArm>,
     /// Brain-server endpoint the harness connects to.
     pub endpoint: SocketAddr,
+    drain_metrics_port: Option<u16>,
     /// Cap question count (smoke runs). `None` = run all.
     pub max_questions: Option<usize>,
     /// Safety cap on returned set members / episodic hits per RECALL —
@@ -113,10 +115,9 @@ pub struct RunConfig {
     /// conversation's haystack is ingested). `None` runs every
     /// conversation. `BRAIN_EVAL_ONLY_CONVERSATION`.
     pub only_conversation: Option<String>,
-    /// When true, after each conversation's drain barrier completes,
-    /// enumerate that conversation's memories via `MEMORY_LIST` on the same
-    /// authenticated space, print a summary, and assert the listed count is
-    /// > 0. `BRAIN_EVAL_VERIFY_MEMORY_LIST`.
+    /// After the ingest pass, enumerate each conversation's stored memories
+    /// on its authenticated space with `MEMORY_LIST`. Skip the scored read
+    /// pass. `BRAIN_EVAL_VERIFY_MEMORY_LIST`.
     pub verify_memory_list: bool,
     /// How many conversations the runner drives at once.
     ///
@@ -200,6 +201,7 @@ impl RunConfig {
         Self {
             arms: parse_arms(std::env::var("BRAIN_EVAL_ARMS").ok().as_deref()),
             endpoint,
+            drain_metrics_port: drain_metrics_port_from_env(),
             max_questions: None,
             max_results: 100,
             retrieval_only: std::env::var(ENV_RETRIEVAL_ONLY)
@@ -233,12 +235,42 @@ impl RunConfig {
         }
     }
 
+    /// Build a runner against a server whose endpoint and credentials are known.
+    #[must_use]
+    pub fn for_server(server: &ServerHandle) -> Self {
+        Self::default_for(server.endpoint()).bind_server(server)
+    }
+
+    fn bind_server(mut self, server: &ServerHandle) -> Self {
+        let (port, secret) = server.admin_settings();
+        self.admin_port = port;
+        self.admin_secret = (!secret.is_empty()).then_some(secret);
+        self.namespace = server.namespace().to_owned();
+        if server.is_docker_backed() || self.drain_metrics_port.is_none() {
+            self.drain_metrics_port = Some(server.metrics_endpoint().port());
+        }
+        self
+    }
+
+    /// The metrics address used to settle writes and capture extraction health.
+    #[must_use]
+    pub fn drain_metrics(&self) -> SocketAddr {
+        SocketAddr::new(
+            self.endpoint.ip(),
+            self.drain_metrics_port
+                .unwrap_or(crate::client::DEFAULT_METRICS_PORT),
+        )
+    }
+
     /// A [`KeyMinter`] for this run's endpoint, namespace, and admin plane.
     /// Used to mint per-space data-plane keys before connecting.
     #[must_use]
     pub fn key_minter(&self) -> KeyMinter {
         KeyMinter::new(
-            format!("http://{}:{}", self.endpoint.ip(), self.admin_port),
+            format!(
+                "http://{}",
+                SocketAddr::new(self.endpoint.ip(), self.admin_port)
+            ),
             self.admin_secret.clone().unwrap_or_default(),
             self.namespace.clone(),
         )
@@ -357,6 +389,7 @@ impl RunConfig {
         Ok(Self {
             arms: parse_arms(std::env::var("BRAIN_EVAL_ARMS").ok().as_deref()),
             endpoint,
+            drain_metrics_port: drain_metrics_port_from_env(),
             max_questions,
             max_results,
             retrieval_only: std::env::var(ENV_RETRIEVAL_ONLY)
@@ -465,6 +498,12 @@ impl RunConfig {
     }
 }
 
+fn drain_metrics_port_from_env() -> Option<u16> {
+    std::env::var("BRAIN_EVAL_DRAIN_ADMIN_PORT")
+        .ok()
+        .and_then(|value| value.parse::<u16>().ok())
+}
+
 #[cfg(test)]
 mod tests {
     use super::RunConfig;
@@ -473,6 +512,33 @@ mod tests {
     fn default_top_k_is_the_formal_leaderboard_cap() {
         let endpoint = "127.0.0.1:8080".parse().expect("endpoint");
         assert_eq!(RunConfig::default_for(endpoint).max_results, 100);
+    }
+
+    #[test]
+    fn drain_metrics_follow_the_selected_endpoint_host() {
+        let mut config = RunConfig::default_for("127.0.0.1:8080".parse().unwrap());
+        config.drain_metrics_port = Some(19091);
+        let config = config.with_endpoint("[::1]:28080".parse().unwrap());
+        assert_eq!(config.drain_metrics(), "[::1]:19091".parse().unwrap());
+    }
+
+    #[test]
+    fn external_server_binding_preserves_an_explicit_drain_port() {
+        let endpoint = "127.0.0.1:8080".parse().unwrap();
+        let server = super::ServerHandle::external(endpoint);
+        let mut config = RunConfig::default_for(endpoint);
+        config.drain_metrics_port = None;
+        assert_eq!(
+            config.clone().bind_server(&server).drain_metrics(),
+            server.metrics_endpoint()
+        );
+
+        let override_port = server.metrics_endpoint().port() ^ 1;
+        config.drain_metrics_port = Some(override_port);
+        assert_eq!(
+            config.bind_server(&server).drain_metrics().port(),
+            override_port
+        );
     }
 
     /// The default run repeats, so an operator who changes nothing still gets

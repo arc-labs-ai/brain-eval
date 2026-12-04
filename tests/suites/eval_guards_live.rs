@@ -39,26 +39,23 @@ fn retrieval_at_1(stats: Option<&RetrievalStats>) -> f64 {
 /// Wrong retrieved evidence must collapse the retrieval signal to the
 /// no-memory floor; otherwise the benchmark can reward irrelevant context.
 #[tokio::test]
-#[ignore = "requires a running brain-server; set BRAIN_EVAL_ENDPOINT and BRAIN_EVAL_ARMS"]
+#[ignore = "requires an external brain-server or Docker fallback with the model volume and both provider keys"]
 async fn shuffled_retrieval_is_at_floor_and_below_measured() {
     let server = ServerHandle::from_env_or_docker(server_opts("mutation", 38110, 39210, 39220))
         .await
         .expect("server should be reachable (external) or boot and become healthy (docker)");
-    let endpoint = server.endpoint();
-
-    let mut config = RunConfig::from_env(endpoint).expect("BRAIN_EVAL_* configuration is valid");
+    let mut config = RunConfig::for_server(&server);
     config.retrieval_only = true;
     config.max_questions = Some(12);
     config.repetitions = 1;
     config.concurrency = 1;
     config.reporters.clear();
-    assert!(
-        config.arms.contains(&EvalArm::Measured)
-            && config.arms.contains(&EvalArm::None)
-            && config.arms.contains(&EvalArm::Oracle)
-            && config.arms.contains(&EvalArm::Shuffled),
-        "set BRAIN_EVAL_ARMS=measured,none,oracle,shuffled so all retrieval controls run"
-    );
+    config.arms = vec![
+        EvalArm::Measured,
+        EvalArm::None,
+        EvalArm::Oracle,
+        EvalArm::Shuffled,
+    ];
 
     let report = EvalRunner::new(config, smoke_competitor_baselines)
         .run(&SmokeBenchmark)

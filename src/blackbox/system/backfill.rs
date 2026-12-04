@@ -5,7 +5,7 @@
 //! extractor tiers over already-stored memories (e.g. after a new extractor is
 //! registered), checkpointing its progress so it can resume. It is driven from
 //! the operator admin HTTP plane — never a wire opcode — so this scenario
-//! drives it with the bare-HTTP [`AdminClient`], exactly like the audit and
+//! drives it with the bare-HTTP [`AdminClient`](crate::client::admin::AdminClient), exactly like the audit and
 //! rebuild scenarios:
 //!
 //! - `POST /v1/backfill?all&extractors=<id>` starts a backfill across every
@@ -18,15 +18,14 @@
 //! Two negative checks assert the route validates its inputs: a start with no
 //! `extractors` list is a `400`, and a cancel of a non-hex id is a `400`.
 
-use std::net::SocketAddr;
-
 use brain_db_sdk::EncodeBuilder;
 
 use super::support::snippet;
 use super::ScenarioOutcome;
 use crate::blackbox::marker::hex16;
-use crate::client::admin::{AdminClient, AdminError};
-use crate::client::harness::{BrainEvalHarness, HarnessError};
+use crate::client::admin::AdminError;
+use crate::client::harness::HarnessError;
+use crate::client::server::ServerHandle;
 
 const NAME: &str = "resumable_backfill";
 
@@ -50,15 +49,15 @@ enum BackfillScenarioError {
 
 /// Seed a few memories, then start / observe / cancel an extraction backfill
 /// through the admin plane and assert the route's input validation.
-pub async fn resumable_backfill(endpoint: SocketAddr) -> ScenarioOutcome {
-    match run(endpoint).await {
+pub async fn resumable_backfill(server: &ServerHandle) -> ScenarioOutcome {
+    match run(server).await {
         Ok(o) => o,
         Err(e) => ScenarioOutcome::fail(NAME, format!("{e}")),
     }
 }
 
-async fn run(endpoint: SocketAddr) -> Result<ScenarioOutcome, BackfillScenarioError> {
-    let admin = AdminClient::from_external_env(endpoint);
+async fn run(server: &ServerHandle) -> Result<ScenarioOutcome, BackfillScenarioError> {
+    let admin = server.admin_client();
     if !admin.has_secret() {
         return Ok(ScenarioOutcome::fail(
             NAME,
@@ -67,7 +66,7 @@ async fn run(endpoint: SocketAddr) -> Result<ScenarioOutcome, BackfillScenarioEr
         ));
     }
 
-    let h = BrainEvalHarness::connect(endpoint).await?;
+    let h = server.connect().await?;
     let marker = format!("backfill-marker-{}", hex16(h.space_id()));
 
     // Seed a handful of memories so the backfill has stored content to

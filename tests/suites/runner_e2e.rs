@@ -1,11 +1,17 @@
-//! End-to-end test of the full `EvalRunner` against a real running
-//! `brain-server`. Ignored by default — requires `BRAIN_EVAL_ENDPOINT`
-//! to point at a live server. Run with:
+//! End-to-end test of the full `EvalRunner` against a live `brain-server`.
+//! External mode uses `BRAIN_EVAL_ENDPOINT` and a matching admin bearer
+//! secret:
 //!
 //! ```bash
 //! BRAIN_EVAL_ENDPOINT=127.0.0.1:9090 \
-//!   cargo test --test runner_e2e -- --ignored --nocapture
+//! BRAIN_EVAL_ADMIN_SECRET=dev-admin-token \
+//! BRAIN_EVAL_ADMIN_PORT=9092 \
+//!   cargo test -p brain-eval --test all suites::runner_e2e:: -- --ignored --nocapture
 //! ```
+//!
+//! With `BRAIN_EVAL_ENDPOINT` unset, the suite boots `brain:latest`.
+//! Docker mode requires Docker, the image, the `brain-models` volume,
+//! `BRAIN_EMBED_OPENAI_KEY`, and `BRAIN__LLM__API_KEY`.
 //!
 //! Unlike `basic_e2e` (which drives the harness directly), this runs
 //! the complete runner: load → group → ingest-once → recall →
@@ -24,15 +30,7 @@ use brain_eval::bench::datasets::smoke::SmokeBenchmark;
 use brain_eval::bench::report::smoke_competitor_baselines;
 use brain_eval::bench::{EvalRunner, ReporterKind, RunConfig};
 
-/// Attach to `BRAIN_EVAL_ENDPOINT` when the operator set one, otherwise boot
-/// a throwaway `brain:<tag>` container for this suite.
-///
-/// This used to return `Option` and the test returned early when it was
-/// `None` — which reported a PASS without contacting a server at all. A suite
-/// that goes green having exercised nothing is worse than one that fails:
-/// it hides every regression it was written to catch. Booting is the same
-/// path the other live suites take, so "no endpoint configured" is now a
-/// slower run rather than a silent skip.
+/// Container defaults for Docker mode.
 fn server_opts() -> DockerServerOpts {
     DockerServerOpts {
         container_name: "brain-eval-runner".to_string(),
@@ -45,14 +43,14 @@ fn server_opts() -> DockerServerOpts {
 }
 
 #[tokio::test(flavor = "current_thread")]
-#[ignore = "requires a running brain-server; set BRAIN_EVAL_ENDPOINT"]
+#[ignore = "external mode requires BRAIN_EVAL_ENDPOINT and its admin secret; Docker mode requires brain:latest, brain-models, and both provider keys"]
 async fn smoke_benchmark_runs_against_live_server() {
     let server = ServerHandle::from_env_or_docker(server_opts())
         .await
         .expect("server should be reachable (external) or boot and become healthy (docker)");
     let addr = server.endpoint();
 
-    let mut config = RunConfig::default_for(addr);
+    let mut config = RunConfig::for_server(&server);
     // No report files written during the test.
     config.reporters = Vec::<ReporterKind>::new();
 

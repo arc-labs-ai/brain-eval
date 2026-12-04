@@ -15,13 +15,16 @@
 //! This keeps the scaffolds runnable and honest without polluting the
 //! acceptance gate in `typed_graph_live` / `typed_graph_external`.
 //!
-//! Runs against an already-running server (same env as `typed_graph_external`):
+//! Set `BRAIN_EVAL_ENDPOINT` and the matching admin settings to attach to a
+//! running server. With the endpoint unset, this test boots a disposable
+//! `brain:latest` container and requires Docker, the `brain-models` volume,
+//! `BRAIN_EMBED_OPENAI_KEY` and `BRAIN__LLM__API_KEY`.
 //!
 //! ```bash
 //! BRAIN_EVAL_ENDPOINT=127.0.0.1:9090 \
 //! BRAIN_EVAL_ADMIN_SECRET=dev-admin-token \
 //! BRAIN_EVAL_ADMIN_PORT=9092 \
-//!   cargo test --test typed_graph_scaffolds -- --ignored --nocapture
+//!   cargo test -p brain-eval --test all suites::typed_graph_scaffolds:: -- --ignored --nocapture
 //! ```
 
 #![cfg(not(miri))]
@@ -32,16 +35,7 @@ use brain_eval::client::server::{DockerServerOpts, ServerHandle};
 
 use brain_eval::blackbox::system::run_typed_graph_scaffolds;
 
-/// The data-plane endpoint to test against. `None` (unset) skips.
-/// Attach to `BRAIN_EVAL_ENDPOINT` when the operator set one, otherwise boot
-/// a throwaway `brain:<tag>` container for this suite.
-///
-/// This used to return `Option` and the test returned early when it was
-/// `None` — which reported a PASS without contacting a server at all. A suite
-/// that goes green having exercised nothing is worse than one that fails:
-/// it hides every regression it was written to catch. Booting is the same
-/// path the other live suites take, so "no endpoint configured" is now a
-/// slower run rather than a silent skip.
+/// Ports and startup timeout for the Docker fallback.
 fn server_opts() -> DockerServerOpts {
     DockerServerOpts {
         container_name: "brain-eval-tg-scaffold".to_string(),
@@ -54,14 +48,13 @@ fn server_opts() -> DockerServerOpts {
 }
 
 #[tokio::test]
-#[ignore = "requires a running brain-server; set BRAIN_EVAL_ENDPOINT"]
+#[ignore = "live test with BRAIN_EVAL_ENDPOINT or Docker fallback (see module docs)"]
 async fn typed_graph_scaffolds_observe() {
     let server = ServerHandle::from_env_or_docker(server_opts())
         .await
         .expect("server should be reachable (external) or boot and become healthy (docker)");
-    let addr = server.endpoint();
 
-    let outcomes = run_typed_graph_scaffolds(addr).await;
+    let outcomes = run_typed_graph_scaffolds(&server).await;
     assert!(!outcomes.is_empty(), "expected scaffolds to run");
 
     // A non-advisory failure = a broken safe invariant; advisory outcomes are

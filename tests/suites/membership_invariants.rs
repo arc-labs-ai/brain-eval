@@ -4,12 +4,17 @@
 //! not which specific questions must pass, so a change that games one dataset
 //! cannot satisfy them.
 //!
-//! Live: needs a running brain-server (semantic-only is cleanest — no async
-//! extraction mutating results between reads). `#[ignore]`d; run with:
+//! Set `BRAIN_EVAL_ENDPOINT` and the matching admin settings to attach to a
+//! running server. With the endpoint unset, each test boots a disposable
+//! `brain:<tag>` container and requires Docker, the `brain-models` volume,
+//! `BRAIN_EMBED_OPENAI_KEY` and `BRAIN__LLM__API_KEY`. The image tag is
+//! `BRAIN_EVAL_IMAGE_TAG` (default `latest`).
 //!
 //! ```bash
 //! BRAIN_EVAL_ENDPOINT=127.0.0.1:18080 \
-//!   cargo test --test membership_invariants -- --ignored --nocapture
+//! BRAIN_EVAL_ADMIN_SECRET=dev-admin-token \
+//! BRAIN_EVAL_ADMIN_PORT=9092 \
+//!   cargo test -p brain-eval --test all suites::membership_invariants:: -- --ignored --nocapture --test-threads=1
 //! ```
 
 use std::collections::BTreeSet;
@@ -20,20 +25,7 @@ use brain_eval::client::harness::BrainEvalHarness;
 use brain_eval::client::server::{DockerServerOpts, ServerHandle};
 use brain_eval::client::turn::TurnRecord;
 
-/// Boot a throwaway server for one test — or attach to the operator's, when
-/// `BRAIN_EVAL_ENDPOINT` is set.
-///
-/// These four used to call `BrainEvalHarness::connect(endpoint())`, which
-/// assumes a server is already listening on `127.0.0.1:18080` and mints
-/// against `BRAIN_EVAL_ADMIN_SECRET`. Nothing in CI provides either, so all
-/// four failed in under 20ms with `Mint(NoSecret)` — before asserting
-/// anything about membership. Every other live test boots its own container,
-/// which is the documented contract for the suite: "Every `#[ignore]` live
-/// test boots its own full-stack container (distinct ports / names /
-/// volumes) and cleans up after itself."
-///
-/// `from_env_or_docker` keeps the operator's escape hatch: set
-/// `BRAIN_EVAL_ENDPOINT` and it attaches instead of booting.
+/// Resolve a server for one test with distinct ports on the Docker path.
 async fn server_for(
     name: &str,
     data_port: u16,
@@ -107,7 +99,7 @@ async fn recall_settled(
 
 /// INVARIANT 1 — DETERMINISM: same store + same query → identical answer set.
 #[tokio::test]
-#[ignore]
+#[ignore = "live test with BRAIN_EVAL_ENDPOINT or Docker fallback (see module docs)"]
 async fn determinism_same_query_same_set() {
     let server = server_for("determinism", 38090, 39100, 39110).await;
     let h = harness_on(&server).await;
@@ -139,7 +131,7 @@ async fn determinism_same_query_same_set() {
 /// INVARIANT 2 — MONOTONE RECALL: a distinctive stored fact is returned for a
 /// query that asks for it, even amid unrelated distractors.
 #[tokio::test]
-#[ignore]
+#[ignore = "live test with BRAIN_EVAL_ENDPOINT or Docker fallback (see module docs)"]
 async fn monotone_recall_distinctive_fact() {
     let server = server_for("monotone", 38091, 39101, 39111).await;
     let h = harness_on(&server).await;
@@ -164,7 +156,7 @@ async fn monotone_recall_distinctive_fact() {
 /// drop the answer to an unrelated query. Two isolated spaces: base vs
 /// base+noise; the gold memory must surface in both.
 #[tokio::test]
-#[ignore]
+#[ignore = "live test with BRAIN_EVAL_ENDPOINT or Docker fallback (see module docs)"]
 async fn irrelevance_insensitivity() {
     let base = [
         "Ingrid defended her dissertation on glacier dynamics in Tromsø.",
@@ -203,9 +195,10 @@ async fn irrelevance_insensitivity() {
 }
 
 /// INVARIANT 4 (diagnostic) — ABSTENTION: a query with no supporting memory
-/// should not commit to a confident Single. May surface floor miscalibration.
+/// must avoid a confident single answer. `AnswerKind::Single` includes
+/// scalar replies.
 #[tokio::test]
-#[ignore]
+#[ignore = "live test with BRAIN_EVAL_ENDPOINT or Docker fallback (see module docs)"]
 async fn abstention_on_unsupported_query() {
     let server = server_for("abstention", 38093, 39103, 39113).await;
     let h = harness_on(&server).await;
@@ -235,6 +228,6 @@ async fn abstention_on_unsupported_query() {
     );
     assert!(
         kind != AnswerKind::Single,
-        "an unsupported query must not commit to a confident Single"
+        "an unsupported query must avoid a confident single answer, including scalar replies"
     );
 }

@@ -10,6 +10,7 @@ use super::auth::{KeyMinter, MintError, Secret};
 const ENV_API_KEY: &str = "BRAIN__LLM__API_KEY";
 const ENV_MODEL: &str = "BRAIN__LLM__MODEL";
 const DEFAULT_MODEL: &str = "gpt-4o-mini";
+const ENV_CREDENTIAL_PORT: &str = "BRAIN_EVAL_CREDENTIAL_PORT";
 
 /// Provider dialect selected by the configured model identifier.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -60,7 +61,7 @@ pub enum CredentialError {
     #[error("{ENV_API_KEY} must be UTF-8 and at least 8 bytes with no surrounding whitespace")]
     InvalidKey,
     /// The published relay port cannot be used.
-    #[error("BRAIN_EVAL_CREDENTIAL_PORT must be a nonzero TCP port")]
+    #[error("{ENV_CREDENTIAL_PORT} must be a nonzero TCP port")]
     InvalidPort,
     /// The admin plane did not mint a namespace key.
     #[error("could not mint a namespace credential registration key: {0}")]
@@ -138,7 +139,7 @@ pub struct CredentialRegistrar {
 
 impl CredentialRegistrar {
     /// Environment variable carrying the Docker harness relay's published port.
-    pub const ENV_CREDENTIAL_PORT: &str = "BRAIN_EVAL_CREDENTIAL_PORT";
+    pub const ENV_CREDENTIAL_PORT: &str = ENV_CREDENTIAL_PORT;
 
     /// Pair the relay endpoint with a validated credential.
     pub fn new(endpoint: SocketAddr, credential: NamespaceLlmCredential) -> Self {
@@ -146,6 +147,12 @@ impl CredentialRegistrar {
             endpoint,
             credential,
         }
+    }
+
+    /// The published credential relay endpoint.
+    #[must_use]
+    pub fn endpoint(&self) -> SocketAddr {
+        self.endpoint
     }
 
     /// Resolve the relay on the data endpoint's host when its port is published.

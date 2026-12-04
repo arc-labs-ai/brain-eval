@@ -59,7 +59,7 @@ async fn run_restart_recovery(
         crate::blackbox::marker::hex16(space_id)
     );
 
-    {
+    let written = async {
         let h =
             BrainEvalHarness::connect_minted(&server1.key_minter(), server1.endpoint(), space_id)
                 .await
@@ -72,11 +72,13 @@ async fn run_restart_recovery(
                 .await
                 .map_err(|e| format!("encode #{i}: {e}"))?;
         }
-        h.close().await.map_err(|e| format!("close #1: {e}"))?;
+        h.close().await.map_err(|e| format!("close #1: {e}"))
     }
+    .await;
 
     // --- kill the container, keep the volume --------------------------
     server1.stop().await;
+    written?;
     // Brief settle so docker fully releases the port mapping before re-bind.
     tokio::time::sleep(Duration::from_secs(1)).await;
 
@@ -85,7 +87,7 @@ async fn run_restart_recovery(
         .await
         .map_err(|e| format!("restart boot: {e}"))?;
 
-    let recovered = {
+    let recovered = async {
         let h =
             BrainEvalHarness::connect_minted(&server2.key_minter(), server2.endpoint(), space_id)
                 .await
@@ -100,10 +102,12 @@ async fn run_restart_recovery(
             .map_err(|e| format!("memory list after restart: {e}"))?
             .len();
         h.close().await.map_err(|e| format!("close #2: {e}"))?;
-        hits
-    };
+        Ok::<_, String>(hits)
+    }
+    .await;
 
     server2.stop().await;
+    let recovered = recovered?;
 
     if recovered >= N {
         Ok(ScenarioOutcome::pass(
@@ -165,7 +169,7 @@ async fn run_graceful_drain(
 
     let space_id = brain_db_sdk::new_id();
     let marker = format!("drain-marker-{}", crate::blackbox::marker::hex16(space_id));
-    {
+    let written = async {
         let h =
             BrainEvalHarness::connect_minted(&server1.key_minter(), server1.endpoint(), space_id)
                 .await
@@ -179,7 +183,12 @@ async fn run_graceful_drain(
                 .await
                 .map_err(|e| format!("encode #{i}: {e}"))?;
         }
-        h.close().await.map_err(|e| format!("close #1: {e}"))?;
+        h.close().await.map_err(|e| format!("close #1: {e}"))
+    }
+    .await;
+    if let Err(error) = written {
+        server1.stop().await;
+        return Err(error);
     }
 
     // Graceful stop (SIGTERM + drain window), not a kill.
@@ -192,7 +201,7 @@ async fn run_graceful_drain(
 
     // First read immediately after reboot: if the drain flushed derivation,
     // everything is recallable now with no settle.
-    let (immediate, settled) = {
+    let recovered = async {
         let h =
             BrainEvalHarness::connect_minted(&server2.key_minter(), server2.endpoint(), space_id)
                 .await
@@ -216,10 +225,12 @@ async fn run_graceful_drain(
             .map_err(|e| format!("recall after settle: {e}"))?;
         let settled = count(&second);
         h.close().await.map_err(|e| format!("close #2: {e}"))?;
-        (immediate, settled)
-    };
+        Ok::<_, String>((immediate, settled))
+    }
+    .await;
 
     server2.stop().await;
+    let (immediate, settled) = recovered?;
 
     // Safe invariant: no data loss after a graceful stop.
     if settled < N {

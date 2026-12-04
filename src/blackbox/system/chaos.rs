@@ -75,30 +75,39 @@ async fn run(opts: DockerServerOpts, _volume: &str) -> Result<ScenarioOutcome, S
             .await
             .map_err(|e| format!("cycle {cycle}: boot: {e}"))?;
 
-        // Mint this boot's data-plane key for the single space. The admin
-        // plane is fresh each boot, so we re-mint after every restart.
-        let token = server
-            .key_minter()
-            .mint(space_id)
-            .await
-            .map_err(|e| format!("cycle {cycle}: mint: {e}"))?;
-
-        // Recovery check: every ACK from prior cycles must still be present.
-        if !acked.is_empty() {
-            let survived = count_survivors(server.endpoint(), &token, &marker, &acked)
+        let pre_write = async {
+            let token = server
+                .key_minter()
+                .mint(space_id)
                 .await
-                .map_err(|e| format!("cycle {cycle}: post-restart verify: {e}"))?;
-            if survived != acked.len() {
+                .map_err(|e| format!("cycle {cycle}: mint: {e}"))?;
+            let survived = if acked.is_empty() {
+                0
+            } else {
+                count_survivors(server.endpoint(), &token, &marker, &acked)
+                    .await
+                    .map_err(|e| format!("cycle {cycle}: post-restart verify: {e}"))?
+            };
+            Ok::<_, String>((token, survived))
+        }
+        .await;
+        let (token, survived) = match pre_write {
+            Ok(value) => value,
+            Err(error) => {
                 server.stop().await;
-                return Ok(ScenarioOutcome::fail(
-                    NAME,
-                    format!(
-                        "data loss after restart (entering cycle {cycle}): {survived}/{} ACKed \
-                         writes survived",
-                        acked.len()
-                    ),
-                ));
+                return Err(error);
             }
+        };
+        if survived != acked.len() {
+            server.stop().await;
+            return Ok(ScenarioOutcome::fail(
+                NAME,
+                format!(
+                    "data loss after restart (entering cycle {cycle}): {survived}/{} ACKed \
+                     writes survived",
+                    acked.len()
+                ),
+            ));
         }
 
         // Write a fresh batch in a spawned task; SIGKILL mid-stream.
@@ -127,15 +136,19 @@ async fn run(opts: DockerServerOpts, _volume: &str) -> Result<ScenarioOutcome, S
     let server = ServerHandle::start_docker(opts.clone())
         .await
         .map_err(|e| format!("final boot: {e}"))?;
-    let token = server
-        .key_minter()
-        .mint(space_id)
-        .await
-        .map_err(|e| format!("final mint: {e}"))?;
-    let survived = count_survivors(server.endpoint(), &token, &marker, &acked)
-        .await
-        .map_err(|e| format!("final verify: {e}"))?;
+    let survived = async {
+        let token = server
+            .key_minter()
+            .mint(space_id)
+            .await
+            .map_err(|e| format!("final mint: {e}"))?;
+        count_survivors(server.endpoint(), &token, &marker, &acked)
+            .await
+            .map_err(|e| format!("final verify: {e}"))
+    }
+    .await;
     server.stop().await;
+    let survived = survived?;
 
     if survived == acked.len() {
         Ok(ScenarioOutcome::pass(

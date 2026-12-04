@@ -28,36 +28,38 @@ pub fn select_instances(instances: &[EvalInstance], config: &RunConfig) -> Vec<E
     }
 }
 
+fn ingest_estimate_population(instances: &[EvalInstance]) -> (usize, Option<usize>) {
+    use std::collections::BTreeMap;
+
+    let mut conversations = BTreeMap::new();
+    for instance in instances {
+        let key = instance
+            .conversation_id
+            .as_deref()
+            .unwrap_or(&instance.question_id);
+        conversations.entry(key).or_insert(instance);
+    }
+    let has_turn_information = conversations
+        .values()
+        .all(|instance| !instance.sessions.is_empty());
+    let memories = has_turn_information.then(|| {
+        conversations
+            .values()
+            .flat_map(|instance| instance.sessions.iter())
+            .flat_map(|session| &session.turns)
+            .filter(|turn| turn.is_encode_eligible())
+            .count()
+    });
+    (conversations.len(), memories)
+}
+
 /// Print a compact, non-interactive estimate before the runner starts work.
 pub fn print_cost_preface(
     full_instance_count: usize,
     instances: &[EvalInstance],
     config: &RunConfig,
 ) {
-    use std::collections::BTreeMap;
-
-    let mut conversations: BTreeMap<String, &EvalInstance> = BTreeMap::new();
-    for instance in instances {
-        let key = instance
-            .conversation_id
-            .clone()
-            .unwrap_or_else(|| instance.question_id.clone());
-        conversations.entry(key).or_insert(instance);
-    }
-    let turn_counts: Vec<usize> = conversations
-        .values()
-        .map(|instance| {
-            instance
-                .sessions
-                .iter()
-                .map(|session| session.turns.len())
-                .sum()
-        })
-        .collect();
-    let has_turn_information = conversations
-        .values()
-        .all(|instance| !instance.sessions.is_empty());
-    let memories = has_turn_information.then(|| turn_counts.iter().sum::<usize>());
+    let (conversations, memories) = ingest_estimate_population(instances);
     let fraction = if full_instance_count == 0 {
         0.0
     } else {
@@ -72,47 +74,36 @@ pub fn print_cost_preface(
     );
     match memories {
         Some(count) => {
-            let estimate = estimate_ingest_minutes(
-                count,
-                conversations.len(),
-                config.concurrency,
-            );
+            let estimate = estimate_ingest_minutes(count, conversations, config.concurrency);
             match estimate {
                 Some(minutes) => println!(
                     "    ingest    : {count} memories, {} conversations, wait={} — estimated {minutes:.1} min (estimate; measured ceiling {MEASURED_INGEST_THROUGHPUT_MEMORIES_PER_MINUTE:.0} memories/min)",
-                    conversations.len(),
+                    conversations,
                     config.ingest_wait.id()
                 ),
                 None => println!(
                     "    ingest    : {count} memories, {} conversations, wait={} — duration unavailable",
-                    conversations.len(),
+                    conversations,
                     config.ingest_wait.id()
                 ),
             }
         }
         None => println!(
             "    ingest    : turn information unavailable, {} conversations, wait={} — duration omitted",
-            conversations.len(),
+            conversations,
             config.ingest_wait.id()
         ),
     }
 
-    let read_multiplier = instances.len() * config.repetitions * config.arms.len();
-    let llm_calls = if config.retrieval_only {
-        (0, 0, 0)
+    let (read_calls, read_mode) = if config.verify_memory_list {
+        (0, " (memory-list verification)")
+    } else if config.retrieval_only {
+        (0, " (retrieval-only)")
     } else {
-        (read_multiplier, read_multiplier, read_multiplier)
+        (instances.len() * config.repetitions * config.arms.len(), "")
     };
     println!(
-        "    read LLM  : synthesis {}, answer judge {}, support judge {}{}",
-        llm_calls.0,
-        llm_calls.1,
-        llm_calls.2,
-        if config.retrieval_only {
-            " (retrieval-only)"
-        } else {
-            ""
-        }
+        "    read LLM  : synthesis {read_calls}, answer judge {read_calls}, support judge {read_calls}{read_mode}",
     );
     let full_trace = std::env::var("BRAIN_EVAL_FULL_TRACE")
         .ok()
@@ -238,6 +229,8 @@ pub const USAGE: &str =
          file-backed benchmarks read their dataset from BRAIN_EVAL_DATASETS_DIR,\n\
          or from ~/brain-eval-datasets when it is unset. Every command resolves it\n\
          the same way and prints the directory it used.\n\
+         --verify-memory-list (or BRAIN_EVAL_VERIFY_MEMORY_LIST=1) enables a list-only\n\
+         diagnostic that skips per-question retrieval and grading.\n\
          \n\
          system commands:\n\
          \x20 probe [bench]   stage-by-stage want-vs-got; connects to an existing server by default\n\
@@ -251,8 +244,10 @@ pub const USAGE: &str =
          \x20 reclaim-latency open-loop recall and encode latency during reclaim (see --help)\n\
          \x20 acceptance      v1.0 acceptance suite (latency/throughput/recall/scenarios)\n\
          \x20                 --full (alias --scale) runs the reference-scale config\n\
-         \x20                 (1M memories; adds the storage-footprint + chaos gates)\n\
-         \x20                 BRAIN_EVAL_RESTART_RECOVERY=1 adds the restart-recovery gate\n\
+         \x20                 (1M memories with restart-recovery, storage-footprint, and chaos gates)\n\
+         \x20                 BRAIN_EVAL_RESTART_RECOVERY=1 adds restart-recovery to the smoke config\n\
+         \x20                 the container gates need Docker, brain:latest, the brain-models volume,\n\
+         \x20                 BRAIN_EMBED_OPENAI_KEY, and BRAIN__LLM__API_KEY\n\
          \x20 soak            sustained workload + drift sampling (BRAIN_EVAL_SOAK_SECS)\n\
          \x20                 default is the few-second dev-box smoke; --full (alias\n\
          \x20                 --reference) selects the 48h reference config — committed\n\
@@ -304,6 +299,45 @@ pub fn advertised_benchmarks(usage: &str) -> Vec<&str> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use brain_eval::bench::core::instance::{QuestionType, Session};
+    use brain_eval::client::turn::TurnRecord;
+
+    #[test]
+    fn ingest_estimate_counts_eligible_turns_once_per_conversation() {
+        let turn = |role: &str, content: &str| TurnRecord {
+            role: role.to_owned(),
+            content: content.to_owned(),
+            occurred_at_unix_nanos: None,
+        };
+        let first = EvalInstance {
+            question_id: "q1".to_owned(),
+            question: "What did the user say?".to_owned(),
+            answer: "first".to_owned(),
+            question_type: QuestionType::SingleHop,
+            dataset_category: None,
+            conversation_id: Some("c1".to_owned()),
+            sessions: vec![
+                Session {
+                    session_id: "s1".to_owned(),
+                    turns: vec![
+                        turn("user", "first"),
+                        turn("assistant", "assistant reply"),
+                        turn("user", " \t\n\u{2003}"),
+                    ],
+                },
+                Session {
+                    session_id: "s2".to_owned(),
+                    turns: vec![turn("system", "system message"), turn("user", "second")],
+                },
+            ]
+            .into(),
+        };
+        let second = EvalInstance {
+            question_id: "q2".to_owned(),
+            ..first.clone()
+        };
+        assert_eq!(ingest_estimate_population(&[first, second]), (1, Some(2)));
+    }
 
     #[test]
     fn the_benchmarks_block_parses_to_the_advertised_names() {
@@ -331,6 +365,8 @@ mod tests {
             USAGE.contains("BRAIN__LLM__API_KEY for mandatory namespace credential registration")
         );
         assert!(USAGE.contains("external namespaces also need registered LLM credentials"));
+        assert!(USAGE.contains("--verify-memory-list (or BRAIN_EVAL_VERIFY_MEMORY_LIST=1)"));
+        assert!(USAGE.contains("diagnostic that skips per-question retrieval and grading"));
         assert!(USAGE.contains("reclaim-latency"));
         assert!(advertised_benchmarks(USAGE).contains(&"beam"));
     }

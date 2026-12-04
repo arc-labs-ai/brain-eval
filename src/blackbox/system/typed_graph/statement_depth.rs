@@ -17,8 +17,6 @@
 //! (a stateful `Value<text>` predicate) so nothing here depends on a
 //! user-uploaded schema — the same proven shape the lifecycle scenario uses.
 
-use std::net::SocketAddr;
-
 use brain_db_sdk::new_id;
 use brain_db_sdk::wire::types::{
     EvidenceRefWire, StatementCreateRequest, StatementHistoryRequest, StatementKindWire,
@@ -29,20 +27,21 @@ use super::super::ScenarioOutcome;
 use super::make_person;
 use crate::blackbox::marker::{hex16, unix_nanos_now};
 use crate::client::harness::{BrainEvalHarness, HarnessError};
+use crate::client::server::ServerHandle;
 
 const NAME: &str = "tg_statement_depth";
 const PREDICATE: &str = "brain:behavior_tone";
 
 /// Tombstone, retract-with-grace, and history-chain checks.
-pub async fn statement_depth(endpoint: SocketAddr) -> ScenarioOutcome {
-    match run(endpoint).await {
+pub async fn statement_depth(server: &ServerHandle) -> ScenarioOutcome {
+    match run(server).await {
         Ok(o) => o,
         Err(e) => ScenarioOutcome::fail(NAME, format!("sdk error: {e}")),
     }
 }
 
-async fn run(endpoint: SocketAddr) -> Result<ScenarioOutcome, HarnessError> {
-    let h = BrainEvalHarness::connect(endpoint).await?;
+async fn run(server: &ServerHandle) -> Result<ScenarioOutcome, HarnessError> {
+    let h = server.connect().await?;
     let suffix = &hex16(h.space_id())[..12];
     let now = unix_nanos_now();
 

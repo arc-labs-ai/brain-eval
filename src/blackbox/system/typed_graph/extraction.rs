@@ -11,7 +11,6 @@
 //! (`\b([A-Z][a-z]+\s+[A-Z][a-z]+)\b`), so the probe name is built from
 //! two capitalized, run-unique tokens.
 
-use std::net::SocketAddr;
 use std::time::{Duration, Instant};
 
 use brain_db_sdk::new_id;
@@ -21,7 +20,8 @@ use brain_db_sdk::EncodeBuilder;
 use super::super::ScenarioOutcome;
 use super::PERSON_TYPE_ID;
 use crate::blackbox::marker::hex16;
-use crate::client::harness::{BrainEvalHarness, HarnessError};
+use crate::client::harness::HarnessError;
+use crate::client::server::ServerHandle;
 
 const NAME: &str = "tg_extraction_pipeline";
 /// How long to wait for the async extractor before declaring a timeout.
@@ -30,15 +30,15 @@ const MAX_WAIT: Duration = Duration::from_secs(10);
 const POLL_INTERVAL: Duration = Duration::from_millis(500);
 
 /// Encode a memory naming a person, then poll until the extractor mints it.
-pub async fn extraction_pipeline(endpoint: SocketAddr) -> ScenarioOutcome {
-    match run(endpoint).await {
+pub async fn extraction_pipeline(server: &ServerHandle) -> ScenarioOutcome {
+    match run(server).await {
         Ok(o) => o,
         Err(e) => ScenarioOutcome::fail(NAME, format!("sdk error: {e}")),
     }
 }
 
-async fn run(endpoint: SocketAddr) -> Result<ScenarioOutcome, HarnessError> {
-    let h = BrainEvalHarness::connect(endpoint).await?;
+async fn run(server: &ServerHandle) -> Result<ScenarioOutcome, HarnessError> {
+    let h = server.connect().await?;
 
     // A run-unique, two-capitalized-word name the pattern extractor will
     // match. Built from the space id so reruns don't collide and the

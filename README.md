@@ -114,8 +114,9 @@ below assumes this is set up.
   The [Docker harness](src/client/server/mod.rs) also requires
   `BRAIN__LLM__API_KEY`. It registers the key as the LLM credential for each
   eval namespace through an in-container loopback relay on one extra
-  published port. The key stays out of the container's environment and
-  launch arguments. Normal eval traffic uses the data port directly.
+  published port. If both keys share a value, `docker inspect` can still
+  show that value under the container's `BRAIN_EMBED_OPENAI_KEY`. Normal
+  eval traffic uses the data port directly.
 - **External-server runs** (you boot `brain-server` yourself and point
   `--endpoint` / `BRAIN_EVAL_ENDPOINT` at it — the common case for the
   walkthroughs below) must set:
@@ -831,18 +832,18 @@ still correct even where it no longer names a file.
 | `BRAIN_EVAL_FULL_TRACE` | _(unset = off)_ | Default OFF. An explicit truthy value (`1`/`true`/`yes`/`on`) opts in to full-trace capture in `*.run.json`: a bounded, paginated `GRAPH_FETCH` export taken once per conversation space, rather than one extraction lookup per stored memory. It costs extra server round-trips (roughly 20 for a full run instead of 5,882), so leave it off for a large run. |
 | `BRAIN_EVAL_WRITE_TRACE` | _(unset = on)_ | Default ON. Retains each encode's client issue/return timestamps, text hash, server trace timeline, and total latency in `*.run.json`; stage distributions include median, p95, failures, and timeouts. Set falsey to avoid this trace payload. |
 | `BRAIN_EVAL_STAGE_SUBSCRIBE` | _(unset = on)_ | Default ON. Opens a SUBSCRIBE stream during ingest to observe `StageCompleted` events and record fully-written timestamps. If disabled or unavailable, ingest continues and the report marks completion observation incomplete. |
-| `BRAIN_EVAL_RESTART_RECOVERY` | _(unset)_ | `1` adds the (slower, docker-booting) restart-recovery gate to `brain-eval acceptance`. |
+| `BRAIN_EVAL_RESTART_RECOVERY` | _(unset)_ | `1` enables restart-recovery for the smoke `brain-eval acceptance` configuration. `--full` already includes it. The Docker gates use `brain:latest`, the `brain-models` volume, `BRAIN_EMBED_OPENAI_KEY`, and `BRAIN__LLM__API_KEY`. |
 | `BRAIN_EVAL_SOAK_SECS` | `5` | Soak run duration for `brain-eval soak`. |
 | `BRAIN_EVAL_JUDGE_MODEL` | _(unset)_ | `live-llm` only: override the judge's model (else `BRAIN__LLM__MODEL`, else `gpt-4o-mini`). See [Judges](#judges). |
 | `BRAIN_EVAL_SYNTH_MODEL` | _(unset)_ | `live-llm` only: override the answer synthesizer's model, same fallback chain. |
-| `BRAIN__LLM__API_KEY` | _(unset)_ | Required for Docker namespace credential registration before writes, independently of `live-llm`. The harness registers it through a loopback relay; the key stays out of container environment and launch arguments. The optional judge and synthesizer also read it and fall back to heuristics without it. External servers require a registered credential for each namespace. |
+| `BRAIN__LLM__API_KEY` | _(unset)_ | Required for Docker namespace credential registration before writes, independently of `live-llm`. The harness registers it through a loopback relay. The optional judge and synthesizer also read it and fall back to heuristics without it. External servers require a registered credential for each namespace. |
 | `BRAIN__LLM__MODEL` | `gpt-4o-mini` | Model for namespace credential registration; its ID determines provider, credential kind and base URL. Also the judge/synthesizer fallback under `live-llm`. |
 | `BRAIN_EVAL_CONCURRENCY` | `8` | How many conversations the runner drives at once. One cap on connections, in-flight server requests and concurrent judge calls, so it is also the LLM rate-limit control. `1` is strictly sequential; `0` or an unparseable value reads as unset. |
 | `BRAIN_EVAL_ONLY_CONVERSATION` | _(unset = all)_ | Restrict the run to one `conversation_id`, applied before grouping so only that conversation's haystack is ingested. The `--only-conversation <id>` flag overrides it. |
-| `BRAIN_EVAL_VERIFY_MEMORY_LIST` | _(unset = off)_ | Truthy enumerates each conversation's memories over `MEMORY_LIST` after its drain barrier, prints the count, and asserts it is above zero — the check that distinguishes "retrieval found nothing" from "nothing was stored". The `--verify-memory-list` flag overrides it. |
+| `BRAIN_EVAL_VERIFY_MEMORY_LIST` | _(unset = off)_ | Truthy enables a list-only diagnostic. After ingestion, `MEMORY_LIST` enumerates each conversation's stored memories, prints their count, and checks that the count is above zero. This mode skips per-question retrieval and grading. The `--verify-memory-list` flag also enables it. |
 | `BRAIN_EVAL_METRICS_PORT` | `9091` | `/metrics` port used when resolving an external server's metrics address (the same listener `BRAIN_EVAL_DRAIN_ADMIN_PORT` names for the drain check). |
 | `BRAIN_EVAL_SELF_BOOT` | _(unset = off)_ | `brain-eval probe` only: truthy boots a throwaway `brain:latest` container instead of connecting to `BRAIN_EVAL_ENDPOINT`. Its data lives on an anonymous volume that vanishes on teardown, which is why it is opt-in. `--self-boot` does the same. |
-| `BRAIN_EVAL_KEEP_SERVER` | _(unset = off)_ | `probe` only: leave a self-booted container running afterwards so a later reads-only run can reuse its ingest. Remove it with `docker rm -f brain-eval-server`. |
+| `BRAIN_EVAL_KEEP_SERVER` | _(unset = off)_ | `probe` only: leave a self-booted container running afterwards so a later reads-only run can reuse its ingest. Remove it with `docker rm -fv brain-eval-server`. |
 | `BRAIN_EVAL_REUSE_SPACE` | _(unset)_ | `probe` only: a space uuid to read against instead of ingesting. Must be a space the same `(namespace, space)` pair already wrote. |
 | `BRAIN_EVAL_IMAGE_TAG` | `latest` | Which `brain:<tag>` image the container-booting suites under `tests/suites/` start. Read only by those suites, not by a benchmark run. |
 | `RUST_LOG` | `info` | Tracing verbosity (installed by the binary at startup). |

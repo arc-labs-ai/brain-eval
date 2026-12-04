@@ -5,8 +5,6 @@
 //! it by exact canonical name (resolution returns the same id), and list
 //! Person entities by type filter (the new entity appears).
 
-use std::net::SocketAddr;
-
 use brain_db_sdk::new_id;
 use brain_db_sdk::wire::types::{
     EntityCreateRequest, EntityGetRequest, EntityListRequest, EntityResolveRequest,
@@ -16,20 +14,21 @@ use brain_db_sdk::wire::types::{
 use super::super::ScenarioOutcome;
 use super::PERSON_TYPE_ID;
 use crate::blackbox::marker::hex16;
-use crate::client::harness::{BrainEvalHarness, HarnessError};
+use crate::client::harness::HarnessError;
+use crate::client::server::ServerHandle;
 
 const NAME: &str = "tg_entity_lifecycle";
 
 /// Create a Person, get it, resolve it by name, list it by type.
-pub async fn entity_lifecycle(endpoint: SocketAddr) -> ScenarioOutcome {
-    match run(endpoint).await {
+pub async fn entity_lifecycle(server: &ServerHandle) -> ScenarioOutcome {
+    match run(server).await {
         Ok(o) => o,
         Err(e) => ScenarioOutcome::fail(NAME, format!("sdk error: {e}")),
     }
 }
 
-async fn run(endpoint: SocketAddr) -> Result<ScenarioOutcome, HarnessError> {
-    let h = BrainEvalHarness::connect(endpoint).await?;
+async fn run(server: &ServerHandle) -> Result<ScenarioOutcome, HarnessError> {
+    let h = server.connect().await?;
     // Unique canonical name so repeated runs mint distinct entities.
     let suffix = &hex16(h.space_id())[..12];
     let canonical = format!("Ada Lovelace {suffix}");

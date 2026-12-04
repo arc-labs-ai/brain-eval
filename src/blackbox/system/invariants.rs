@@ -41,7 +41,6 @@
 //! per-scenario split would need its own shared submodule anyway, without
 //! shrinking any single scenario's logic.
 
-use std::net::SocketAddr;
 use std::time::{Duration, Instant};
 
 use brain_db_sdk::new_id;
@@ -53,6 +52,7 @@ use brain_db_sdk::BrainError;
 use super::ScenarioOutcome;
 use crate::blackbox::marker::short_hex;
 use crate::client::harness::{BrainEvalHarness, HarnessError};
+use crate::client::server::ServerHandle;
 
 /// The slot-version field occupies bits 32..64 of the 16-byte `MemoryId`
 /// (big-endian: `shard(16) | slot(48) | version(32) | reserved(32)`), so
@@ -63,12 +63,12 @@ const BASELINE_WAIT: Duration = Duration::from_secs(8);
 /// Poll cadence while waiting for the baseline RECALL hit.
 const POLL_INTERVAL: Duration = Duration::from_millis(500);
 
-/// Run the core-invariant ("E5") scenarios against `endpoint`.
-pub async fn run_invariant_scenarios(endpoint: SocketAddr) -> Vec<ScenarioOutcome> {
+/// Run the core-invariant ("E5") scenarios against `server`.
+pub async fn run_invariant_scenarios(server: &ServerHandle) -> Vec<ScenarioOutcome> {
     vec![
-        idempotency_request_id(endpoint).await,
-        tombstone_visibility(endpoint).await,
-        slot_version_stale_id(endpoint).await,
+        idempotency_request_id(server).await,
+        tombstone_visibility(server).await,
+        slot_version_stale_id(server).await,
     ]
 }
 
@@ -78,15 +78,15 @@ pub async fn run_invariant_scenarios(endpoint: SocketAddr) -> Vec<ScenarioOutcom
 
 const IDEMPOTENCY: &str = "inv_idempotency_request_id";
 
-async fn idempotency_request_id(endpoint: SocketAddr) -> ScenarioOutcome {
-    match run_idempotency(endpoint).await {
+async fn idempotency_request_id(server: &ServerHandle) -> ScenarioOutcome {
+    match run_idempotency(server).await {
         Ok(o) => o,
         Err(e) => ScenarioOutcome::fail(IDEMPOTENCY, format!("sdk error: {e}")),
     }
 }
 
-async fn run_idempotency(endpoint: SocketAddr) -> Result<ScenarioOutcome, HarnessError> {
-    let h = BrainEvalHarness::connect(endpoint).await?;
+async fn run_idempotency(server: &ServerHandle) -> Result<ScenarioOutcome, HarnessError> {
+    let h = server.connect().await?;
     let suffix = short_hex(h.space_id());
     let rid = new_id();
     let text = format!("Idempotent memory {suffix} alpha");
@@ -147,15 +147,15 @@ async fn run_idempotency(endpoint: SocketAddr) -> Result<ScenarioOutcome, Harnes
 
 const TOMBSTONE: &str = "inv_tombstone_visibility";
 
-async fn tombstone_visibility(endpoint: SocketAddr) -> ScenarioOutcome {
-    match run_tombstone(endpoint).await {
+async fn tombstone_visibility(server: &ServerHandle) -> ScenarioOutcome {
+    match run_tombstone(server).await {
         Ok(o) => o,
         Err(e) => ScenarioOutcome::fail(TOMBSTONE, format!("sdk error: {e}")),
     }
 }
 
-async fn run_tombstone(endpoint: SocketAddr) -> Result<ScenarioOutcome, HarnessError> {
-    let h = BrainEvalHarness::connect(endpoint).await?;
+async fn run_tombstone(server: &ServerHandle) -> Result<ScenarioOutcome, HarnessError> {
+    let h = server.connect().await?;
     let suffix = short_hex(h.space_id());
 
     // --- soft FORGET --------------------------------------------------
@@ -254,15 +254,15 @@ async fn run_tombstone(endpoint: SocketAddr) -> Result<ScenarioOutcome, HarnessE
 
 const SLOT_VERSION: &str = "inv_slot_version_stale_id";
 
-async fn slot_version_stale_id(endpoint: SocketAddr) -> ScenarioOutcome {
-    match run_slot_version(endpoint).await {
+async fn slot_version_stale_id(server: &ServerHandle) -> ScenarioOutcome {
+    match run_slot_version(server).await {
         Ok(o) => o,
         Err(e) => ScenarioOutcome::fail(SLOT_VERSION, format!("sdk error: {e}")),
     }
 }
 
-async fn run_slot_version(endpoint: SocketAddr) -> Result<ScenarioOutcome, HarnessError> {
-    let h = BrainEvalHarness::connect(endpoint).await?;
+async fn run_slot_version(server: &ServerHandle) -> Result<ScenarioOutcome, HarnessError> {
+    let h = server.connect().await?;
     let suffix = short_hex(h.space_id());
 
     // A real source and a real target; LINK resolves both by full MemoryId

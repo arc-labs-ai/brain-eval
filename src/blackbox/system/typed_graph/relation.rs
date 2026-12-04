@@ -5,8 +5,6 @@
 //! is visible both from the subject (`list_relations_from`) and to the
 //! object (`list_relations_to`).
 
-use std::net::SocketAddr;
-
 use brain_db_sdk::new_id;
 use brain_db_sdk::wire::types::{
     EvidenceRefWire, RelationCreateRequest, RelationListFromRequest, RelationListToRequest,
@@ -15,22 +13,23 @@ use brain_db_sdk::wire::types::{
 use super::super::ScenarioOutcome;
 use super::make_person;
 use crate::blackbox::marker::{hex16, unix_nanos_now};
-use crate::client::harness::{BrainEvalHarness, HarnessError};
+use crate::client::harness::HarnessError;
+use crate::client::server::ServerHandle;
 
 const NAME: &str = "tg_relation_lifecycle";
 /// Seeded symmetric many-to-many relation type.
 const RELATION_TYPE: &str = "brain:related_to";
 
 /// Create a relation, then list it from the subject and to the object.
-pub async fn relation_lifecycle(endpoint: SocketAddr) -> ScenarioOutcome {
-    match run(endpoint).await {
+pub async fn relation_lifecycle(server: &ServerHandle) -> ScenarioOutcome {
+    match run(server).await {
         Ok(o) => o,
         Err(e) => ScenarioOutcome::fail(NAME, format!("sdk error: {e}")),
     }
 }
 
-async fn run(endpoint: SocketAddr) -> Result<ScenarioOutcome, HarnessError> {
-    let h = BrainEvalHarness::connect(endpoint).await?;
+async fn run(server: &ServerHandle) -> Result<ScenarioOutcome, HarnessError> {
+    let h = server.connect().await?;
     let suffix = &hex16(h.space_id())[..12];
 
     let from_entity = make_person(&h, &format!("Alan Turing {suffix}")).await?;

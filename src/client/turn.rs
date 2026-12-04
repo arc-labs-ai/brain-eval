@@ -28,3 +28,11 @@ pub struct TurnRecord {
     #[serde(default)]
     pub occurred_at_unix_nanos: Option<u64>,
 }
+
+impl TurnRecord {
+    /// Whether the harness issues an ENCODE for this turn.
+    #[must_use]
+    pub fn is_encode_eligible(&self) -> bool {
+        self.role == "user" && !self.content.trim().is_empty()
+    }
+}

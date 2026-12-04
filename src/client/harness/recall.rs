@@ -98,7 +98,7 @@ impl RecallOutcome {
         answer_kind(self.shape, self.memories.len())
     }
 
-    /// Whether the recall is classified as empty.
+    /// Whether the recall is classified as [`AnswerKind::None`].
     #[must_use]
     pub fn is_abstention(&self) -> bool {
         self.answer_kind() == AnswerKind::None

@@ -19,8 +19,6 @@
 //!    hit again (`entity_id == B`, empty `resolved_from`) and its statement is
 //!    reachable under B once more.
 
-use std::net::SocketAddr;
-
 use brain_db_sdk::new_id;
 use brain_db_sdk::wire::types::{
     EntityCreateRequest, EntityGetRequest, EntityMergeRequest, EntityUnmergeRequest,
@@ -32,6 +30,7 @@ use super::super::ScenarioOutcome;
 use super::PERSON_TYPE_ID;
 use crate::blackbox::marker::{hex16, unix_nanos_now};
 use crate::client::harness::{BrainEvalHarness, HarnessError};
+use crate::client::server::ServerHandle;
 
 const NAME: &str = "tg_entity_merge_unmerge";
 /// A declared stateful Preference predicate (system schema). Subjects differ
@@ -40,15 +39,15 @@ const PREDICATE: &str = "brain:behavior_tone";
 
 /// Create two Persons with statements, merge, assert redirect + reachability,
 /// then unmerge and assert restoration.
-pub async fn entity_merge_unmerge(endpoint: SocketAddr) -> ScenarioOutcome {
-    match run(endpoint).await {
+pub async fn entity_merge_unmerge(server: &ServerHandle) -> ScenarioOutcome {
+    match run(server).await {
         Ok(o) => o,
         Err(e) => ScenarioOutcome::fail(NAME, format!("sdk error: {e}")),
     }
 }
 
-async fn run(endpoint: SocketAddr) -> Result<ScenarioOutcome, HarnessError> {
-    let h = BrainEvalHarness::connect(endpoint).await?;
+async fn run(server: &ServerHandle) -> Result<ScenarioOutcome, HarnessError> {
+    let h = server.connect().await?;
     let suffix = &hex16(h.space_id())[..12];
 
     // --- two same-type entities --------------------------------------

@@ -10,10 +10,24 @@ use super::{DockerServerOpts, ServerError, EVAL_ADMIN_SECRET};
 /// Remove a named docker volume (best-effort). Use after the last
 /// container on it is gone to clean up a restart-recovery scenario.
 pub async fn remove_volume(volume: &str) {
-    let _ = run_docker(&["volume", "rm", "-f", volume]).await;
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(2);
+    loop {
+        match run_docker(&["volume", "rm", "-f", volume]).await {
+            Ok(_) => return,
+            Err(ServerError::Docker { detail, .. })
+                if detail.contains("volume is in use")
+                    && tokio::time::Instant::now() < deadline =>
+            {
+                tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+            }
+            Err(error) => {
+                tracing::warn!(volume, %error, "Docker volume cleanup failed");
+                return;
+            }
+        }
+    }
 }
 
-/// Run a `docker` subcommand, returning stdout on success.
 /// Tail of a container's log, merging both streams.
 ///
 /// `docker logs` replays the container's stdout on stdout and its stderr on
@@ -47,22 +61,142 @@ pub async fn container_log_tail(name: &str) -> String {
     }
 }
 
+/// Run a `docker` subcommand, returning stdout on success.
 pub async fn run_docker(args: &[&str]) -> Result<String, ServerError> {
     let output = Command::new("docker")
         .args(args)
+        .kill_on_drop(true)
         .output()
-        .await
-        .map_err(|e| ServerError::Docker {
-            context: args.first().unwrap_or(&"?").to_string(),
-            detail: format!("spawn failed: {e}"),
-        })?;
+        .await;
+    docker_output(args[0], output)
+}
+
+fn docker_output(
+    context: &str,
+    output: std::io::Result<std::process::Output>,
+) -> Result<String, ServerError> {
+    let output = output.map_err(|error| ServerError::Docker {
+        context: context.to_owned(),
+        detail: format!("spawn failed: {error}"),
+    })?;
     if !output.status.success() {
         return Err(ServerError::Docker {
-            context: args.first().unwrap_or(&"?").to_string(),
-            detail: String::from_utf8_lossy(&output.stderr).trim().to_string(),
+            context: context.to_owned(),
+            detail: failure_detail(&output),
         });
     }
     Ok(String::from_utf8_lossy(&output.stdout).into_owned())
+}
+
+/// Container ownership is tied to an immutable ID, including on cancellation.
+pub struct OwnedContainer {
+    id: String,
+    remove_on_drop: bool,
+}
+
+impl OwnedContainer {
+    pub async fn create(
+        opts: &DockerServerOpts,
+        secret_file: Option<SecretEnvFile>,
+    ) -> Result<Self, ServerError> {
+        let args = docker_create_args(opts, secret_file.as_ref());
+        // Keep the create owner alive until Docker returns the container ID,
+        // even if the awaiting task or its runtime is gone.
+        let (send, receive) = tokio::sync::oneshot::channel();
+        std::thread::Builder::new()
+            .name("eval-docker-create".into())
+            .spawn(move || {
+                let output = std::process::Command::new("docker").args(&args).output();
+                drop(secret_file);
+                let result = docker_output("create", output)
+                    .and_then(|output| Self::from_create_output(&output));
+                let _ = send.send(result);
+            })
+            .map_err(|error| ServerError::Docker {
+                context: "create".into(),
+                detail: format!("could not start create worker: {error}"),
+            })?;
+        receive.await.map_err(|error| ServerError::Docker {
+            context: "create".into(),
+            detail: format!("create worker did not return: {error}"),
+        })?
+    }
+
+    fn from_create_output(output: &str) -> Result<Self, ServerError> {
+        let id = output.trim();
+        if id.len() != 64 || !id.bytes().all(|byte| byte.is_ascii_hexdigit()) {
+            return Err(ServerError::Docker {
+                context: "create".into(),
+                detail: "did not return a full container ID".into(),
+            });
+        }
+        Ok(Self {
+            id: id.to_owned(),
+            remove_on_drop: true,
+        })
+    }
+
+    pub fn id(&self) -> &str {
+        &self.id
+    }
+
+    pub fn release(mut self) {
+        self.remove_on_drop = false;
+    }
+
+    /// `-v` removes anonymous image volumes and preserves named volumes.
+    pub fn remove_args(&self) -> [&str; 3] {
+        ["rm", "-fv", &self.id]
+    }
+}
+
+impl Drop for OwnedContainer {
+    fn drop(&mut self) {
+        if self.remove_on_drop {
+            remove_in_background(&self.remove_args());
+        }
+    }
+}
+
+fn failure_detail(output: &std::process::Output) -> String {
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let diagnostic = if stderr.trim().is_empty() {
+        stdout.trim()
+    } else {
+        stderr.trim()
+    };
+    if diagnostic.is_empty() {
+        output.status.to_string()
+    } else {
+        format!("{}: {diagnostic}", output.status)
+    }
+}
+
+/// Start removal even when the caller is dropping its Tokio runtime. The
+/// child can finish independently; reaping it never waits on the caller.
+fn remove_in_background(args: &[&str]) {
+    match std::process::Command::new("docker")
+        .args(args)
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .spawn()
+    {
+        Ok(mut child) => {
+            let reap = move || match child.wait() {
+                Ok(status) if status.success() => {}
+                Ok(status) => tracing::warn!(status = %status, "Docker cleanup failed"),
+                Err(error) => tracing::warn!(%error, "could not reap Docker cleanup"),
+            };
+            if let Err(error) = std::thread::Builder::new()
+                .name("eval-docker-reap".into())
+                .spawn(reap)
+            {
+                tracing::warn!(%error, "could not start Docker cleanup reaper");
+            }
+        }
+        Err(error) => tracing::warn!(%error, "could not start Docker cleanup"),
+    }
 }
 
 const SECRET_ENV: [&str; 1] = ["BRAIN_EMBED_OPENAI_KEY"];
@@ -80,16 +214,16 @@ pub fn embedding_env() -> Vec<(String, String)> {
     secret_env
 }
 
-pub fn docker_run_args(
+fn docker_create_args(
     opts: &DockerServerOpts,
     embedding_key_file: Option<&SecretEnvFile>,
 ) -> Vec<String> {
-    let data_map = format!("{}:8080", opts.data_port);
-    let metrics_map = format!("{}:9091", opts.metrics_port);
+    let data_map = format!("127.0.0.1:{}:8080", opts.data_port);
+    let metrics_map = format!("127.0.0.1:{}:9091", opts.metrics_port);
     // Publish the admin plane so the host can mint keys. The image binds
     // it to loopback by default; we rebind it to the container's external
     // interface (see admin_addr_env) and map it out here.
-    let admin_map = format!("{}:9092", opts.admin_port);
+    let admin_map = format!("127.0.0.1:{}:9092", opts.admin_port);
     let credential_map = format!("127.0.0.1::{RELAY_PORT}");
     // Mount the model volume read-only at the XDG models directory.
     let model_mount = format!("{}:{MODELS_MOUNT}:ro", opts.models_volume);
@@ -123,8 +257,7 @@ pub fn docker_run_args(
     let rerank_env = format!("BRAIN__RERANK__ENABLED={}", opts.rerank);
 
     let mut args: Vec<&str> = vec![
-        "run",
-        "-d",
+        "create",
         "--name",
         &opts.container_name,
         // io_uring under Docker Desktop's VM needs the default seccomp
@@ -196,16 +329,23 @@ mod forwarded_env_tests {
     use super::*;
 
     #[test]
-    fn docker_run_publishes_the_relay_and_excludes_the_llm_key() {
+    fn docker_create_publishes_the_relay_and_excludes_the_llm_key() {
         let env_file = SecretEnvFile::write_many(&[(
             "BRAIN_EMBED_OPENAI_KEY".into(),
             "test-embedding-key".into(),
         )])
         .expect("write test embedding env file");
-        let args = docker_run_args(&DockerServerOpts::default(), Some(&env_file));
+        let args = docker_create_args(&DockerServerOpts::default(), Some(&env_file));
         assert!(args
             .windows(2)
             .any(|pair| pair == ["-p", "127.0.0.1::18081"]));
+        for mapping in [
+            "127.0.0.1:18080:8080",
+            "127.0.0.1:19091:9091",
+            "127.0.0.1:19092:9092",
+        ] {
+            assert!(args.windows(2).any(|pair| pair == ["-p", mapping]));
+        }
         assert!(args
             .windows(2)
             .any(|pair| pair == ["-e", "BRAIN__SERVER__LOOPBACK_CONFIDENTIAL=true"]));
@@ -222,5 +362,114 @@ mod forwarded_env_tests {
             assert_eq!(key, "BRAIN__LLM__MODEL");
         }
         assert_eq!(SECRET_ENV, ["BRAIN_EMBED_OPENAI_KEY"]);
+    }
+
+    #[test]
+    fn ownership_uses_a_full_container_id_and_preserves_named_volumes() {
+        let id = "a".repeat(64);
+        let container = OwnedContainer::from_create_output(&format!("{id}\n")).unwrap();
+        assert_eq!(container.remove_args(), ["rm", "-fv", &id]);
+        container.release();
+        assert!(OwnedContainer::from_create_output("container-by-name").is_err());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn cancelled_create_removes_its_container_after_runtime_shutdown() {
+        use std::os::unix::fs::PermissionsExt;
+        use std::path::PathBuf;
+        use std::time::{Duration, Instant};
+
+        const FIXTURE: &str = "BRAIN_EVAL_CANCELLED_CREATE_FIXTURE";
+        const TEST: &str = "client::server::docker::forwarded_env_tests::cancelled_create_removes_its_container_after_runtime_shutdown";
+        if let Some(dir) = std::env::var_os(FIXTURE).map(PathBuf::from) {
+            let runtime = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .unwrap();
+            runtime.block_on(async {
+                let create = tokio::spawn(async {
+                    OwnedContainer::create(&DockerServerOpts::default(), None).await
+                });
+                tokio::time::timeout(Duration::from_secs(5), async {
+                    while !dir.join("started").is_file() {
+                        tokio::time::sleep(Duration::from_millis(10)).await;
+                    }
+                })
+                .await
+                .expect("fake Docker create started");
+                create.abort();
+                assert!(create.await.err().is_some_and(|error| error.is_cancelled()));
+            });
+            drop(runtime);
+            std::fs::write(dir.join("release"), "").unwrap();
+            let deadline = Instant::now() + Duration::from_secs(5);
+            while !dir.join("removed").is_file() {
+                assert!(Instant::now() < deadline, "owned container was not removed");
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            return;
+        }
+
+        let dir = std::env::temp_dir().join(format!("eval-cancel-docker-{}", uuid::Uuid::now_v7()));
+        std::fs::create_dir(&dir).unwrap();
+        let docker = dir.join("docker");
+        std::fs::write(
+            &docker,
+            r#"#!/bin/sh
+set -eu
+dir="$BRAIN_EVAL_CANCELLED_CREATE_FIXTURE"
+id=aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa
+case "$1" in
+  create)
+    : > "$dir/started"
+    count=0
+    while [ ! -f "$dir/release" ]; do
+      count=$((count + 1))
+      [ "$count" -lt 100 ] || exit 1
+      /bin/sleep 0.05
+    done
+    printf '%s\n' "$id"
+    ;;
+  rm)
+    [ "$2" = -fv ]
+    [ "$3" = "$id" ]
+    : > "$dir/removed"
+    ;;
+  *) exit 2 ;;
+esac
+"#,
+        )
+        .unwrap();
+        std::fs::set_permissions(&docker, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", TEST, "--nocapture"])
+            .env(FIXTURE, &dir)
+            .env("PATH", &dir)
+            .output()
+            .unwrap();
+        let removed = dir.join("removed").is_file();
+        std::fs::remove_dir_all(dir).unwrap();
+        assert!(
+            output.status.success() && removed,
+            "isolated cancellation test failed:\n{}\n{}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn docker_failure_includes_status_and_uses_stdout_if_stderr_is_empty() {
+        use std::os::unix::process::ExitStatusExt;
+
+        let mut output = std::process::Output {
+            status: std::process::ExitStatus::from_raw(127 << 8),
+            stdout: b"missing executable: perl\n".to_vec(),
+            stderr: Vec::new(),
+        };
+        assert!(failure_detail(&output).ends_with("127: missing executable: perl"));
+        output.stderr = b"failed to start relay\n".to_vec();
+        assert!(failure_detail(&output).ends_with("127: failed to start relay"));
     }
 }

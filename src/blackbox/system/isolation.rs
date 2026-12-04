@@ -1,8 +1,6 @@
 //! The tenant wall: a space's memories must not be reachable from another
 //! space, through RECALL or through a graph-walk seed.
 
-use std::net::SocketAddr;
-
 use brain_db_sdk::wire::types::{
     ObservationInput, PlanBudget, PlanRequest, PlanState, ReasonRequest,
 };
@@ -11,21 +9,22 @@ use brain_db_sdk::{new_id, EncodeBuilder};
 use super::support::any_text_contains;
 use super::ScenarioOutcome;
 use crate::blackbox::marker::hex16;
-use crate::client::harness::{BrainEvalHarness, HarnessError};
+use crate::client::harness::HarnessError;
+use crate::client::server::ServerHandle;
 
 /// One space's memories must not surface in another space's recall.
-pub async fn multi_space_isolation(endpoint: SocketAddr) -> ScenarioOutcome {
+pub async fn multi_space_isolation(server: &ServerHandle) -> ScenarioOutcome {
     const NAME: &str = "multi_space_isolation";
-    match run_isolation(endpoint).await {
+    match run_isolation(server).await {
         Ok(outcome) => outcome,
         Err(e) => ScenarioOutcome::fail(NAME, format!("sdk error: {e}")),
     }
 }
 
-async fn run_isolation(endpoint: SocketAddr) -> Result<ScenarioOutcome, HarnessError> {
+async fn run_isolation(server: &ServerHandle) -> Result<ScenarioOutcome, HarnessError> {
     const NAME: &str = "multi_space_isolation";
-    let space_a = BrainEvalHarness::connect(endpoint).await?;
-    let space_b = BrainEvalHarness::connect(endpoint).await?;
+    let space_a = server.connect().await?;
+    let space_b = server.connect().await?;
 
     // A unique marker keyed by space A's id so repeated runs don't collide.
     let marker = format!("isolation-marker-{}", hex16(space_a.space_id()));
@@ -69,18 +68,18 @@ async fn run_isolation(endpoint: SocketAddr) -> Result<ScenarioOutcome, HarnessE
 /// that no returned step / inference carries A's marker text or its id. This
 /// is a hard isolation invariant (a leak is a real breach), so it fails the
 /// suite rather than being advisory.
-pub async fn plan_reason_isolation(endpoint: SocketAddr) -> ScenarioOutcome {
+pub async fn plan_reason_isolation(server: &ServerHandle) -> ScenarioOutcome {
     const NAME: &str = "plan_reason_isolation";
-    match run_plan_reason_isolation(endpoint).await {
+    match run_plan_reason_isolation(server).await {
         Ok(outcome) => outcome,
         Err(e) => ScenarioOutcome::fail(NAME, format!("sdk error: {e}")),
     }
 }
 
-async fn run_plan_reason_isolation(endpoint: SocketAddr) -> Result<ScenarioOutcome, HarnessError> {
+async fn run_plan_reason_isolation(server: &ServerHandle) -> Result<ScenarioOutcome, HarnessError> {
     const NAME: &str = "plan_reason_isolation";
-    let space_a = BrainEvalHarness::connect(endpoint).await?;
-    let space_b = BrainEvalHarness::connect(endpoint).await?;
+    let space_a = server.connect().await?;
+    let space_b = server.connect().await?;
 
     // A unique marker keyed by space A's id so repeated runs don't collide.
     let marker = format!("planreason-isolation-{}", hex16(space_a.space_id()));

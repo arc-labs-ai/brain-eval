@@ -20,8 +20,6 @@
 //! its threshold isn't a stable client contract; tier 3 (embedding) is unwired.
 //! The observe-only fuzzy scaffold ([`super::scaffolds`]) records those.
 
-use std::net::SocketAddr;
-
 use brain_db_sdk::new_id;
 use brain_db_sdk::wire::types::{
     EntityCreateRequest, EntityRenameRequest, EntityResolveRequest, ResolutionOutcomeWire,
@@ -30,13 +28,14 @@ use brain_db_sdk::wire::types::{
 use super::super::ScenarioOutcome;
 use super::PERSON_TYPE_ID;
 use crate::blackbox::marker::hex16;
-use crate::client::harness::{BrainEvalHarness, HarnessError};
+use crate::client::harness::HarnessError;
+use crate::client::server::ServerHandle;
 
 const NAME: &str = "tg_resolution_breadth";
 
 /// Exercise Resolved / NotFound outcomes and rename-preserves-identity.
-pub async fn resolution_breadth(endpoint: SocketAddr) -> ScenarioOutcome {
-    match run(endpoint).await {
+pub async fn resolution_breadth(server: &ServerHandle) -> ScenarioOutcome {
+    match run(server).await {
         Ok(o) => o,
         Err(e) => ScenarioOutcome::fail(NAME, format!("sdk error: {e}")),
     }
@@ -53,8 +52,8 @@ fn resolve_req(name: &str, allow_create: bool) -> EntityResolveRequest {
     }
 }
 
-async fn run(endpoint: SocketAddr) -> Result<ScenarioOutcome, HarnessError> {
-    let h = BrainEvalHarness::connect(endpoint).await?;
+async fn run(server: &ServerHandle) -> Result<ScenarioOutcome, HarnessError> {
+    let h = server.connect().await?;
     let suffix = &hex16(h.space_id())[..12];
     let name = format!("Rosalind Franklin {suffix}");
 

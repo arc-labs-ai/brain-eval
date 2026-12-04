@@ -11,8 +11,6 @@
 //! narrows the document) — mirroring the valid/invalid dual of the lifecycle
 //! scenario.
 
-use std::net::SocketAddr;
-
 use brain_db_sdk::new_id;
 use brain_db_sdk::wire::types::{
     schema_drop_target, SchemaDropRequest, SchemaGetRequest, SchemaScope, SchemaUploadRequest,
@@ -20,7 +18,8 @@ use brain_db_sdk::wire::types::{
 
 use super::super::ScenarioOutcome;
 use crate::blackbox::marker::hex16;
-use crate::client::harness::{BrainEvalHarness, HarnessError};
+use crate::client::harness::HarnessError;
+use crate::client::server::ServerHandle;
 
 const NAME: &str = "tg_schema_drop";
 
@@ -29,20 +28,20 @@ const PREDICATE_NAME: &str = "built_by";
 
 /// Upload a user schema, drop one declared predicate, then confirm a second
 /// drop of the same (now-absent) predicate is a no-op.
-pub async fn schema_drop(endpoint: SocketAddr) -> ScenarioOutcome {
-    match run(endpoint).await {
+pub async fn schema_drop(server: &ServerHandle) -> ScenarioOutcome {
+    match run(server).await {
         Ok(o) => o,
         Err(e) => ScenarioOutcome::fail(NAME, format!("sdk error: {e}")),
     }
 }
 
-async fn run(endpoint: SocketAddr) -> Result<ScenarioOutcome, HarnessError> {
+async fn run(server: &ServerHandle) -> Result<ScenarioOutcome, HarnessError> {
     // Unique namespace per run — SCHEMA_UPLOAD is additive + persistent, so
     // the key is minted into this namespace (a default `eval` key dropping in
     // `e2_…` is a PermissionDenied). Same discipline as `schema_lifecycle`.
     let space_id = brain_db_sdk::new_id();
     let ns = format!("e2_{}", &hex16(space_id)[..12]);
-    let h = BrainEvalHarness::connect_in_namespace(endpoint, space_id, ns.clone()).await?;
+    let h = server.connect_in_namespace(space_id, ns.clone()).await?;
 
     // A well-formed schema: one entity_type, one predicate (the drop target),
     // and one relation_type whose `from`/`to` resolve to that entity_type.

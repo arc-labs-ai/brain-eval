@@ -64,35 +64,36 @@ async fn run(
         .await
         .map_err(|e| format!("boot: {e}"))?;
 
-    // Baseline metadata size on the empty store.
-    let baseline = PrometheusMetrics::scrape(metrics_addr)
-        .await
-        .map_err(|e| format!("baseline scrape: {e}"))?;
-    let meta_before = baseline.sum("brain_metadata_size_bytes").unwrap_or(0.0);
-
-    // Ingest n memories under one space (one shard slice).
-    let space_id = brain_db_sdk::new_id();
-    {
-        let h = BrainEvalHarness::connect_minted(&server.key_minter(), server.endpoint(), space_id)
+    let gauges = async {
+        let baseline = PrometheusMetrics::scrape(metrics_addr)
             .await
-            .map_err(|e| format!("connect: {e}"))?;
+            .map_err(|e| format!("baseline scrape: {e}"))?;
+        let meta_before = baseline.sum("brain_metadata_size_bytes").unwrap_or(0.0);
+
+        let h = BrainEvalHarness::connect_minted(
+            &server.key_minter(),
+            server.endpoint(),
+            brain_db_sdk::new_id(),
+        )
+        .await
+        .map_err(|e| format!("connect: {e}"))?;
         for i in 0..n {
             let text = format!("footprint item {i}: a durable memory carrying ordinary prose");
             let req = EncodeBuilder::new(text.as_str()).build();
             if let Err(e) = h.client().encode(&req).await {
                 let _ = h.close().await;
-                server.stop().await;
                 return Err(format!("encode #{i}: {e}"));
             }
         }
         let _ = h.close().await;
+        let after = PrometheusMetrics::scrape(metrics_addr)
+            .await
+            .map_err(|e| format!("post-ingest scrape: {e}"))?;
+        Ok((meta_before, after))
     }
-
-    // Read the storage gauges after ingest.
-    let m = PrometheusMetrics::scrape(metrics_addr)
-        .await
-        .map_err(|e| format!("post-ingest scrape: {e}"))?;
+    .await;
     server.stop().await;
+    let (meta_before, m) = gauges?;
 
     // Every storage gauge must be present — that's the end-to-end proof the
     // new /metrics block emits.

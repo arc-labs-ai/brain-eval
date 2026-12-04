@@ -12,15 +12,14 @@
 //! Targets exercised: `memory_hnsw`, `entity_hnsw`, `hype_hnsw`,
 //! `statement_question_hnsw`, and the `rebuild-ann` alias.
 
-use std::net::SocketAddr;
-
 use brain_db_sdk::EncodeBuilder;
 
 use super::support::snippet;
 use super::ScenarioOutcome;
 use crate::blackbox::marker::hex16;
 use crate::client::admin::{AdminClient, AdminError, AdminResponse};
-use crate::client::harness::{BrainEvalHarness, HarnessError};
+use crate::client::harness::HarnessError;
+use crate::client::server::ServerHandle;
 
 const NAME: &str = "index_rebuild";
 
@@ -45,15 +44,15 @@ enum RebuildScenarioError {
 
 /// Ingest, rebuild every derived index across every shard, and assert recall
 /// still answers.
-pub async fn index_rebuild(endpoint: SocketAddr) -> ScenarioOutcome {
-    match run(endpoint).await {
+pub async fn index_rebuild(server: &ServerHandle) -> ScenarioOutcome {
+    match run(server).await {
         Ok(o) => o,
         Err(e) => ScenarioOutcome::fail(NAME, format!("{e}")),
     }
 }
 
-async fn run(endpoint: SocketAddr) -> Result<ScenarioOutcome, RebuildScenarioError> {
-    let admin = AdminClient::from_external_env(endpoint);
+async fn run(server: &ServerHandle) -> Result<ScenarioOutcome, RebuildScenarioError> {
+    let admin = server.admin_client();
     if !admin.has_secret() {
         return Ok(ScenarioOutcome::fail(
             NAME,
@@ -62,7 +61,7 @@ async fn run(endpoint: SocketAddr) -> Result<ScenarioOutcome, RebuildScenarioErr
         ));
     }
 
-    let h = BrainEvalHarness::connect(endpoint).await?;
+    let h = server.connect().await?;
     let marker = format!("rebuild-marker-{}", hex16(h.space_id()));
 
     // A handful of memories carrying proper nouns so entity/statement/HyPE

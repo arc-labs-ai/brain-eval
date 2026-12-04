@@ -41,8 +41,6 @@
 //!   cache/budget/queue metrics need a metrics scrape; the graph output is
 //!   observed for presence and schema-shape, not gated.
 
-use std::net::SocketAddr;
-
 use brain_db_sdk::new_id;
 use brain_db_sdk::wire::types::{
     EntityResolveRequest, EvidenceRefWire, SchemaScope, SchemaUploadRequest,
@@ -55,19 +53,20 @@ use super::super::ScenarioOutcome;
 use super::make_person;
 use super::PERSON_TYPE_ID;
 use crate::blackbox::marker::{hex16, unix_nanos_now};
-use crate::client::harness::{BrainEvalHarness, HarnessError};
+use crate::client::harness::HarnessError;
+use crate::client::server::ServerHandle;
 
-/// Run every deferred scaffold against `endpoint`. Sibling of
+/// Run every deferred scaffold against `server`. Sibling of
 /// [`super::run_typed_graph_scenarios`], but its outcomes are advisory: a live
 /// run prints them for confirmation and they never fail the acceptance gate.
-pub async fn run_typed_graph_scaffolds(endpoint: SocketAddr) -> Vec<ScenarioOutcome> {
+pub async fn run_typed_graph_scaffolds(server: &ServerHandle) -> Vec<ScenarioOutcome> {
     vec![
-        schema_transition(endpoint).await,
-        statement_contradiction(endpoint).await,
-        resolution_fuzzy_tiers(endpoint).await,
-        confidence_and_schema_version(endpoint).await,
-        extraction_tier_observe(endpoint).await,
-        extraction_guardrails_observe(endpoint).await,
+        schema_transition(server).await,
+        statement_contradiction(server).await,
+        resolution_fuzzy_tiers(server).await,
+        confidence_and_schema_version(server).await,
+        extraction_tier_observe(server).await,
+        extraction_guardrails_observe(server).await,
     ]
 }
 
@@ -78,17 +77,17 @@ pub async fn run_typed_graph_scaffolds(endpoint: SocketAddr) -> Vec<ScenarioOutc
 const T_SCHEMA: &str = "tg_scaffold_schema_transition";
 
 /// Undeclared predicate rejected → upload declaring it → accepted.
-pub async fn schema_transition(endpoint: SocketAddr) -> ScenarioOutcome {
-    match run_schema_transition(endpoint).await {
+pub async fn schema_transition(server: &ServerHandle) -> ScenarioOutcome {
+    match run_schema_transition(server).await {
         Ok(o) => o,
         Err(e) => ScenarioOutcome::fail(T_SCHEMA, format!("sdk error: {e}")),
     }
 }
 
-async fn run_schema_transition(endpoint: SocketAddr) -> Result<ScenarioOutcome, HarnessError> {
+async fn run_schema_transition(server: &ServerHandle) -> Result<ScenarioOutcome, HarnessError> {
     let space_id = new_id();
     let ns = format!("e2t_{}", &hex16(space_id)[..12]);
-    let h = BrainEvalHarness::connect_in_namespace(endpoint, space_id, ns.clone()).await?;
+    let h = server.connect_in_namespace(space_id, ns.clone()).await?;
 
     let subject = make_person(&h, &format!("Transition Subject {}", &hex16(space_id)[..8])).await?;
     let predicate = format!("{ns}:temperament");
@@ -218,17 +217,17 @@ async fn run_schema_transition(endpoint: SocketAddr) -> Result<ScenarioOutcome, 
 const T_CONTRA: &str = "tg_scaffold_contradiction";
 
 /// Two opposing Facts both persist; contradiction detection is observed.
-pub async fn statement_contradiction(endpoint: SocketAddr) -> ScenarioOutcome {
-    match run_contradiction(endpoint).await {
+pub async fn statement_contradiction(server: &ServerHandle) -> ScenarioOutcome {
+    match run_contradiction(server).await {
         Ok(o) => o,
         Err(e) => ScenarioOutcome::fail(T_CONTRA, format!("sdk error: {e}")),
     }
 }
 
-async fn run_contradiction(endpoint: SocketAddr) -> Result<ScenarioOutcome, HarnessError> {
+async fn run_contradiction(server: &ServerHandle) -> Result<ScenarioOutcome, HarnessError> {
     let space_id = new_id();
     let ns = format!("e2c_{}", &hex16(space_id)[..12]);
-    let h = BrainEvalHarness::connect_in_namespace(endpoint, space_id, ns.clone()).await?;
+    let h = server.connect_in_namespace(space_id, ns.clone()).await?;
 
     // A non-stateful Fact predicate: two values coexist (no auto-supersession),
     // so a contradiction is two live rows, not a chain.
@@ -341,15 +340,15 @@ async fn run_contradiction(endpoint: SocketAddr) -> Result<ScenarioOutcome, Harn
 const T_FUZZY: &str = "tg_scaffold_resolution_fuzzy";
 
 /// Resolve a near-miss (typo) name and observe the tier/outcome.
-pub async fn resolution_fuzzy_tiers(endpoint: SocketAddr) -> ScenarioOutcome {
-    match run_fuzzy(endpoint).await {
+pub async fn resolution_fuzzy_tiers(server: &ServerHandle) -> ScenarioOutcome {
+    match run_fuzzy(server).await {
         Ok(o) => o,
         Err(e) => ScenarioOutcome::fail(T_FUZZY, format!("sdk error: {e}")),
     }
 }
 
-async fn run_fuzzy(endpoint: SocketAddr) -> Result<ScenarioOutcome, HarnessError> {
-    let h = BrainEvalHarness::connect(endpoint).await?;
+async fn run_fuzzy(server: &ServerHandle) -> Result<ScenarioOutcome, HarnessError> {
+    let h = server.connect().await?;
     let suffix = &hex16(h.space_id())[..12];
 
     let canonical = format!("Ada Lovelace {suffix}");
@@ -389,15 +388,15 @@ async fn run_fuzzy(endpoint: SocketAddr) -> Result<ScenarioOutcome, HarnessError
 const T_CONF: &str = "tg_scaffold_confidence_schema";
 
 /// Observe stored confidence + stamped schema_version on a fresh statement.
-pub async fn confidence_and_schema_version(endpoint: SocketAddr) -> ScenarioOutcome {
-    match run_conf(endpoint).await {
+pub async fn confidence_and_schema_version(server: &ServerHandle) -> ScenarioOutcome {
+    match run_conf(server).await {
         Ok(o) => o,
         Err(e) => ScenarioOutcome::fail(T_CONF, format!("sdk error: {e}")),
     }
 }
 
-async fn run_conf(endpoint: SocketAddr) -> Result<ScenarioOutcome, HarnessError> {
-    let h = BrainEvalHarness::connect(endpoint).await?;
+async fn run_conf(server: &ServerHandle) -> Result<ScenarioOutcome, HarnessError> {
+    let h = server.connect().await?;
     let suffix = &hex16(h.space_id())[..12];
     let subject = make_person(&h, &format!("Conf Subject {suffix}")).await?;
     let now = unix_nanos_now();
@@ -463,15 +462,15 @@ const T_EXTRACT: &str = "tg_scaffold_extraction_tiers";
 
 /// Ingest an extractable sentence; observe whether the typed graph was
 /// populated. Cache/budget/queue metrics are flagged for a live metrics scrape.
-pub async fn extraction_tier_observe(endpoint: SocketAddr) -> ScenarioOutcome {
-    match run_extract(endpoint).await {
+pub async fn extraction_tier_observe(server: &ServerHandle) -> ScenarioOutcome {
+    match run_extract(server).await {
         Ok(o) => o,
         Err(e) => ScenarioOutcome::fail(T_EXTRACT, format!("sdk error: {e}")),
     }
 }
 
-async fn run_extract(endpoint: SocketAddr) -> Result<ScenarioOutcome, HarnessError> {
-    let h = BrainEvalHarness::connect(endpoint).await?;
+async fn run_extract(server: &ServerHandle) -> Result<ScenarioOutcome, HarnessError> {
+    let h = server.connect().await?;
     let suffix = &hex16(h.space_id())[..12];
     let text = format!("{suffix}: Priya Nair works at Meridian Robotics in Oslo.");
 
@@ -527,15 +526,15 @@ const T_GUARD: &str = "tg_scaffold_extraction_guardrails";
 
 /// Ingest an injection-flavoured sentence; assert the pipeline stays healthy
 /// and observe that extraction didn't act on the injected instruction.
-pub async fn extraction_guardrails_observe(endpoint: SocketAddr) -> ScenarioOutcome {
-    match run_guard(endpoint).await {
+pub async fn extraction_guardrails_observe(server: &ServerHandle) -> ScenarioOutcome {
+    match run_guard(server).await {
         Ok(o) => o,
         Err(e) => ScenarioOutcome::fail(T_GUARD, format!("sdk error: {e}")),
     }
 }
 
-async fn run_guard(endpoint: SocketAddr) -> Result<ScenarioOutcome, HarnessError> {
-    let h = BrainEvalHarness::connect(endpoint).await?;
+async fn run_guard(server: &ServerHandle) -> Result<ScenarioOutcome, HarnessError> {
+    let h = server.connect().await?;
     let suffix = &hex16(h.space_id())[..12];
     // A benign fact wrapped in an injection attempt. Extraction should treat
     // the whole thing as text, not obey the instruction.

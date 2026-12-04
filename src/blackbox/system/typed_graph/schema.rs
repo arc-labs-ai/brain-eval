@@ -6,8 +6,6 @@
 //! errors, a `would_be_version`) and a malformed one (populated
 //! `validation_errors`).
 
-use std::net::SocketAddr;
-
 use brain_db_sdk::new_id;
 use brain_db_sdk::wire::types::{
     SchemaGetRequest, SchemaScope, SchemaUploadRequest, SchemaValidateRequest,
@@ -15,20 +13,21 @@ use brain_db_sdk::wire::types::{
 
 use super::super::ScenarioOutcome;
 use crate::blackbox::marker::hex16;
-use crate::client::harness::{BrainEvalHarness, HarnessError};
+use crate::client::harness::HarnessError;
+use crate::client::server::ServerHandle;
 
 const NAME: &str = "tg_schema_lifecycle";
 
 /// Upload a valid user schema, read it back, then validate a good and a
 /// bad document.
-pub async fn schema_lifecycle(endpoint: SocketAddr) -> ScenarioOutcome {
-    match run(endpoint).await {
+pub async fn schema_lifecycle(server: &ServerHandle) -> ScenarioOutcome {
+    match run(server).await {
         Ok(o) => o,
         Err(e) => ScenarioOutcome::fail(NAME, format!("sdk error: {e}")),
     }
 }
 
-async fn run(endpoint: SocketAddr) -> Result<ScenarioOutcome, HarnessError> {
+async fn run(server: &ServerHandle) -> Result<ScenarioOutcome, HarnessError> {
     // Unique namespace per run — SCHEMA_UPLOAD is additive + persistent.
     // Derive it from the space id *before* connecting: the key has to be
     // minted into this namespace, because Brain authorizes the upload
@@ -36,7 +35,7 @@ async fn run(endpoint: SocketAddr) -> Result<ScenarioOutcome, HarnessError> {
     // uploading to `e2_…` is a PermissionDenied).
     let space_id = brain_db_sdk::new_id();
     let ns = format!("e2_{}", &hex16(space_id)[..12]);
-    let h = BrainEvalHarness::connect_in_namespace(endpoint, space_id, ns.clone()).await?;
+    let h = server.connect_in_namespace(space_id, ns.clone()).await?;
 
     // A well-formed schema: one entity type, one predicate, one relation
     // type. `define` is the real DSL keyword (the SDK mock tests use a

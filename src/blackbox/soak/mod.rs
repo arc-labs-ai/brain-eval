@@ -34,6 +34,7 @@ use crate::blackbox::latency::{millis, percentile};
 use crate::blackbox::marker::hex16;
 use crate::client::harness::{BrainEvalHarness, HarnessError};
 use crate::client::metrics::PrometheusMetrics;
+use crate::client::server::ServerHandle;
 
 /// Trend guards (latency drift, RSS leak) need at least this many samples
 /// before they engage — fewer points is too noisy to judge a trend.
@@ -249,9 +250,9 @@ fn yn(b: bool) -> &'static str {
     }
 }
 
-/// Run the soak against `endpoint` for `cfg.duration`.
-pub async fn run_soak(endpoint: SocketAddr, cfg: &SoakConfig) -> Result<SoakReport, HarnessError> {
-    let harness = BrainEvalHarness::connect(endpoint).await?;
+/// Run the soak against `server` for `cfg.duration`.
+pub async fn run_soak(server: &ServerHandle, cfg: &SoakConfig) -> Result<SoakReport, HarnessError> {
+    let harness = server.connect().await?;
     let salt = hex16(harness.space_id());
 
     let start = Instant::now();

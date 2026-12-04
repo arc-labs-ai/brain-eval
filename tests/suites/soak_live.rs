@@ -40,7 +40,7 @@ async fn soak_smoke_is_healthy() {
 
     let metrics_addr = format!("127.0.0.1:{metrics_port}").parse().unwrap();
     let cfg = SoakConfig::smoke().with_metrics(metrics_addr);
-    let report = run_soak(server.endpoint(), &cfg).await;
+    let report = run_soak(&server, &cfg).await;
     server.stop().await;
 
     let report = report.expect("soak run should complete");

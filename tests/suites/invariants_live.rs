@@ -49,7 +49,7 @@ async fn invariant_scenarios_all_pass() {
         .await
         .expect("server should be reachable (external) or boot and become healthy (docker)");
 
-    let outcomes = run_invariant_scenarios(server.endpoint()).await;
+    let outcomes = run_invariant_scenarios(&server).await;
     server.stop().await;
 
     assert!(!outcomes.is_empty(), "expected invariant scenarios to run");

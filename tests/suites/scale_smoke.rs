@@ -1,12 +1,16 @@
 //! Phase 2 smoke test — a small scale run against a live server.
 //!
-//! `#[ignore]`d: needs a running brain-server. Point it with
-//! `BRAIN_EVAL_ENDPOINT` (default `127.0.0.1:18080`, the `just
-//! serve-local` data plane):
+//! Set `BRAIN_EVAL_ENDPOINT` and the matching admin settings to attach to a
+//! running server. With the endpoint unset, this test boots a disposable
+//! `brain:<tag>` container and requires Docker, the `brain-models` volume,
+//! `BRAIN_EMBED_OPENAI_KEY` and `BRAIN__LLM__API_KEY`. The image tag is
+//! `BRAIN_EVAL_IMAGE_TAG` (default `latest`).
 //!
 //! ```bash
 //! BRAIN_EVAL_ENDPOINT=127.0.0.1:18080 \
-//!   cargo test --test scale_smoke -- --ignored --nocapture
+//! BRAIN_EVAL_ADMIN_SECRET=dev-admin-token \
+//! BRAIN_EVAL_ADMIN_PORT=9092 \
+//!   cargo test -p brain-eval --test all suites::scale_smoke:: -- --ignored --nocapture
 //! ```
 //!
 //! It exercises the load generator, the latency probes, and the report math
@@ -22,24 +26,17 @@ use brain_eval::client::harness::BrainEvalHarness;
 use brain_eval::client::server::{DockerServerOpts, ServerHandle};
 use std::time::Duration;
 
-/// Boot a throwaway server — or attach to the operator's, when
-/// `BRAIN_EVAL_ENDPOINT` is set.
-///
-/// This used to call `endpoint()`, which assumes a server is already
-/// listening on `127.0.0.1:18080` and mints against `BRAIN_EVAL_ADMIN_SECRET`.
-/// CI provides neither, so it failed in under 20ms with `Mint(NoSecret)` —
-/// before exercising anything it is meant to test. Every other live test
-/// boots its own container, which is the suite's documented contract.
+/// Resolve the test server, using these ports when it boots a container.
 async fn server() -> ServerHandle {
     let tag = std::env::var("BRAIN_EVAL_IMAGE_TAG").unwrap_or_else(|_| "latest".to_string());
     ServerHandle::from_env_or_docker(DockerServerOpts {
         image_tag: tag,
         container_name: "brain-eval-scale-smoke".to_string(),
-        data_port: 38094,
+        data_port: 38134,
         metrics_port: 39104,
         // Distinct from the 19092 default, which collides with any other
         // live container still up.
-        admin_port: 39114,
+        admin_port: 39134,
         health_timeout: Duration::from_secs(180),
         ..DockerServerOpts::default()
     })
@@ -48,7 +45,7 @@ async fn server() -> ServerHandle {
 }
 
 #[tokio::test]
-#[ignore = "Docker mode requires Docker, a brain:<tag> image, the brain-models volume, BRAIN_EMBED_OPENAI_KEY, and BRAIN__LLM__API_KEY"]
+#[ignore = "live test with BRAIN_EVAL_ENDPOINT or Docker fallback (see module docs)"]
 async fn scale_smoke_produces_a_well_formed_report() {
     let server = server().await;
     let harness = BrainEvalHarness::connect_minted(

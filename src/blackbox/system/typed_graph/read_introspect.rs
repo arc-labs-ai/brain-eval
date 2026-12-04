@@ -21,21 +21,20 @@
 //! [`ScenarioOutcome`]; markers are salted with the space-id hex so reruns
 //! don't collide on persistent state.
 
-use std::net::SocketAddr;
-
 use brain_db_sdk::wire::types::{MemoryKindWire, RecallTraceFilterChain};
 use brain_db_sdk::{EncodeBuilder, RecallBuilder};
 
 use super::super::ScenarioOutcome;
 use crate::blackbox::marker::hex16;
-use crate::client::harness::{BrainEvalHarness, HarnessError};
+use crate::client::harness::HarnessError;
+use crate::client::server::ServerHandle;
 
 const NAME: &str = "tg_read_introspection";
 
 /// Encode a small known set, then probe RECALL's trace, filters, and
 /// membership shape.
-pub async fn read_introspection(endpoint: SocketAddr) -> ScenarioOutcome {
-    match run(endpoint).await {
+pub async fn read_introspection(server: &ServerHandle) -> ScenarioOutcome {
+    match run(server).await {
         Ok(o) => o,
         Err(e) => ScenarioOutcome::fail(NAME, format!("sdk error: {e}")),
     }
@@ -60,8 +59,8 @@ fn funnel_violation(fc: &RecallTraceFilterChain) -> Option<(&'static str, u32, &
         .map(|w| (w[0].0, w[0].1, w[1].0, w[1].1))
 }
 
-async fn run(endpoint: SocketAddr) -> Result<ScenarioOutcome, HarnessError> {
-    let h = BrainEvalHarness::connect(endpoint).await?;
+async fn run(server: &ServerHandle) -> Result<ScenarioOutcome, HarnessError> {
+    let h = server.connect().await?;
     let marker = format!("introspect-{}", hex16(h.space_id()));
 
     // A known set: three distinct, related memories under one marker so a

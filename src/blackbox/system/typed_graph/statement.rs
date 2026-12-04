@@ -18,8 +18,6 @@
 //! There is no dedicated "supersede statement" SDK verb; supersession is
 //! exercised implicitly via a second create on the stateful predicate.
 
-use std::net::SocketAddr;
-
 use brain_db_sdk::new_id;
 use brain_db_sdk::wire::types::{
     EntityCreateRequest, EvidenceRefWire, StatementCreateRequest, StatementGetRequest,
@@ -29,7 +27,8 @@ use brain_db_sdk::wire::types::{
 use super::super::ScenarioOutcome;
 use super::PERSON_TYPE_ID;
 use crate::blackbox::marker::{hex16, unix_nanos_now};
-use crate::client::harness::{BrainEvalHarness, HarnessError};
+use crate::client::harness::HarnessError;
+use crate::client::server::ServerHandle;
 
 const NAME: &str = "tg_statement_lifecycle";
 /// `brain:behavior_tone` is declared `stateful: true`, object `Value<text>`
@@ -37,15 +36,15 @@ const NAME: &str = "tg_statement_lifecycle";
 const PREDICATE: &str = "brain:behavior_tone";
 
 /// Create a Preference statement, get + list it, then supersede it.
-pub async fn statement_lifecycle(endpoint: SocketAddr) -> ScenarioOutcome {
-    match run(endpoint).await {
+pub async fn statement_lifecycle(server: &ServerHandle) -> ScenarioOutcome {
+    match run(server).await {
         Ok(o) => o,
         Err(e) => ScenarioOutcome::fail(NAME, format!("sdk error: {e}")),
     }
 }
 
-async fn run(endpoint: SocketAddr) -> Result<ScenarioOutcome, HarnessError> {
-    let h = BrainEvalHarness::connect(endpoint).await?;
+async fn run(server: &ServerHandle) -> Result<ScenarioOutcome, HarnessError> {
+    let h = server.connect().await?;
     let suffix = &hex16(h.space_id())[..12];
 
     // --- subject entity ----------------------------------------------

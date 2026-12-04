@@ -26,9 +26,7 @@ use crate::blackbox::system::{
     kill_during_write, restart_recovery, run_admin_scenarios, run_core_scenarios,
     run_invariant_scenarios, run_typed_graph_scenarios, storage_footprint,
 };
-use crate::client::auth::KeyMinter;
-use crate::client::harness::BrainEvalHarness;
-use crate::client::server::DockerServerOpts;
+use crate::client::server::{DockerServerOpts, ServerHandle};
 
 /// One acceptance gate.
 #[derive(Debug, Clone)]
@@ -288,10 +286,11 @@ fn scale_gates(report: &ScaleReport) -> Vec<Gate> {
 
 /// Run the acceptance suite and return the gated report.
 pub async fn run_acceptance(cfg: AcceptanceConfig) -> AcceptanceReport {
+    let server = ServerHandle::external(cfg.endpoint);
     let mut gates = Vec::new();
 
     // --- scale: per-verb latency (perf gates) ------------------------
-    match BrainEvalHarness::connect(cfg.endpoint).await {
+    match server.connect().await {
         Ok(harness) => {
             match run_scale(harness.client(), &cfg.scale, &Targets::default()).await {
                 Ok(report) => gates.extend(scale_gates(&report)),
@@ -304,7 +303,7 @@ pub async fn run_acceptance(cfg: AcceptanceConfig) -> AcceptanceReport {
             }
 
             // --- concurrent throughput (perf ops/s + correctness no-error)
-            let minter = KeyMinter::from_external_env(cfg.endpoint);
+            let minter = server.key_minter();
             match run_concurrent_throughput(&minter, cfg.endpoint, &cfg.concurrent).await {
                 Ok(report) => {
                     for r in &report.results {
@@ -391,7 +390,7 @@ pub async fn run_acceptance(cfg: AcceptanceConfig) -> AcceptanceReport {
     }
 
     // --- core scenarios (correctness gates) --------------------------
-    for o in run_core_scenarios(cfg.endpoint).await {
+    for o in run_core_scenarios(&server).await {
         gates.push(Gate {
             name: o.name.to_string(),
             perf: false,
@@ -401,7 +400,7 @@ pub async fn run_acceptance(cfg: AcceptanceConfig) -> AcceptanceReport {
     }
 
     // --- typed-graph "E2" functional suite (correctness gates) -------
-    for o in run_typed_graph_scenarios(cfg.endpoint).await {
+    for o in run_typed_graph_scenarios(&server).await {
         gates.push(Gate {
             name: o.name.to_string(),
             perf: false,
@@ -411,7 +410,7 @@ pub async fn run_acceptance(cfg: AcceptanceConfig) -> AcceptanceReport {
     }
 
     // --- core-invariant "E5" suite (correctness gates) --------------
-    for o in run_invariant_scenarios(cfg.endpoint).await {
+    for o in run_invariant_scenarios(&server).await {
         gates.push(Gate {
             name: o.name.to_string(),
             perf: false,
@@ -422,7 +421,7 @@ pub async fn run_acceptance(cfg: AcceptanceConfig) -> AcceptanceReport {
 
     // --- operator-admin "E7" suite: audit / rebuild / metrics
     //     (correctness gates; drive the admin plane + /metrics) --------
-    for o in run_admin_scenarios(cfg.endpoint).await {
+    for o in run_admin_scenarios(&server).await {
         gates.push(Gate {
             name: o.name.to_string(),
             perf: false,

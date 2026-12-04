@@ -1,14 +1,14 @@
 //! Phase 1 integration test for [`ServerHandle::start_docker`].
 //!
 //! Boots the production image (`brain:<tag>`) in a container, waits for
-//! its healthcheck, drives one encode → recall round-trip through the
-//! eval harness, then tears the container down.
+//! its healthcheck, verifies that a write produces HyPE question vectors,
+//! recalls the write, then tears the container down.
 //!
-//! `#[ignore]`d: needs Docker, a `brain:<tag>` image, `BRAIN_EMBED_OPENAI_KEY`,
-//! and `BRAIN__LLM__API_KEY`. Run explicitly:
+//! `#[ignore]`d: needs Docker, a `brain:<tag>` image, the `brain-models`
+//! volume, `BRAIN_EMBED_OPENAI_KEY`, and `BRAIN__LLM__API_KEY`. Run explicitly:
 //!
 //! ```bash
-//! cargo test --test server_boot -- --ignored --nocapture
+//! cargo test --test all suites::server_boot::start_docker_boots_a_usable_server -- --ignored --nocapture
 //! ```
 //!
 //! Override the image tag with `BRAIN_EVAL_IMAGE_TAG` (default `latest`).
@@ -18,12 +18,12 @@
 use std::time::Duration;
 
 use brain_db_sdk::{new_id, wire::types::LlmCredentialGetRequest, Auth, BrainClient};
-use brain_eval::client::drain::wait_for_write_flush;
+use brain_eval::client::drain::drain_write_path;
 use brain_eval::client::harness::BrainEvalHarness;
 use brain_eval::client::server::{DockerServerOpts, ServerHandle};
 
 #[tokio::test]
-#[ignore = "requires Docker, a brain:<tag> image, BRAIN_EMBED_OPENAI_KEY, and BRAIN__LLM__API_KEY"]
+#[ignore = "requires Docker, a brain:<tag> image, the brain-models volume, BRAIN_EMBED_OPENAI_KEY, and BRAIN__LLM__API_KEY"]
 async fn start_docker_boots_a_usable_server() {
     let tag = std::env::var("BRAIN_EVAL_IMAGE_TAG").unwrap_or_else(|_| "latest".to_string());
     // Non-default ports so the test never collides with a `just
@@ -81,15 +81,14 @@ async fn start_docker_boots_a_usable_server() {
         .await
         .expect("encode against booted server");
 
-    // ENCODE acks when the memory is durable, not when it is retrievable:
-    // the extractor and statement-embed workers still have to run before the
-    // graph reaches the read indexes. Without this barrier the recall below
-    // races them and the assertion fails on timing rather than on behaviour.
-    let drain = wait_for_write_flush(server.metrics_endpoint(), "server_boot").await;
+    let drain = drain_write_path(server.metrics_endpoint(), "server_boot").await;
+    drain
+        .require_settled()
+        .expect("write pipeline should settle before recall");
+    // This fresh container has one write, so its HyPE vectors belong to it.
     assert!(
-        drain.flushed,
-        "write pipeline did not settle within the barrier's cap; \
-         recall below would be racing the extractor"
+        drain.hype_written > 0,
+        "expected the namespace provider to generate at least one indexed HyPE question"
     );
 
     let recall = harness

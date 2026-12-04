@@ -16,7 +16,7 @@ use super::stages::{
 use super::{elapsed_ms, wall_clock_nanos, BrainEvalHarness, HarnessError};
 
 impl BrainEvalHarness {
-    /// Ingest a session's turns. Each user turn becomes one ENCODE;
+    /// Ingest a session's turns. Each nonempty user turn becomes one ENCODE;
     /// assistant turns are dropped because the dataset's ground truth
     /// was authored against user utterances. The returned
     /// [`IngestOutcome`] carries per-turn outcomes plus wall-clock
@@ -71,18 +71,10 @@ impl BrainEvalHarness {
         };
         let stage_events_subscribed = subscription.is_some();
         let progress_start = Instant::now();
-        let total = turns
-            .iter()
-            .filter(|turn| turn.role == "user" && !turn.content.trim().is_empty())
-            .count() as u64;
+        let eligible_turns = turns.iter().filter(|turn| turn.is_encode_eligible());
+        let total = eligible_turns.clone().count() as u64;
 
-        for turn in turns {
-            if turn.role != "user" {
-                continue;
-            }
-            if turn.content.trim().is_empty() {
-                continue;
-            }
+        for turn in eligible_turns {
             attempted += 1;
             let issued_at_unix_nanos = wall_clock_nanos();
             let mut b = EncodeBuilder::new(turn.content.as_str());

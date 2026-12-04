@@ -21,7 +21,7 @@ use brain_eval::blackbox::soak::{run_soak, SoakConfig};
 use crate::args::{resolve_endpoint, ReclaimLatencyArgs, ReclaimMode};
 use crate::console::print_metrics;
 use brain_eval::blackbox::scale::{prepare_reclaim_corpus, run_reclaim_latency};
-use brain_eval::client::{admin::AdminClient, auth::KeyMinter};
+use brain_eval::client::{admin::AdminClient, auth::KeyMinter, ServerHandle};
 
 /// `brain-eval matrix` — inspect every dataset without a server or ingestion.
 ///
@@ -72,7 +72,7 @@ pub fn matrix_cmd() -> ExitCode {
 /// directory exactly as a benchmark run does, so a probe and a run read the
 /// same corpus.
 pub async fn probe_cmd(benchmark: Option<&str>, external_endpoint: Option<SocketAddr>) -> ExitCode {
-    use brain_eval::client::{DockerServerOpts, KeyMinter, ServerHandle};
+    use brain_eval::client::DockerServerOpts;
 
     // Validate the benchmark name before booting anything.
     let bench: Option<Box<dyn Benchmark>> = match benchmark {
@@ -180,7 +180,7 @@ pub async fn probe_cmd(benchmark: Option<&str>, external_endpoint: Option<Socket
     BRAIN_EVAL_ADMIN_SECRET=eval-admin-secret BRAIN_EVAL_ADMIN_PORT=19092 \\
     BRAIN_EVAL_DRAIN_ADMIN_PORT=19091 … probe <bench> --endpoint 127.0.0.1:18080"
             );
-            println!("  stop when done:    docker rm -f brain-eval-server");
+            println!("  stop when done:    docker rm -fv brain-eval-server");
         }
     }
 
@@ -348,7 +348,8 @@ pub async fn soak_cmd(endpoint: SocketAddr, reference: bool) -> ExitCode {
     }
     println!();
 
-    match run_soak(endpoint, &cfg).await {
+    let server = ServerHandle::external(endpoint);
+    match run_soak(&server, &cfg).await {
         Ok(report) => {
             print!("{}", report.to_text());
             if report.healthy() {

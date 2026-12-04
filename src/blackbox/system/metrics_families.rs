@@ -10,14 +10,13 @@
 //! must have strictly advanced, proving the read path is actually wired into
 //! the metrics.
 
-use std::net::SocketAddr;
-
 use brain_db_sdk::EncodeBuilder;
 
 use super::ScenarioOutcome;
 use crate::blackbox::marker::hex16;
-use crate::client::harness::{BrainEvalHarness, HarnessError};
-use crate::client::metrics::{metrics_addr_from_env, PrometheusMetrics};
+use crate::client::harness::HarnessError;
+use crate::client::metrics::PrometheusMetrics;
+use crate::client::server::ServerHandle;
 
 const NAME: &str = "metrics_families_present";
 
@@ -49,17 +48,17 @@ const READ_BURST: u32 = 5;
 
 /// Scrape `/metrics` before and after a read burst; assert every family emits
 /// and its counter is monotonic.
-pub async fn metrics_families_present(endpoint: SocketAddr) -> ScenarioOutcome {
-    match run(endpoint).await {
+pub async fn metrics_families_present(server: &ServerHandle) -> ScenarioOutcome {
+    match run(server).await {
         Ok(o) => o,
         Err(e) => ScenarioOutcome::fail(NAME, format!("harness: {e}")),
     }
 }
 
-async fn run(endpoint: SocketAddr) -> Result<ScenarioOutcome, HarnessError> {
-    let metrics_addr = metrics_addr_from_env(endpoint);
+async fn run(server: &ServerHandle) -> Result<ScenarioOutcome, HarnessError> {
+    let metrics_addr = server.metrics_endpoint();
 
-    let h = BrainEvalHarness::connect(endpoint).await?;
+    let h = server.connect().await?;
     let marker = format!("metrics-marker-{}", hex16(h.space_id()));
 
     // Seed a couple of memories with proper nouns so extraction/retriever

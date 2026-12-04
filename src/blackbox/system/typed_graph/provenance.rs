@@ -20,8 +20,6 @@
 //! confidence-aggregation formula or stale-schema flagging (server-internal
 //! behaviour that needs a live run to pin down, not a blind gate).
 
-use std::net::SocketAddr;
-
 use brain_db_sdk::new_id;
 use brain_db_sdk::wire::types::{
     EntityCreateRequest, EvidenceRefWire, StatementCreateRequest, StatementGetRequest,
@@ -31,21 +29,22 @@ use brain_db_sdk::wire::types::{
 use super::super::ScenarioOutcome;
 use super::PERSON_TYPE_ID;
 use crate::blackbox::marker::{hex16, unix_nanos_now};
-use crate::client::harness::{BrainEvalHarness, HarnessError};
+use crate::client::harness::HarnessError;
+use crate::client::server::ServerHandle;
 
 const NAME: &str = "tg_provenance_versioning";
 const PREDICATE: &str = "brain:behavior_tone";
 
 /// A fresh statement must carry consistent provenance + version-1 metadata.
-pub async fn provenance_versioning(endpoint: SocketAddr) -> ScenarioOutcome {
-    match run(endpoint).await {
+pub async fn provenance_versioning(server: &ServerHandle) -> ScenarioOutcome {
+    match run(server).await {
         Ok(o) => o,
         Err(e) => ScenarioOutcome::fail(NAME, format!("sdk error: {e}")),
     }
 }
 
-async fn run(endpoint: SocketAddr) -> Result<ScenarioOutcome, HarnessError> {
-    let h = BrainEvalHarness::connect(endpoint).await?;
+async fn run(server: &ServerHandle) -> Result<ScenarioOutcome, HarnessError> {
+    let h = server.connect().await?;
     let suffix = &hex16(h.space_id())[..12];
     let now = unix_nanos_now();
 

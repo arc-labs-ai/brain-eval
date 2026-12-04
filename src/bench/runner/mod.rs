@@ -25,7 +25,6 @@ use manifest_publication::ManifestPublisher;
 mod read;
 
 use std::collections::BTreeMap;
-use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -520,15 +519,8 @@ impl EvalRunner {
         // Extraction-health metrics endpoint — identical for every
         // conversation, `None` when health polling is opted out. Reused after
         // reads to record run-level extraction health.
-        let drain_metrics_addr: Option<SocketAddr> = if env_truthy("BRAIN_EVAL_NO_DRAIN") {
-            None
-        } else {
-            let admin_port = std::env::var("BRAIN_EVAL_DRAIN_ADMIN_PORT")
-                .ok()
-                .and_then(|p| p.parse::<u16>().ok())
-                .unwrap_or(9091);
-            Some(SocketAddr::new(self.config.endpoint.ip(), admin_port))
-        };
+        let drain_metrics_addr =
+            (!env_truthy("BRAIN_EVAL_NO_DRAIN")).then(|| self.config.drain_metrics());
 
         // ---- phase 0: resolve each conversation's space + token ----
         //

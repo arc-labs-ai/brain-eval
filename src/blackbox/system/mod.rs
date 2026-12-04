@@ -20,7 +20,7 @@
 //! set. Heavier durability scenarios (restart-recovery, backfill, chaos)
 //! build on [`crate::client::server::ServerHandle`] and land next.
 
-use std::net::SocketAddr;
+use crate::client::server::ServerHandle;
 
 mod support;
 
@@ -111,28 +111,27 @@ impl ScenarioOutcome {
     }
 }
 
-/// Run the core black-box scenarios against `endpoint`.
-pub async fn run_core_scenarios(endpoint: SocketAddr) -> Vec<ScenarioOutcome> {
+/// Run the core black-box scenarios against `server`.
+pub async fn run_core_scenarios(server: &ServerHandle) -> Vec<ScenarioOutcome> {
     vec![
-        multi_space_isolation(endpoint).await,
-        plan_reason_isolation(endpoint).await,
-        encode_recall_forget(endpoint).await,
-        txn_read_your_writes(endpoint).await,
-        delegated_txn(endpoint).await,
+        multi_space_isolation(server).await,
+        plan_reason_isolation(server).await,
+        encode_recall_forget(server).await,
+        txn_read_your_writes(server).await,
+        delegated_txn(server).await,
     ]
 }
 
 /// Run the operator-admin acceptance scenarios ("E7") — the audit log,
 /// derived-index rebuild, and metrics-family completeness. These drive the
 /// admin HTTP plane (audit / rebuild) and the `/metrics` endpoint in addition
-/// to the wire path, so they read the admin secret + ports from the
-/// environment (`BRAIN_EVAL_ADMIN_*`, `BRAIN_EVAL_METRICS_PORT`).
-pub async fn run_admin_scenarios(endpoint: SocketAddr) -> Vec<ScenarioOutcome> {
+/// to the wire path using the credentials and ports bound to `server`.
+pub async fn run_admin_scenarios(server: &ServerHandle) -> Vec<ScenarioOutcome> {
     vec![
-        audit_derivation_logged(endpoint).await,
-        index_rebuild(endpoint).await,
-        resumable_backfill(endpoint).await,
-        metrics_families_present(endpoint).await,
+        audit_derivation_logged(server).await,
+        index_rebuild(server).await,
+        resumable_backfill(server).await,
+        metrics_families_present(server).await,
     ]
 }
 

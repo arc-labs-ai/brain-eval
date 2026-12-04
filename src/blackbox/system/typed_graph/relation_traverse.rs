@@ -14,8 +14,6 @@
 //! `direction = 0` is Outgoing (`crates/brain-protocol/src/ops/relation.rs`:
 //! 0=Outgoing / 1=Incoming / 2=Both).
 
-use std::net::SocketAddr;
-
 use brain_db_sdk::new_id;
 use brain_db_sdk::wire::types::{
     EvidenceRefWire, RelationCreateRequest, RelationTraverseRequest, TraversalPathWire,
@@ -25,6 +23,7 @@ use super::super::ScenarioOutcome;
 use super::make_person;
 use crate::blackbox::marker::{hex16, unix_nanos_now};
 use crate::client::harness::{BrainEvalHarness, HarnessError};
+use crate::client::server::ServerHandle;
 
 const NAME: &str = "tg_relation_traversal";
 const RELATION_TYPE: &str = "brain:related_to";
@@ -43,15 +42,15 @@ fn max_step_depth(paths: &[TraversalPathWire]) -> u32 {
 
 /// Traverse a 4-node chain and assert the depth cap is both reachable and
 /// enforced.
-pub async fn relation_traversal(endpoint: SocketAddr) -> ScenarioOutcome {
-    match run(endpoint).await {
+pub async fn relation_traversal(server: &ServerHandle) -> ScenarioOutcome {
+    match run(server).await {
         Ok(o) => o,
         Err(e) => ScenarioOutcome::fail(NAME, format!("sdk error: {e}")),
     }
 }
 
-async fn run(endpoint: SocketAddr) -> Result<ScenarioOutcome, HarnessError> {
-    let h = BrainEvalHarness::connect(endpoint).await?;
+async fn run(server: &ServerHandle) -> Result<ScenarioOutcome, HarnessError> {
+    let h = server.connect().await?;
     let suffix = &hex16(h.space_id())[..12];
     let now = unix_nanos_now();
 
