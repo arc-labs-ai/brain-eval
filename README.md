@@ -444,6 +444,85 @@ first place.
 
 ## Quick start
 
+### Install and run locally
+
+With the matching sibling SDK checkout in the layout above, run this from
+the `brain-eval` checkout.
+
+```bash
+cargo install --locked --path .
+brain-eval --version
+brain-eval run --help
+brain-eval run --dry-run
+```
+
+`brain-eval run` starts a temporary Brain container on automatically assigned
+loopback ports. It registers the write-time provider credential in the
+selected namespace, mints a scoped data key for each conversation, and
+removes the container after the run. The default smoke run grades three
+questions once and writes HTML, text, JSON, and diagnostic artifacts under
+`./eval-reports`. The default build uses the heuristic judge.
+
+Start Docker and make the compatible `brain:latest` image and its model files
+available first. For an image or model volume with a different name, pass
+`--image-tag` or `--models-volume`.
+
+Bind keys by naming environment variables already set in your shell. The
+default names are `BRAIN_EMBED_OPENAI_KEY` and `BRAIN__LLM__API_KEY`. This
+example uses the same OpenAI key for both roles.
+
+```bash
+brain-eval run --embed-key-env OPENAI_API_KEY --llm-key-env OPENAI_API_KEY
+brain-eval run locomo --datasets-dir "$HOME/brain-eval-datasets" \
+  --only-conversation conv-30 --max-questions 3 --top-k 10 \
+  --output-dir ./eval-reports/locomo
+```
+
+For custom providers, `--embedding-base-url` and `--llm-base-url` accept
+HTTPS URLs and HTTP loopback endpoints. A loopback URL refers to the
+container's own network namespace. The server's egress policy still applies.
+
+To attach to a running server, supply its data address and the name of an
+environment variable containing its admin token. The namespace needs a
+write-time provider credential and the metrics endpoint must be reachable.
+
+```bash
+brain-eval run smoke --endpoint 127.0.0.1:9090 --admin-port 9092 \
+  --metrics-port 9091 --admin-key-env BRAIN_EVAL_ADMIN_SECRET \
+  --namespace eval
+```
+
+A failed ingest, retrieval, or write drain exits nonzero and leaves any
+written reports available for inspection.
+
+### Select a dataset section
+
+Pass the dataset name positionally or through `--dataset`. Use `--dry-run`
+to check the selected section without keys, Docker, or server access.
+
+```bash
+brain-eval run --dataset locomo --datasets-dir "$HOME/brain-eval-datasets" \
+  --only-conversation conv-30 --offset 5 --max-questions 3 --dry-run
+
+brain-eval run dmr --datasets-dir "$HOME/brain-eval-datasets" \
+  --question-ids valid_1,valid_2 --question-type single_hop \
+  --all-questions --concurrency 2
+```
+
+The conversation, exact question IDs, and normalized question types are
+intersected. Use commas to list multiple IDs or types. Each requested ID
+must match within the conversation and type filters. Matching questions
+retain dataset order. `--offset` skips that many matches, then
+`--max-questions` limits the remainder to three by default. Pass
+`--all-questions` to score every match after the offset.
+
+File-backed datasets are validated through the end of the source. The run
+keeps the full history for each selected conversation. `--concurrency`
+limits active conversations in each phase and defaults to one. Work within
+a conversation stays sequential, so increasing the limit has an effect when
+the section spans multiple conversations.
+
+
 ### Offline dataset matrix
 
 Use the dataset matrix as a cheap health check before any evaluation. It loads

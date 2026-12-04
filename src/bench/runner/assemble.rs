@@ -3,15 +3,17 @@
 //! publishes, derivation completeness, and the files a run leaves behind.
 
 use std::collections::BTreeMap;
-use std::path::Path;
+use std::fs::File;
+use std::path::PathBuf;
 
 use tracing::warn;
 
 use super::EvalRunner;
 use crate::bench::config::ReporterKind;
-use crate::bench::core::benchmark::Benchmark;
+use crate::bench::core::benchmark::{Benchmark, EvalError};
 use crate::bench::core::instance::EvalInstance;
 use crate::bench::core::outcome::QuestionResult;
+use crate::bench::datasets::ContentDigest;
 use crate::bench::report::format::{
     html::HtmlReporter, json::JsonReporter, run_json::JsonRunReporter, text::TextReporter, Reporter,
 };
@@ -412,28 +414,29 @@ pub fn question_counts(instances: &[EvalInstance], benchmark: &dyn Benchmark) ->
     }
 }
 
-pub fn dataset_bundles(
-    benchmark: &dyn Benchmark,
-    datasets_dir: &Path,
-    instances: &[EvalInstance],
-) -> Vec<DatasetBundle> {
-    let files = benchmark.dataset_files(datasets_dir);
-    if files.is_empty() {
-        let bytes = serde_json::to_vec(instances).unwrap_or_default();
-        return vec![DatasetBundle {
-            path: format!("generated:{}", benchmark.id()),
-            size_bytes: bytes.len() as u64,
-            sha256: crate::bench::datasets::ContentDigest::from_bytes(&bytes).into_hex(),
-        }];
+pub fn generated_bundle(benchmark_id: &str, instances: &[EvalInstance]) -> DatasetBundle {
+    let bytes = serde_json::to_vec(instances).unwrap_or_default();
+    DatasetBundle {
+        path: format!("generated:{benchmark_id}"),
+        size_bytes: bytes.len() as u64,
+        sha256: ContentDigest::from_bytes(&bytes).into_hex(),
     }
+}
+
+pub fn file_bundles(files: Vec<PathBuf>) -> Result<Vec<DatasetBundle>, EvalError> {
     files
         .into_iter()
-        .filter_map(|path| {
-            let bytes = std::fs::read(&path).ok()?;
-            Some(DatasetBundle {
+        .map(|path| {
+            let (digest, size_bytes) = File::open(&path)
+                .and_then(ContentDigest::from_reader)
+                .map_err(|error| EvalError::ParseError {
+                    path: path.display().to_string(),
+                    reason: format!("could not fingerprint dataset: {error}"),
+                })?;
+            Ok(DatasetBundle {
                 path: path.display().to_string(),
-                size_bytes: bytes.len() as u64,
-                sha256: crate::bench::datasets::ContentDigest::from_bytes(&bytes).into_hex(),
+                size_bytes,
+                sha256: digest.into_hex(),
             })
         })
         .collect()

@@ -27,6 +27,47 @@ pub struct CorpusSelector<'a> {
     pub max_questions: Option<usize>,
     /// `only_conversation` selector, or `None` for every conversation.
     pub only_conversation: Option<&'a str>,
+    /// Exact question IDs to include.
+    pub question_ids: Option<&'a [String]>,
+    /// Number of filtered questions to skip in source order.
+    pub offset: usize,
+}
+
+impl<'a> CorpusSelector<'a> {
+    /// Resolve selection from the same config used to prepare the dataset.
+    #[must_use]
+    pub fn from_config(config: &'a RunConfig) -> Self {
+        Self {
+            question_types: config.question_types.as_deref(),
+            max_questions: config.max_questions,
+            only_conversation: config.only_conversation.as_deref(),
+            question_ids: config.question_ids(),
+            offset: config.question_offset(),
+        }
+    }
+
+    /// Unambiguous identity for comparing prepared inputs.
+    #[must_use]
+    pub fn section_identity(&self) -> String {
+        let sorted = |items: Option<&[String]>| {
+            items.map(|items| {
+                let mut items = items.to_vec();
+                items.sort_unstable();
+                items.dedup();
+                items
+            })
+        };
+        format!(
+            "section={}",
+            serde_json::json!([
+                sorted(self.question_types),
+                self.max_questions,
+                self.only_conversation,
+                sorted(self.question_ids),
+                self.offset,
+            ])
+        )
+    }
 }
 
 /// Identity of the corpus a set of persisted spaces was filled from.
@@ -127,11 +168,7 @@ impl CorpusFingerprint {
             benchmark,
             config.namespace.clone(),
             bundles,
-            &CorpusSelector {
-                question_types: config.question_types.as_deref(),
-                max_questions: config.max_questions,
-                only_conversation: config.only_conversation.as_deref(),
-            },
+            &CorpusSelector::from_config(config),
             instance_count,
             config.repetitions,
         )
@@ -252,6 +289,9 @@ impl SpaceManifest {
 /// The instance filter as one comparable string. Question types are sorted
 /// because the set, not the order, selects instances.
 fn selector_label(selector: &CorpusSelector<'_>) -> String {
+    if selector.offset != 0 || selector.question_ids.is_some() {
+        return selector.section_identity();
+    }
     let types = match selector.question_types {
         Some(types) if !types.is_empty() => {
             let mut sorted: Vec<&str> = types.iter().map(String::as_str).collect();
@@ -330,6 +370,7 @@ mod tests {
     fn each_selector_dimension_changes_the_label() {
         let base = selector_label(&CorpusSelector::default());
         let types = ["single_hop".to_owned()];
+        let ids = ["question-1".to_owned()];
         for narrowed in [
             CorpusSelector {
                 question_types: Some(&types),
@@ -343,9 +384,38 @@ mod tests {
                 only_conversation: Some("conv-26"),
                 ..CorpusSelector::default()
             },
+            CorpusSelector {
+                question_ids: Some(&ids),
+                ..CorpusSelector::default()
+            },
+            CorpusSelector {
+                offset: 1,
+                ..CorpusSelector::default()
+            },
         ] {
             assert_ne!(selector_label(&narrowed), base, "{narrowed:?}");
         }
+    }
+
+    #[test]
+    fn section_identity_preserves_id_boundaries_and_ignores_list_order() {
+        let label = |ids: &[String]| {
+            selector_label(&CorpusSelector {
+                question_ids: Some(ids),
+                ..CorpusSelector::default()
+            })
+        };
+        assert_eq!(
+            label(&["a".into(), "b".into()]),
+            label(&["b".into(), "a".into()])
+        );
+        assert_ne!(label(&["a".into(), "b".into()]), label(&["a,b".into()]));
+        let unfiltered = CorpusSelector::default();
+        let named_all = CorpusSelector {
+            only_conversation: Some("all"),
+            ..unfiltered
+        };
+        assert_ne!(unfiltered.section_identity(), named_all.section_identity());
     }
 
     /// The runner's entry point must produce exactly what the explicit

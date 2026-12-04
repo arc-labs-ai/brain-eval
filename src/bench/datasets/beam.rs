@@ -24,7 +24,7 @@
 //!   and carries a value on 90 — one per session, always that session's
 //!   opening turn, and a `user` turn in all 90 cases. Only non-blank `user`
 //!   turns are ingested, so the corpus is 2,866 turns, of which 90 carried an
-//!   event time and 2,776 carried none until `expand_into` gained the fallback
+//!   event time and 2,776 carried none until `emit_questions` gained the fallback
 //!   to the session's own anchor that [`crate::bench::datasets::locomo`] has
 //!   to `session_<N>_date_time`. A turn's own anchor still wins, and an anchor
 //!   that does not parse leaves its turn undated rather than borrowing another
@@ -64,7 +64,7 @@
 //!   `answer` (200 questions), `ideal_answer` (`contradiction_resolution`,
 //!   40), `ideal_summary` (`summarization`, 40) and `ideal_response`
 //!   (`abstention`, 40), and the file on disk carries no empty one.
-//!   `expand_into` refuses one anyway, as the guard that stops a later
+//!   `emit_questions` refuses one anyway, as the guard that stops a later
 //!   conversion grading a prose question as a refusal.
 //! - **Reconverting changes the corpus fingerprint.** The file's content hash
 //!   is now `2a5d709e…`, and its loaded count 320 where it was 400. Both feed
@@ -84,6 +84,7 @@ use serde::Deserialize;
 use crate::bench::core::benchmark::{Benchmark, EvalError};
 use crate::bench::core::instance::{EvalInstance, QuestionType, Session};
 use crate::bench::datasets::locomo::parse_locomo_datetime;
+use crate::bench::report::shape::DatasetBundle;
 use crate::bench::score::metrics::SignalMetric;
 use crate::client::turn::TurnRecord;
 
@@ -108,39 +109,39 @@ impl Benchmark for BeamBenchmark {
     }
 
     fn load(&self, datasets_dir: &Path) -> Result<Vec<EvalInstance>, EvalError> {
+        let mut instances = Vec::new();
+        self.visit_instances(datasets_dir, &mut |instance| instances.push(instance))?;
+        Ok(instances)
+    }
+
+    fn visit_instances(
+        &self,
+        datasets_dir: &Path,
+        emit: &mut dyn FnMut(EvalInstance),
+    ) -> Result<Vec<DatasetBundle>, EvalError> {
         let path = datasets_dir.join("beam").join("beam-100K.jsonl");
-        let bytes = crate::bench::datasets::read_dataset_file(&path)?;
-        let text = std::str::from_utf8(&bytes).map_err(|e| EvalError::ParseError {
-            path: path.display().to_string(),
-            reason: format!("non-UTF-8: {e}"),
-        })?;
-        let rows: Vec<BeamRow> = crate::bench::datasets::parse_jsonl(text, &path)?;
         // Each conversation is ingested once; repeated primary keys cannot
         // supply a second history or restart that conversation's question IDs.
-        {
-            let mut first_rows = HashMap::new();
-            for (index, row) in rows.iter().enumerate() {
-                let position = index + 1;
-                if let Some(first) = first_rows.insert(row.conversation_id.as_str(), position) {
-                    return Err(EvalError::ParseError {
-                        path: path.display().to_string(),
-                        reason: format!(
-                            "duplicate conversation_id {:?} at rows {first} and {position}",
-                            row.conversation_id
-                        ),
-                    });
-                }
+        let mut first_rows = HashMap::new();
+        let mut position = 0;
+        let bundle = crate::bench::datasets::visit_jsonl(&path, |row: BeamRow| {
+            position += 1;
+            if let Some(first) = first_rows.insert(row.conversation_id.clone(), position) {
+                return Err(EvalError::ParseError {
+                    path: path.display().to_string(),
+                    reason: format!(
+                        "duplicate conversation_id {:?} at rows {first} and {position}",
+                        row.conversation_id
+                    ),
+                });
             }
-        }
-        let mut out = Vec::new();
-        for row in rows {
-            row.expand_into(&mut out)
+            row.emit_questions(emit)
                 .map_err(|reason| EvalError::ParseError {
                     path: path.display().to_string(),
                     reason,
-                })?;
-        }
-        Ok(out)
+                })
+        })?;
+        Ok(vec![bundle])
     }
 
     fn dataset_files(&self, datasets_dir: &Path) -> Vec<std::path::PathBuf> {
@@ -200,8 +201,8 @@ impl BeamRow {
     /// has no grading target, and an empty ground truth is graded as a
     /// refusal test — so a run would report a verdict for it that says
     /// nothing about the ability the label names.
-    fn expand_into(self, out: &mut Vec<EvalInstance>) -> Result<(), String> {
-        let conversation_id = self.conversation_id.clone();
+    fn emit_questions(self, emit: &mut dyn FnMut(EvalInstance)) -> Result<(), String> {
+        let conversation_id = self.conversation_id;
         let sessions: Arc<[Session]> = self
             .sessions
             .into_iter()
@@ -251,7 +252,7 @@ impl BeamRow {
                     question.category,
                 ));
             }
-            out.push(EvalInstance {
+            emit(EvalInstance {
                 question_id,
                 question: question.question,
                 answer: question.ideal_response,
@@ -373,12 +374,12 @@ mod tests {
                 .expect("parse fixture");
         let mut out = Vec::new();
         for row in rows {
-            row.expand_into(&mut out)?;
+            row.emit_questions(&mut |instance| out.push(instance))?;
         }
         Ok(out)
     }
 
-    /// Exercises `expand_into` over a BEAM-shaped fixture.
+    /// Exercises question expansion over a BEAM-shaped fixture.
     ///
     /// The numbers below (400 instances, 20 conversations, 5,732 turns) are
     /// properties of `inline_fixture`, which this test generates itself — they
@@ -722,7 +723,8 @@ mod tests {
                 .collect(),
         };
         let mut instances = Vec::new();
-        row.expand_into(&mut instances).unwrap();
+        row.emit_questions(&mut |instance| instances.push(instance))
+            .unwrap();
         assert_eq!(instances.len(), 16);
         assert_eq!(Arc::strong_count(&instances[0].sessions), 16);
         for (index, instance) in instances.iter().enumerate() {
@@ -777,7 +779,7 @@ mod tests {
     }
 
     #[test]
-    fn direct_loader_refuses_duplicate_ids_before_expansion() {
+    fn direct_loader_refuses_duplicate_ids() {
         for same_history in [false, true] {
             for empty_first in [false, true] {
                 let first = identity_row("7", "private Lima history", !empty_first);
@@ -803,6 +805,32 @@ mod tests {
                     }
                 });
             }
+        }
+    }
+
+    #[test]
+    fn streaming_loader_reports_trailing_errors_after_emitting_the_prefix() {
+        let first = identity_row("first", "Lima", true);
+        let bad_gold = r#"{"conversation_id":"later","questions":[{"category":"information_extraction","question":"q"}]}"#;
+        for (trailing, reason_token) in [("{", "line 4:"), (bad_gold, "later-000")] {
+            let text = format!("# comment\n{first}\n\n{trailing}\n");
+            with_direct_dataset(&text, |root| {
+                let mut selected = None;
+                let error = BeamBenchmark
+                    .visit_instances(root, &mut |instance| {
+                        if selected.is_none() {
+                            selected = Some(instance);
+                        }
+                    })
+                    .unwrap_err();
+                let EvalError::ParseError { reason, .. } = error else {
+                    panic!("expected a typed parse failure");
+                };
+                assert!(reason.contains(reason_token), "{reason}");
+                let prefix = selected.expect("the first row was delivered");
+                assert_eq!(prefix.question_id, "first-000");
+                assert_eq!(prefix.sessions[0].turns[0].content, "Lima");
+            });
         }
     }
 

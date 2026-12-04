@@ -27,7 +27,9 @@ pub use completeness::{
     DerivationObservations, IngestObservations, TaskCompleteness,
 };
 pub use meta::{BenchmarkMeta, ContextBudget, DatasetBundle, QuestionCounts};
-pub use repetition::{RepeatedReportError, RepetitionBlockReason, RepetitionEvidence, RunBlocker};
+pub use repetition::{
+    BenchmarkSeries, RepeatedReportError, RepetitionBlockReason, RepetitionEvidence, RunBlocker,
+};
 
 use comparability::{is_cross_comparable, ComparabilityInputs};
 
@@ -352,18 +354,11 @@ impl BenchmarkReport {
         tolerance: f64,
         scope: crate::bench::config::RepeatScope,
     ) -> Result<Self, RepeatedReportError> {
-        let (first, rest) = reports.split_first().ok_or(RepeatedReportError::Empty)?;
-        repetition::validate(first, rest, tolerance, scope)?;
-        let stability = super::stability::build_stability_report(first, rest, tolerance, scope);
-        let evidence = repetition::observe(first, rest, &stability, scope);
-        let mut first = reports
-            .into_iter()
-            .next()
-            .ok_or(RepeatedReportError::Empty)?;
-        first.meta = meta::finalize_repetitions(first.meta, evidence);
-        first.comparability = comparability::finalize_repetitions(first.comparability, &first.meta);
-        first.stability = Some(stability);
-        Ok(first)
+        let mut series = BenchmarkSeries::default();
+        for report in reports {
+            series.push(report);
+        }
+        series.finish(tolerance, scope)
     }
 
     /// Attach synthetic statistics for renderer fixtures without asserting raw observations.

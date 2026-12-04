@@ -5,7 +5,7 @@ use tokio::process::Command;
 use super::byok::{LOOPBACK_CONFIDENTIAL_ENV, RELAY_PORT};
 use super::opts::{MODELS_MOUNT, RERANK_DIR_ENV, XDG_ENV};
 use super::secrets::SecretEnvFile;
-use super::{DockerServerOpts, ServerError, EVAL_ADMIN_SECRET};
+use super::{DockerServerOpts, ServerError};
 
 /// Remove a named docker volume (best-effort). Use after the last
 /// container on it is gone to clean up a restart-recovery scenario.
@@ -88,6 +88,13 @@ fn docker_output(
     Ok(String::from_utf8_lossy(&output.stdout).into_owned())
 }
 
+/// Explicit provider network settings for an owned eval container.
+#[derive(Default)]
+pub struct ProviderEnv<'a> {
+    pub embedding_base_url: Option<&'a str>,
+    pub allow_loopback: bool,
+}
+
 /// Container ownership is tied to an immutable ID, including on cancellation.
 pub struct OwnedContainer {
     id: String,
@@ -98,8 +105,9 @@ impl OwnedContainer {
     pub async fn create(
         opts: &DockerServerOpts,
         secret_file: Option<SecretEnvFile>,
+        provider: ProviderEnv<'_>,
     ) -> Result<Self, ServerError> {
-        let args = docker_create_args(opts, secret_file.as_ref());
+        let args = docker_create_args(opts, secret_file.as_ref(), provider);
         // Keep the create owner alive until Docker returns the container ID,
         // even if the awaiting task or its runtime is gone.
         let (send, receive) = tokio::sync::oneshot::channel();
@@ -217,13 +225,14 @@ pub fn embedding_env() -> Vec<(String, String)> {
 fn docker_create_args(
     opts: &DockerServerOpts,
     embedding_key_file: Option<&SecretEnvFile>,
+    provider: ProviderEnv<'_>,
 ) -> Vec<String> {
-    let data_map = format!("127.0.0.1:{}:8080", opts.data_port);
-    let metrics_map = format!("127.0.0.1:{}:9091", opts.metrics_port);
+    let data_map = loopback_mapping(opts.data_port, 8080);
+    let metrics_map = loopback_mapping(opts.metrics_port, 9091);
     // Publish the admin plane so the host can mint keys. The image binds
     // it to loopback by default; we rebind it to the container's external
     // interface (see admin_addr_env) and map it out here.
-    let admin_map = format!("127.0.0.1:{}:9092", opts.admin_port);
+    let admin_map = loopback_mapping(opts.admin_port, 9092);
     let credential_map = format!("127.0.0.1::{RELAY_PORT}");
     // Mount the model volume read-only at the XDG models directory.
     let model_mount = format!("{}:{MODELS_MOUNT}:ro", opts.models_volume);
@@ -239,7 +248,6 @@ fn docker_create_args(
     // can mint per-space data-plane keys through the published port. The
     // admin listener is fail-closed: it refuses to start without a token.
     let admin_addr_env = "BRAIN__SERVER__ADMIN_ADDR=0.0.0.0:9092".to_string();
-    let admin_token_env = format!("BRAIN__ADMIN__TOKEN={EVAL_ADMIN_SECRET}");
 
     // Pass nonempty `BRAIN__LLM__MODEL` and `BRAIN_LOG` values via `-e`.
     let mut extra_env: Vec<String> = Vec::new();
@@ -302,10 +310,17 @@ fn docker_create_args(
         "-e",
         &admin_addr_env,
         "-e",
-        &admin_token_env,
-        "-e",
         LOOPBACK_CONFIDENTIAL_ENV,
     ]);
+    let embed_env = provider
+        .embedding_base_url
+        .map(|url| format!("BRAIN__EMBEDDER__BASE_URL={url}"));
+    if let Some(value) = embed_env.as_deref() {
+        args.extend(["-e", value]);
+    }
+    if provider.allow_loopback {
+        args.extend(["-e", "BRAIN__EGRESS__ALLOW_LOOPBACK=true"]);
+    }
     for e in &extra_env {
         args.push("-e");
         args.push(e);
@@ -324,6 +339,14 @@ fn docker_create_args(
     args.into_iter().map(str::to_owned).collect()
 }
 
+fn loopback_mapping(published: u16, internal: u16) -> String {
+    if published == 0 {
+        format!("127.0.0.1::{internal}")
+    } else {
+        format!("127.0.0.1:{published}:{internal}")
+    }
+}
+
 #[cfg(test)]
 mod forwarded_env_tests {
     use super::*;
@@ -335,7 +358,11 @@ mod forwarded_env_tests {
             "test-embedding-key".into(),
         )])
         .expect("write test embedding env file");
-        let args = docker_create_args(&DockerServerOpts::default(), Some(&env_file));
+        let args = docker_create_args(
+            &DockerServerOpts::default(),
+            Some(&env_file),
+            ProviderEnv::default(),
+        );
         assert!(args
             .windows(2)
             .any(|pair| pair == ["-p", "127.0.0.1::18081"]));
@@ -365,6 +392,33 @@ mod forwarded_env_tests {
     }
 
     #[test]
+    fn ephemeral_ports_and_explicit_provider_are_published_as_requested() {
+        let options = DockerServerOpts {
+            data_port: 0,
+            metrics_port: 0,
+            admin_port: 0,
+            ..DockerServerOpts::default()
+        };
+        let args = docker_create_args(
+            &options,
+            None,
+            ProviderEnv {
+                embedding_base_url: Some("http://127.0.0.1:18765/v1"),
+                allow_loopback: true,
+            },
+        );
+        for mapping in ["127.0.0.1::8080", "127.0.0.1::9091", "127.0.0.1::9092"] {
+            assert!(args.windows(2).any(|pair| pair == ["-p", mapping]));
+        }
+        for value in [
+            "BRAIN__EMBEDDER__BASE_URL=http://127.0.0.1:18765/v1",
+            "BRAIN__EGRESS__ALLOW_LOOPBACK=true",
+        ] {
+            assert!(args.windows(2).any(|pair| pair == ["-e", value]));
+        }
+    }
+
+    #[test]
     fn ownership_uses_a_full_container_id_and_preserves_named_volumes() {
         let id = "a".repeat(64);
         let container = OwnedContainer::from_create_output(&format!("{id}\n")).unwrap();
@@ -389,7 +443,12 @@ mod forwarded_env_tests {
                 .unwrap();
             runtime.block_on(async {
                 let create = tokio::spawn(async {
-                    OwnedContainer::create(&DockerServerOpts::default(), None).await
+                    OwnedContainer::create(
+                        &DockerServerOpts::default(),
+                        None,
+                        ProviderEnv::default(),
+                    )
+                    .await
                 });
                 tokio::time::timeout(Duration::from_secs(5), async {
                     while !dir.join("started").is_file() {

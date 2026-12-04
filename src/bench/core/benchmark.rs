@@ -8,6 +8,7 @@ use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
 use crate::bench::core::instance::EvalInstance;
+use crate::bench::report::shape::DatasetBundle;
 use crate::bench::score::metrics::SignalMetric;
 
 /// Errors that surface during dataset loading or benchmark execution.
@@ -75,6 +76,21 @@ pub trait Benchmark: Send + Sync {
     /// Returns [`EvalError::DatasetNotFound`] when the expected file
     /// is missing, [`EvalError::ParseError`] when it can't be parsed.
     fn load(&self, datasets_dir: &Path) -> Result<Vec<EvalInstance>, EvalError>;
+
+    /// Visit normalized instances in source order. File-backed benchmarks
+    /// override this to validate the source without retaining unrelated histories.
+    /// A streaming loader returns provenance for the files it consumed. Drop
+    /// emitted instances if the visitor returns an error.
+    fn visit_instances(
+        &self,
+        datasets_dir: &Path,
+        emit: &mut dyn FnMut(EvalInstance),
+    ) -> Result<Vec<DatasetBundle>, EvalError> {
+        for instance in self.load(datasets_dir)? {
+            emit(instance);
+        }
+        Ok(Vec::new())
+    }
 
     /// Return the source files whose bytes define this dataset. Compiled-in
     /// benchmarks return no files and are fingerprinted from their loaded rows.

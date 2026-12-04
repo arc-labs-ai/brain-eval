@@ -57,6 +57,7 @@ use serde::Deserialize;
 
 use crate::bench::core::benchmark::{Benchmark, EvalError};
 use crate::bench::core::instance::{EvalInstance, QuestionType, Session};
+use crate::bench::report::shape::DatasetBundle;
 use crate::bench::score::metrics::SignalMetric;
 use crate::client::turn::TurnRecord;
 
@@ -80,14 +81,22 @@ impl Benchmark for DmrBenchmark {
     }
 
     fn load(&self, datasets_dir: &Path) -> Result<Vec<EvalInstance>, EvalError> {
+        let mut instances = Vec::new();
+        self.visit_instances(datasets_dir, &mut |instance| instances.push(instance))?;
+        Ok(instances)
+    }
+
+    fn visit_instances(
+        &self,
+        datasets_dir: &Path,
+        emit: &mut dyn FnMut(EvalInstance),
+    ) -> Result<Vec<DatasetBundle>, EvalError> {
         let path = datasets_dir.join("dmr").join("dmr.jsonl");
-        let bytes = crate::bench::datasets::read_dataset_file(&path)?;
-        let text = std::str::from_utf8(&bytes).map_err(|e| EvalError::ParseError {
-            path: path.display().to_string(),
-            reason: format!("non-UTF-8: {e}"),
+        let bundle = crate::bench::datasets::visit_jsonl(&path, |row: DmrRow| {
+            emit(row.into_eval_instance());
+            Ok(())
         })?;
-        let rows: Vec<DmrRow> = crate::bench::datasets::parse_jsonl(text, &path)?;
-        Ok(rows.into_iter().map(DmrRow::into_eval_instance).collect())
+        Ok(vec![bundle])
     }
 
     fn dataset_files(&self, datasets_dir: &Path) -> Vec<std::path::PathBuf> {

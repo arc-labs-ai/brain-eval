@@ -24,7 +24,7 @@ pub use modes::{
 pub use provenance::{pipeline_code_provenance, PipelineCodeProvenance};
 
 use std::net::SocketAddr;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use crate::client::auth::{
     KeyMinter, Secret, DEFAULT_ADMIN_PORT, DEFAULT_NAMESPACE, ENV_ADMIN_PORT, ENV_ADMIN_SECRET,
@@ -43,6 +43,10 @@ pub struct RunConfig {
     /// Brain-server endpoint the harness connects to.
     pub endpoint: SocketAddr,
     drain_metrics_port: Option<u16>,
+    require_write_drain: bool,
+    datasets_dir: Option<PathBuf>,
+    question_ids: Option<Vec<String>>,
+    question_offset: usize,
     /// Cap question count (smoke runs). `None` = run all.
     pub max_questions: Option<usize>,
     /// Safety cap on returned set members / episodic hits per RECALL —
@@ -202,6 +206,10 @@ impl RunConfig {
             arms: parse_arms(std::env::var("BRAIN_EVAL_ARMS").ok().as_deref()),
             endpoint,
             drain_metrics_port: drain_metrics_port_from_env(),
+            require_write_drain: false,
+            datasets_dir: None,
+            question_ids: None,
+            question_offset: 0,
             max_questions: None,
             max_results: 100,
             retrieval_only: std::env::var(ENV_RETRIEVAL_ONLY)
@@ -238,10 +246,13 @@ impl RunConfig {
     /// Build a runner against a server whose endpoint and credentials are known.
     #[must_use]
     pub fn for_server(server: &ServerHandle) -> Self {
-        Self::default_for(server.endpoint()).bind_server(server)
+        Self::default_for(server.endpoint()).with_server(server)
     }
 
-    fn bind_server(mut self, server: &ServerHandle) -> Self {
+    /// Bind this run to the given server while retaining its benchmark options.
+    #[must_use]
+    pub fn with_server(mut self, server: &ServerHandle) -> Self {
+        self.endpoint = server.endpoint();
         let (port, secret) = server.admin_settings();
         self.admin_port = port;
         self.admin_secret = (!secret.is_empty()).then_some(secret);
@@ -260,6 +271,60 @@ impl RunConfig {
             self.drain_metrics_port
                 .unwrap_or(crate::client::DEFAULT_METRICS_PORT),
         )
+    }
+
+    /// Drain writes even when the legacy environment opt-out is set.
+    #[must_use]
+    pub fn requiring_write_drain(mut self) -> Self {
+        self.require_write_drain = true;
+        self
+    }
+
+    /// Whether this caller requires write-drain evidence.
+    #[must_use]
+    pub fn requires_write_drain(&self) -> bool {
+        self.require_write_drain
+    }
+
+    /// Use this metrics port for drain checks on the configured endpoint's host.
+    #[must_use]
+    pub fn with_drain_metrics_port(mut self, port: u16) -> Self {
+        self.drain_metrics_port = Some(port);
+        self
+    }
+
+    /// Use an explicit dataset root for loading and report provenance.
+    #[must_use]
+    pub fn with_datasets_dir(mut self, path: PathBuf) -> Self {
+        self.datasets_dir = Some(path);
+        self
+    }
+
+    /// The dataset root supplied by the caller, when present.
+    #[must_use]
+    pub fn datasets_dir_override(&self) -> Option<&Path> {
+        self.datasets_dir.as_deref()
+    }
+
+    /// Select exact question IDs and skip the given number of filtered rows
+    /// in dataset order before applying the question cap.
+    #[must_use]
+    pub fn with_question_window(mut self, ids: Option<Vec<String>>, offset: usize) -> Self {
+        self.question_ids = ids;
+        self.question_offset = offset;
+        self
+    }
+
+    /// Exact question IDs required by this run.
+    #[must_use]
+    pub fn question_ids(&self) -> Option<&[String]> {
+        self.question_ids.as_deref()
+    }
+
+    /// Number of matching questions to skip.
+    #[must_use]
+    pub fn question_offset(&self) -> usize {
+        self.question_offset
     }
 
     /// A [`KeyMinter`] for this run's endpoint, namespace, and admin plane.
@@ -390,6 +455,10 @@ impl RunConfig {
             arms: parse_arms(std::env::var("BRAIN_EVAL_ARMS").ok().as_deref()),
             endpoint,
             drain_metrics_port: drain_metrics_port_from_env(),
+            require_write_drain: false,
+            datasets_dir: None,
+            question_ids: None,
+            question_offset: 0,
             max_questions,
             max_results,
             retrieval_only: std::env::var(ENV_RETRIEVAL_ONLY)
@@ -516,9 +585,9 @@ mod tests {
 
     #[test]
     fn drain_metrics_follow_the_selected_endpoint_host() {
-        let mut config = RunConfig::default_for("127.0.0.1:8080".parse().unwrap());
-        config.drain_metrics_port = Some(19091);
-        let config = config.with_endpoint("[::1]:28080".parse().unwrap());
+        let config = RunConfig::default_for("127.0.0.1:8080".parse().unwrap())
+            .with_drain_metrics_port(19091)
+            .with_endpoint("[::1]:28080".parse().unwrap());
         assert_eq!(config.drain_metrics(), "[::1]:19091".parse().unwrap());
     }
 
@@ -529,14 +598,14 @@ mod tests {
         let mut config = RunConfig::default_for(endpoint);
         config.drain_metrics_port = None;
         assert_eq!(
-            config.clone().bind_server(&server).drain_metrics(),
+            config.clone().with_server(&server).drain_metrics(),
             server.metrics_endpoint()
         );
 
         let override_port = server.metrics_endpoint().port() ^ 1;
         config.drain_metrics_port = Some(override_port);
         assert_eq!(
-            config.bind_server(&server).drain_metrics().port(),
+            config.with_server(&server).drain_metrics().port(),
             override_port
         );
     }
@@ -563,7 +632,9 @@ mod tests {
             Some("old-persist.json".into()),
         )
         .with_concurrency(7)
-        .with_max_questions(9);
+        .with_max_questions(9)
+        .with_datasets_dir("chosen-datasets".into())
+        .with_drain_metrics_port(19091);
         let manifest = std::path::Path::new("chosen-corpus.json");
         let ingest = config.for_ingest_subrun(manifest);
         let read = config.for_read_subrun(manifest);
@@ -573,6 +644,11 @@ mod tests {
             assert_eq!(subrun.repeat_scope, config.repeat_scope);
             assert_eq!(subrun.concurrency, 7);
             assert_eq!(subrun.max_questions, Some(9));
+            assert_eq!(
+                subrun.datasets_dir_override(),
+                Some(std::path::Path::new("chosen-datasets"))
+            );
+            assert_eq!(subrun.drain_metrics().port(), 19091);
             assert_eq!(subrun.output_dir, config.output_dir);
         }
         assert_eq!(ingest.persist_spaces.as_deref(), Some(manifest));

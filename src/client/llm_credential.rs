@@ -1,6 +1,6 @@
 use std::env::{self, VarError};
 use std::fmt;
-use std::net::SocketAddr;
+use std::net::{IpAddr, SocketAddr};
 
 use brain_db_sdk::wire::types::{LlmCredentialPutRequest, WireUuid};
 use brain_db_sdk::{new_id, Auth, BrainClient, BrainError};
@@ -77,11 +77,60 @@ pub enum CredentialError {
     Close(#[source] BrainError),
 }
 
+/// A provider URL that can receive a key. Cleartext is limited to loopback.
+pub struct ProviderEndpoint {
+    url: reqwest::Url,
+    loopback: bool,
+}
+
+impl ProviderEndpoint {
+    pub fn parse(value: &str) -> Option<Self> {
+        if value
+            .chars()
+            .any(|c| c.is_whitespace() || c.is_control() || c == '\\')
+        {
+            return None;
+        }
+        let (_, rest) = value.split_once("://")?;
+        let authority = rest.split(['/', '?', '#']).next()?;
+        // Inspect the supplied host as well as the parsed URL. The URL parser
+        // normalizes alternate spellings such as 127.1 into IPv4 literals.
+        let host = if let Some(bracketed) = authority.strip_prefix('[') {
+            bracketed.split_once(']')?.0
+        } else {
+            authority.split(':').next()?
+        };
+        let loopback = host.eq_ignore_ascii_case("localhost")
+            || host.parse::<IpAddr>().is_ok_and(|ip| ip.is_loopback());
+        let url = reqwest::Url::parse(value).ok()?;
+        if (url.scheme() != "https" && !(url.scheme() == "http" && loopback))
+            || url.host_str().is_none()
+            || url.port() == Some(0)
+            || authority.is_empty()
+            || authority.contains('@')
+            || url.query().is_some()
+            || url.fragment().is_some()
+        {
+            return None;
+        }
+        Some(Self { url, loopback })
+    }
+
+    pub fn as_str(&self) -> &str {
+        self.url.as_str()
+    }
+
+    pub fn is_loopback(&self) -> bool {
+        self.loopback
+    }
+}
+
 /// Provider settings and validated key used for namespace registration.
 pub struct NamespaceLlmCredential {
     dialect: ProviderDialect,
     model: String,
     api_key: Secret,
+    base_url: Option<ProviderEndpoint>,
 }
 
 impl NamespaceLlmCredential {
@@ -95,15 +144,34 @@ impl NamespaceLlmCredential {
         if api_key.len() < 8 || api_key.trim() != api_key {
             return Err(CredentialError::InvalidKey);
         }
-        let model = env::var(ENV_MODEL)
-            .ok()
-            .filter(|value| !value.trim().is_empty())
-            .unwrap_or_else(|| DEFAULT_MODEL.to_owned());
-        Ok(Self {
+        Ok(Self::with_binding(Secret::new(api_key), None, None))
+    }
+
+    /// Bind a validated key to the selected model and optional provider URL.
+    pub fn with_binding(
+        api_key: Secret,
+        model: Option<&str>,
+        base_url: Option<ProviderEndpoint>,
+    ) -> Self {
+        let model = model.map(str::to_owned).unwrap_or_else(|| {
+            env::var(ENV_MODEL)
+                .ok()
+                .filter(|value| !value.trim().is_empty())
+                .unwrap_or_else(|| DEFAULT_MODEL.to_owned())
+        });
+        Self {
             dialect: ProviderDialect::for_model(&model),
             model,
-            api_key: Secret::new(api_key),
-        })
+            api_key,
+            base_url,
+        }
+    }
+
+    /// Whether this credential's explicit URL requires loopback egress.
+    pub fn uses_loopback(&self) -> bool {
+        self.base_url
+            .as_ref()
+            .is_some_and(ProviderEndpoint::is_loopback)
     }
 
     /// Build a registration request for the authenticated namespace.
@@ -112,7 +180,11 @@ impl NamespaceLlmCredential {
         LlmCredentialPutRequest {
             kind: kind.to_owned(),
             provider: kind.to_owned(),
-            base_url: self.dialect.base_url().to_owned(),
+            base_url: self
+                .base_url
+                .as_ref()
+                .map_or_else(|| self.dialect.base_url(), ProviderEndpoint::as_str)
+                .to_owned(),
             model: self.model.clone(),
             api_key: self.api_key.expose_secret().to_owned(),
             request_id,

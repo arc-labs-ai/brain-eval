@@ -14,6 +14,7 @@
 //! encode's `memory_id`. A join on `lsn` therefore matches nothing, on every
 //! run.
 
+use std::num::NonZeroU64;
 use std::time::{Duration, Instant};
 
 use brain_db_sdk::transport::BrainStream;
@@ -180,6 +181,16 @@ pub fn pending_in_flight(lifecycles: &[MemoryWriteLifecycle]) -> u64 {
         .count() as u64
 }
 
+/// Resume from the earliest unresolved encode. A dropped stream may have
+/// delivered a later completion ahead of one that remains outstanding.
+pub fn stage_replay_anchor(lifecycles: &[MemoryWriteLifecycle]) -> Option<NonZeroU64> {
+    lifecycles
+        .iter()
+        .filter(|lifecycle| lifecycle.has_unobserved_pending_stage())
+        .filter_map(|lifecycle| NonZeroU64::new(lifecycle.lsn))
+        .min()
+}
+
 pub async fn drain_stage_events(
     subscription: &mut Option<brain_db_sdk::Subscription<BrainStream>>,
     lifecycles: &mut [MemoryWriteLifecycle],
@@ -286,7 +297,7 @@ pub async fn drain_stage_events_until_settled(
                     "no stage completion arrived within the wait; declared stages outstanding"
                 );
                 *incomplete = true;
-                *subscription = None;
+                break;
             }
         }
     }
@@ -352,8 +363,15 @@ fn record_stage_event(lifecycles: &mut [MemoryWriteLifecycle], event: &Subscript
     };
     if let Some(lifecycle) = lifecycles
         .iter_mut()
-        .find(|lifecycle| lifecycle.memory_id == event.memory_id)
+        .find(|lifecycle| lifecycle.memory_id == event.memory_id && lifecycle.lsn != 0)
     {
+        if lifecycle
+            .observed_completions
+            .iter()
+            .any(|completion| completion.stage_kind == stage_kind)
+        {
+            return false;
+        }
         lifecycle.observed_completions.push(MemoryStageCompletion {
             stage_kind,
             outcome: stage_outcome,
@@ -371,7 +389,10 @@ fn stable_text_hash(text: &str) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::{record_stage_event, MemoryStageCompletion, MemoryWriteLifecycle, StageProgress};
+    use super::{
+        record_stage_event, stage_replay_anchor, MemoryStageCompletion, MemoryWriteLifecycle,
+        StageProgress,
+    };
     use brain_db_sdk::wire::types::{
         EventType, MemoryKindWire, StageKind, StageOutcome, SubscriptionEvent, WireMemoryId,
     };
@@ -463,6 +484,41 @@ mod tests {
         assert_eq!(lifecycles[0].observed_completions.len(), 1);
         assert!(lifecycles[1].observed_completions.is_empty());
         assert!(!lifecycles[0].has_unobserved_pending_stage());
+    }
+
+    #[test]
+    fn replay_anchors_to_the_oldest_unresolved_encode_and_counts_each_stage_once() {
+        let mut lifecycles = [
+            lifecycle(0xc3, 40, vec![StageKind::Extractor]),
+            lifecycle(0xb2, 12, vec![StageKind::Extractor, StageKind::Hype]),
+            lifecycle(0xa1, 2, vec![StageKind::Extractor]),
+            lifecycle(0xb2, 0, Vec::new()),
+        ];
+        assert!(record_stage_event(
+            &mut lifecycles,
+            &stage_completed(0xa1, 5, StageKind::Extractor)
+        ));
+        let already_seen = stage_completed(0xb2, 45, StageKind::Extractor);
+        assert!(record_stage_event(&mut lifecycles, &already_seen));
+        assert_eq!(
+            stage_replay_anchor(&lifecycles).map(|lsn| lsn.get()),
+            Some(12)
+        );
+        assert!(!record_stage_event(&mut lifecycles, &already_seen));
+        assert_eq!(lifecycles[1].observed_completions.len(), 1);
+        assert!(lifecycles[1].has_unobserved_pending_stage());
+        assert!(record_stage_event(
+            &mut lifecycles,
+            &stage_completed(0xb2, 28, StageKind::Hype)
+        ));
+        assert_eq!(lifecycles[1].observed_completions.len(), 2);
+        assert_eq!(
+            stage_replay_anchor(&lifecycles).map(|lsn| lsn.get()),
+            Some(40)
+        );
+        assert!(lifecycles[2..]
+            .iter()
+            .all(|write| !write.has_unobserved_pending_stage()));
     }
 
     /// Progress is reported on the encode loop's cadence, so the derivation

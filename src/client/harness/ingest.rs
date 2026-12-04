@@ -1,8 +1,10 @@
 //! One ENCODE per user turn, and what the whole ingest reports.
 
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
-use brain_db_sdk::wire::types::{SubscribeRequest, SubscriptionFilter, WaitMode, WireMemoryId};
+use brain_db_sdk::wire::types::{
+    SubscribeRequest, SubscriptionFilter, WaitMode, WireMemoryId, WireUuid,
+};
 use brain_db_sdk::EncodeBuilder;
 use tracing::info;
 
@@ -11,7 +13,7 @@ use crate::client::turn::TurnRecord;
 
 use super::stages::{
     drain_stage_events, drain_stage_events_until_settled, lifecycle_from_response,
-    pending_in_flight, stage_subscription_enabled, MemoryWriteLifecycle,
+    pending_in_flight, stage_replay_anchor, stage_subscription_enabled, MemoryWriteLifecycle,
 };
 use super::{elapsed_ms, wall_clock_nanos, BrainEvalHarness, HarnessError};
 
@@ -38,25 +40,12 @@ impl BrainEvalHarness {
     ) -> Result<IngestOutcome, HarnessError> {
         let start = Instant::now();
         let mut stored_ids: Vec<WireMemoryId> = Vec::new();
-        let mut stored_texts: Vec<String> = Vec::new();
         let mut memory_lifecycles = Vec::new();
         let mut attempted = 0u64;
         let mut deduplicated = 0u64;
         let mut completion_incomplete = false;
         let mut subscription = if stage_subscription_enabled() {
-            let request = SubscribeRequest {
-                filter: SubscriptionFilter {
-                    session_filter: None,
-                    kinds: None,
-                    similar_to: None,
-                    spaces: Some(vec![self.space_id]),
-                    memory_ids: None,
-                },
-                include_history: false,
-                from_lsn: None,
-                max_inflight: 1024,
-                act_as: None,
-            };
+            let request = stage_subscription_request(self.space_id, None);
             match self.client.subscribe(&request).await {
                 Ok(subscription) => Some(subscription),
                 Err(error) => {
@@ -100,7 +89,7 @@ impl BrainEvalHarness {
                 &turn.content,
                 issued_at_unix_nanos,
                 returned_at_unix_nanos,
-                resp.pending_stages.clone(),
+                resp.pending_stages,
                 resp.trace.as_ref().filter(|_| write_trace_enabled()),
             ));
             drain_stage_events(
@@ -113,7 +102,6 @@ impl BrainEvalHarness {
                 deduplicated += 1;
             } else {
                 stored_ids.push(resp.memory_id);
-                stored_texts.push(turn.content.clone());
             }
             if attempted.is_multiple_of(PROGRESS_EVERY) {
                 log_ingest_progress(
@@ -143,6 +131,44 @@ impl BrainEvalHarness {
             &mut completion_incomplete,
         )
         .await;
+        if stage_events_subscribed && subscription.is_none() {
+            let deadline = tokio::time::Instant::now() + STAGE_REPLAY_WAIT;
+            for _ in 0..MAX_STAGE_REPLAYS {
+                let Some(anchor) = stage_replay_anchor(&memory_lifecycles) else {
+                    break;
+                };
+                if tokio::time::Instant::now() >= deadline {
+                    break;
+                }
+                let request = stage_subscription_request(self.space_id, Some(anchor.get()));
+                match self.client.subscribe(&request).await {
+                    Ok(replay) => subscription = Some(replay),
+                    Err(error) => {
+                        tracing::warn!(%error, "stage completion replay unavailable");
+                        break;
+                    }
+                }
+                info!(
+                    from_lsn = anchor.get(),
+                    "replaying declared stage completions"
+                );
+                let drain = drain_stage_events_until_settled(
+                    &mut subscription,
+                    &mut memory_lifecycles,
+                    &mut completion_incomplete,
+                );
+                if tokio::time::timeout_at(deadline, drain).await.is_err() {
+                    tracing::warn!("stage completion replay deadline reached");
+                }
+                if pending_in_flight(&memory_lifecycles) == 0 {
+                    completion_incomplete = false;
+                    break;
+                }
+                if subscription.is_some() {
+                    break;
+                }
+            }
+        }
         if let Some(subscription) = subscription {
             if subscription.unsubscribe().await.is_err() {
                 completion_incomplete = true;
@@ -157,7 +183,6 @@ impl BrainEvalHarness {
         let latency_ms = elapsed_ms(start);
         Ok(IngestOutcome {
             stored_ids,
-            stored_texts,
             attempted,
             deduplicated,
             latency_ms,
@@ -173,10 +198,6 @@ impl BrainEvalHarness {
 pub struct IngestOutcome {
     /// Ids of fresh memories the substrate accepted.
     pub stored_ids: Vec<WireMemoryId>,
-    /// Source turn text for each id in `stored_ids`, same order and length —
-    /// lets a caller re-fetch a stored memory's extracted graph by recalling
-    /// its own text and matching the id.
-    pub stored_texts: Vec<String>,
     /// Number of ENCODE attempts (user turns processed).
     pub attempted: u64,
     /// Number of attempts the server merged into a near-duplicate.
@@ -223,6 +244,24 @@ impl IngestOutcome {
 }
 
 const PROGRESS_EVERY: u64 = 10;
+const MAX_STAGE_REPLAYS: usize = 3;
+const STAGE_REPLAY_WAIT: Duration = Duration::from_secs(30);
+
+fn stage_subscription_request(space_id: WireUuid, from_lsn: Option<u64>) -> SubscribeRequest {
+    SubscribeRequest {
+        filter: SubscriptionFilter {
+            session_filter: None,
+            kinds: None,
+            similar_to: None,
+            spaces: Some(vec![space_id]),
+            memory_ids: None,
+        },
+        include_history: false,
+        from_lsn,
+        max_inflight: 1024,
+        act_as: None,
+    }
+}
 
 fn write_trace_enabled() -> bool {
     match std::env::var("BRAIN_EVAL_WRITE_TRACE") {
@@ -300,7 +339,6 @@ mod declared_stage_ledger_tests {
     ) -> IngestOutcome {
         IngestOutcome {
             stored_ids: Vec::new(),
-            stored_texts: Vec::new(),
             attempted: u64::try_from(lifecycles.len()).unwrap_or(u64::MAX),
             deduplicated: 0,
             latency_ms: 0,

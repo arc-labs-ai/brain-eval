@@ -5,28 +5,8 @@ use brain_eval::bench::config::{
     estimate_ingest_minutes, MEASURED_INGEST_THROUGHPUT_MEMORIES_PER_MINUTE,
 };
 use brain_eval::bench::core::instance::EvalInstance;
+use brain_eval::bench::runner::PreparedDataset;
 use brain_eval::bench::RunConfig;
-
-/// Apply the same selection order as the runner so the preflight describes
-/// the resolved run rather than the unfiltered dataset.
-pub fn select_instances(instances: &[EvalInstance], config: &RunConfig) -> Vec<EvalInstance> {
-    let filtered = instances.iter().filter(|instance| {
-        config
-            .question_types
-            .as_ref()
-            .is_none_or(|types| types.iter().any(|t| t == instance.question_type.tag()))
-            && config
-                .only_conversation
-                .as_ref()
-                .is_none_or(|conversation| {
-                    instance.conversation_id.as_deref() == Some(conversation.as_str())
-                })
-    });
-    match config.max_questions {
-        Some(limit) => filtered.take(limit).cloned().collect(),
-        None => filtered.cloned().collect(),
-    }
-}
 
 fn ingest_estimate_population(instances: &[EvalInstance]) -> (usize, Option<usize>) {
     use std::collections::BTreeMap;
@@ -54,11 +34,33 @@ fn ingest_estimate_population(instances: &[EvalInstance]) -> (usize, Option<usiz
 }
 
 /// Print a compact, non-interactive estimate before the runner starts work.
-pub fn print_cost_preface(
-    full_instance_count: usize,
-    instances: &[EvalInstance],
-    config: &RunConfig,
-) {
+pub fn print_cost_preface(dataset: &PreparedDataset, config: &RunConfig) {
+    const VISIBLE_IDS: usize = 10;
+    let instances = dataset.instances();
+    let full_instance_count = dataset.full_count();
+    let effective = dataset.concurrency(config.concurrency);
+    println!(
+        "  selection  {} matched, offset {}, {} selected",
+        dataset.matched_count(),
+        config.question_offset(),
+        instances.len()
+    );
+    let ids: Vec<&str> = instances
+        .iter()
+        .take(VISIBLE_IDS)
+        .map(|instance| instance.question_id.as_str())
+        .collect();
+    let remaining = instances.len() - ids.len();
+    let ids = serde_json::json!(ids);
+    if remaining == 0 {
+        println!("  questions  {ids}");
+    } else {
+        println!("  questions  {ids} and {remaining} more");
+    }
+    println!(
+        "  concurrency  {effective} conversation(s) in flight (requested {})",
+        config.concurrency
+    );
     let (conversations, memories) = ingest_estimate_population(instances);
     let fraction = if full_instance_count == 0 {
         0.0
@@ -74,7 +76,7 @@ pub fn print_cost_preface(
     );
     match memories {
         Some(count) => {
-            let estimate = estimate_ingest_minutes(count, conversations, config.concurrency);
+            let estimate = estimate_ingest_minutes(count, conversations, effective);
             match estimate {
                 Some(minutes) => println!(
                     "    ingest    : {count} memories, {} conversations, wait={} — estimated {minutes:.1} min (estimate; measured ceiling {MEASURED_INGEST_THROUGHPUT_MEMORIES_PER_MINUTE:.0} memories/min)",
@@ -99,8 +101,16 @@ pub fn print_cost_preface(
         (0, " (memory-list verification)")
     } else if config.retrieval_only {
         (0, " (retrieval-only)")
+    } else if !cfg!(feature = "live-llm") {
+        (0, " (heuristic build)")
     } else {
-        (instances.len() * config.repetitions * config.arms.len(), "")
+        (
+            instances
+                .len()
+                .saturating_mul(config.repetitions)
+                .saturating_mul(config.arms.len()),
+            "",
+        )
     };
     println!(
         "    read LLM  : synthesis {read_calls}, answer judge {read_calls}, support judge {read_calls}{read_mode}",
@@ -213,7 +223,9 @@ pub fn print_usage() {
 /// and missing there exits 2 with "unknown benchmark" — the state `beam` was
 /// in.
 pub const USAGE: &str =
-    "usage: brain-eval <benchmark> [--endpoint HOST:PORT]\n\
+    "usage: brain-eval run [BENCHMARK] [OPTIONS]\n\
+         \x20      brain-eval --version\n\
+         \x20      brain-eval run --help\n\
          \n\
          benchmarks:\n\
          \x20 smoke           compiled-in Aurora corpus (zero config; Recall@1 canary)\n\

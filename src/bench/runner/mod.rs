@@ -20,18 +20,19 @@ mod ingest;
 mod manifest_publication;
 mod progress;
 mod provision;
+mod selection;
 
 use manifest_publication::ManifestPublisher;
 mod read;
 
 use std::collections::BTreeMap;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use tracing::warn;
 
 use self::assemble::{
-    bracket_metric, bracket_value, dataset_bundles, incomplete_derivation_counts,
+    bracket_metric, bracket_value, file_bundles, generated_bundle, incomplete_derivation_counts,
     memory_lifecycle_report, metrics_for_arm, question_counts, restore_instance_order,
     write_reports,
 };
@@ -46,6 +47,7 @@ use self::provision::{
     missing_llm_credential_message, save_space_manifest,
 };
 use self::read::{shuffled_index, verify_memory_list, GradingSpend};
+use self::selection::SelectedInstances;
 use crate::bench::config::{
     pipeline_code_provenance, EvalArm, IngestWaitMode, RepeatScope, RunConfig,
 };
@@ -58,12 +60,15 @@ use crate::bench::report::run_report::{
     QuestionRecord, ReadReport, RunMetadata, RunMode, RunReport, WriteReport,
 };
 use crate::bench::report::shape::{
-    measured_at_or_below_floor, ArmReport, BenchmarkMeta, BenchmarkReport, CapabilityBracket,
-    ContractEvidence, DerivationObservations, IngestObservations, TaskCompleteness,
+    measured_at_or_below_floor, ArmReport, BenchmarkMeta, BenchmarkReport, BenchmarkSeries,
+    CapabilityBracket, ContractEvidence, DatasetBundle, DerivationObservations, IngestObservations,
+    TaskCompleteness,
 };
 use crate::bench::score::metrics::{compute_full_metrics, ConversationWriteCounts};
 use crate::bench::score::stats::{aggregate_stage_latency, StageLatencySample};
-use crate::bench::space_manifest::{ConversationIngest, CorpusFingerprint, SpaceManifest};
+use crate::bench::space_manifest::{
+    ConversationIngest, CorpusFingerprint, CorpusSelector, SpaceManifest,
+};
 use crate::bench::synthesize::{synthesize_answer, SynthOutput};
 use crate::client::drain::{drain_write_path_declared, merge_declared_stages, DeclaredStageLedger};
 use crate::client::harness::{BrainEvalHarness, RecallOutcome};
@@ -71,6 +76,72 @@ use crate::client::metrics::PrometheusMetrics;
 use brain_db_sdk::wire::types::WaitMode;
 
 use crate::bench::Judge;
+
+/// Validated dataset section shared by preflight and every repetition.
+pub struct PreparedDataset {
+    benchmark_id: &'static str,
+    selection_identity: String,
+    datasets_path: Option<PathBuf>,
+    selected: SelectedInstances,
+    bundles: Vec<DatasetBundle>,
+}
+
+impl PreparedDataset {
+    /// Prepare a section without contacting a server. File-backed datasets
+    /// validate every source row, retaining only the selected questions.
+    pub fn load(benchmark: &dyn Benchmark, config: &RunConfig) -> Result<Self, EvalError> {
+        let datasets_path = if let Some(path) = config.datasets_dir_override() {
+            Some(path.to_path_buf())
+        } else if benchmark.requires_datasets_dir() {
+            Some(datasets_dir()?.path().to_path_buf())
+        } else {
+            None
+        };
+        let selection = CorpusSelector::from_config(config);
+        let path = datasets_path.as_deref().unwrap_or_else(|| Path::new("."));
+        let (selected, mut bundles) = SelectedInstances::load(benchmark, path, selection)?;
+        if bundles.is_empty() {
+            let files = benchmark.dataset_files(path);
+            bundles = if files.is_empty() {
+                vec![generated_bundle(benchmark.id(), &selected.instances)]
+            } else {
+                file_bundles(files)?
+            };
+        }
+        Ok(Self {
+            benchmark_id: benchmark.id(),
+            selection_identity: selection.section_identity(),
+            datasets_path,
+            selected,
+            bundles,
+        })
+    }
+
+    /// Resolved directory for file-backed datasets.
+    pub fn datasets_path(&self) -> Option<&Path> {
+        self.datasets_path.as_deref()
+    }
+
+    /// Total questions in the complete dataset.
+    pub fn full_count(&self) -> usize {
+        self.selected.full_count
+    }
+
+    /// Questions that passed filters before offset and limit.
+    pub fn matched_count(&self) -> usize {
+        self.selected.matched_count
+    }
+
+    /// Questions in the selected window, in source order.
+    pub fn instances(&self) -> &[EvalInstance] {
+        &self.selected.instances
+    }
+
+    /// Maximum number of selected conversations that can run concurrently.
+    pub fn concurrency(&self, requested: usize) -> usize {
+        self.selected.concurrency(requested)
+    }
+}
 
 /// Wraps the optional `live-llm` answer synthesizer — the synthesis-side
 /// sibling of [`Judge`] (runner-local; only this module synthesizes).
@@ -185,8 +256,31 @@ impl EvalRunner {
     ///   the run from making progress at all.
     pub async fn run(&self, benchmark: &dyn Benchmark) -> Result<BenchmarkReport, EvalError> {
         guard_repetitions(&self.config)?;
+        let dataset = PreparedDataset::load(benchmark, &self.config)?;
+        self.run_prepared(benchmark, &dataset).await
+    }
+
+    /// Run the section resolved during preflight.
+    pub async fn run_prepared(
+        &self,
+        benchmark: &dyn Benchmark,
+        dataset: &PreparedDataset,
+    ) -> Result<BenchmarkReport, EvalError> {
+        guard_repetitions(&self.config)?;
+        if benchmark.id() != dataset.benchmark_id
+            || CorpusSelector::from_config(&self.config).section_identity()
+                != dataset.selection_identity
+            || self
+                .config
+                .datasets_dir_override()
+                .is_some_and(|path| dataset.datasets_path() != Some(path))
+        {
+            return Err(EvalError::Pipeline(
+                "prepared dataset does not match the requested benchmark and selection".into(),
+            ));
+        }
         if self.config.repetitions <= 1 {
-            let (report, run_report) = self.run_once(benchmark).await?;
+            let (report, run_report) = self.run_once(benchmark, dataset).await?;
             write_reports(self, &report, &run_report)
                 .map_err(|e| EvalError::Pipeline(format!("report write failed: {e}")))?;
             println!(
@@ -196,7 +290,13 @@ impl EvalRunner {
             return Ok(report);
         }
 
-        let (run_report, reports) = match self.config.repeat_scope {
+        let mut reports = BenchmarkSeries::default();
+        reports
+            .try_reserve(self.config.repetitions)
+            .map_err(|error| {
+                EvalError::Pipeline(format!("cannot reserve repetition reports: {error}"))
+            })?;
+        let run_report = match self.config.repeat_scope {
             RepeatScope::Read => {
                 // Read scope bounds only reads over one corpus; ingest-induced
                 // variance is outside this figure and is not reproducibility.
@@ -213,12 +313,13 @@ impl EvalRunner {
                 let reuse = self.config.read_only_spaces.clone();
                 let manifest_path = reuse.clone().or_else(|| self.config.persist_spaces.clone());
                 let manifest_path = manifest_path.unwrap_or_else(|| {
-                    self.config
-                        .output_dir
-                        .join(format!(".{}-stability-spaces.json", benchmark.id()))
+                    self.config.output_dir.join(format!(
+                        ".{}-stability-spaces-{}.json",
+                        benchmark.id(),
+                        uuid::Uuid::now_v7(),
+                    ))
                 });
 
-                let mut reports: Vec<BenchmarkReport> = Vec::with_capacity(self.config.repetitions);
                 // The published report and `*.run.json` come from the first
                 // sub-run, whichever kind that is: with a caller-supplied
                 // corpus there is no ingest pass to take them from.
@@ -231,7 +332,7 @@ impl EvalRunner {
                         self.competitor_fn,
                         self.manifest_publisher.clone(),
                     );
-                    let (report, run_report) = ingest_runner.run_once(benchmark).await?;
+                    let (report, run_report) = ingest_runner.run_once(benchmark, dataset).await?;
                     reports.push(report);
                     first = Some(run_report);
                 }
@@ -243,20 +344,18 @@ impl EvalRunner {
                         self.competitor_fn,
                         self.manifest_publisher.clone(),
                     );
-                    let (read_report, read_run_report) = read_runner.run_once(benchmark).await?;
+                    let (read_report, read_run_report) =
+                        read_runner.run_once(benchmark, dataset).await?;
                     reports.push(read_report);
                     if first.is_none() {
                         first = Some(read_run_report);
                     }
                 }
 
-                let run_report =
-                    first.expect("read scope runs at least one repetition above repetitions = 1");
-                (run_report, reports)
+                first.expect("read scope runs at least one repetition above repetitions = 1")
             }
             RepeatScope::Full => {
                 // Full scope bounds the complete benchmark, including ingest.
-                let mut reports = Vec::with_capacity(self.config.repetitions);
                 let mut run_report = None;
                 for _ in 0..self.config.repetitions {
                     let full_config = self.config.for_full_subrun();
@@ -265,25 +364,20 @@ impl EvalRunner {
                         self.competitor_fn,
                         self.manifest_publisher.clone(),
                     );
-                    let (full_report, full_run_report) = full_runner.run_once(benchmark).await?;
+                    let (full_report, full_run_report) =
+                        full_runner.run_once(benchmark, dataset).await?;
                     if run_report.is_none() {
                         run_report = Some(full_run_report);
                     }
                     reports.push(full_report);
                 }
-                (
-                    run_report.expect("full scope has at least one repetition"),
-                    reports,
-                )
+                run_report.expect("full scope has at least one repetition")
             }
         };
 
-        let report = BenchmarkReport::from_repetitions(
-            reports,
-            self.config.stability_tolerance,
-            self.config.repeat_scope,
-        )
-        .map_err(|error| EvalError::Pipeline(format!("repeated report refused: {error}")))?;
+        let report = reports
+            .finish(self.config.stability_tolerance, self.config.repeat_scope)
+            .map_err(|error| EvalError::Pipeline(format!("repeated report refused: {error}")))?;
         write_reports(self, &report, &run_report)
             .map_err(|e| EvalError::Pipeline(format!("report write failed: {e}")))?;
         println!(
@@ -296,51 +390,11 @@ impl EvalRunner {
     async fn run_once(
         &self,
         benchmark: &dyn Benchmark,
+        dataset: &PreparedDataset,
     ) -> Result<(BenchmarkReport, RunReport), EvalError> {
-        let datasets_dir = if benchmark.requires_datasets_dir() {
-            // The resolved files are hashed into `meta.dataset_bundles`, so
-            // the report names the corpus this number came from; each entry
-            // point prints the directory before the run starts.
-            datasets_dir()?.path().to_path_buf()
-        } else {
-            // Compiled-in benchmarks ignore the path; pass a harmless
-            // placeholder so `load` keeps its uniform signature.
-            PathBuf::from(".")
-        };
-        let loaded_instances = benchmark.load(&datasets_dir)?;
-        let full_instance_count = loaded_instances.len();
-        let instances = loaded_instances;
-        // Type filter runs before the count cap so `max_questions` bounds
-        // the filtered set, not the raw load.
-        let instances = match &self.config.question_types {
-            Some(types) => instances
-                .into_iter()
-                .filter(|i| types.iter().any(|t| t == i.question_type.tag()))
-                .collect::<Vec<_>>(),
-            None => instances,
-        };
-        // Conversation selector: keep only instances whose conversation_id
-        // matches, so a single conversation's haystack is the only thing
-        // ingested. Applied before the count cap so `max_questions` bounds
-        // the selected conversation, not the raw load.
-        let instances = match &self.config.only_conversation {
-            Some(target) => {
-                let kept = instances
-                    .into_iter()
-                    .filter(|i| i.conversation_id.as_deref() == Some(target.as_str()))
-                    .collect::<Vec<_>>();
-                println!(
-                    "eval: --only-conversation {target} — {} question(s) selected",
-                    kept.len()
-                );
-                kept
-            }
-            None => instances,
-        };
-        let instances = match self.config.max_questions {
-            Some(n) => instances.into_iter().take(n).collect::<Vec<_>>(),
-            None => instances,
-        };
+        let instances = dataset.instances();
+        let groups = &dataset.selected.groups;
+        let concurrency = dataset.concurrency(self.config.concurrency);
 
         // Reflects the judge that actually ran, not just the feature —
         // `live-llm` with no API key still scores on the heuristic.
@@ -354,9 +408,9 @@ impl EvalRunner {
         )
         .with_signal_metric(benchmark.signal_metric())
         .map_err(|error| EvalError::Pipeline(format!("raw report assembly refused: {error}")))?
-        .with_concurrency(self.config.concurrency.max(1))
+        .with_concurrency(concurrency)
         .map_err(|error| EvalError::Pipeline(format!("raw report assembly refused: {error}")))?
-        .with_full_instance_count(full_instance_count)
+        .with_full_instance_count(dataset.full_count())
         .map_err(|error| EvalError::Pipeline(format!("raw report assembly refused: {error}")))?
         .with_max_questions(self.config.max_questions)
         .map_err(|error| EvalError::Pipeline(format!("raw report assembly refused: {error}")))?
@@ -370,8 +424,8 @@ impl EvalRunner {
         .map_err(|error| EvalError::Pipeline(format!("raw report assembly refused: {error}")))?
         .with_corpus_provenance(
             pipeline_code_provenance(),
-            question_counts(&instances, benchmark),
-            dataset_bundles(benchmark, &datasets_dir, &instances),
+            question_counts(instances, benchmark),
+            dataset.bundles.clone(),
         )
         .map_err(|error| EvalError::Pipeline(format!("raw report assembly refused: {error}")))?;
 
@@ -388,17 +442,6 @@ impl EvalRunner {
             &meta.dataset_bundles,
             instances.len(),
         );
-
-        // Group by conversation_id so we ingest once per conversation.
-        // BTreeMap keeps deterministic ordering.
-        let mut groups: BTreeMap<String, Vec<usize>> = BTreeMap::new();
-        for (idx, inst) in instances.iter().enumerate() {
-            let key = inst
-                .conversation_id
-                .clone()
-                .unwrap_or_else(|| inst.question_id.clone());
-            groups.entry(key).or_default().push(idx);
-        }
 
         let mut question_results: Vec<QuestionResult> = Vec::with_capacity(instances.len());
         // Exhaustive run-report accumulators, filled alongside the summary
@@ -519,8 +562,9 @@ impl EvalRunner {
         // Extraction-health metrics endpoint — identical for every
         // conversation, `None` when health polling is opted out. Reused after
         // reads to record run-level extraction health.
-        let drain_metrics_addr =
-            (!env_truthy("BRAIN_EVAL_NO_DRAIN")).then(|| self.config.drain_metrics());
+        let drain_metrics_addr = (self.config.requires_write_drain()
+            || !env_truthy("BRAIN_EVAL_NO_DRAIN"))
+        .then(|| self.config.drain_metrics());
 
         // ---- phase 0: resolve each conversation's space + token ----
         //
@@ -537,7 +581,7 @@ impl EvalRunner {
             reason: String,
         }
         let mut planned: Vec<Planned> = Vec::with_capacity(groups.len());
-        for (conv_key, idxs) in &groups {
+        for (conv_key, idxs) in groups {
             let (space_id, why) = if let Some(manifest) = &read_only {
                 match manifest.space_for(conv_key) {
                     Some(space) => (Some(space), String::new()),
@@ -626,12 +670,10 @@ impl EvalRunner {
             server_version: Option<String>,
         }
 
-        let ingest_concurrency = self.config.concurrency.max(1);
         let is_read_only = read_only.is_some();
 
         // Borrow, don't move: the instance list outlives every phase and is
         // read again by phase 2 and the report.
-        let instances_ref = &instances;
         let ingest_futures = planned.into_iter().map(|pl| async move {
             let Some((space_id, token)) = pl.space else {
                 return IngestOutcome {
@@ -674,7 +716,7 @@ impl EvalRunner {
             } else {
                 let ingest = ingest_sessions(
                     &harness,
-                    &instances_ref[pl.idxs[0]],
+                    &instances[pl.idxs[0]],
                     match self.config.ingest_wait {
                         IngestWaitMode::Derived => WaitMode::Derived,
                         IngestWaitMode::Ack => WaitMode::Ack,
@@ -708,8 +750,7 @@ impl EvalRunner {
         });
 
         use futures::StreamExt as _;
-        let mut ingest_stream =
-            futures::stream::iter(ingest_futures).buffer_unordered(ingest_concurrency);
+        let mut ingest_stream = futures::stream::iter(ingest_futures).buffer_unordered(concurrency);
         let mut ingest_outcomes = Vec::new();
         while let Some(outcome) = ingest_stream.next().await {
             if outcome.missing_llm_credential {
@@ -814,10 +855,10 @@ impl EvalRunner {
         struct GroupOutcome {
             conversation_write: Option<ConversationWrite>,
             write_counts: ConversationWriteCounts,
-            /// `(instance index, record, result)`, in this group's order.
-            questions: Vec<(usize, QuestionRecord, QuestionResult)>,
-            /// Results are kept in separate owned collections for each arm.
-            /// A control arm must never share or replace a measured result.
+            /// Measured records in the same order as the measured arm's summaries.
+            measured_records: Vec<(usize, QuestionRecord)>,
+            /// Connection failures before retrieval are only in the run ledger.
+            skipped_records: Vec<(usize, QuestionRecord)>,
             arm_results: BTreeMap<EvalArm, Vec<QuestionResult>>,
             /// What grading every question in this group cost, over every arm.
             /// Accumulated inside the task because the tasks run concurrently
@@ -825,20 +866,18 @@ impl EvalRunner {
             grading: GradingSpend,
         }
 
-        let concurrency = self.config.concurrency.max(1);
         // Only the predicate is needed inside the tasks; capturing the
         // manifest itself would move it out of the enclosing scope.
         let ingesting_run = read_only.is_none();
         let token_for = |space: [u8; 16]| tokens.get(&space).cloned();
 
-        let group_futures = prepared.iter().map(|pre| {
-            let conv_key = pre.conv_key.as_str();
-            let idxs = pre.idxs.as_slice();
+        let group_futures = prepared.into_iter().map(|pre| {
             let space_id = pre.space_id;
-            let cw = pre.cw.clone();
             let cached = token_for(space_id);
-            let instances = &instances;
             async move {
+                let conv_key = pre.conv_key.as_str();
+                let idxs = pre.idxs.as_slice();
+                let cw = pre.cw;
                 let mut out = GroupOutcome {
                     conversation_write: None,
                     write_counts: ConversationWriteCounts {
@@ -847,7 +886,8 @@ impl EvalRunner {
                         stored: cw.stored(),
                         deduplicated: cw.deduplicated(),
                     },
-                    questions: Vec::with_capacity(idxs.len()),
+                    measured_records: Vec::new(),
+                    skipped_records: Vec::new(),
                     arm_results: BTreeMap::new(),
                     grading: GradingSpend::default(),
                 };
@@ -862,7 +902,7 @@ impl EvalRunner {
                             "read-back: no cached data-plane token".to_owned(),
                             /* ingest_failed = */ false,
                         );
-                        out.questions.push((idx, failed_record(r.clone()), r));
+                        out.skipped_records.push((idx, failed_record(r)));
                     }
                     return out;
                 };
@@ -887,7 +927,7 @@ impl EvalRunner {
                                 format!("read-back reconnect failed: {e}"),
                                 false,
                             );
-                            out.questions.push((idx, failed_record(r.clone()), r));
+                            out.skipped_records.push((idx, failed_record(r)));
                         }
                         return out;
                     }
@@ -923,11 +963,14 @@ impl EvalRunner {
                             // billed: counting only the measured arm would
                             // report a fraction of what the run actually spent.
                             out.grading.push(run.judge_tokens());
-                            out.arm_results.entry(arm).or_default().push(run.result().clone());
-                            if arm == EvalArm::Measured {
+                            let result = if arm == EvalArm::Measured {
                                 let (record, result) = run.into_record_and_result();
-                                out.questions.push((idx, record, result));
-                            }
+                                out.measured_records.push((idx, record));
+                                result
+                            } else {
+                                run.into_result()
+                            };
+                            out.arm_results.entry(arm).or_default().push(result);
                         }
                     }
                 }
@@ -1006,29 +1049,39 @@ impl EvalRunner {
             }
         });
 
-        let outcomes: Vec<GroupOutcome> = futures::stream::iter(group_futures)
-            .buffer_unordered(concurrency)
-            .collect()
-            .await;
-
-        // Merge deterministically: conversation order follows `prepared`
-        // (itself `BTreeMap` order), and questions are restored to instance
-        // order regardless of which group finished first.
-        let mut merged: Vec<(usize, QuestionRecord, QuestionResult)> = Vec::new();
+        let mut outcomes = futures::stream::iter(group_futures).buffer_unordered(concurrency);
+        // Merge as each group finishes, then restore stable conversation and
+        // question order before publishing.
+        let mut measured_records = Vec::new();
+        let mut skipped_records = Vec::new();
         let mut arm_results: BTreeMap<EvalArm, Vec<QuestionResult>> = BTreeMap::new();
         let mut grading = GradingSpend::default();
-        for o in outcomes {
+        while let Some(o) = outcomes.next().await {
             if let Some(cwrite) = o.conversation_write {
                 conversation_writes.push(cwrite);
             }
             grading.merge(o.grading);
             conversation_write_counts.push(o.write_counts);
-            merged.extend(o.questions);
+            measured_records.extend(o.measured_records);
+            skipped_records.extend(o.skipped_records);
             for (arm, results) in o.arm_results {
                 arm_results.entry(arm).or_default().extend(results);
             }
         }
         conversation_writes.sort_by(|a, b| a.conversation_id.cmp(&b.conversation_id));
+        let measured = arm_results.remove(&EvalArm::Measured).unwrap_or_default();
+        let mut measured_metrics =
+            (!measured.is_empty()).then(|| metrics_for_arm(&measured, &conversation_write_counts));
+        debug_assert_eq!(measured_records.len(), measured.len());
+        let mut merged = measured_records
+            .into_iter()
+            .zip(measured)
+            .map(|((idx, record), result)| (idx, record, result))
+            .chain(skipped_records.into_iter().map(|(idx, record)| {
+                let result = record.result.clone();
+                (idx, record, result)
+            }))
+            .collect::<Vec<_>>();
         restore_instance_order(&mut merged, |(idx, _, _)| *idx);
         for (_, record, result) in merged {
             tracker.record(&result);
@@ -1107,10 +1160,17 @@ impl EvalRunner {
 
         let mut arm_reports = Vec::new();
         for arm in &self.config.arms {
-            if let Some(results) = arm_results.remove(arm) {
+            let metrics = if *arm == EvalArm::Measured {
+                measured_metrics.take()
+            } else {
+                arm_results
+                    .remove(arm)
+                    .map(|results| metrics_for_arm(&results, &conversation_write_counts))
+            };
+            if let Some(metrics) = metrics {
                 arm_reports.push(ArmReport {
                     arm: *arm,
-                    metrics: metrics_for_arm(&results, &conversation_write_counts),
+                    metrics,
                     brackets: Vec::new(),
                 });
             }
@@ -1416,8 +1476,37 @@ mod datasets_dir_tests {
     use std::ffi::OsString;
     use std::path::{Path, PathBuf};
 
-    use super::{resolve_datasets_dir, DATASETS_DIR_VAR};
+    use super::{resolve_datasets_dir, PreparedDataset, RunConfig, DATASETS_DIR_VAR};
     use crate::bench::core::benchmark::EvalError;
+    use crate::bench::datasets::{dmr::DmrBenchmark, ContentDigest};
+
+    #[test]
+    fn a_prepared_section_keeps_the_digest_of_the_source_it_parsed() {
+        let root = std::env::temp_dir().join(format!("eval-section-{}", uuid::Uuid::now_v7()));
+        let path = root.join("dmr/dmr.jsonl");
+        let original = b"\n# source\n{\"id\":\"old\",\"question\":\"What?\",\"answer\":\"Old\"}\n";
+        let replacement = b"{\"id\":\"new\",\"question\":\"What?\",\"answer\":\"New\"}\n";
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(&path, original).unwrap();
+        let mut config = RunConfig::default_for("127.0.0.1:9090".parse().unwrap())
+            .with_datasets_dir(root.clone());
+        config.max_questions = Some(1);
+        let prepared = PreparedDataset::load(&DmrBenchmark, &config).unwrap();
+        let pending = path.with_extension("new");
+        std::fs::write(&pending, replacement).unwrap();
+        std::fs::rename(&pending, &path).unwrap();
+        let fresh = PreparedDataset::load(&DmrBenchmark, &config).unwrap();
+        std::fs::remove_dir_all(root).unwrap();
+
+        assert_eq!(prepared.instances()[0].question_id, "old");
+        assert_eq!(fresh.instances()[0].question_id, "new");
+        assert_eq!(prepared.bundles[0].size_bytes, original.len() as u64);
+        assert_eq!(
+            prepared.bundles[0].sha256,
+            ContentDigest::from_bytes(original).into_hex()
+        );
+        assert_ne!(prepared.bundles[0].sha256, fresh.bundles[0].sha256);
+    }
 
     /// With the variable unset, a dataset benchmark refused with
     /// `DatasetsDirNotSet` while `brain-eval matrix` read

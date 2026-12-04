@@ -227,9 +227,9 @@ pub struct QuestionRun {
 }
 
 impl QuestionRun {
-    /// Borrow the summary for this question's arm ledger.
-    pub fn result(&self) -> &QuestionResult {
-        &self.result
+    /// Move the summary into the control arm ledger.
+    pub fn into_result(self) -> QuestionResult {
+        self.result
     }
 
     /// Measured grading spend, or None when either call was unmeasured.
@@ -533,8 +533,6 @@ mod question_run_tests {
     fn question_run_transfer_preserves_error_and_evidence_without_copying_memories() {
         let run = outcome(None);
         let memories = run.retrieved.as_ptr();
-        assert_eq!(run.result().question_id, "q1");
-        assert!(run.result().retrieval_failed);
         let mut spend = GradingSpend::default();
         spend.push(run.judge_tokens());
         let (record, result) = run.into_record_and_result();
@@ -546,6 +544,7 @@ mod question_run_tests {
             Some(FailStage::WrongAnswerSupportUnknown)
         ));
         assert_eq!(record.plan_trace.unwrap().trace_text, "trace evidence");
+        assert_eq!(result.question_id, "q1");
         assert_eq!(record.result.question_id, result.question_id);
         assert_eq!(record.result.judge_reasoning, "read refused");
         assert!(result.retrieval_failed);

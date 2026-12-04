@@ -158,6 +158,7 @@ use std::path::Path;
 
 use crate::bench::core::benchmark::{Benchmark, EvalError};
 use crate::bench::core::instance::EvalInstance;
+use crate::bench::report::shape::DatasetBundle;
 use crate::bench::score::metrics::SignalMetric;
 
 mod dates;
@@ -192,22 +193,22 @@ impl Benchmark for LongMemEvalS {
     }
 
     fn load(&self, datasets_dir: &Path) -> Result<Vec<EvalInstance>, EvalError> {
+        let mut instances = Vec::new();
+        self.visit_instances(datasets_dir, &mut |instance| instances.push(instance))?;
+        Ok(instances)
+    }
+
+    fn visit_instances(
+        &self,
+        datasets_dir: &Path,
+        emit: &mut dyn FnMut(EvalInstance),
+    ) -> Result<Vec<DatasetBundle>, EvalError> {
         let path = datasets_dir.join("longmemeval").join("longmemeval_s.json");
-        let bytes = crate::bench::datasets::read_dataset_file(&path)?;
-
-        // The release ships either a JSON array or one-object-per-line
-        // JSONL depending on the snapshot. Try the array first; fall
-        // back to lenient line-by-line if that fails so we can read
-        // both shapes without a separate command.
-        let rows: Vec<LmeRow> = serde_json::from_slice(&bytes).or_else(|_| {
-            let text = std::str::from_utf8(&bytes).map_err(|e| EvalError::ParseError {
-                path: path.display().to_string(),
-                reason: format!("non-UTF-8: {e}"),
-            })?;
-            crate::bench::datasets::parse_jsonl(text, &path)
+        let bundle = super::visit_json_array_or_lines(&path, |row: LmeRow| {
+            emit(row.into_eval_instance());
+            Ok(())
         })?;
-
-        Ok(rows.into_iter().map(LmeRow::into_eval_instance).collect())
+        Ok(vec![bundle])
     }
 
     fn dataset_files(&self, datasets_dir: &Path) -> Vec<std::path::PathBuf> {
@@ -368,5 +369,31 @@ mod tests {
         let tmp = std::env::temp_dir().join("definitely-not-there-lme");
         let err = LongMemEvalS.load(&tmp).unwrap_err();
         assert!(matches!(err, EvalError::DatasetNotFound { .. }));
+    }
+
+    #[test]
+    fn streaming_formats_reject_bad_suffix_after_valid_row() {
+        let row = r#"{"question_id":"q1","question":"Who?","answer":"May"}"#;
+        let cases = [
+            (format!("\n[{row}] invalid"), "trailing characters"),
+            (format!("\n# comment\n{row}\ninvalid\n"), "line 4"),
+        ];
+        for (source, expected_reason) in cases {
+            let mut emitted = Vec::new();
+            let result = super::super::read_json_array_or_lines(
+                std::io::BufReader::with_capacity(2, source.as_bytes()),
+                Path::new("longmemeval_s.json"),
+                |row: LmeRow| {
+                    emitted.push(row.into_eval_instance().question_id);
+                    Ok(())
+                },
+            );
+            assert_eq!(emitted, ["q1"]);
+            let Err(EvalError::ParseError { path, reason }) = result else {
+                panic!("expected a source parse error");
+            };
+            assert_eq!(path, "longmemeval_s.json");
+            assert!(reason.contains(expected_reason), "{reason}");
+        }
     }
 }

@@ -67,9 +67,17 @@ pub use pin::{
     contamination_report, pin_instances, verify_pin, ContaminationReport, DatasetPin, PinMismatch,
 };
 
+use std::fmt;
+use std::fs::File;
+use std::io::{BufRead, BufReader, Read};
 use std::path::Path;
 
+use serde::de::{DeserializeOwned, Error, SeqAccess, Visitor};
+use serde::Deserializer;
+
 use crate::bench::core::benchmark::{Benchmark, EvalError};
+use crate::bench::report::shape::DatasetBundle;
+use digest::DigestReader;
 
 /// Every benchmark this crate ships, in matrix order.
 ///
@@ -90,28 +98,161 @@ fn all_benchmarks() -> [Box<dyn Benchmark>; 9] {
     ]
 }
 
-/// Read a dataset file's bytes. Distinguishes a genuinely-missing file
-/// ([`EvalError::DatasetNotFound`]) from any other IO failure —
-/// permissions, a directory where a file was expected, etc. — which must
-/// surface as [`EvalError::ParseError`] rather than being misreported as
-/// "dataset not found". Shared by every file-backed loader
-/// ([`beam`], [`dmr`], [`locomo`], [`longmemeval`]).
-fn read_dataset_file(path: &Path) -> Result<Vec<u8>, EvalError> {
-    std::fs::read(path).map_err(|e| {
-        if e.kind() == std::io::ErrorKind::NotFound {
+const DATASET_BUFFER_BYTES: usize = 64 * 1024;
+
+fn visit_file(
+    path: &Path,
+    parse: impl FnOnce(&mut BufReader<DigestReader<File>>) -> Result<(), EvalError>,
+) -> Result<DatasetBundle, EvalError> {
+    let file = File::open(path).map_err(|error| {
+        if error.kind() == std::io::ErrorKind::NotFound {
             EvalError::DatasetNotFound {
                 path: path.display().to_string(),
             }
         } else {
-            EvalError::ParseError {
-                path: path.display().to_string(),
-                reason: format!("could not read dataset: {e}"),
-            }
+            parse_error(path, format!("could not read dataset: {error}"))
         }
+    })?;
+    // All successful parsers read through EOF. Digest the raw source below
+    // the buffer, including whitespace and JSONL comment lines.
+    let mut reader = BufReader::with_capacity(DATASET_BUFFER_BYTES, DigestReader::new(file));
+    parse(&mut reader)?;
+    let (digest, size_bytes) = reader.into_inner().finish();
+    Ok(DatasetBundle {
+        path: path.display().to_string(),
+        size_bytes,
+        sha256: digest.into_hex(),
     })
 }
 
+fn parse_error(path: &Path, reason: String) -> EvalError {
+    EvalError::ParseError {
+        path: path.display().to_string(),
+        reason,
+    }
+}
+
+fn visit_json_array<T: DeserializeOwned>(
+    path: &Path,
+    visit: impl FnMut(T) -> Result<(), EvalError>,
+) -> Result<DatasetBundle, EvalError> {
+    visit_file(path, |reader| read_json_array(reader, path, visit))
+}
+
+fn visit_jsonl<T: DeserializeOwned>(
+    path: &Path,
+    visit: impl FnMut(T) -> Result<(), EvalError>,
+) -> Result<DatasetBundle, EvalError> {
+    visit_file(path, |reader| read_jsonl(reader, path, 0, visit))
+}
+
+fn visit_json_array_or_lines<T: DeserializeOwned>(
+    path: &Path,
+    visit: impl FnMut(T) -> Result<(), EvalError>,
+) -> Result<DatasetBundle, EvalError> {
+    visit_file(path, |reader| read_json_array_or_lines(reader, path, visit))
+}
+
+fn read_json_array_or_lines<T: DeserializeOwned>(
+    mut reader: impl BufRead,
+    path: &Path,
+    visit: impl FnMut(T) -> Result<(), EvalError>,
+) -> Result<(), EvalError> {
+    let mut skipped_lines = 0;
+    loop {
+        let bytes = reader
+            .fill_buf()
+            .map_err(|error| parse_error(path, format!("could not read dataset: {error}")))?;
+        if bytes.is_empty() {
+            return Ok(());
+        }
+        let first = bytes
+            .iter()
+            .copied()
+            .find(|byte| !matches!(byte, b' ' | b'\t' | b'\r' | b'\n'));
+        match first {
+            Some(b'[') => return read_json_array(reader, path, visit),
+            Some(_) => return read_jsonl(reader, path, skipped_lines, visit),
+            None => {
+                skipped_lines += bytes.iter().filter(|&&byte| byte == b'\n').count();
+                let consumed = bytes.len();
+                reader.consume(consumed);
+            }
+        }
+    }
+}
+
+struct DatasetRows<'a, T> {
+    visit: &'a mut dyn FnMut(T) -> Result<(), EvalError>,
+    row_error: &'a mut Option<EvalError>,
+}
+
+impl<'de, T: DeserializeOwned> Visitor<'de> for DatasetRows<'_, T> {
+    type Value = ();
+
+    fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str("an array of dataset rows")
+    }
+
+    fn visit_seq<A: SeqAccess<'de>>(self, mut rows: A) -> Result<(), A::Error> {
+        while let Some(row) = rows.next_element()? {
+            if let Err(error) = (self.visit)(row) {
+                *self.row_error = Some(error);
+                return Err(A::Error::custom("invalid dataset row"));
+            }
+        }
+        Ok(())
+    }
+}
+
+fn read_json_array<T: DeserializeOwned>(
+    reader: impl Read,
+    path: &Path,
+    mut visit: impl FnMut(T) -> Result<(), EvalError>,
+) -> Result<(), EvalError> {
+    let mut row_error = None;
+    let mut deserializer = serde_json::Deserializer::from_reader(reader);
+    deserializer
+        .deserialize_seq(DatasetRows {
+            visit: &mut visit,
+            row_error: &mut row_error,
+        })
+        .and_then(|()| deserializer.end())
+        .map_err(|error| row_error.unwrap_or_else(|| parse_error(path, error.to_string())))
+}
+
+/// Visit each non-empty JSONL record, skipping lines that start with `#`.
+fn read_jsonl<T: DeserializeOwned>(
+    mut reader: impl BufRead,
+    path: &Path,
+    mut line_number: usize,
+    mut visit: impl FnMut(T) -> Result<(), EvalError>,
+) -> Result<(), EvalError> {
+    let mut bytes = Vec::new();
+    loop {
+        let read = reader
+            .read_until(b'\n', &mut bytes)
+            .map_err(|error| parse_error(path, format!("could not read dataset: {error}")))?;
+        if read == 0 {
+            return Ok(());
+        }
+        line_number += 1;
+        let text = std::str::from_utf8(&bytes).map_err(|error| {
+            parse_error(path, format!("line {line_number}: non-UTF-8: {error}"))
+        })?;
+        let trimmed = text.trim();
+        if !trimmed.is_empty() && !trimmed.starts_with('#') {
+            let row = serde_json::from_str(trimmed)
+                .map_err(|error| parse_error(path, format!("line {line_number}: {error}")))?;
+            visit(row)?;
+        }
+        bytes.clear();
+    }
+}
+
 mod digest {
+    use std::io::{self, Read};
+
     use sha2::{Digest, Sha256};
 
     /// SHA256 of the exact source bytes used by an evaluation artifact.
@@ -123,10 +264,23 @@ mod digest {
         /// Compute the digest of the supplied bytes.
         #[must_use]
         pub fn from_bytes(bytes: &[u8]) -> Self {
-            let digest = Sha256::digest(bytes);
-            let mut hash_bytes = [0; 32];
-            hash_bytes.copy_from_slice(&digest);
-            Self { bytes: hash_bytes }
+            Self {
+                bytes: Sha256::digest(bytes).into(),
+            }
+        }
+
+        /// Compute the digest and the size of the consumed byte stream.
+        pub fn from_reader(reader: impl Read) -> io::Result<(Self, u64)> {
+            let mut reader = DigestReader::new(reader);
+            let mut buffer = [0; super::DATASET_BUFFER_BYTES];
+            loop {
+                match reader.read(&mut buffer) {
+                    Ok(0) => return Ok(reader.finish()),
+                    Ok(_) => {}
+                    Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
+                    Err(error) => return Err(error),
+                }
+            }
         }
 
         /// Consume the digest into 64 lowercase hexadecimal characters.
@@ -141,30 +295,54 @@ mod digest {
             encoded
         }
     }
+
+    pub struct DigestReader<R> {
+        inner: R,
+        digest: Sha256,
+        size: u64,
+    }
+
+    impl<R> DigestReader<R> {
+        pub fn new(inner: R) -> Self {
+            Self {
+                inner,
+                digest: Sha256::new(),
+                size: 0,
+            }
+        }
+
+        pub fn finish(self) -> (ContentDigest, u64) {
+            (
+                ContentDigest {
+                    bytes: self.digest.finalize().into(),
+                },
+                self.size,
+            )
+        }
+    }
+
+    impl<R: Read> Read for DigestReader<R> {
+        fn read(&mut self, buffer: &mut [u8]) -> io::Result<usize> {
+            let size = self.inner.read(buffer)?;
+            self.digest.update(&buffer[..size]);
+            self.size += size as u64;
+            Ok(size)
+        }
+    }
 }
 
 pub use digest::ContentDigest;
 
-/// Parse one JSON value per non-empty, non-`#`-comment line — the
-/// row-oriented JSONL shape some dataset releases ship instead of a
-/// single JSON array. A parse failure reports the 1-based line number so
-/// a malformed row is easy to find in a 500+ line release file.
+#[cfg(test)]
 fn parse_jsonl<T: serde::de::DeserializeOwned>(
     text: &str,
     path: &Path,
 ) -> Result<Vec<T>, EvalError> {
     let mut out = Vec::new();
-    for (lineno, line) in text.lines().enumerate() {
-        let trimmed = line.trim();
-        if trimmed.is_empty() || trimmed.starts_with('#') {
-            continue;
-        }
-        let row: T = serde_json::from_str(trimmed).map_err(|e| EvalError::ParseError {
-            path: path.display().to_string(),
-            reason: format!("line {}: {e}", lineno + 1),
-        })?;
+    read_jsonl(text.as_bytes(), path, 0, |row| {
         out.push(row);
-    }
+        Ok(())
+    })?;
     Ok(out)
 }
 
@@ -186,6 +364,9 @@ mod hash_tests {
         ] {
             let encoded = ContentDigest::from_bytes(bytes).into_hex();
             assert_eq!(encoded, expected);
+            let (from_reader, size) = ContentDigest::from_reader(bytes).expect("read");
+            assert_eq!(from_reader.into_hex(), expected);
+            assert_eq!(size, bytes.len() as u64);
             assert_eq!(encoded.len(), 64);
             assert!(encoded
                 .bytes()

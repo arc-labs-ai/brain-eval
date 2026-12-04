@@ -1,14 +1,179 @@
 //! Validated observations that determine whether a repeated measurement can be published.
 
+use std::collections::TryReserveError;
+use std::iter::once;
+
 use serde::{Deserialize, Serialize};
 
-use crate::bench::config::RepeatScope;
-use crate::bench::score::metrics::SignalMetric;
+use crate::bench::config::{EvalArm, RepeatScope};
+use crate::bench::report::run_report::DrainBarrierStats;
+use crate::bench::report::stability::build_stability_from_metrics;
+use crate::bench::score::metrics::{EvalMetrics, SignalMetric};
 use crate::bench::score::stats::StabilityReport;
 use crate::client::drain::DrainVerdict;
 
 use super::comparability::{protocol_blockers, repeated_protocol_inputs, ProtocolBlockReason};
-use super::{BenchmarkMeta, BenchmarkReport};
+use super::{comparability, meta, BenchmarkMeta, BenchmarkReport};
+
+/// Accumulates one full report and the observations needed for repeatability.
+#[derive(Default)]
+pub struct BenchmarkSeries {
+    first: Option<BenchmarkReport>,
+    later: Vec<RepetitionSample>,
+}
+
+impl BenchmarkSeries {
+    /// Reserve room for this many additional runs.
+    pub fn try_reserve(&mut self, additional: usize) -> Result<(), TryReserveError> {
+        self.later
+            .try_reserve(additional.saturating_sub(usize::from(self.is_empty())))
+    }
+
+    /// Number of runs supplied so far.
+    pub fn len(&self) -> usize {
+        usize::from(!self.is_empty()) + self.later.len()
+    }
+
+    /// Whether a first report has been supplied.
+    pub fn is_empty(&self) -> bool {
+        self.first.is_none()
+    }
+
+    /// Retain the first report for publication and reduce later reports to
+    /// their stability metrics and validation evidence before returning.
+    pub fn push(&mut self, report: BenchmarkReport) {
+        if self.is_empty() {
+            self.first = Some(report);
+        } else {
+            let flags = RepetitionFlags::from_report(&report);
+            self.later.push(RepetitionSample {
+                meta: report.meta,
+                metrics: report.metrics,
+                drain: report.drain,
+                flags,
+            });
+        }
+    }
+
+    /// Validate the runs and publish their stability alongside the first report.
+    pub fn finish(
+        self,
+        tolerance: f64,
+        scope: RepeatScope,
+    ) -> Result<BenchmarkReport, RepeatedReportError> {
+        let repetitions = self.len();
+        let mut first = self.first.ok_or(RepeatedReportError::Empty)?;
+        let first_run = RunObservation::from_report(&first);
+        let later = self.later.iter().map(RepetitionSample::observation);
+        validate_observations(first_run, later.clone(), tolerance, scope)?;
+        let stability = build_stability_from_metrics(
+            &first,
+            later.clone().map(|run| run.metrics),
+            tolerance,
+            scope,
+        );
+        let evidence = RepetitionEvidence::observe(
+            once(first_run).chain(later),
+            repetitions,
+            &stability,
+            scope,
+        );
+        first.meta = meta::finalize_repetitions(first.meta, evidence);
+        first.comparability = comparability::finalize_repetitions(first.comparability, &first.meta);
+        first.stability = Some(stability);
+        Ok(first)
+    }
+}
+
+struct RepetitionSample {
+    meta: BenchmarkMeta,
+    metrics: EvalMetrics,
+    drain: Option<DrainBarrierStats>,
+    flags: RepetitionFlags,
+}
+
+impl RepetitionSample {
+    fn observation(&self) -> RunObservation<'_> {
+        RunObservation {
+            meta: &self.meta,
+            metrics: &self.metrics,
+            drain: self.drain.as_ref(),
+            flags: self.flags,
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+struct RunObservation<'a> {
+    meta: &'a BenchmarkMeta,
+    metrics: &'a EvalMetrics,
+    drain: Option<&'a DrainBarrierStats>,
+    flags: RepetitionFlags,
+}
+
+impl<'a> RunObservation<'a> {
+    fn from_report(report: &'a BenchmarkReport) -> Self {
+        Self {
+            meta: &report.meta,
+            metrics: &report.metrics,
+            drain: report.drain.as_ref(),
+            flags: RepetitionFlags::from_report(report),
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+struct RepetitionFlags {
+    already_repeated: bool,
+    headline_arm: Option<EvalArm>,
+    population: PopulationEvidence,
+}
+
+impl RepetitionFlags {
+    fn from_report(report: &BenchmarkReport) -> Self {
+        Self {
+            already_repeated: report.stability.is_some()
+                || report
+                    .meta
+                    .task_completeness
+                    .repetition_evidence()
+                    .is_some(),
+            headline_arm: report.headline_arm(),
+            population: PopulationEvidence::from_report(report),
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+enum PopulationEvidence {
+    Unobserved,
+    Matched,
+    CompleteMismatch,
+    IncompleteMismatch,
+}
+
+impl PopulationEvidence {
+    fn from_report(report: &BenchmarkReport) -> Self {
+        let task = &report.meta.task_completeness;
+        let count = report.meta.instance_count;
+        let Some(selected) = task.selected_question_population_id(count) else {
+            return Self::Unobserved;
+        };
+        let actual = super::completeness::question_population(
+            report
+                .per_question
+                .iter()
+                .map(|row| row.question_id.as_str()),
+        );
+        if actual.as_ref().map(|identity| identity.digest()) == Some(selected) {
+            Self::Matched
+        } else if task.meets_publication_bar && report.per_question.len() == count {
+            Self::CompleteMismatch
+        } else {
+            Self::IncompleteMismatch
+        }
+    }
+}
 
 /// Construction refuses an empty or incompatible measurement series.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
@@ -193,15 +358,14 @@ impl RepetitionEvidence {
     }
 
     /// Inspect all contributing raw runs using the effective series count.
-    fn observe(
-        first: &BenchmarkReport,
-        rest: &[BenchmarkReport],
+    fn observe<'a>(
+        runs: impl Iterator<Item = RunObservation<'a>>,
+        repetitions: usize,
         summary: &StabilityReport,
         scope: RepeatScope,
     ) -> Self {
-        let repetitions = rest.len() + 1;
         let mut blockers = Vec::new();
-        for (index, report) in std::iter::once(first).chain(rest).enumerate() {
+        for (index, report) in runs.enumerate() {
             let mut push = |reason| {
                 blockers.push(RunBlocker {
                     run_index: index + 1,
@@ -257,7 +421,7 @@ impl RepetitionEvidence {
             {
                 push(RepetitionBlockReason::UnknownCompleteness);
             }
-            if let Some(drain) = &report.drain {
+            if let Some(drain) = report.drain {
                 if !drain.flushed {
                     push(RepetitionBlockReason::UnsettledDrain {
                         verdict: drain.verdict,
@@ -265,22 +429,18 @@ impl RepetitionEvidence {
                 }
             }
             for reason in
-                protocol_blockers(repeated_protocol_inputs(&report.meta, repetitions, scope))
+                protocol_blockers(repeated_protocol_inputs(report.meta, repetitions, scope))
             {
                 push(RepetitionBlockReason::Protocol { reason });
             }
-            match task.selected_question_population_id(report.meta.instance_count) {
-                None => push(RepetitionBlockReason::UnobservedQuestionSelection),
-                Some(selected) if !clean_complete_population(report) => {
-                    if actual_question_population(report)
-                        .as_ref()
-                        .map(|p| p.digest())
-                        != Some(selected)
-                    {
-                        push(RepetitionBlockReason::IncompleteQuestionPopulation);
-                    }
+            match report.flags.population {
+                PopulationEvidence::Unobserved => {
+                    push(RepetitionBlockReason::UnobservedQuestionSelection);
                 }
-                Some(_) => {}
+                PopulationEvidence::IncompleteMismatch => {
+                    push(RepetitionBlockReason::IncompleteQuestionPopulation);
+                }
+                PopulationEvidence::Matched | PopulationEvidence::CompleteMismatch => {}
             }
             if report.meta.observed_server_version().is_none() {
                 push(RepetitionBlockReason::UnobservedBuild);
@@ -310,14 +470,15 @@ impl RepetitionEvidence {
     }
 }
 
-/// Collect evidence only after the report owner validates the raw series.
+#[cfg(test)]
 pub fn observe(
     first: &BenchmarkReport,
     rest: &[BenchmarkReport],
     summary: &StabilityReport,
     scope: RepeatScope,
 ) -> RepetitionEvidence {
-    RepetitionEvidence::observe(first, rest, summary, scope)
+    let runs = once(first).chain(rest).map(RunObservation::from_report);
+    RepetitionEvidence::observe(runs, rest.len() + 1, summary, scope)
 }
 
 /// Synthetic stability-only fixtures do not assert observations from real runs.
@@ -331,7 +492,7 @@ pub fn fixture_evidence(repetitions: usize) -> RepetitionEvidence {
     }
 }
 
-fn measured_signal(report: &BenchmarkReport) -> Option<f64> {
+fn measured_signal(report: RunObservation<'_>) -> Option<f64> {
     match report.meta.signal_metric {
         SignalMetric::ContextRecall => report
             .metrics
@@ -354,49 +515,28 @@ fn measured_signal(report: &BenchmarkReport) -> Option<f64> {
     }
 }
 
-fn clean_complete_population(report: &BenchmarkReport) -> bool {
-    report.meta.task_completeness.meets_publication_bar
-        && report.per_question.len() == report.meta.instance_count
-}
-
-fn actual_question_population(
-    report: &BenchmarkReport,
-) -> Option<super::completeness::QuestionPopulationIdentity> {
-    super::completeness::question_population(
-        report
-            .per_question
-            .iter()
-            .map(|row| row.question_id.as_str()),
-    )
-}
-
 /// Validate declared identity, excluding per-run execution observations.
-pub fn validate(
-    first: &BenchmarkReport,
-    rest: &[BenchmarkReport],
+fn validate_observations<'a>(
+    first: RunObservation<'a>,
+    rest: impl Iterator<Item = RunObservation<'a>> + Clone,
     tolerance: f64,
     scope: RepeatScope,
 ) -> Result<(), RepeatedReportError> {
     if !tolerance.is_finite() || tolerance < 0.0 {
         return Err(RepeatedReportError::InvalidTolerance);
     }
-    let known_server = std::iter::once(first)
-        .chain(rest)
+    let runs = once(first).chain(rest);
+    let known_server = runs
+        .clone()
         .find_map(|report| report.meta.observed_server_version());
-    let selected_population = std::iter::once(first).chain(rest).find_map(|report| {
+    let selected_population = runs.clone().find_map(|report| {
         report
             .meta
             .task_completeness
             .selected_question_population_id(report.meta.instance_count)
     });
-    for (index, report) in std::iter::once(first).chain(rest).enumerate() {
-        if report.stability.is_some()
-            || report
-                .meta
-                .task_completeness
-                .repetition_evidence()
-                .is_some()
-        {
+    for (index, report) in runs.enumerate() {
+        if report.flags.already_repeated {
             return Err(RepeatedReportError::AlreadyRepeated {
                 run_index: index + 1,
             });
@@ -422,19 +562,17 @@ pub fn validate(
                     field: "selected question population",
                 });
             }
-            if clean_complete_population(report)
-                && actual_question_population(report)
-                    .as_ref()
-                    .map(|p| p.digest())
-                    != Some(selected)
-            {
+            if matches!(
+                report.flags.population,
+                PopulationEvidence::CompleteMismatch
+            ) {
                 return Err(RepeatedReportError::IncompatibleRun {
                     run_index: index + 1,
                     field: "actual question population",
                 });
             }
         }
-        if report.headline_arm() != first.headline_arm() {
+        if report.flags.headline_arm != first.flags.headline_arm {
             return Err(RepeatedReportError::IncompatibleRun {
                 run_index: index + 1,
                 field: "headline arm",
@@ -443,7 +581,7 @@ pub fn validate(
         let mismatch = if report.meta.repeat_scope != scope {
             Some("repeat scope")
         } else {
-            identity_mismatch(&first.meta, &report.meta)
+            identity_mismatch(first.meta, report.meta)
         };
         if let Some(field) = mismatch {
             return Err(RepeatedReportError::IncompatibleRun {
@@ -453,6 +591,21 @@ pub fn validate(
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+fn validate(
+    first: &BenchmarkReport,
+    rest: &[BenchmarkReport],
+    tolerance: f64,
+    scope: RepeatScope,
+) -> Result<(), RepeatedReportError> {
+    validate_observations(
+        RunObservation::from_report(first),
+        rest.iter().map(RunObservation::from_report),
+        tolerance,
+        scope,
+    )
 }
 
 fn identity_mismatch(a: &BenchmarkMeta, b: &BenchmarkMeta) -> Option<&'static str> {
@@ -591,6 +744,29 @@ mod tests {
     use crate::bench::report::build_stability_report;
 
     #[test]
+    fn accumulated_series_keeps_first_rows_and_later_metrics_in_order() {
+        let first = test_report();
+        let mut later = test_report();
+        later.per_question[0].question = "later report".to_owned();
+        later.per_question[0].score = 0.5;
+        later.metrics =
+            crate::bench::score::metrics::compute_full_metrics(&later.per_question, &[]);
+        let expected =
+            build_stability_report(&first, std::slice::from_ref(&later), 1.0, RepeatScope::Full);
+
+        let mut series = BenchmarkSeries::default();
+        series.try_reserve(2).unwrap();
+        series.push(first);
+        series.push(later);
+        assert_eq!(series.len(), 2);
+        let report = series.finish(1.0, RepeatScope::Full).unwrap();
+        assert_eq!(report.per_question[0].question, "fact?");
+        let stability = report.stability.unwrap();
+        assert_eq!(stability.headline["accuracy"].repetitions, [1.0, 0.5]);
+        assert_eq!(stability, expected);
+    }
+
+    #[test]
     fn effective_count_does_not_refuse_raw_unrepeated_subruns() {
         let first = test_report();
         let second = test_report();
@@ -600,10 +776,7 @@ mod tests {
             0.0,
             RepeatScope::Full,
         );
-        assert!(
-            RepetitionEvidence::observe(&first, &[second], &summary, RepeatScope::Full)
-                .permits_publication()
-        );
+        assert!(observe(&first, &[second], &summary, RepeatScope::Full).permits_publication());
     }
 
     #[test]
@@ -630,7 +803,7 @@ mod tests {
             0.0,
             RepeatScope::Full,
         );
-        let evidence = RepetitionEvidence::observe(&first, &[second], &summary, RepeatScope::Full);
+        let evidence = observe(&first, &[second], &summary, RepeatScope::Full);
         assert!(!evidence.permits_publication());
         assert!(evidence.blockers().iter().any(|b| b.run_index() == 2 && matches!(b.reason(),
             RepetitionBlockReason::FailedIngest { cause: Some(cause), .. } if cause == "fixture ingest refused")));

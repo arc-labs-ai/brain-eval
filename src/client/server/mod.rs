@@ -52,12 +52,12 @@ mod opts;
 mod secrets;
 
 use byok::{await_relay, parse_relay_endpoint, RELAY_PORT, RELAY_SCRIPT, RELAY_TIMEOUT};
-use docker::{embedding_env, run_docker, OwnedContainer};
+use docker::{embedding_env, run_docker, OwnedContainer, ProviderEnv};
 use health::wait_healthy;
 use secrets::SecretEnvFile;
 
 pub use docker::remove_volume;
-pub use opts::DockerServerOpts;
+pub use opts::{DockerProviderBinding, DockerProviderBindingError, DockerServerOpts};
 
 /// Fixed admin bearer secret the eval boots its docker servers with and
 /// mints against. The brain image ships a placeholder secret; we override it
@@ -201,13 +201,71 @@ impl ServerHandle {
     /// handle whose [`endpoint`](Self::endpoint) is the data plane.
     pub async fn start_docker(opts: DockerServerOpts) -> Result<Self, ServerError> {
         let credential = NamespaceLlmCredential::from_env()?;
-        let secret_env = embedding_env();
-        let embedding_key_file = if secret_env.is_empty() {
-            None
-        } else {
-            Some(SecretEnvFile::write_many(&secret_env)?)
-        };
-        let container = OwnedContainer::create(&opts, embedding_key_file).await?;
+        let admin_secret = Secret::new(EVAL_ADMIN_SECRET);
+        let mut entries = embedding_env();
+        entries.push((
+            "BRAIN__ADMIN__TOKEN".into(),
+            admin_secret.expose_secret().to_owned(),
+        ));
+        let embedding_key_file = SecretEnvFile::write_many(&entries)?;
+        Self::boot(
+            opts,
+            Some(embedding_key_file),
+            credential,
+            admin_secret,
+            DEFAULT_NAMESPACE.to_owned(),
+            ProviderEnv::default(),
+        )
+        .await
+    }
+
+    /// Start a server with a resolved provider binding and namespace.
+    /// A zero host port asks Docker for a free loopback port.
+    pub async fn start_bound_docker(
+        opts: DockerServerOpts,
+        binding: DockerProviderBinding,
+        namespace: String,
+    ) -> Result<Self, ServerError> {
+        let admin_secret = Secret::new(format!(
+            "eval-{}{}",
+            uuid::Uuid::now_v7().simple(),
+            uuid::Uuid::now_v7().simple(),
+        ));
+        let embedding_key_file = SecretEnvFile::write_many(&[
+            (
+                "BRAIN_EMBED_OPENAI_KEY".into(),
+                binding.embedding_key().expose_secret().to_owned(),
+            ),
+            (
+                "BRAIN__ADMIN__TOKEN".into(),
+                admin_secret.expose_secret().to_owned(),
+            ),
+        ])?;
+        let allow_loopback = binding.allows_loopback();
+        let embedding_url = binding.embedding_url().map(str::to_owned);
+        Self::boot(
+            opts,
+            Some(embedding_key_file),
+            binding.into_credential(),
+            admin_secret,
+            namespace,
+            ProviderEnv {
+                embedding_base_url: embedding_url.as_deref(),
+                allow_loopback,
+            },
+        )
+        .await
+    }
+
+    async fn boot(
+        opts: DockerServerOpts,
+        embedding_key_file: Option<SecretEnvFile>,
+        credential: NamespaceLlmCredential,
+        admin_secret: Secret,
+        namespace: String,
+        provider: ProviderEnv<'_>,
+    ) -> Result<Self, ServerError> {
+        let container = OwnedContainer::create(&opts, embedding_key_file, provider).await?;
         let mut handle = Self {
             endpoint: format!("127.0.0.1:{}", opts.data_port)
                 .parse()
@@ -220,8 +278,8 @@ impl ServerHandle {
             // The admin plane is published on the host loopback at admin_port,
             // gated by the secret we booted with.
             admin_port: opts.admin_port,
-            admin_secret: Secret::new(EVAL_ADMIN_SECRET),
-            namespace: DEFAULT_NAMESPACE.to_string(),
+            admin_secret,
+            namespace,
         };
 
         let result = async {
@@ -231,6 +289,14 @@ impl ServerHandle {
                 .expect("boot owns its container")
                 .id();
             run_docker(&["start", id]).await?;
+            let (endpoint, metrics, admin) = tokio::try_join!(
+                published_endpoint(id, opts.data_port, 8080),
+                published_endpoint(id, opts.metrics_port, 9091),
+                published_endpoint(id, opts.admin_port, 9092),
+            )?;
+            handle.endpoint = endpoint;
+            handle.metrics = metrics;
+            handle.admin_port = admin.port();
             let mapping = run_docker(&["port", id, &format!("{RELAY_PORT}/tcp")])
                 .await
                 .map_err(|error| ServerError::RelayNotReady {
@@ -378,32 +444,46 @@ impl ServerHandle {
     /// explicitly *not* removed by `docker rm -v`; those stay the caller's
     /// to clean up through [`remove_volume`].
     pub async fn stop(mut self) {
-        self.remove_container().await;
+        let _ = self.remove_container().await;
     }
 
-    async fn remove_container(&mut self) {
+    async fn remove_container(&mut self) -> Result<(), ServerError> {
         if let Some(container) = self.container.take() {
-            if run_docker(&container.remove_args()).await.is_ok() {
-                container.release();
-            }
+            run_docker(&container.remove_args()).await?;
+            container.release();
         }
+        Ok(())
     }
 
     /// Gracefully stop the container: `docker stop` sends SIGTERM and gives the
     /// server its shutdown-drain window (then SIGKILLs after docker's timeout),
     /// after which the container is removed — the volume is untouched. Contrast
     /// [`Self::stop`], which is `docker rm -f` (immediate SIGKILL, the crash
-    /// path). Returns whether the graceful `docker stop` reported success; the
-    /// subsequent remove is best-effort. A no-op (returns `true`) for external
+    /// path). Returns whether both stop and removal succeeded. A no-op (returns `true`) for external
     /// or kept servers.
     pub async fn stop_graceful(mut self) -> bool {
         let Some(container) = &self.container else {
             return true;
         };
         let stopped = run_docker(&["stop", container.id()]).await.is_ok();
-        self.remove_container().await;
-        stopped
+        let removed = self.remove_container().await.is_ok();
+        stopped && removed
     }
+}
+
+async fn published_endpoint(
+    id: &str,
+    host_port: u16,
+    container_port: u16,
+) -> Result<SocketAddr, ServerError> {
+    if host_port != 0 {
+        return Ok(SocketAddr::from(([127, 0, 0, 1], host_port)));
+    }
+    let mapping = run_docker(&["port", id, &format!("{container_port}/tcp")]).await?;
+    parse_relay_endpoint(&mapping).map_err(|_| ServerError::Docker {
+        context: "port".into(),
+        detail: format!("no valid loopback mapping for container port {container_port}"),
+    })
 }
 
 #[cfg(test)]

@@ -18,9 +18,12 @@ mod commands;
 mod console;
 mod lanes;
 mod meta_judge;
+mod run;
+mod run_args;
 
 use std::net::SocketAddr;
 use std::process::ExitCode;
+use std::sync::Arc;
 
 use brain_eval::bench::core::benchmark::{Benchmark, EvalError};
 use brain_eval::bench::datasets::{
@@ -35,7 +38,7 @@ use brain_eval::bench::report::{
     paraphrase_stress_competitor_baselines, rule_execution_competitor_baselines,
     smoke_competitor_baselines, supersession_stress_competitor_baselines, CompetitorBaselines,
 };
-use brain_eval::bench::{datasets_dir, EvalRunner, RunConfig};
+use brain_eval::bench::{EvalRunner, RunConfig};
 
 use crate::args::{
     parse_bool_flag, parse_endpoint_flag, parse_only_conversation_flag, resolve_endpoint,
@@ -44,7 +47,7 @@ use crate::commands::{
     acceptance_cmd, matrix_cmd, namespace_wide_cmd, probe_cmd, reclaim_latency_cmd, soak_cmd,
     summary_cmd,
 };
-use crate::console::{print_cost_preface, print_summary, print_usage, select_instances};
+use crate::console::{print_cost_preface, print_summary, print_usage};
 use crate::meta_judge::meta_judge_cmd;
 
 pub const DEFAULT_ENDPOINT: &str = "127.0.0.1:9090";
@@ -172,6 +175,15 @@ async fn async_main() -> ExitCode {
         return ExitCode::SUCCESS;
     }
 
+    match args[0].as_str() {
+        "run" => return run::run_command(&args[1..]).await,
+        "--version" | "-V" if args.len() == 1 => {
+            println!("brain-eval {}", env!("CARGO_PKG_VERSION"));
+            return ExitCode::SUCCESS;
+        }
+        _ => {}
+    }
+
     let benchmark_name = args[0].as_str();
     let endpoint_override = parse_endpoint_flag(&args[1..]);
 
@@ -266,30 +278,15 @@ async fn async_main() -> ExitCode {
         config.verify_memory_list = true;
     }
 
-    let datasets = if benchmark.requires_datasets_dir() {
-        match datasets_dir() {
-            Ok(resolved) => Some(resolved),
-            Err(error) => {
-                eprintln!("error: {error}");
-                return ExitCode::from(1);
-            }
-        }
-    } else {
-        None
-    };
-    // Compiled-in benchmarks ignore the path; a placeholder keeps `load`'s
-    // signature uniform.
-    let datasets_path = datasets
-        .as_ref()
-        .map_or_else(|| std::path::PathBuf::from("."), |d| d.path().to_path_buf());
-    let loaded_instances = match benchmark.load(&datasets_path) {
-        Ok(instances) => instances,
+    let benchmark: Arc<dyn Benchmark> = Arc::from(benchmark);
+    let dataset = match run::prepare_dataset(&benchmark, &config).await {
+        Ok(dataset) => dataset,
+        Err(EvalError::NotAResult(message)) => return not_a_result_exit(&message),
         Err(error) => {
-            eprintln!("error: dataset load failed: {error}");
+            eprintln!("error: dataset selection failed: {error}");
             return ExitCode::from(1);
         }
     };
-    let selected_instances = select_instances(&loaded_instances, &config);
 
     println!(
         "brain-eval :: {} ({})",
@@ -299,14 +296,14 @@ async fn async_main() -> ExitCode {
     println!("  endpoint : {}", config.endpoint);
     // Which directory answered, and whether anything selected it — the run
     // reports its corpus before it reports a number.
-    if let Some(datasets) = &datasets {
-        println!("  datasets : {datasets}");
+    if let Some(path) = dataset.datasets_path() {
+        println!("  datasets : {}", path.display());
     }
-    print_cost_preface(loaded_instances.len(), &selected_instances, &config);
+    print_cost_preface(&dataset, &config);
     println!();
 
     match EvalRunner::new(config, competitors)
-        .run(benchmark.as_ref())
+        .run_prepared(benchmark.as_ref(), &dataset)
         .await
     {
         Ok(report) => {

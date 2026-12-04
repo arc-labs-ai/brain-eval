@@ -88,6 +88,7 @@ use std::path::Path;
 
 use crate::bench::core::benchmark::{Benchmark, EvalError};
 use crate::bench::core::instance::EvalInstance;
+use crate::bench::report::shape::DatasetBundle;
 use crate::bench::score::metrics::SignalMetric;
 
 mod category;
@@ -126,24 +127,26 @@ impl Benchmark for LocomoBenchmark {
     /// cannot be read in full fails the load, naming the file, the sample and
     /// the session, so no run measures fewer sessions than the file holds.
     fn load(&self, datasets_dir: &Path) -> Result<Vec<EvalInstance>, EvalError> {
-        let path = datasets_dir.join("locomo").join("locomo10.json");
-        let bytes = crate::bench::datasets::read_dataset_file(&path)?;
-        let samples: Vec<LocomoSample> =
-            serde_json::from_slice(&bytes).map_err(|e| EvalError::ParseError {
-                path: path.display().to_string(),
-                reason: e.to_string(),
-            })?;
+        let mut instances = Vec::new();
+        self.visit_instances(datasets_dir, &mut |instance| instances.push(instance))?;
+        Ok(instances)
+    }
 
-        let mut out = Vec::new();
-        for sample in samples {
+    fn visit_instances(
+        &self,
+        datasets_dir: &Path,
+        emit: &mut dyn FnMut(EvalInstance),
+    ) -> Result<Vec<DatasetBundle>, EvalError> {
+        let path = datasets_dir.join("locomo").join("locomo10.json");
+        let mut sample_instances = Vec::new();
+        let bundle = super::visit_json_array(&path, |sample: LocomoSample| {
             sample
-                .expand_into(&mut out)
-                .map_err(|reason| EvalError::ParseError {
-                    path: path.display().to_string(),
-                    reason,
-                })?;
-        }
-        Ok(out)
+                .expand_into(&mut sample_instances)
+                .map_err(|reason| super::parse_error(&path, reason))?;
+            sample_instances.drain(..).for_each(&mut *emit);
+            Ok(())
+        })?;
+        Ok(vec![bundle])
     }
 
     fn dataset_files(&self, datasets_dir: &Path) -> Vec<std::path::PathBuf> {

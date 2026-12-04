@@ -21,12 +21,14 @@ use std::collections::BTreeMap;
 use crate::bench::capability::Capability;
 use crate::bench::config::RepeatScope;
 use crate::bench::report::shape::BenchmarkReport;
-use crate::bench::score::metrics::{CapabilityCoverage, CapabilityMetrics, SignalMetric};
+use crate::bench::score::metrics::{
+    CapabilityCoverage, CapabilityMetrics, EvalMetrics, SignalMetric,
+};
 use crate::bench::score::stats::{
     bootstrap_ci, metric_stability, MetricStability, StabilityReport, MIN_BAND_REPETITIONS,
 };
 
-type HeadlineExtractor = fn(&BenchmarkReport) -> Option<f64>;
+type HeadlineExtractor = fn(&EvalMetrics) -> Option<f64>;
 type CapabilityExtractor = fn(&CapabilityMetrics) -> Option<f64>;
 type HeadlineExtractorTable = [(&'static str, HeadlineExtractor); 9];
 type CapabilityExtractorTable = [(&'static str, CapabilityExtractor); 6];
@@ -138,26 +140,6 @@ const fn signal_figure(metric: SignalMetric) -> &'static str {
     }
 }
 
-#[derive(Clone, Copy)]
-struct NonemptyReports<'a> {
-    first: &'a BenchmarkReport,
-    rest: &'a [BenchmarkReport],
-}
-
-impl<'a> NonemptyReports<'a> {
-    fn first(self) -> &'a BenchmarkReport {
-        self.first
-    }
-
-    fn len(self) -> usize {
-        1 + self.rest.len()
-    }
-
-    fn iter(self) -> impl Iterator<Item = &'a BenchmarkReport> {
-        std::iter::once(self.first).chain(self.rest.iter())
-    }
-}
-
 /// Assemble headline, per-dimension and per-capability stability figures from
 /// repeated reports.
 ///
@@ -198,10 +180,25 @@ pub fn build_stability_report(
     tolerance: f64,
     scope: RepeatScope,
 ) -> StabilityReport {
-    let reports = NonemptyReports { first, rest };
+    build_stability_from_metrics(
+        first,
+        rest.iter().map(|report| &report.metrics),
+        tolerance,
+        scope,
+    )
+}
+
+pub fn build_stability_from_metrics<'a>(
+    first: &'a BenchmarkReport,
+    rest: impl ExactSizeIterator<Item = &'a EvalMetrics> + Clone,
+    tolerance: f64,
+    scope: RepeatScope,
+) -> StabilityReport {
+    let repetitions = 1 + rest.len();
+    let metrics = std::iter::once(&first.metrics).chain(rest);
     let mut stability = StabilityReport {
         scope,
-        repetitions: reports.len(),
+        repetitions,
         ..StabilityReport::default()
     };
     for (family, reason) in UNGATED_FIGURES {
@@ -210,15 +207,15 @@ pub fn build_stability_report(
             .insert((*family).to_owned(), (*reason).to_owned());
     }
 
-    add_headline(&mut stability, reports, tolerance);
-    add_dimensions(&mut stability, reports, tolerance);
-    add_capabilities(&mut stability, reports, tolerance);
+    add_headline(&mut stability, metrics.clone(), tolerance);
+    add_dimensions(&mut stability, metrics.clone(), tolerance);
+    add_capabilities(&mut stability, &first.metrics, metrics, tolerance);
 
-    let declared = signal_figure(reports.first().meta.signal_metric);
+    let declared = signal_figure(first.meta.signal_metric);
     if stability.headline.contains_key(declared) {
         stability.signal_figure = Some(declared.to_owned());
     }
-    stability.accuracy_sampling_ci = bootstrap_ci(&graded_scores(reports.first()));
+    stability.accuracy_sampling_ci = bootstrap_ci(&graded_scores(first));
     stability
 }
 
@@ -259,40 +256,42 @@ fn record(
     }
 }
 
-fn add_headline(stability: &mut StabilityReport, reports: NonemptyReports<'_>, tolerance: f64) {
+fn add_headline<'a>(
+    stability: &mut StabilityReport,
+    metrics: impl Iterator<Item = &'a EvalMetrics> + Clone,
+    tolerance: f64,
+) {
     let headline: HeadlineExtractorTable = [
-        ("accuracy", |r: &BenchmarkReport| r.metrics.accuracy),
-        ("context_recall", |r: &BenchmarkReport| {
-            r.metrics.context_recall.as_ref().map(|m| m.supported_rate)
+        ("accuracy", |metrics| metrics.accuracy),
+        ("context_recall", |metrics| {
+            metrics.context_recall.as_ref().map(|m| m.supported_rate)
         }),
         // The precision of answers the router COMMITTED to — described in
         // `AnswerShapeMetrics` as the hard invariant, and published as a bare
         // number. It belongs in the accuracy family, not beside the latency
         // figures a repetition cannot bound.
-        ("committed_precision", |r: &BenchmarkReport| {
-            r.metrics.answer_shape.committed_precision
+        ("committed_precision", |metrics| {
+            metrics.answer_shape.committed_precision
         }),
-        ("recall_at_1", |r: &BenchmarkReport| {
-            r.metrics.retrieval.as_ref().map(|m| m.recall_at_1)
+        ("recall_at_1", |metrics| {
+            metrics.retrieval.as_ref().map(|m| m.recall_at_1)
         }),
-        ("recall_at_5", |r: &BenchmarkReport| {
-            r.metrics.retrieval.as_ref().map(|m| m.recall_at_5)
+        ("recall_at_5", |metrics| {
+            metrics.retrieval.as_ref().map(|m| m.recall_at_5)
         }),
-        ("recall_at_10", |r: &BenchmarkReport| {
-            r.metrics.retrieval.as_ref().map(|m| m.recall_at_10)
+        ("recall_at_10", |metrics| {
+            metrics.retrieval.as_ref().map(|m| m.recall_at_10)
         }),
-        ("ndcg_at_5", |r: &BenchmarkReport| {
-            r.metrics.retrieval.as_ref().and_then(|m| m.ndcg_at_5)
+        ("ndcg_at_5", |metrics| {
+            metrics.retrieval.as_ref().and_then(|m| m.ndcg_at_5)
         }),
-        ("ndcg_at_10", |r: &BenchmarkReport| {
-            r.metrics.retrieval.as_ref().and_then(|m| m.ndcg_at_10)
+        ("ndcg_at_10", |metrics| {
+            metrics.retrieval.as_ref().and_then(|m| m.ndcg_at_10)
         }),
-        ("mrr", |r: &BenchmarkReport| {
-            r.metrics.retrieval.as_ref().map(|m| m.mrr)
-        }),
+        ("mrr", |metrics| metrics.retrieval.as_ref().map(|m| m.mrr)),
     ];
     for (name, extract) in headline {
-        let observations: Vec<Option<f64>> = reports.iter().map(extract).collect();
+        let observations: Vec<Option<f64>> = metrics.clone().map(extract).collect();
         record(
             &mut stability.headline,
             &mut stability.unbounded,
@@ -308,17 +307,21 @@ fn add_headline(stability: &mut StabilityReport, reports: NonemptyReports<'_>, t
 /// The dimension set is the UNION over repetitions, not the first report's
 /// keys: a dimension whose every question went ungraded in one repetition
 /// still exists, and keying off one report would hide that it moved.
-fn add_dimensions(stability: &mut StabilityReport, reports: NonemptyReports<'_>, tolerance: f64) {
-    let mut tags: Vec<&str> = reports
-        .iter()
-        .flat_map(|r| r.metrics.per_dimension.keys().map(String::as_str))
+fn add_dimensions<'a>(
+    stability: &mut StabilityReport,
+    metrics: impl Iterator<Item = &'a EvalMetrics> + Clone,
+    tolerance: f64,
+) {
+    let mut tags: Vec<&str> = metrics
+        .clone()
+        .flat_map(|metrics| metrics.per_dimension.keys().map(String::as_str))
         .collect();
     tags.sort_unstable();
     tags.dedup();
     for tag in tags {
-        let observations: Vec<Option<f64>> = reports
-            .iter()
-            .map(|r| r.metrics.per_dimension.get(tag).and_then(|d| d.accuracy))
+        let observations: Vec<Option<f64>> = metrics
+            .clone()
+            .map(|metrics| metrics.per_dimension.get(tag).and_then(|d| d.accuracy))
             .collect();
         record(
             &mut stability.per_dimension,
@@ -332,15 +335,16 @@ fn add_dimensions(stability: &mut StabilityReport, reports: NonemptyReports<'_>,
 
 /// One capability's metrics within one repetition, or `None` when that
 /// repetition did not report the axis at all.
-fn capability_of(report: &BenchmarkReport, cap: Capability) -> Option<&CapabilityMetrics> {
-    report
-        .metrics
-        .per_capability
-        .iter()
-        .find(|m| m.capability == cap)
+fn capability_of(metrics: &EvalMetrics, cap: Capability) -> Option<&CapabilityMetrics> {
+    metrics.per_capability.iter().find(|m| m.capability == cap)
 }
 
-fn add_capabilities(stability: &mut StabilityReport, reports: NonemptyReports<'_>, tolerance: f64) {
+fn add_capabilities<'a>(
+    stability: &mut StabilityReport,
+    first: &EvalMetrics,
+    metrics: impl Iterator<Item = &'a EvalMetrics> + Clone,
+    tolerance: f64,
+) {
     let capability_metrics: CapabilityExtractorTable = [
         ("recall_at_1", |m: &CapabilityMetrics| {
             m.retrieval.as_ref().map(|r| r.recall_at_1)
@@ -361,7 +365,7 @@ fn add_capabilities(stability: &mut StabilityReport, reports: NonemptyReports<'_
             m.retrieval.as_ref().map(|r| r.mrr)
         }),
     ];
-    for capability in &reports.first().metrics.per_capability {
+    for capability in &first.per_capability {
         let cap = capability.capability;
         // An axis no question exercised has no figure to repeat. Saying that
         // once beats inserting an empty map a reader has to interpret.
@@ -374,9 +378,9 @@ fn add_capabilities(stability: &mut StabilityReport, reports: NonemptyReports<'_
         }
         let mut figures = BTreeMap::new();
         let mut unbounded = BTreeMap::new();
-        let accuracy: Vec<Option<f64>> = reports
-            .iter()
-            .map(|r| capability_of(r, cap).and_then(|m| m.accuracy))
+        let accuracy: Vec<Option<f64>> = metrics
+            .clone()
+            .map(|metrics| capability_of(metrics, cap).and_then(|m| m.accuracy))
             .collect();
         record(
             &mut figures,
@@ -385,10 +389,10 @@ fn add_capabilities(stability: &mut StabilityReport, reports: NonemptyReports<'_
             &accuracy,
             tolerance,
         );
-        let context_recall: Vec<Option<f64>> = reports
-            .iter()
-            .map(|r| {
-                capability_of(r, cap)
+        let context_recall: Vec<Option<f64>> = metrics
+            .clone()
+            .map(|metrics| {
+                capability_of(metrics, cap)
                     .and_then(|m| m.context_recall.as_ref().map(|c| c.supported_rate))
             })
             .collect();
@@ -400,9 +404,9 @@ fn add_capabilities(stability: &mut StabilityReport, reports: NonemptyReports<'_
             tolerance,
         );
         for (name, extract) in capability_metrics {
-            let observations: Vec<Option<f64>> = reports
-                .iter()
-                .map(|r| capability_of(r, cap).and_then(extract))
+            let observations: Vec<Option<f64>> = metrics
+                .clone()
+                .map(|metrics| capability_of(metrics, cap).and_then(extract))
                 .collect();
             record(&mut figures, &mut unbounded, name, &observations, tolerance);
         }
