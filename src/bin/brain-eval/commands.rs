@@ -5,6 +5,7 @@
 //! report into an exit code, so the gate a command enforces is stated in the
 //! binary rather than buried in the suite.
 
+use std::io::{self, Write as _};
 use std::net::SocketAddr;
 use std::process::ExitCode;
 use std::time::Duration;
@@ -16,12 +17,12 @@ use brain_eval::bench::datasets::{
 };
 use brain_eval::blackbox::acceptance::{run_acceptance, AcceptanceConfig};
 use brain_eval::blackbox::namespace_wide::run_namespace_wide;
+use brain_eval::blackbox::scale::{prepare_reclaim_corpus, run_reclaim_latency};
 use brain_eval::blackbox::soak::{run_soak, SoakConfig};
+use brain_eval::client::{admin::AdminClient, auth::KeyMinter, ServerHandle};
 
 use crate::args::{resolve_endpoint, ReclaimLatencyArgs, ReclaimMode};
 use crate::console::print_metrics;
-use brain_eval::blackbox::scale::{prepare_reclaim_corpus, run_reclaim_latency};
-use brain_eval::client::{admin::AdminClient, auth::KeyMinter, ServerHandle};
 
 /// `brain-eval matrix` — inspect every dataset without a server or ingestion.
 ///
@@ -429,10 +430,14 @@ pub fn reclaim_usage() -> &'static str {
              (--prepare [--memories N] [--spaces K] | --recall-space UUID [options])\n\
              Preparation defaults: --memories 200000 --spaces 8\n\
              Rates (requests/s): --recall-rate 100 --encode-rate 0\n\
+             An encode-on run measures write latency and never passes.\n\
              Durations (seconds): --warmup-secs 60 --baseline-secs 120 --reclaim-secs 120 \
-             --cooldown-secs 60 --reclaim-every-secs 1\n\
-             Other options: --max-in-flight 64 --max-p99-ratio 1.2 \
-             --metrics-endpoint HOST:PORT --json"
+             --cooldown-secs 60 --reclaim-every-secs 1 --metrics-timeout-secs 30\n\
+             --reclaim-every-secs also sets the late-start limit for the reclaim phase's opening metrics snapshot.\n\
+             Total in-flight limit (also capped per connection): --max-in-flight 64\n\
+             Other options: --max-p99-ratio 1.2 \
+             --json\n\
+             --metrics-endpoint HOST:PORT (default: data-plane IP and BRAIN_EVAL_METRICS_PORT, or port 9091)"
 }
 
 pub async fn reclaim_latency_cmd(args: &[String]) -> ExitCode {
@@ -455,9 +460,16 @@ pub async fn reclaim_latency_cmd(args: &[String]) -> ExitCode {
     let minter = KeyMinter::from_external_env(endpoint);
     let space = match options.mode() {
         ReclaimMode::Prepare { memories, spaces } => {
-            return match prepare_reclaim_corpus(endpoint, &minter, memories, spaces).await {
-                Ok(space) => {
-                    println!("Prepared corpus. Run with --recall-space {space}");
+            let space = uuid::Uuid::from_bytes(brain_db_sdk::new_id());
+            if let Err(error) =
+                writeln!(io::stdout(), "recall space {space}").and_then(|()| io::stdout().flush())
+            {
+                eprintln!("error: could not print recall space: {error}");
+                return ExitCode::from(1);
+            }
+            return match prepare_reclaim_corpus(endpoint, &minter, space, memories, spaces).await {
+                Ok(()) => {
+                    println!("recall space {space}");
                     ExitCode::SUCCESS
                 }
                 Err(error) => {
@@ -470,9 +482,11 @@ pub async fn reclaim_latency_cmd(args: &[String]) -> ExitCode {
     };
 
     let admin = AdminClient::from_external_env(endpoint);
-    match run_reclaim_latency(endpoint, &minter, &admin, space, options.config()).await {
+    let json = options.json();
+    let config = options.into_config(endpoint);
+    match run_reclaim_latency(endpoint, &minter, &admin, space, &config).await {
         Ok(report) => {
-            if options.json() {
+            if json {
                 match serde_json::to_string_pretty(&report) {
                     Ok(json) => println!("{json}"),
                     Err(error) => {
@@ -483,7 +497,7 @@ pub async fn reclaim_latency_cmd(args: &[String]) -> ExitCode {
             } else {
                 print!("{}", report.to_text());
             }
-            if report.recall_p99_pass() {
+            if report.verdict().is_pass() {
                 ExitCode::SUCCESS
             } else {
                 ExitCode::from(1)

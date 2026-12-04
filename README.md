@@ -734,6 +734,40 @@ This covers the dataset loaders (against checked-in fixtures), the judge, metric
 
 A full DMR / LoCoMo run follows the same shape as the smoke run; the dataset-specific `_competitor_baselines()` functions in `src/bench/report/baselines.rs` are the substitution point for those benchmarks.
 
+## Reclaim latency
+
+Use the external server authentication settings above. Prepare a corpus across
+eight spaces, with every second memory in each space hard-forgotten.
+
+```sh
+brain-eval reclaim-latency --prepare --memories 4000 --spaces 8
+```
+
+Prepare prints the recall space before loading begins and again on success.
+Pass that UUID to the measurement command.
+
+```sh
+brain-eval reclaim-latency --recall-space UUID --recall-rate 100 --json
+```
+
+The report measures latency from the scheduled send time and includes late
+issues, errors, RSS, and reclaim work by phase. It uses HDR histograms with
+three significant digits.
+The verdict requires `--encode-rate 0`. A positive encode rate adds write
+latency measurements in a separate space and produces a failing verdict.
+The run header reports the advertised stream limits and connection count.
+Each enabled stream uses one connection up to its advertised limit, and
+`--max-in-flight` caps total outstanding requests. Requests delayed by
+either limit count as late. A server admission rejection is retried with the
+original request and due time.
+Each phase's counter window starts when its opening metrics snapshot returns.
+Reclaim triggers begin when the reclaim phase's opening snapshot returns.
+The latency schedule stays fixed. The run reports a failing verdict of
+`reclaim_started_late` if the reclaim opening snapshot takes longer than
+`--reclaim-every-secs`, which must be shorter than `--reclaim-secs`.
+A failed boundary scrape aborts the run.
+`--metrics-timeout-secs` sets the scrape timeout, which defaults to 30 seconds.
+
 ## Architecture
 
 One shared adapter layer (`client/`), and two independent surfaces built on
@@ -832,6 +866,7 @@ brain-eval/
 │   │   ├── namespace_wide/        — cross-space RECALL scope check
 │   │   │
 │   │   ├── scale/                 — latency + sustained-throughput load generation
+│   │   │   ├── open_loop.rs       — `reclaim-latency`: open-loop RECALL/ENCODE latency while frame reclaim runs
 │   │   │   ├── recall.rs
 │   │   │   ├── throughput/        — N concurrent connections over a fixed window
 │   │   │   └── targets.rs         — the warm-shard p50/p99 targets each run is checked against
@@ -920,7 +955,7 @@ still correct even where it no longer names a file.
 | `BRAIN_EVAL_CONCURRENCY` | `8` | How many conversations the runner drives at once. One cap on connections, in-flight server requests and concurrent judge calls, so it is also the LLM rate-limit control. `1` is strictly sequential; `0` or an unparseable value reads as unset. |
 | `BRAIN_EVAL_ONLY_CONVERSATION` | _(unset = all)_ | Restrict the run to one `conversation_id`, applied before grouping so only that conversation's haystack is ingested. The `--only-conversation <id>` flag overrides it. |
 | `BRAIN_EVAL_VERIFY_MEMORY_LIST` | _(unset = off)_ | Truthy enables a list-only diagnostic. After ingestion, `MEMORY_LIST` enumerates each conversation's stored memories, prints their count, and checks that the count is above zero. This mode skips per-question retrieval and grading. The `--verify-memory-list` flag also enables it. |
-| `BRAIN_EVAL_METRICS_PORT` | `9091` | `/metrics` port used when resolving an external server's metrics address (the same listener `BRAIN_EVAL_DRAIN_ADMIN_PORT` names for the drain check). |
+| `BRAIN_EVAL_METRICS_PORT` | `9091` | `/metrics` port used when resolving an external server's metrics address (the same listener `BRAIN_EVAL_DRAIN_ADMIN_PORT` names for the drain check). The `reclaim-latency` flag `--metrics-endpoint` overrides the address. |
 | `BRAIN_EVAL_SELF_BOOT` | _(unset = off)_ | `brain-eval probe` only: truthy boots a throwaway `brain:latest` container instead of connecting to `BRAIN_EVAL_ENDPOINT`. Its data lives on an anonymous volume that vanishes on teardown, which is why it is opt-in. `--self-boot` does the same. |
 | `BRAIN_EVAL_KEEP_SERVER` | _(unset = off)_ | `probe` only: leave a self-booted container running afterwards so a later reads-only run can reuse its ingest. Remove it with `docker rm -fv brain-eval-server`. |
 | `BRAIN_EVAL_REUSE_SPACE` | _(unset)_ | `probe` only: a space uuid to read against instead of ingesting. Must be a space the same `(namespace, space)` pair already wrote. |
