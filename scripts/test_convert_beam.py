@@ -80,6 +80,51 @@ class ConverterTests(unittest.TestCase):
                     if exists:
                         self.destination.unlink()
 
+    def test_normalized_conversation_ids_are_unique_before_publication(self):
+        for first_id, duplicate_id in ((7, "7"), ("same", "same")):
+            for same_history in (False, True):
+                for exists in (False, True):
+                    with self.subTest(ids=(first_id, duplicate_id), same_history=same_history, existing=exists):
+                        if exists:
+                            self.destination.write_bytes(self.original)
+                        first = row(first_id)
+                        first["chat"][0][0]["content"] = "private first history"
+                        first["probing_questions"]["information_extraction"][0]["question"] = "private first question"
+                        duplicate = row(duplicate_id)
+                        duplicate["chat"][0][0]["content"] = (
+                            "private first history" if same_history else "private other history"
+                        )
+                        with self.assertRaises(ValueError) as error:
+                            self.convert([first, row("middle"), duplicate])
+                        message = str(error.exception)
+                        self.assertEqual(message,
+                                         f"duplicate conversation_id {str(first_id)!r} at rows 1 and 3")
+                        self.assertNotIn("private", message)
+                        self.assert_preserved(exists)
+                        if exists:
+                            self.destination.unlink()
+
+    def test_duplicate_id_is_refused_even_when_a_row_has_no_questions(self):
+        for exists in (False, True):
+            for empty_first in (False, True):
+                with self.subTest(existing=exists, empty_first=empty_first):
+                    if exists:
+                        self.destination.write_bytes(self.original)
+                    first = row("same", {} if empty_first else None)
+                    second = row("same", None if empty_first else {})
+                    with self.assertRaisesRegex(ValueError, "rows 1 and 2"):
+                        self.convert([first, second])
+                    self.assert_preserved(exists)
+                    if exists:
+                        self.destination.unlink()
+
+    def test_distinct_mixed_ids_keep_normalization_and_order(self):
+        self.convert([row(7), row("8"), row("07"), row(-1)])
+        output = [json.loads(line) for line in self.destination.read_text().splitlines()]
+        self.assertEqual([item["conversation_id"] for item in output], ["7", "8", "07", "-1"])
+        self.assertEqual([item["sessions"] for item in output], [output[0]["sessions"]] * 4)
+        self.assertEqual(list(self.root.iterdir()), [self.destination])
+
     def test_filesystem_and_reader_failures_preserve_destination_and_cleanup(self):
         real_temp = converter.tempfile.NamedTemporaryFile
         for exists in (False, True):

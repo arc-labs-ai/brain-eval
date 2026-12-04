@@ -95,23 +95,16 @@ pub const fn stability_verdict_label(scope: RepeatScope, stable: bool) -> &'stat
 /// note says so in the same breath as the numbers rather than leaving a reader
 /// to infer it from the repetition count.
 ///
-/// `repetitions` must be [`StabilityReport::repetitions`]. It is NOT
-/// `Comparability::repetitions`, which reads `1` on a stability run because
-/// the published report comes from that run's single ingest pass.
+/// `repetitions` is the observed count from [`StabilityReport::repetitions`].
+/// Finalized metadata and comparability carry the same count.
 pub fn stability_scope_note(scope: RepeatScope, repetitions: usize) -> String {
     let scope_clause = match scope {
         RepeatScope::Read => "read-scope figures bound read variance over a single ingest; they do NOT bound run-to-run ingest variance; do not quote as reproducible".to_owned(),
         RepeatScope::Full => format!("each figure is an ingest band across {repetitions} full ingests"),
     };
-    // A genuinely single-repetition run produces NO stability report, so this
-    // note never renders for one: the runner returns before the stability
-    // branch. Reaching here with `repetitions < 2` therefore means the count
-    // was lost on the way in — the published report is the single ingest
-    // pass's, whose own metadata says `1`. Say that rather than assert a point
-    // estimate over figures that plainly carry several observations.
+    // A single observation cannot establish variation between runs.
     let estimator_clause = if repetitions < 2 {
-        "the run's repetition count did not survive into this report (the published run is the \
-         single ingest pass); read each figure's own basis for the arithmetic behind it"
+        "one observation cannot establish repeatability; read each figure's own basis for the arithmetic behind it"
             .to_owned()
     } else if repetitions < MIN_BAND_REPETITIONS {
         format!(
@@ -145,17 +138,49 @@ const fn signal_figure(metric: SignalMetric) -> &'static str {
     }
 }
 
+#[derive(Clone, Copy)]
+struct NonemptyReports<'a> {
+    first: &'a BenchmarkReport,
+    rest: &'a [BenchmarkReport],
+}
+
+impl<'a> NonemptyReports<'a> {
+    fn first(self) -> &'a BenchmarkReport {
+        self.first
+    }
+
+    fn len(self) -> usize {
+        1 + self.rest.len()
+    }
+
+    fn iter(self) -> impl Iterator<Item = &'a BenchmarkReport> {
+        std::iter::once(self.first).chain(self.rest.iter())
+    }
+}
+
 /// Assemble headline, per-dimension and per-capability stability figures from
 /// repeated reports.
 ///
-/// `reports[0]` is the run whose metrics are published, so the
-/// question-sampling interval is computed from its per-question scores. The
-/// repetition figures span all of them.
+/// `first` is the run whose metrics are published, so the question-sampling
+/// interval is computed from its per-question scores. Repetition figures span
+/// it and every report in `rest`. A first report is required even when the tail
+/// is empty.
+///
+/// An empty slice cannot supply the required first report:
+///
+/// ```compile_fail,E0308
+/// use brain_eval::bench::config::RepeatScope;
+/// use brain_eval::bench::report::{build_stability_report, BenchmarkReport};
+/// let empty: &[BenchmarkReport] = &[];
+/// let _ = build_stability_report(empty, &[], 0.0, RepeatScope::Full);
+/// ```
 pub fn build_stability_report(
-    reports: &[BenchmarkReport],
+    first: &BenchmarkReport,
+    rest: &[BenchmarkReport],
     tolerance: f64,
     scope: RepeatScope,
 ) -> StabilityReport {
+    let reports = NonemptyReports { first, rest };
     let mut stability = StabilityReport {
         scope,
         repetitions: reports.len(),
@@ -171,11 +196,11 @@ pub fn build_stability_report(
     add_dimensions(&mut stability, reports, tolerance);
     add_capabilities(&mut stability, reports, tolerance);
 
-    let declared = signal_figure(reports[0].meta.signal_metric);
+    let declared = signal_figure(reports.first().meta.signal_metric);
     if stability.headline.contains_key(declared) {
         stability.signal_figure = Some(declared.to_owned());
     }
-    stability.accuracy_sampling_ci = bootstrap_ci(&graded_scores(&reports[0]));
+    stability.accuracy_sampling_ci = bootstrap_ci(&graded_scores(reports.first()));
     stability
 }
 
@@ -216,7 +241,7 @@ fn record(
     }
 }
 
-fn add_headline(stability: &mut StabilityReport, reports: &[BenchmarkReport], tolerance: f64) {
+fn add_headline(stability: &mut StabilityReport, reports: NonemptyReports<'_>, tolerance: f64) {
     let headline: HeadlineExtractorTable = [
         ("accuracy", |r: &BenchmarkReport| r.metrics.accuracy),
         ("context_recall", |r: &BenchmarkReport| {
@@ -265,7 +290,7 @@ fn add_headline(stability: &mut StabilityReport, reports: &[BenchmarkReport], to
 /// The dimension set is the UNION over repetitions, not the first report's
 /// keys: a dimension whose every question went ungraded in one repetition
 /// still exists, and keying off one report would hide that it moved.
-fn add_dimensions(stability: &mut StabilityReport, reports: &[BenchmarkReport], tolerance: f64) {
+fn add_dimensions(stability: &mut StabilityReport, reports: NonemptyReports<'_>, tolerance: f64) {
     let mut tags: Vec<&str> = reports
         .iter()
         .flat_map(|r| r.metrics.per_dimension.keys().map(String::as_str))
@@ -297,7 +322,7 @@ fn capability_of(report: &BenchmarkReport, cap: Capability) -> Option<&Capabilit
         .find(|m| m.capability == cap)
 }
 
-fn add_capabilities(stability: &mut StabilityReport, reports: &[BenchmarkReport], tolerance: f64) {
+fn add_capabilities(stability: &mut StabilityReport, reports: NonemptyReports<'_>, tolerance: f64) {
     let capability_metrics: CapabilityExtractorTable = [
         ("recall_at_1", |m: &CapabilityMetrics| {
             m.retrieval.as_ref().map(|r| r.recall_at_1)
@@ -318,7 +343,7 @@ fn add_capabilities(stability: &mut StabilityReport, reports: &[BenchmarkReport]
             m.retrieval.as_ref().map(|r| r.mrr)
         }),
     ];
-    for capability in &reports[0].metrics.per_capability {
+    for capability in &reports.first().metrics.per_capability {
         let cap = capability.capability;
         // An axis no question exercised has no figure to repeat. Saying that
         // once beats inserting an empty map a reader has to interpret.
@@ -483,12 +508,14 @@ mod tests {
         assert!(note.contains("run-to-run band"), "{note}");
     }
 
-    /// A stability report exists only above one repetition, so `1` here means
-    /// the count was lost rather than that nothing was repeated.
+    /// One observation states its limit without claiming evidence of repetition.
     #[test]
-    fn a_lost_repetition_count_is_named_as_lost() {
+    fn one_observation_does_not_claim_repeatability() {
         let note = stability_scope_note(RepeatScope::Read, 1);
-        assert!(note.contains("did not survive into this report"), "{note}");
+        assert!(
+            note.contains("one observation cannot establish repeatability"),
+            "{note}"
+        );
         assert!(note.contains("each figure's own basis"), "{note}");
     }
 
@@ -506,11 +533,27 @@ mod tests {
     /// was not gated, so a dimension could move 25 points between repetitions
     /// with nothing said about it.
     #[test]
+    fn public_first_report_with_empty_tail_is_valid() {
+        let first = repetition(2);
+        let stability =
+            crate::bench::report::build_stability_report(&first, &[], 0.0, RepeatScope::Full);
+        assert_eq!(stability.repetitions, 1);
+        let accuracy = stability
+            .headline
+            .get("accuracy")
+            .expect("first report accuracy");
+        assert_eq!(accuracy.repetitions, vec![0.5]);
+        assert_eq!(accuracy.samples(), 1);
+        assert_eq!(accuracy.basis, SpreadBasis::Point);
+        assert_eq!(stability.signal_figure.as_deref(), Some("context_recall"));
+    }
+
+    #[test]
     fn per_dimension_accuracy_is_gated() {
         // Repetition 1 gets both single_hop questions right; repetition 2 gets
         // one. The headline moves 0.25 and so does single_hop.
         let stability =
-            build_stability_report(&[repetition(2), repetition(1)], 0.0, RepeatScope::Read);
+            build_stability_report(&repetition(2), &[repetition(1)], 0.0, RepeatScope::Read);
         assert_eq!(stability.repetitions, 2);
         let dimension = stability
             .per_dimension
@@ -530,7 +573,8 @@ mod tests {
         for report in &mut reports {
             report.metrics.context_recall = None;
         }
-        let stability = build_stability_report(&reports, 0.0, RepeatScope::Read);
+        let (first, rest) = reports.split_first().expect("test reports are nonempty");
+        let stability = build_stability_report(first, rest, 0.0, RepeatScope::Read);
         assert!(!stability.headline.contains_key("context_recall"));
         assert_eq!(
             stability
@@ -550,7 +594,7 @@ mod tests {
     #[test]
     fn the_report_carries_the_signal_figure_and_a_sampling_interval() {
         let stability =
-            build_stability_report(&[repetition(2), repetition(3)], 0.0, RepeatScope::Read);
+            build_stability_report(&repetition(2), &[repetition(3)], 0.0, RepeatScope::Read);
         assert_eq!(
             stability.signal_figure.as_deref(),
             Some("context_recall"),
@@ -579,7 +623,8 @@ mod tests {
     #[test]
     fn every_signal_metric_resolves_to_a_headline_figure() {
         let stability = build_stability_report(
-            &[retrieving_repetition(), retrieving_repetition()],
+            &retrieving_repetition(),
+            &[retrieving_repetition()],
             0.0,
             RepeatScope::Read,
         );

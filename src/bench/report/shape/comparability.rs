@@ -99,6 +99,7 @@ pub struct ComparabilityInputs<'a> {
     max_questions: Option<usize>,
     repeat_scope: RepeatScope,
     repetitions: usize,
+    series_protocol_clear: bool,
 }
 
 impl<'a> ComparabilityInputs<'a> {
@@ -114,24 +115,93 @@ impl<'a> ComparabilityInputs<'a> {
             max_questions: meta.max_questions,
             repeat_scope: meta.repeat_scope,
             repetitions: meta.repetitions,
+            series_protocol_clear: meta
+                .task_completeness
+                .repetition_evidence()
+                .is_none_or(|evidence| evidence.protocol_permits_comparison()),
         }
     }
 }
 
+/// A protocol condition that prevents comparing measurements.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ProtocolBlockReason {
+    /// Answer grading was disabled.
+    RetrievalOnly,
+    /// At least one answer used heuristic grading.
+    HeuristicJudge,
+    /// The recorded judge is not an LLM protocol.
+    NonLlmJudge,
+    /// Only a capped subset of questions was evaluated.
+    QuestionCapped,
+    /// The measured run used a non-release evaluator.
+    DebugBuild,
+    /// Ingest did not wait for derived memories.
+    UnderivedIngest,
+    /// Only read variance was repeated.
+    ReadScope,
+    /// Fewer than two full observations were recorded.
+    Unrepeated,
+}
+
+impl ProtocolBlockReason {
+    /// Plain-language condition named in every comparability verdict.
+    pub const fn description(self) -> &'static str {
+        match self {
+            Self::RetrievalOnly => "retrieval-only",
+            Self::HeuristicJudge => "heuristic judge",
+            Self::NonLlmJudge => "non-LLM judge",
+            Self::QuestionCapped => "question-capped",
+            Self::DebugBuild => "debug build",
+            Self::UnderivedIngest => "ack ingest",
+            Self::ReadScope => "read-scope",
+            Self::Unrepeated => "unrepeated",
+        }
+    }
+}
+
+/// Read the same protocol with the number and scope actually observed.
+pub fn repeated_protocol_inputs(
+    meta: &BenchmarkMeta,
+    repetitions: usize,
+    scope: RepeatScope,
+) -> ComparabilityInputs<'_> {
+    ComparabilityInputs {
+        repetitions,
+        repeat_scope: scope,
+        ..ComparabilityInputs::from_meta(meta)
+    }
+}
+
+pub fn protocol_blockers(
+    input: ComparabilityInputs<'_>,
+) -> impl Iterator<Item = ProtocolBlockReason> {
+    [
+        input
+            .retrieval_only
+            .then_some(ProtocolBlockReason::RetrievalOnly),
+        (input.judge_type == "heuristic" || input.judge_heuristic_fallbacks > 0)
+            .then_some(ProtocolBlockReason::HeuristicJudge),
+        (!input.judge_type.starts_with("llm:") && input.judge_type != "heuristic")
+            .then_some(ProtocolBlockReason::NonLlmJudge),
+        input
+            .max_questions
+            .is_some()
+            .then_some(ProtocolBlockReason::QuestionCapped),
+        (input.build_profile != "release").then_some(ProtocolBlockReason::DebugBuild),
+        (input.ingest_wait != IngestWaitMode::Derived)
+            .then_some(ProtocolBlockReason::UnderivedIngest),
+        (input.repeat_scope != RepeatScope::Full).then_some(ProtocolBlockReason::ReadScope),
+        (input.repeat_scope == RepeatScope::Full && input.repetitions < 2)
+            .then_some(ProtocolBlockReason::Unrepeated),
+    ]
+    .into_iter()
+    .flatten()
+}
+
 pub fn is_cross_comparable(input: ComparabilityInputs<'_>) -> bool {
-    !input.retrieval_only
-        && input.judge_type.starts_with("llm:")
-        && input.judge_heuristic_fallbacks == 0
-        && input.build_profile == "release"
-        && input.ingest_wait == IngestWaitMode::Derived
-        && input.max_questions.is_none()
-        && input.repeat_scope == RepeatScope::Full
-        // The scope is what the operator ASKED for; the count is what was
-        // run. `BRAIN_EVAL_REPEAT_SCOPE=full BRAIN_EVAL_REPETITIONS=1`
-        // satisfies the scope and produces no stability block at all, so
-        // without this the verdict claimed "full repeat scope" over a single
-        // unrepeated observation.
-        && input.repetitions > 1
+    input.series_protocol_clear && protocol_blockers(input).next().is_none()
 }
 
 fn verdict_from_meta(meta: &BenchmarkMeta) -> String {
@@ -155,6 +225,14 @@ fn verdict_from_meta(meta: &BenchmarkMeta) -> String {
             }
         );
     }
+    if let Some(refusal) = meta
+        .task_completeness
+        .repetition_evidence()
+        .and_then(|e| e.refusal())
+    {
+        verdict.push_str("; ");
+        verdict.push_str(&refusal);
+    }
     verdict
 }
 
@@ -163,28 +241,12 @@ fn comparability_verdict(comparable: bool, input: ComparabilityInputs<'_>) -> St
         return "cross-comparable: LLM judge, release build, derived ingest, uncapped benchmark, and full repeat scope".to_owned();
     }
 
-    let mut reasons = Vec::new();
-    if input.retrieval_only {
-        reasons.push("retrieval-only");
+    if !input.series_protocol_clear && protocol_blockers(input).next().is_none() {
+        return "not cross-comparable: a contributing run fails the protocol".to_owned();
     }
-    if input.judge_type == "heuristic" || input.judge_heuristic_fallbacks > 0 {
-        reasons.push("heuristic judge");
-    }
-    if input.max_questions.is_some() {
-        reasons.push("question-capped");
-    }
-    if input.build_profile != "release" {
-        reasons.push("debug build");
-    }
-    if input.ingest_wait != IngestWaitMode::Derived {
-        reasons.push("ack ingest");
-    }
-    if input.repeat_scope != RepeatScope::Full {
-        reasons.push("read-scope");
-    }
-    if input.repeat_scope == RepeatScope::Full && input.repetitions < 2 {
-        reasons.push("unrepeated");
-    }
+    let reasons: Vec<_> = protocol_blockers(input)
+        .map(ProtocolBlockReason::description)
+        .collect();
     format!(
         "canary: {}; not cross-comparable and must not be quoted against published numbers",
         reasons.join(", ")
@@ -211,6 +273,7 @@ mod comparability_tests {
             max_questions: None,
             repeat_scope: RepeatScope::Full,
             repetitions: 3,
+            series_protocol_clear: true,
         }
     }
 

@@ -5,6 +5,8 @@ use serde::{Deserialize, Serialize};
 
 use crate::bench::core::outcome::QuestionResult;
 
+use super::repetition::RepetitionEvidence;
+
 /// Evidence for request contract validation.
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
 pub struct ContractEvidence {
@@ -42,7 +44,10 @@ pub struct TaskCompleteness {
     /// First ingest failure detail, when one was recorded.
     #[serde(default)]
     pub ingest_failure_cause: Option<String>,
-    /// False when a task, ingest, or genuinely incomplete derivation blocks publication.
+    /// Whole-series evidence when these counters describe its first point estimate.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    repetition_evidence: Option<RepetitionEvidence>,
+    /// False when any contributing run or its measured stability blocks publication.
     pub meets_publication_bar: bool,
 }
 
@@ -114,6 +119,19 @@ impl ContractEvidence {
 }
 
 impl TaskCompleteness {
+    /// All contributing runs, while the ordinary counters retain the first estimate.
+    pub const fn repetition_evidence(&self) -> Option<&RepetitionEvidence> {
+        self.repetition_evidence.as_ref()
+    }
+
+    /// Finalize eligibility from observed whole-series evidence.
+    #[must_use]
+    pub fn with_repetition_evidence(mut self, evidence: RepetitionEvidence) -> Self {
+        self.meets_publication_bar = evidence.permits_publication();
+        self.repetition_evidence = Some(evidence);
+        self
+    }
+
     /// Derive task, ingest and derivation evidence with one publication decision.
     #[must_use]
     pub fn from_observations(
@@ -153,6 +171,7 @@ impl TaskCompleteness {
             incomplete_derivation_timed_out,
             incomplete_derivation_unobserved,
             ingest_failure_cause,
+            repetition_evidence: None,
             meets_publication_bar: failed == 0
                 && missing == 0
                 && duplicated == 0
@@ -287,5 +306,44 @@ mod publication_observation_tests {
         assert!(!mixed.meets_publication_bar);
         assert_eq!(mixed.incomplete_derivation, 2);
         assert_eq!(mixed.incomplete_derivation_timed_out, 1);
+    }
+}
+
+#[cfg(test)]
+mod repetition_evidence_tests {
+    use super::super::repetition::test_report;
+    use super::*;
+    use crate::bench::{config::RepeatScope, report::build_stability_report};
+
+    #[test]
+    fn series_failure_changes_global_flag_without_rewriting_first_counters() {
+        let first = test_report();
+        let failed = test_report().with_task_completeness(TaskCompleteness::from_observations(
+            &[],
+            &[],
+            IngestObservations::new(1, Some("later ingest".to_owned())),
+            DerivationObservations::default(),
+        ));
+        let summary = build_stability_report(
+            &first,
+            std::slice::from_ref(&failed),
+            0.0,
+            RepeatScope::Full,
+        );
+        let evidence =
+            super::super::repetition::observe(&first, &[failed], &summary, RepeatScope::Full);
+        let task = first
+            .meta
+            .task_completeness
+            .with_repetition_evidence(evidence);
+        assert!(!task.meets_publication_bar);
+        assert_eq!(task.ingest_failed_conversations, 0);
+        assert_eq!(task.ingest_failure_cause, None);
+        assert!(task
+            .repetition_evidence()
+            .unwrap()
+            .refusal()
+            .unwrap()
+            .contains("run 2: 1 conversation(s) failed ingest: later ingest"));
     }
 }

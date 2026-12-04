@@ -19,6 +19,6 @@ pub use baselines::{
 };
 pub use category::{aggregate_categories, category_meaning, CategoryMetrics};
 pub use format::Reporter;
-pub use shape::{BenchmarkMeta, BenchmarkReport, CompetitorRow};
+pub use shape::{BenchmarkMeta, BenchmarkReport, CompetitorRow, RepeatedReportError};
 
 pub use stability::build_stability_report;

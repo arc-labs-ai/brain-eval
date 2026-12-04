@@ -223,10 +223,8 @@ pub struct StabilityReport {
     pub scope: RepeatScope,
     /// Repetitions the figures below were built from.
     ///
-    /// AUTHORITATIVE, unlike `Comparability::repetitions`: the report a
-    /// stability run publishes is the one its single ingest pass produced, so
-    /// that field reads `1` however many times the run actually repeated. Any
-    /// consumer stating an N must state this one.
+    /// Authoritative observed count, also recorded by finalized metadata and
+    /// comparability. The published point estimates belong to the first run.
     #[serde(default)]
     pub repetitions: usize,
     /// Stability details keyed by headline metric name.

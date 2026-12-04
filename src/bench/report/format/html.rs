@@ -1458,7 +1458,7 @@ mod stability_presentation_tests {
         let meta = BenchmarkMeta::new("locomo", "LoCoMo", "", "llm:openai:gpt-4o-mini@v3", 199)
             .repetition_fixture(RepeatScope::Full, 5);
         BenchmarkReport::build(meta, metrics, Vec::new(), Vec::new(), Vec::new())
-            .with_repetition_summary(stability())
+            .with_stability_fixture(stability())
     }
 
     /// The question-sampling interval is the axis that decides whether the gap

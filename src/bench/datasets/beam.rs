@@ -77,7 +77,7 @@
 //!   re-ingested. That is the fingerprint doing its job, not a fault to work
 //!   around.
 
-use std::{path::Path, sync::Arc};
+use std::{collections::HashMap, path::Path, sync::Arc};
 
 use serde::Deserialize;
 
@@ -115,6 +115,23 @@ impl Benchmark for BeamBenchmark {
             reason: format!("non-UTF-8: {e}"),
         })?;
         let rows: Vec<BeamRow> = crate::bench::datasets::parse_jsonl(text, &path)?;
+        // Each conversation is ingested once; repeated primary keys cannot
+        // supply a second history or restart that conversation's question IDs.
+        {
+            let mut first_rows = HashMap::new();
+            for (index, row) in rows.iter().enumerate() {
+                let position = index + 1;
+                if let Some(first) = first_rows.insert(row.conversation_id.as_str(), position) {
+                    return Err(EvalError::ParseError {
+                        path: path.display().to_string(),
+                        reason: format!(
+                            "duplicate conversation_id {:?} at rows {first} and {position}",
+                            row.conversation_id
+                        ),
+                    });
+                }
+            }
+        }
         let mut out = Vec::new();
         for row in rows {
             row.expand_into(&mut out)
@@ -720,5 +737,102 @@ mod tests {
             survivor.sessions[0].turns[0].content,
             "one owned conversation turn"
         );
+    }
+
+    fn with_direct_dataset(text: &str, check: impl FnOnce(&Path)) {
+        let root = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .parent()
+            .unwrap()
+            .join(".work/scratchpad/080-brain-eval-pr-14-integration/beam-primary-key-rust-tests")
+            .join(uuid::Uuid::now_v7().to_string());
+        std::fs::create_dir_all(root.join("beam")).unwrap();
+        struct RemoveDataset(std::path::PathBuf);
+        impl Drop for RemoveDataset {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_dir_all(&self.0);
+            }
+        }
+        let _cleanup = RemoveDataset(root.clone());
+        std::fs::write(root.join("beam/beam-100K.jsonl"), text).unwrap();
+        check(&root);
+    }
+
+    fn identity_row(id: &str, history: &str, question: bool) -> serde_json::Value {
+        serde_json::json!({
+            "conversation_id": id,
+            "sessions": [[{"role": "user", "content": history}]],
+            "questions": if question {
+                vec![serde_json::json!({"category":"information_extraction", "question":"private question", "ideal_response":"answer"})]
+            } else { Vec::new() }
+        })
+    }
+
+    #[test]
+    fn direct_loader_refuses_duplicate_ids_before_expansion() {
+        for same_history in [false, true] {
+            for empty_first in [false, true] {
+                let first = identity_row("7", "private Lima history", !empty_first);
+                let second = identity_row(
+                    "7",
+                    if same_history {
+                        "private Lima history"
+                    } else {
+                        "private Bern history"
+                    },
+                    true,
+                );
+                let text = format!("\n{first}\n\n{second}\n");
+                with_direct_dataset(&text, |root| {
+                    let error = BeamBenchmark.load(root).unwrap_err();
+                    match error {
+                        EvalError::ParseError { path, reason } => {
+                            assert!(path.ends_with("beam/beam-100K.jsonl"));
+                            assert_eq!(reason, "duplicate conversation_id \"7\" at rows 1 and 2");
+                            assert!(!reason.contains("private"));
+                        }
+                        other => panic!("expected typed duplicate parse refusal, got {other}"),
+                    }
+                });
+            }
+        }
+    }
+
+    #[test]
+    fn direct_loader_keeps_distinct_ids_and_unique_question_ids() {
+        let text = [
+            identity_row("7", "Lima", true),
+            identity_row("8", "Bern", true),
+            identity_row("07", "Oslo", true),
+        ]
+        .iter()
+        .map(serde_json::Value::to_string)
+        .collect::<Vec<_>>()
+        .join("\n");
+        with_direct_dataset(&text, |root| {
+            let instances = BeamBenchmark.load(root).unwrap();
+            assert_eq!(instances.len(), 3);
+            assert_eq!(
+                instances
+                    .iter()
+                    .map(|i| i.question_id.as_str())
+                    .collect::<Vec<_>>(),
+                ["7-000", "8-000", "07-000"]
+            );
+            assert_eq!(
+                instances
+                    .iter()
+                    .map(|i| i.sessions[0].turns[0].content.as_str())
+                    .collect::<Vec<_>>(),
+                ["Lima", "Bern", "Oslo"]
+            );
+            assert_eq!(
+                instances
+                    .iter()
+                    .map(|i| &i.question_id)
+                    .collect::<HashSet<_>>()
+                    .len(),
+                instances.len()
+            );
+        });
     }
 }

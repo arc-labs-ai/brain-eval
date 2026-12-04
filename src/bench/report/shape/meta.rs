@@ -12,6 +12,7 @@ use crate::bench::score::judge_prompt::{
 use crate::bench::score::metrics::SignalMetric;
 
 use super::completeness::{ContractEvidence, TaskCompleteness};
+use super::repetition::RepetitionEvidence;
 
 /// Run metadata. Stable shape; downstream dashboards parse this.
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -213,6 +214,14 @@ pub fn default_signal_metric() -> SignalMetric {
 }
 
 impl BenchmarkMeta {
+    /// Record the observed count and all-run publication evidence together.
+    #[must_use]
+    pub fn with_repetition_evidence(mut self, evidence: RepetitionEvidence) -> Self {
+        self.repetitions = evidence.repetitions();
+        self.task_completeness = self.task_completeness.with_repetition_evidence(evidence);
+        self
+    }
+
     /// Build a fresh meta block. `run_started_unix_nanos` is filled
     /// from the wall clock; pass `instance_count` from the loaded
     /// dataset.
@@ -384,6 +393,15 @@ impl BenchmarkMeta {
     }
 
     /// Build repeated protocol fixtures without foreign metadata field writes.
+    /// Record fallback observations in protocol refusal fixtures.
+    #[cfg(test)]
+    #[must_use]
+    pub fn with_judge_fallback_fixture(mut self, count: usize) -> Self {
+        self.judge_heuristic_fallbacks = count;
+        self
+    }
+
+    /// Build a release-protocol fixture with the requested scope/count and complete empty tasks.
     #[cfg(test)]
     #[must_use]
     pub fn repetition_fixture(mut self, scope: RepeatScope, repetitions: usize) -> Self {

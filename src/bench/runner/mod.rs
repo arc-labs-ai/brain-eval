@@ -51,7 +51,6 @@ use crate::bench::core::benchmark::{Benchmark, EvalError};
 use crate::bench::core::instance::{EvalInstance, QuestionType};
 use crate::bench::core::outcome::{JudgeResult, QuestionResult, SupportGrade};
 use crate::bench::report::baselines::CompetitorBaselines;
-use crate::bench::report::build_stability_report;
 use crate::bench::report::run_report::{
     ConversationWrite, DrainBarrierStats, ExtractionHealth, FailureAttribution, MemoryExtraction,
     QuestionRecord, ReadReport, RunMetadata, RunMode, RunReport, WriteReport,
@@ -185,7 +184,7 @@ impl EvalRunner {
             return Ok(report);
         }
 
-        let (report, run_report, reports) = match self.config.repeat_scope {
+        let (run_report, reports) = match self.config.repeat_scope {
             RepeatScope::Read => {
                 // Read scope bounds only reads over one corpus; ingest-induced
                 // variance is outside this figure and is not reproducibility.
@@ -211,29 +210,29 @@ impl EvalRunner {
                 // The published report and `*.run.json` come from the first
                 // sub-run, whichever kind that is: with a caller-supplied
                 // corpus there is no ingest pass to take them from.
-                let mut first: Option<(BenchmarkReport, RunReport)> = None;
+                let mut first: Option<RunReport> = None;
 
                 if reuse.is_none() {
                     let ingest_config = self.config.for_ingest_subrun(&manifest_path);
                     let ingest_runner = Self::new(ingest_config, self.competitor_fn);
                     let (report, run_report) = ingest_runner.run_once(benchmark).await?;
-                    reports.push(report.clone());
-                    first = Some((report, run_report));
+                    reports.push(report);
+                    first = Some(run_report);
                 }
 
                 while reports.len() < self.config.repetitions {
                     let read_config = self.config.for_read_subrun(&manifest_path);
                     let read_runner = Self::new(read_config, self.competitor_fn);
                     let (read_report, read_run_report) = read_runner.run_once(benchmark).await?;
-                    reports.push(read_report.clone());
+                    reports.push(read_report);
                     if first.is_none() {
-                        first = Some((read_report, read_run_report));
+                        first = Some(read_run_report);
                     }
                 }
 
-                let (report, run_report) =
+                let run_report =
                     first.expect("read scope runs at least one repetition above repetitions = 1");
-                (report, run_report, reports)
+                (run_report, reports)
             }
             RepeatScope::Full => {
                 // Full scope bounds the complete benchmark, including ingest.
@@ -248,20 +247,19 @@ impl EvalRunner {
                     }
                     reports.push(full_report);
                 }
-                let report = reports[0].clone();
                 (
-                    report,
                     run_report.expect("full scope has at least one repetition"),
                     reports,
                 )
             }
         };
 
-        let report = report.with_repetition_summary(build_stability_report(
-            &reports,
+        let report = BenchmarkReport::from_repetitions(
+            reports,
             self.config.stability_tolerance,
             self.config.repeat_scope,
-        ));
+        )
+        .map_err(|error| EvalError::Pipeline(format!("repeated report refused: {error}")))?;
         write_reports(self, &report, &run_report)
             .map_err(|e| EvalError::Pipeline(format!("report write failed: {e}")))?;
         println!(

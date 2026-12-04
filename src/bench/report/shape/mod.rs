@@ -16,14 +16,16 @@ mod arms;
 mod comparability;
 mod completeness;
 mod meta;
+mod repetition;
 
 pub use arms::{measured_at_or_below_floor, ArmReport, CapabilityBracket, CapabilityBracketMetric};
-pub use comparability::Comparability;
+pub use comparability::{Comparability, ProtocolBlockReason};
 pub use completeness::{
     task_completeness, top_k_violation, ContractEvidence, DerivationObservations,
     IngestObservations, TaskCompleteness,
 };
 pub use meta::{BenchmarkMeta, ContextBudget, DatasetBundle, QuestionCounts};
+pub use repetition::{RepeatedReportError, RepetitionBlockReason, RepetitionEvidence, RunBlocker};
 
 use comparability::{is_cross_comparable, ComparabilityInputs};
 
@@ -161,14 +163,53 @@ impl BenchmarkReport {
         self
     }
 
-    /// Attach a completed summary using its actual observation count everywhere.
+    /// Finalize a nonempty, compatible series while retaining the first point estimate.
+    ///
+    /// Every contributing run supplies publication evidence. Empty input is a typed refusal.
+    ///
+    /// ```
+    /// use brain_eval::bench::config::RepeatScope;
+    /// use brain_eval::bench::report::{BenchmarkReport, RepeatedReportError};
+    /// assert!(matches!(
+    ///     BenchmarkReport::from_repetitions(Vec::new(), 0.0, RepeatScope::Full),
+    ///     Err(RepeatedReportError::Empty)
+    /// ));
+    /// ```
+    pub fn from_repetitions(
+        reports: Vec<Self>,
+        tolerance: f64,
+        scope: crate::bench::config::RepeatScope,
+    ) -> Result<Self, RepeatedReportError> {
+        let (first, rest) = reports.split_first().ok_or(RepeatedReportError::Empty)?;
+        repetition::validate(first, rest, tolerance, scope)?;
+        let stability = super::stability::build_stability_report(first, rest, tolerance, scope);
+        let evidence = repetition::observe(first, rest, &stability, scope);
+        let mut first = reports
+            .into_iter()
+            .next()
+            .ok_or(RepeatedReportError::Empty)?;
+        first.meta = first.meta.with_repetition_evidence(evidence);
+        first.comparability = first.comparability.with_finalized_meta(&first.meta);
+        first.stability = Some(stability);
+        Ok(first)
+    }
+
+    /// Attach synthetic statistics for renderer fixtures without asserting raw observations.
+    #[cfg(test)]
     #[must_use]
-    pub fn with_repetition_summary(mut self, stability: StabilityReport) -> Self {
-        let repetitions = stability.repetition_count();
-        self.meta = self.meta.with_repetition_count(repetitions);
+    pub fn with_stability_fixture(mut self, stability: StabilityReport) -> Self {
+        self.meta = self
+            .meta
+            .with_repetition_evidence(repetition::fixture_evidence(stability.repetition_count()));
         self.comparability = self.comparability.with_finalized_meta(&self.meta);
         self.stability = Some(stability);
         self
+    }
+
+    /// One measured raw run for owner and presentation regressions.
+    #[cfg(test)]
+    pub fn measured_repetition_fixture() -> Self {
+        repetition::test_report()
     }
 
     /// Whether the report contains a figure that must not be quoted.
@@ -197,10 +238,10 @@ impl BenchmarkReport {
 
     /// Whether this run may be published and set beside another.
     ///
-    /// [`TaskCompleteness::meets_publication_bar`] answers only "did every
-    /// task run": it is derived from the question ids, before the runner
-    /// assigns [`Self::drain`], so it cannot see the write path. An unsettled
-    /// drain is the other half of the bar. A barrier that found the
+    /// Raw-run [`TaskCompleteness::meets_publication_bar`] records task and
+    /// ingest completion. A finalized repeated report records every contributing
+    /// run's evidence there; missing series evidence cannot prove publication.
+    /// An unsettled drain also refuses a raw run. A barrier that found the
     /// write-path queues non-empty for its whole cap is evidence about the
     /// reads even though it ran after them — queue depth only falls once
     /// writing stops, so the queues were non-empty while the questions were
@@ -213,7 +254,14 @@ impl BenchmarkReport {
     /// people quoted.
     #[must_use]
     pub fn meets_publication_bar(&self) -> bool {
-        self.meta.task_completeness.meets_publication_bar && self.drain_settled()
+        self.meta.task_completeness.meets_publication_bar
+            && self.drain_settled()
+            && (self.stability.is_none()
+                || self
+                    .meta
+                    .task_completeness
+                    .repetition_evidence()
+                    .is_some_and(RepetitionEvidence::permits_publication))
     }
 
     /// `false` only when a drain verdict exists and says the write path was
@@ -266,7 +314,7 @@ mod repetition_finalize_tests {
             Vec::new(),
             Vec::new(),
         );
-        let report = report.with_repetition_summary(StabilityReport {
+        let report = report.with_stability_fixture(StabilityReport {
             scope: RepeatScope::Full,
             repetitions: 3,
             ..StabilityReport::default()
@@ -292,7 +340,7 @@ mod repetition_finalize_tests {
         assert!(initial.comparability.verdict.contains("unrepeated"));
         let notes = initial.comparability.compliance_notes.clone();
         let limit = initial.comparability.leaderboard_limit.clone();
-        let repeated = initial.with_repetition_summary(StabilityReport {
+        let repeated = initial.with_stability_fixture(StabilityReport {
             scope: RepeatScope::Full,
             repetitions: 3,
             ..StabilityReport::default()
@@ -306,7 +354,7 @@ mod repetition_finalize_tests {
         assert_eq!(repeated.comparability.repetitions, 3);
         assert_eq!(repeated.comparability.compliance_notes, notes);
         assert_eq!(repeated.comparability.leaderboard_limit, limit);
-        let unrepeated = base().with_repetition_summary(StabilityReport {
+        let unrepeated = base().with_stability_fixture(StabilityReport {
             scope: RepeatScope::Full,
             repetitions: 1,
             ..StabilityReport::default()
@@ -374,5 +422,209 @@ mod publication_finalize_tests {
             .comparability
             .verdict
             .contains("lack successful HyPE derivation"));
+    }
+}
+
+#[cfg(test)]
+mod repeated_series_tests {
+    use super::*;
+    use crate::bench::config::RepeatScope;
+    use crate::bench::report::run_report::DrainBarrierStats;
+    use crate::client::drain::DrainVerdict;
+
+    fn clean() -> BenchmarkReport {
+        BenchmarkReport::measured_repetition_fixture()
+    }
+    fn finalized(reports: Vec<BenchmarkReport>) -> BenchmarkReport {
+        BenchmarkReport::from_repetitions(reports, 0.0, RepeatScope::Full)
+            .expect("compatible raw runs")
+    }
+    fn ingest_failure() -> BenchmarkReport {
+        clean().with_task_completeness(TaskCompleteness::from_observations(
+            &[],
+            &[],
+            IngestObservations::new(1, Some("fixture ingest refused".to_owned())),
+            DerivationObservations::default(),
+        ))
+    }
+
+    #[test]
+    fn all_clean_series_uses_observed_count_and_first_owned_estimate() {
+        let first = clean();
+        let first_start = first.meta.run_started_unix_nanos;
+        let first_results = first.per_question.as_ptr();
+        let first_accuracy = first.metrics.accuracy;
+        let report = finalized(vec![first, clean(), clean()]);
+        assert!(report.meets_publication_bar());
+        assert!(report.meta.task_completeness.meets_publication_bar);
+        assert!(report.is_cross_comparable());
+        assert_eq!(report.meta.repetitions, 3);
+        assert_eq!(report.comparability.repetitions, 3);
+        assert_eq!(report.stability.as_ref().unwrap().repetition_count(), 3);
+        assert_eq!(report.meta.run_started_unix_nanos, first_start);
+        assert_eq!(report.metrics.accuracy, first_accuracy);
+        assert_eq!(
+            report.per_question.as_ptr(),
+            first_results,
+            "first answers are moved, not cloned"
+        );
+        assert!(!report.comparability.verdict.contains("unrepeated"));
+    }
+
+    #[test]
+    fn ingest_failure_middle_final_and_reversed_always_refuse_with_index_and_cause() {
+        for failed_index in 0..3 {
+            let inputs = (0..3)
+                .map(|i| {
+                    if i == failed_index {
+                        ingest_failure()
+                    } else {
+                        clean()
+                    }
+                })
+                .collect();
+            let report = finalized(inputs);
+            assert!(!report.meets_publication_bar());
+            assert!(!report.meta.task_completeness.meets_publication_bar);
+            let evidence = report.meta.task_completeness.repetition_evidence().unwrap();
+            assert!(evidence.blockers().iter().any(|blocker| blocker.run_index() == failed_index + 1
+                && matches!(blocker.reason(), RepetitionBlockReason::FailedIngest {cause: Some(cause), ..} if cause == "fixture ingest refused")));
+            let value = serde_json::to_value(&report).unwrap();
+            assert_eq!(
+                value["meta"]["task_completeness"]["meets_publication_bar"],
+                false
+            );
+            assert!(report
+                .comparability
+                .verdict
+                .contains(&format!("run {}:", failed_index + 1)));
+            assert!(report
+                .comparability
+                .verdict
+                .contains("fixture ingest refused"));
+            assert_eq!(
+                report.meta.task_completeness.ingest_failed_conversations,
+                usize::from(failed_index == 0)
+            );
+            assert!(
+                value["meta"]["task_completeness"]["repetition_evidence"]["blockers"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .any(|v| v["run_index"] == failed_index + 1
+                        && v["reason"]["cause"] == "fixture ingest refused")
+            );
+        }
+    }
+
+    #[test]
+    fn later_derivation_and_all_unsettled_drain_reasons_refuse() {
+        for derivation in [
+            DerivationObservations::new(1, 0, 0),
+            DerivationObservations::new(0, 0, 1),
+        ] {
+            let failed = clean().with_task_completeness(TaskCompleteness::from_observations(
+                &[],
+                &[],
+                IngestObservations::default(),
+                derivation,
+            ));
+            let report = finalized(vec![clean(), clean(), failed]);
+            assert!(!report.meta.task_completeness.meets_publication_bar);
+            assert!(report
+                .comparability
+                .verdict
+                .contains("run 3: incomplete HyPE derivation"));
+        }
+        for verdict in [
+            Some(DrainVerdict::QueuesNotEmpty),
+            Some(DrainVerdict::NeverScraped),
+            None,
+        ] {
+            let failed = clean().with_drain(Some(DrainBarrierStats {
+                flushed: false,
+                verdict,
+                ..DrainBarrierStats::default()
+            }));
+            let report = finalized(vec![clean(), failed, clean()]);
+            assert!(!report.meets_publication_bar());
+            assert!(!report.meta.task_completeness.meets_publication_bar);
+            assert!(report
+                .comparability
+                .verdict
+                .contains("run 2: write path not settled"));
+            assert!(report
+                .comparability
+                .verdict
+                .contains(verdict.map_or("verdict not recorded", DrainVerdict::as_str)));
+        }
+    }
+
+    #[test]
+    fn pure_live_timeout_is_not_counted_twice_as_incomplete() {
+        let timeout = clean().with_task_completeness(TaskCompleteness::from_observations(
+            &[],
+            &[],
+            IngestObservations::default(),
+            DerivationObservations::new(0, 1, 0),
+        ));
+        assert!(finalized(vec![clean(), timeout, clean()]).meets_publication_bar());
+    }
+
+    #[test]
+    fn later_protocol_observation_missing_signal_and_unknown_tasks_fail_closed() {
+        let raw = clean();
+        let fallback = BenchmarkReport::build(
+            raw.meta.with_judge_fallback_fixture(1),
+            raw.metrics,
+            raw.competitors,
+            raw.per_question,
+            raw.arms,
+        );
+        let protocol = finalized(vec![clean(), fallback]);
+        assert!(!protocol.is_cross_comparable());
+        assert!(!protocol.meta.task_completeness.meets_publication_bar);
+        assert!(protocol
+            .comparability
+            .verdict
+            .contains("run 2: heuristic judge"));
+        let missing = finalized(vec![clean(), repetition::test_report_with_signal(None)]);
+        assert!(!missing.meets_publication_bar());
+        assert!(missing
+            .comparability
+            .verdict
+            .contains("run 2: declared measured signal missing"));
+        let unknown = finalized(vec![
+            clean(),
+            clean().with_task_completeness(TaskCompleteness::default()),
+        ]);
+        assert!(!unknown.meets_publication_bar());
+        assert!(unknown
+            .comparability
+            .verdict
+            .contains("run 2: task completeness not proven"));
+    }
+
+    #[test]
+    fn empty_mixed_intent_and_nested_series_refuse_without_a_report() {
+        assert!(matches!(
+            BenchmarkReport::from_repetitions(Vec::new(), 0.0, RepeatScope::Full),
+            Err(RepeatedReportError::Empty)
+        ));
+        assert!(matches!(
+            BenchmarkReport::from_repetitions(vec![clean()], 0.0, RepeatScope::Read),
+            Err(RepeatedReportError::IncompatibleRun { run_index: 1, .. })
+        ));
+        assert!(matches!(
+            BenchmarkReport::from_repetitions(
+                vec![finalized(vec![clean(), clean()])],
+                0.0,
+                RepeatScope::Full
+            ),
+            Err(RepeatedReportError::AlreadyRepeated { run_index: 1 })
+        ));
+        let one = finalized(vec![clean()]);
+        assert!(!one.meets_publication_bar());
+        assert!(one.comparability.verdict.contains("unrepeated"));
     }
 }

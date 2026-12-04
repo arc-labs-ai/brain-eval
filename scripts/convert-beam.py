@@ -162,6 +162,7 @@ def convert(input_path, output_path, *, read_rows=None):
     dropped = collections.Counter()
     markers = collections.Counter()
     odd_markers = []
+    first_rows = {}
     destination = Path(output_path)
     temporary = None
     try:
@@ -172,6 +173,13 @@ def convert(input_path, output_path, *, read_rows=None):
             temporary = Path(output.name)
             for row_index, row in enumerate(rows, start=1):
                 conversation_id, questions = validate_row(row, row_index)
+                first_row = first_rows.get(conversation_id)
+                if first_row is not None:
+                    raise ValueError(
+                        f"duplicate conversation_id {conversation_id!r} at rows "
+                        f"{first_row} and {row_index}"
+                    )
+                first_rows[conversation_id] = row_index
                 sessions = []
                 for batch in row["chat"]:
                     session = []

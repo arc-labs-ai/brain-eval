@@ -48,6 +48,7 @@ pub fn parse_locomo_datetime(s: &str) -> Option<u64> {
     let days = days_from_civil(year, month, day);
     let secs = days.checked_mul(86_400)?;
     let nanos = secs.checked_mul(1_000_000_000)?;
+    let nanos = i64::try_from(nanos).ok()?;
     u64::try_from(nanos).ok()
 }
 
@@ -90,12 +91,13 @@ fn month_from_name(name: &str) -> Option<u32> {
 /// Days since the unix epoch (1970-01-01) for a proleptic-Gregorian date,
 /// via Howard Hinnant's `days_from_civil` algorithm. Requires a valid date;
 /// returns a negative count for dates before the epoch.
-fn days_from_civil(year: i64, month: u32, day: u32) -> i64 {
+fn days_from_civil(year: i64, month: u32, day: u32) -> i128 {
+    let year = i128::from(year);
     let y = if month <= 2 { year - 1 } else { year };
     let era = if y >= 0 { y } else { y - 399 } / 400;
     let yoe = y - era * 400; // [0, 399]
-    let m = i64::from(month);
-    let d = i64::from(day);
+    let m = i128::from(month);
+    let d = i128::from(day);
     let doy = (153 * (if m > 2 { m - 3 } else { m + 9 }) + 2) / 5 + d - 1; // [0, 365]
     let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy; // [0, 146096]
     era * 146_097 + doe - 719_468
@@ -156,6 +158,41 @@ mod tests {
             parse_locomo_datetime("29 February 2024"),
             Some(1_709_164_800_000_000_000)
         );
+    }
+
+    #[test]
+    fn extreme_years_are_undated_without_panicking() {
+        for year in [
+            i64::MIN,
+            i64::MIN + 1,
+            i64::MIN + 400,
+            i64::MAX - 400,
+            i64::MAX - 1,
+            i64::MAX,
+        ] {
+            for month in ["January", "March", "December"] {
+                let date = format!("1 {month} {year}");
+                assert_eq!(parse_locomo_datetime(&date), None, "{date}");
+            }
+        }
+        for date in [
+            "1 January -9223372036854775809",
+            "1 March 9223372036854775808",
+        ] {
+            assert_eq!(parse_locomo_datetime(date), None, "{date}");
+        }
+    }
+
+    #[test]
+    fn timestamp_domain_keeps_epoch_and_signed_midnight_boundary() {
+        assert_eq!(parse_locomo_datetime("1 January 1970"), Some(0));
+        assert_eq!(parse_locomo_datetime("31 December 1969"), None);
+        assert_eq!(
+            parse_locomo_datetime("11 April 2262"),
+            Some(9_223_286_400_000_000_000)
+        );
+        assert_eq!(parse_locomo_datetime("12 April 2262"), None);
+        assert_eq!(parse_locomo_datetime("1 January 2500"), None);
     }
 
     #[test]

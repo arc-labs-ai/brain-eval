@@ -833,7 +833,7 @@ mod shared_judgement_tests {
             "accuracy".to_owned(),
             metric_stability(&[Some(0.6734), Some(0.6731)], 0.5).expect("two repetitions"),
         );
-        report.with_repetition_summary(stability)
+        report.with_stability_fixture(stability)
     }
 
     /// A partial-credit run, which is the branch both renderers assemble out
@@ -899,6 +899,61 @@ mod shared_judgement_tests {
         let _ = std::fs::remove_file(&text_path);
         let _ = std::fs::remove_file(&html_path);
         (text, html)
+    }
+
+    #[test]
+    fn real_repeated_report_names_later_ingest_refusal_in_text_and_html() {
+        use crate::bench::report::shape::{
+            DerivationObservations, IngestObservations, RepetitionBlockReason, TaskCompleteness,
+        };
+
+        let clean = BenchmarkReport::measured_repetition_fixture();
+        let first_accuracy = clean.metrics.accuracy;
+        let cause = "later <ingest> refused & unsafe";
+        let failed = BenchmarkReport::measured_repetition_fixture().with_task_completeness(
+            TaskCompleteness::from_observations(
+                &[],
+                &[],
+                IngestObservations::new(1, Some(cause.to_owned())),
+                DerivationObservations::default(),
+            ),
+        );
+        let report = BenchmarkReport::from_repetitions(
+            vec![
+                clean,
+                failed,
+                BenchmarkReport::measured_repetition_fixture(),
+            ],
+            0.0,
+            RepeatScope::Full,
+        )
+        .expect("matching raw observations construct a repeated report");
+        assert_eq!(report.metrics.accuracy, first_accuracy);
+        assert!(!report.meets_publication_bar());
+        assert!(Blocker::of(&report).contains(&Blocker::PublicationBar));
+        let evidence = report
+            .meta
+            .task_completeness
+            .repetition_evidence()
+            .expect("all-run evidence");
+        assert!(evidence.blockers().iter().any(|blocker| {
+            blocker.run_index() == 2
+                && matches!(blocker.reason(), RepetitionBlockReason::FailedIngest {
+                    conversations: 1,
+                    cause: Some(original),
+                } if original == cause)
+        }));
+        let (text, html) = render_both(&report, "later-ingest-refusal");
+        assert!(text.contains("publication_bar=false"), "{text}");
+        assert!(text.contains("run 2"), "{text}");
+        assert!(text.contains(cause), "{text}");
+        assert!(html.contains("does not meet the publication bar"), "{html}");
+        assert!(html.contains("run 2"), "{html}");
+        assert!(
+            html.contains("later &lt;ingest&gt; refused &amp; unsafe"),
+            "{html}"
+        );
+        assert!(!html.contains("<ingest>"), "unescaped cause: {html}");
     }
 
     #[test]
