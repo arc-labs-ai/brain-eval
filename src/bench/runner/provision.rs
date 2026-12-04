@@ -8,12 +8,14 @@
 //! verified once per run, before any conversation attempts ENCODE.
 
 use std::collections::BTreeMap;
-use std::path::Path;
+use std::path::{Path, PathBuf};
+
+use super::manifest_publication::{ManifestPublisher, PublicationReceipt};
 
 use tracing::{info, warn};
 
 use crate::bench::core::benchmark::EvalError;
-use crate::bench::space_manifest::{CorpusFingerprint, CorpusMismatch, SpaceManifest};
+use crate::bench::space_manifest::{CorpusFingerprint, SpaceManifest};
 use crate::client::auth::KeyMinter;
 use crate::client::harness::{BrainEvalHarness, HarnessError};
 use crate::client::{CredentialError, NamespaceLlmCredential};
@@ -38,84 +40,32 @@ pub async fn mint_or_cached(
     Ok(token)
 }
 
-/// Resolve a loaded space manifest against the corpus this run describes.
-///
-/// A read-only run reuses a haystack this process never wrote: the questions
-/// come from the dataset on disk NOW, the haystack came from whatever an
-/// earlier process wrote THEN. Every space id in the manifest resolves
-/// regardless, so a mismatch produces no error from the store — only
-/// plausible-looking accuracy, published under a `DatasetBundle.sha256` this
-/// run computed from bytes that never reached the store.
-///
-/// `allow_unverified` waives the ABSENCE of a fingerprint and nothing else.
-/// A fingerprint that is present and different is always a refusal: the
-/// manifest then positively states it was filled from another corpus.
-///
-/// # Errors
-///
-/// [`EvalError::Pipeline`] naming the field that differs, what each side
-/// holds, and the knob or re-ingest that resolves it.
+/// Require the recorded fingerprint to match the corpus selected for this run.
+/// Missing fingerprints cannot be loaded as a manifest.
 pub fn verify_reused_corpus(
     manifest: &SpaceManifest,
     corpus: &CorpusFingerprint,
     path: &Path,
-    allow_unverified: bool,
 ) -> Result<(), EvalError> {
-    match manifest.verify_for(corpus) {
-        Ok(()) => Ok(()),
-        Err(CorpusMismatch::Unfingerprinted) if allow_unverified => {
-            warn!(
-                manifest = %path.display(),
-                "{} records no corpus fingerprint; reusing it anyway because \
-                 {} is set — nothing in the file relates its spaces to this run's dataset",
-                path.display(),
-                crate::bench::config::ENV_ALLOW_UNVERIFIED_SPACES,
-            );
-            println!(
-                "eval: WARNING — reusing UNVERIFIED spaces from {} ({}=1): no fingerprint \
-                 relates them to this run's dataset",
-                path.display(),
-                crate::bench::config::ENV_ALLOW_UNVERIFIED_SPACES,
-            );
-            Ok(())
-        }
-        // `{e}` already names the override and its scope (a missing
-        // fingerprint only, never a disagreeing one), so this wrapper adds the
-        // two facts it does not carry: how to get a checkable manifest, and
-        // what reusing one unverified costs. Naming the variable again here
-        // read as two separate offers of the same flag.
-        Err(e @ CorpusMismatch::Unfingerprinted) => Err(EvalError::Pipeline(format!(
-            "read-only space manifest {}: {e}. Re-ingest with BRAIN_EVAL_PERSIST_SPACES to \
-             produce a checkable manifest; reusing this one unverified makes the \
-             dataset_files this run reports a claim about bytes nothing proves were ingested.",
-            path.display(),
-        ))),
-        Err(e @ CorpusMismatch::Changed { .. }) => Err(EvalError::Pipeline(format!(
-            "read-only space manifest {}: {e}. Re-ingest this corpus with \
-             BRAIN_EVAL_PERSIST_SPACES=<new path>, or point BRAIN_EVAL_READ_ONLY_SPACES at \
-             the manifest written for it — do not delete this one, it is the only record of \
-             the corpus its spaces hold.",
-            path.display(),
-        ))),
-    }
+    manifest.verify_for(corpus).map_err(|error| EvalError::Pipeline(format!(
+        "read-only space manifest {}: {error}. Re-ingest this corpus with BRAIN_EVAL_PERSIST_SPACES=<new path>, or point BRAIN_EVAL_READ_ONLY_SPACES at its matching manifest; retain the existing corpus record.",
+        path.display(),
+    )))
 }
 
-/// Write the space manifest, failing the run if it did not land.
+/// Publish an owned snapshot off the async worker, failing on uncertain completion.
 ///
-/// # Errors
-///
-/// [`EvalError::Pipeline`] with the filesystem or refusal reason and the
-/// consequence of proceeding without the manifest.
-pub fn save_space_manifest(manifest: &SpaceManifest, path: &Path) -> Result<(), EvalError> {
-    manifest.save(path).map_err(|e| {
-        EvalError::Pipeline(format!(
-            "failed to write the space manifest to {}: {e}. The ingest already ran, so \
-             continuing would leave this corpus unreachable: a later \
-             BRAIN_EVAL_READ_ONLY_SPACES run would find no manifest (and re-ingest on top of \
-             it) or find an older one describing different spaces.",
-            path.display(),
-        ))
-    })
+/// An IO or join error can occur after rename: a new snapshot may already be
+/// visible without confirmed durability. The original cause remains available.
+pub async fn save_space_manifest(
+    publisher: &ManifestPublisher,
+    manifest: SpaceManifest,
+    path: PathBuf,
+) -> Result<PublicationReceipt, EvalError> {
+    publisher
+        .publish(manifest, path)
+        .await
+        .map_err(|error| EvalError::Io(error.into_io()))
 }
 
 pub async fn ensure_namespace_credential(
@@ -270,7 +220,7 @@ mod reused_corpus_tests {
 
     /// A manifest written by an ingest of `config`'s corpus.
     fn manifest_for(config: &RunConfig) -> SpaceManifest {
-        let mut m = SpaceManifest::new("locomo", "127.0.0.1:9090").with_corpus(corpus(config));
+        let mut m = SpaceManifest::new("127.0.0.1:9090", corpus(config));
         m.record("conv-26", [7u8; 16]);
         m
     }
@@ -279,19 +229,43 @@ mod reused_corpus_tests {
         PathBuf::from("/out/spaces.json")
     }
 
-    fn temp_path(label: &str) -> PathBuf {
-        std::env::temp_dir().join(format!(
-            "brain_eval_runner_spaces_{}_{label}.json",
-            std::process::id()
-        ))
+    struct OwnedManifestPath(PathBuf);
+
+    impl std::ops::Deref for OwnedManifestPath {
+        type Target = PathBuf;
+        fn deref(&self) -> &Self::Target {
+            &self.0
+        }
+    }
+
+    impl AsRef<Path> for OwnedManifestPath {
+        fn as_ref(&self) -> &Path {
+            &self.0
+        }
+    }
+
+    impl Drop for OwnedManifestPath {
+        fn drop(&mut self) {
+            if let Some(parent) = self.0.parent() {
+                let _ = std::fs::remove_dir_all(parent);
+            }
+        }
+    }
+
+    fn temp_path(label: &str) -> OwnedManifestPath {
+        let directory = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .parent()
+            .unwrap()
+            .join(".work/scratchpad/080-brain-eval-pr-14-integration/runner-manifest-tests")
+            .join(format!("{label}-{}", uuid::Uuid::now_v7()));
+        std::fs::create_dir_all(&directory).unwrap();
+        OwnedManifestPath(directory.join("manifest.json"))
     }
 
     #[test]
     fn a_matching_corpus_is_reused() {
         let config = cfg(1);
-        assert!(
-            verify_reused_corpus(&manifest_for(&config), &corpus(&config), &path(), false).is_ok()
-        );
+        assert!(verify_reused_corpus(&manifest_for(&config), &corpus(&config), &path()).is_ok());
     }
 
     /// Every dimension that changed what was WRITTEN has to refuse, and the
@@ -331,7 +305,7 @@ mod reused_corpus_tests {
         for (field, want) in cases {
             let msg = format!(
                 "{}",
-                verify_reused_corpus(&recorded, &want, &path(), false).unwrap_err()
+                verify_reused_corpus(&recorded, &want, &path()).unwrap_err()
             );
             assert!(msg.contains(field), "must name {field}: {msg}");
             assert!(
@@ -345,63 +319,51 @@ mod reused_corpus_tests {
         // SUBSET: the missing conversations would score as retrieval misses.
         let msg = format!(
             "{}",
-            verify_reused_corpus(&recorded, &corpus(&one_conv), &path(), false).unwrap_err()
+            verify_reused_corpus(&recorded, &corpus(&one_conv), &path()).unwrap_err()
         );
         assert!(msg.contains("selector"), "{msg}");
     }
 
-    /// The absence of evidence is the defect, not an inconvenience: every
-    /// manifest written before fingerprinting is in this state and its space
-    /// ids resolve perfectly.
     #[test]
-    fn an_unfingerprinted_manifest_is_refused_by_default() {
-        let mut m = SpaceManifest::new("locomo", "127.0.0.1:9090");
-        m.record("conv-26", [7u8; 16]);
-        let msg = format!(
-            "{}",
-            verify_reused_corpus(&m, &corpus(&cfg(1)), &path(), false).unwrap_err()
-        );
-        assert!(msg.contains("no corpus fingerprint"), "{msg}");
-        assert!(
-            msg.contains(crate::bench::config::ENV_ALLOW_UNVERIFIED_SPACES),
-            "must name the escape hatch: {msg}"
-        );
+    fn missing_and_null_fingerprints_refuse_read_only_loading() {
+        for null in [false, true] {
+            let target = temp_path("required_corpus");
+            let mut value = serde_json::to_value(manifest_for(&cfg(1))).unwrap();
+            if null {
+                value["corpus"] = serde_json::Value::Null;
+            } else {
+                value.as_object_mut().unwrap().remove("corpus");
+            }
+            let bytes = serde_json::to_vec(&value).unwrap();
+            std::fs::write(&target, &bytes).unwrap();
+            let error = SpaceManifest::load(&target).unwrap_err();
+            assert_eq!(error.kind(), std::io::ErrorKind::InvalidData);
+            let cause = error
+                .get_ref()
+                .and_then(|cause| cause.downcast_ref::<serde_json::Error>())
+                .expect("manifest decode error should retain the serde JSON cause");
+            assert_eq!(cause.classify(), serde_json::error::Category::Data);
+            assert_eq!(std::fs::read(&target).unwrap(), bytes);
+        }
     }
 
-    #[test]
-    fn the_escape_hatch_accepts_an_unfingerprinted_manifest() {
-        let mut m = SpaceManifest::new("locomo", "127.0.0.1:9090");
-        m.record("conv-26", [7u8; 16]);
-        assert!(verify_reused_corpus(&m, &corpus(&cfg(1)), &path(), true).is_ok());
-    }
-
-    /// The hatch waives the ABSENCE of a fingerprint and nothing else. A
-    /// fingerprint that is present and different is a positive statement
-    /// that the spaces hold another corpus.
-    #[test]
-    fn the_escape_hatch_does_not_waive_a_changed_fingerprint() {
-        let want = CorpusFingerprint::for_run("locomo", &cfg(1), &[bundle("bb")], 199);
-        let msg = format!(
-            "{}",
-            verify_reused_corpus(&manifest_for(&cfg(1)), &want, &path(), true).unwrap_err()
-        );
-        assert!(msg.contains("dataset_sha256"), "{msg}");
-    }
-
-    /// A manifest that did not land used to be a `warn!` and a successful
-    /// run. That is the 838/419 shape in a different costume: the ingest
-    /// happened, nothing addressable came out of it, and the operator was
-    /// told in a log line.
-    #[test]
-    fn a_save_that_does_not_land_fails_the_run() {
+    /// A failed publication refuses the run and retains its filesystem cause.
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_save_that_does_not_land_fails_the_run() {
         let target = temp_path("clobber");
         manifest_for(&cfg(1)).save(&target).expect("first save");
 
         let mut other = cfg(1);
         other.namespace = "eval-2".to_owned();
-        let err = save_space_manifest(&manifest_for(&other), &target).unwrap_err();
+        let err = save_space_manifest(
+            &ManifestPublisher::new(),
+            manifest_for(&other),
+            target.to_path_buf(),
+        )
+        .await
+        .unwrap_err();
         let msg = format!("{err}");
-        assert!(matches!(err, EvalError::Pipeline(_)), "{msg}");
+        assert!(matches!(err, EvalError::Io(_)), "{msg}");
         assert!(msg.contains("different corpus"), "{msg}");
         assert!(msg.contains(&target.display().to_string()), "{msg}");
 
@@ -414,26 +376,37 @@ mod reused_corpus_tests {
 
     /// An unwritable location is the plain filesystem case, and it must fail
     /// the run too rather than leaving the corpus unaddressable.
-    #[test]
-    fn an_unwritable_manifest_path_fails_the_run() {
+    #[tokio::test(flavor = "current_thread")]
+    async fn an_unwritable_manifest_path_fails_the_run() {
         let blocker = temp_path("blocker");
         std::fs::write(&blocker, b"not a directory").expect("write blocker");
         let under_a_file = blocker.join("spaces.json");
-        let err = save_space_manifest(&manifest_for(&cfg(1)), &under_a_file).unwrap_err();
+        let err = save_space_manifest(
+            &ManifestPublisher::new(),
+            manifest_for(&cfg(1)),
+            under_a_file,
+        )
+        .await
+        .unwrap_err();
         let msg = format!("{err}");
-        assert!(matches!(err, EvalError::Pipeline(_)), "{msg}");
+        assert!(matches!(err, EvalError::Io(_)), "{msg}");
         assert!(msg.contains("space manifest"), "{msg}");
         let _ = std::fs::remove_file(&blocker);
     }
 
-    /// The supported write still works, and carries the corpus the runner
-    /// attached — a `save` with no fingerprint is refused by the manifest.
-    #[test]
-    fn the_runner_attaches_a_fingerprint_before_saving() {
+    /// A successful publication carries the required corpus identity.
+    #[tokio::test(flavor = "current_thread")]
+    async fn the_runner_attaches_a_fingerprint_before_saving() {
         let target = temp_path("fingerprinted");
-        save_space_manifest(&manifest_for(&cfg(1)), &target).expect("save");
+        save_space_manifest(
+            &ManifestPublisher::new(),
+            manifest_for(&cfg(1)),
+            target.to_path_buf(),
+        )
+        .await
+        .expect("save");
         let loaded = SpaceManifest::load(&target).expect("load");
-        assert_eq!(loaded.corpus.as_ref(), Some(&corpus(&cfg(1))));
+        assert_eq!(loaded.corpus, corpus(&cfg(1)));
         let _ = std::fs::remove_file(&target);
     }
 

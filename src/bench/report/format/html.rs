@@ -1742,8 +1742,20 @@ mod stability_presentation_tests {
     /// at, so the competitor table must not gesture at one.
     #[test]
     fn the_competitor_table_claims_no_interval_without_a_stability_report() {
-        let mut report = repeated_report();
-        report.stability = None;
+        let mut metrics = compute_full_metrics(&[], &[]);
+        metrics.accuracy = Some(0.6734);
+        metrics.total_questions = 199;
+        metrics.graded_questions = 199;
+        metrics.correct = 134;
+        metrics.incorrect = 65;
+        let mut report = BenchmarkReport::build(
+            BenchmarkMeta::new("locomo", "LoCoMo", "", "llm:openai:gpt-4o-mini@v3", 199),
+            metrics,
+            Vec::new(),
+            Vec::new(),
+            Vec::new(),
+        )
+        .expect("raw unstabilized competitor fixture");
         report.competitors.push(CompetitorRow {
             system: "GPT-4 (full-context)".to_owned(),
             accuracy: 0.58,
@@ -1800,6 +1812,52 @@ mod honesty_tests {
 
     /// The smallest report that renders: a heuristic, read-scope, unrepeated
     /// run, which is the canary shape most runs actually have.
+    #[test]
+    fn extraction_availability_rejects_invalid_multiseries() {
+        let controls = r#"brain_extractor_tier_runs_total{tier="pattern",status="ran"} 0
+brain_extractor_tier_runs_total{tier="classifier",status="ran"} 0
+brain_extractor_tier_runs_total{tier="llm",status="ran"} 0
+brain_extractor_tier_runs_total{tier="llm",status="failed"} 0
+brain_extractor_apply_dropped_total 0
+brain_extractor_drops_total 0
+brain_extractor_schema_filtered_total 0
+brain_extractor_items_written_total{item_kind="entity"} 0
+brain_extractor_items_written_total{item_kind="statement"} 0
+brain_extractor_items_written_total{item_kind="relation"} 0
+"#;
+        for (index, selector) in [
+            "brain_extractor_drops_total",
+            "brain_extractor_tier_runs_total{tier=\"llm\",status=\"failed\"}",
+            "brain_extractor_items_written_total{item_kind=\"entity\"}",
+            "brain_extractor_apply_dropped_total{reason=\"<invalid>&\"}",
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            for (pair, (first, second)) in [("-1", "1"), ("0.5", "0.5")].into_iter().enumerate() {
+                let scrape = format!("{controls}{selector} {first}\n{selector} {second}\n");
+                let health = ExtractionHealth::from_metrics(
+                    &crate::client::metrics::PrometheusMetrics::parse(&scrape),
+                );
+                let report = canary_report()
+                    .with_extraction(Some(health))
+                    .expect("raw invalid-series fixture");
+                let output = render(&report);
+                assert!(
+                    output.contains("partially observed"),
+                    "case {index}/{pair}: {output}"
+                );
+                if index == 3 {
+                    assert!(
+                        output.contains("&lt;invalid&gt;&amp; unobserved"),
+                        "{output}"
+                    );
+                    assert!(!output.contains("<invalid>"), "{output}");
+                }
+            }
+        }
+    }
+
     #[test]
     fn extraction_availability_is_not_promoted_to_zero() {
         for (index, (scrape, expected)) in [

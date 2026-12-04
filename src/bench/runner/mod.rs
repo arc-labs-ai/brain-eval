@@ -17,8 +17,11 @@ mod assemble;
 mod capture;
 mod guards;
 mod ingest;
+mod manifest_publication;
 mod progress;
 mod provision;
+
+use manifest_publication::ManifestPublisher;
 mod read;
 
 use std::collections::BTreeMap;
@@ -117,17 +120,27 @@ pub struct EvalRunner {
     competitor_fn: CompetitorBaselines,
     judge: Judge,
     synth: SynthSlot,
+    manifest_publisher: ManifestPublisher,
 }
 
 impl EvalRunner {
     /// New runner with explicit config and competitor table.
     #[must_use]
     pub fn new(config: RunConfig, competitor_fn: CompetitorBaselines) -> Self {
+        Self::with_manifest_publisher(config, competitor_fn, ManifestPublisher::new())
+    }
+
+    fn with_manifest_publisher(
+        config: RunConfig,
+        competitor_fn: CompetitorBaselines,
+        manifest_publisher: ManifestPublisher,
+    ) -> Self {
         Self {
             config,
             competitor_fn,
             judge: Judge::from_env(),
             synth: SynthSlot::from_env(),
+            manifest_publisher,
         }
     }
 
@@ -214,7 +227,11 @@ impl EvalRunner {
 
                 if reuse.is_none() {
                     let ingest_config = self.config.for_ingest_subrun(&manifest_path);
-                    let ingest_runner = Self::new(ingest_config, self.competitor_fn);
+                    let ingest_runner = Self::with_manifest_publisher(
+                        ingest_config,
+                        self.competitor_fn,
+                        self.manifest_publisher.clone(),
+                    );
                     let (report, run_report) = ingest_runner.run_once(benchmark).await?;
                     reports.push(report);
                     first = Some(run_report);
@@ -222,7 +239,11 @@ impl EvalRunner {
 
                 while reports.len() < self.config.repetitions {
                     let read_config = self.config.for_read_subrun(&manifest_path);
-                    let read_runner = Self::new(read_config, self.competitor_fn);
+                    let read_runner = Self::with_manifest_publisher(
+                        read_config,
+                        self.competitor_fn,
+                        self.manifest_publisher.clone(),
+                    );
                     let (read_report, read_run_report) = read_runner.run_once(benchmark).await?;
                     reports.push(read_report);
                     if first.is_none() {
@@ -240,7 +261,11 @@ impl EvalRunner {
                 let mut run_report = None;
                 for _ in 0..self.config.repetitions {
                     let full_config = self.config.for_full_subrun();
-                    let full_runner = Self::new(full_config, self.competitor_fn);
+                    let full_runner = Self::with_manifest_publisher(
+                        full_config,
+                        self.competitor_fn,
+                        self.manifest_publisher.clone(),
+                    );
                     let (full_report, full_run_report) = full_runner.run_once(benchmark).await?;
                     if run_report.is_none() {
                         run_report = Some(full_run_report);
@@ -435,7 +460,7 @@ impl EvalRunner {
                 // not an error the store will raise — it surfaces only as
                 // plausible accuracy taken off the wrong haystack, under a
                 // report that publishes THIS run's dataset hash.
-                verify_reused_corpus(&m, &corpus, path, self.config.allow_unverified_spaces)?;
+                verify_reused_corpus(&m, &corpus, path)?;
                 println!(
                     "eval: read-only mode — reusing {} spaces from {} (no ingest)",
                     m.len(),
@@ -463,10 +488,11 @@ impl EvalRunner {
         };
         // Persist mode: record each conversation's space id so a later
         // read-only run can reuse it. Only meaningful on an ingesting run.
-        let mut persist = self.config.persist_spaces.as_ref().map(|_| {
-            SpaceManifest::new(benchmark.id(), self.config.endpoint.to_string())
-                .with_corpus(corpus.clone())
-        });
+        let mut persist = self
+            .config
+            .persist_spaces
+            .as_ref()
+            .map(|_| SpaceManifest::new(self.config.endpoint.to_string(), corpus));
 
         // One minter for the whole run; mint a data-plane key per space and
         // cache it so a reconnect of the same space reuses its token rather
@@ -1064,24 +1090,17 @@ impl EvalRunner {
             }
         }
 
-        // Persist the conversation→space manifest so a later
-        // `BRAIN_EVAL_READ_ONLY_SPACES` run can re-query this populated
-        // store without re-ingesting.
-        //
-        // A failure here fails the RUN. It used to warn and continue, which
-        // is the 838/419 shape in a different costume: the ingest happened,
-        // the operator was told nothing actionable, and the next run either
-        // re-ingested a corpus meant to be reused or reused a stale manifest
-        // written by something else. The write is atomic and refuses to
-        // clobber a different corpus, so the only failures left are ones the
-        // operator has to act on.
-        if let (Some(p), Some(path)) = (persist.as_ref(), self.config.persist_spaces.as_ref()) {
-            save_space_manifest(p, path)?;
+        // Publish the complete snapshot off the async worker. Success confirms
+        // durability; failure can leave a new snapshot visible after rename.
+        if let (Some(manifest), Some(path)) = (persist.take(), self.config.persist_spaces.as_ref())
+        {
+            let receipt =
+                save_space_manifest(&self.manifest_publisher, manifest, path.clone()).await?;
             println!(
                 "eval: wrote {} spaces to {} (reuse with BRAIN_EVAL_READ_ONLY_SPACES={})",
-                p.len(),
-                path.display(),
-                path.display()
+                receipt.spaces(),
+                receipt.path().display(),
+                receipt.path().display()
             );
         }
 

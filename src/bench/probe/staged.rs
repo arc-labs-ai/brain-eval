@@ -712,6 +712,64 @@ brain_extractor_items_written_total{item_kind="relation"} 0
         }
     }
 
+    #[tokio::test]
+    async fn extraction_observation_availability_rejects_invalid_multiseries() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let controls = r#"brain_extractor_tier_runs_total{tier="pattern",status="ran"} 0
+brain_extractor_tier_runs_total{tier="classifier",status="ran"} 0
+brain_extractor_tier_runs_total{tier="llm",status="ran"} 0
+brain_extractor_tier_runs_total{tier="llm",status="failed"} 0
+brain_extractor_apply_dropped_total 0
+brain_extractor_drops_total 0
+brain_extractor_schema_filtered_total 0
+brain_extractor_items_written_total{item_kind="entity"} 0
+brain_extractor_items_written_total{item_kind="statement"} 0
+brain_extractor_items_written_total{item_kind="relation"} 0
+"#;
+        for selector in [
+            "brain_extractor_drops_total",
+            "brain_extractor_tier_runs_total{tier=\"llm\",status=\"failed\"}",
+            "brain_extractor_items_written_total{item_kind=\"entity\"}",
+            "brain_extractor_apply_dropped_total{reason=\"<invalid>&\"}",
+        ] {
+            for (first, second) in [("-1", "1"), ("0.5", "0.5")] {
+                let body = format!("{controls}{selector} {first}\n{selector} {second}\n");
+                let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+                    .await
+                    .expect("bind fixture");
+                let address = listener.local_addr().expect("fixture address");
+                let serve = async move {
+                    let (mut stream, _) = listener.accept().await.expect("accept scrape");
+                    let mut request = Vec::new();
+                    while !request.ends_with(b"\r\n\r\n") {
+                        request.push(stream.read_u8().await.expect("read request"));
+                        assert!(request.len() <= 1024);
+                    }
+                    assert!(request.starts_with(b"GET /metrics HTTP/1.1"));
+                    let response = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                        body.len(),
+                        body
+                    );
+                    stream
+                        .write_all(response.as_bytes())
+                        .await
+                        .expect("write scrape");
+                    stream.shutdown().await.expect("close scrape");
+                };
+                let (_, tag) = tokio::time::timeout(std::time::Duration::from_secs(5), async {
+                    tokio::join!(serve, extraction_health(address))
+                })
+                .await
+                .expect("bounded fixture roundtrip");
+                assert!(
+                    tag.contains("extraction metrics partial"),
+                    "{selector} {first}/{second}: {tag}"
+                );
+            }
+        }
+    }
+
     fn instance(question_id: &str, conversation_id: Option<&str>) -> EvalInstance {
         EvalInstance {
             question_id: question_id.to_owned(),

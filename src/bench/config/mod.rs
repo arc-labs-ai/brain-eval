@@ -8,7 +8,6 @@ mod limits;
 mod modes;
 mod provenance;
 
-pub use env::ENV_ALLOW_UNVERIFIED_SPACES;
 pub use estimate::{
     estimate_ingest_minutes, MEASURED_INGEST_THROUGHPUT_MEMORIES_PER_MINUTE,
     MEASURED_SEQUENTIAL_INGEST_RATE_MEMORIES_PER_MINUTE,
@@ -33,7 +32,7 @@ use crate::client::auth::{
 };
 use crate::client::clamp_top_k;
 
-use env::{env_flag, ENV_RETRIEVAL_ONLY};
+use env::ENV_RETRIEVAL_ONLY;
 
 /// Runtime configuration for [`crate::bench::EvalRunner::run`].
 #[derive(Debug, Clone)]
@@ -76,23 +75,6 @@ pub struct RunConfig {
     /// store — read-path iteration with no write cost.
     /// `BRAIN_EVAL_READ_ONLY_SPACES`.
     pub read_only_spaces: Option<PathBuf>,
-    /// Reuse a space manifest that carries NO corpus fingerprint.
-    /// `BRAIN_EVAL_ALLOW_UNVERIFIED_SPACES`, default off.
-    ///
-    /// Every manifest written before
-    /// [`CorpusFingerprint`](crate::bench::space_manifest::CorpusFingerprint)
-    /// existed is in this state, and its space ids resolve perfectly: the
-    /// questions come from the dataset on disk now, the haystack came from
-    /// whatever an earlier process wrote then, and nothing in the file
-    /// relates the two. A read-only run over such a manifest publishes a
-    /// freshly computed `DatasetBundle.sha256` as though the answers came
-    /// off those bytes.
-    ///
-    /// So the default is refusal, and this knob is an explicit, logged
-    /// override for the operator who KNOWS the corpus is right — not a
-    /// convenience. It cannot waive a fingerprint that is present and
-    /// DIFFERENT; only the absence of one.
-    pub allow_unverified_spaces: bool,
     /// Tenant namespace minted data-plane keys bind to. `BRAIN_EVAL_NAMESPACE`,
     /// default `eval`.
     pub namespace: String,
@@ -228,7 +210,6 @@ impl RunConfig {
             question_types: None,
             persist_spaces: None,
             read_only_spaces: None,
-            allow_unverified_spaces: env_flag(ENV_ALLOW_UNVERIFIED_SPACES),
             namespace: DEFAULT_NAMESPACE.to_string(),
             admin_secret,
             admin_port,
@@ -326,7 +307,6 @@ impl RunConfig {
             .ok()
             .filter(|s| !s.is_empty())
             .map(PathBuf::from);
-        let allow_unverified_spaces = env_flag(ENV_ALLOW_UNVERIFIED_SPACES);
 
         let namespace =
             std::env::var(ENV_NAMESPACE).unwrap_or_else(|_| DEFAULT_NAMESPACE.to_string());
@@ -387,7 +367,6 @@ impl RunConfig {
             question_types,
             persist_spaces,
             read_only_spaces,
-            allow_unverified_spaces,
             namespace,
             admin_secret,
             admin_port,

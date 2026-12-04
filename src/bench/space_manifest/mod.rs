@@ -88,11 +88,8 @@ pub struct SpaceManifest {
     /// Endpoint the data was ingested into. Advisory — the read-only run
     /// uses its own configured endpoint; this just documents provenance.
     pub endpoint: String,
-    /// Identity of the corpus behind these spaces. `None` only for a
-    /// manifest written before fingerprinting existed, which
-    /// [`Self::verify_for`] refuses rather than trusts.
-    #[serde(default)]
-    pub corpus: Option<CorpusFingerprint>,
+    /// Required identity of the corpus whose spaces are recorded here.
+    pub corpus: CorpusFingerprint,
     /// The ingesting run's drain verdict. Carried because a read-only run
     /// has no write phase and therefore records `write.drain = null` in its
     /// own report: without this, a corpus whose ingest never settled hands
@@ -107,31 +104,18 @@ pub struct SpaceManifest {
 }
 
 impl SpaceManifest {
-    /// A new, empty manifest tagged with the benchmark id and endpoint it
-    /// was produced against.
-    ///
-    /// The corpus fingerprint is attached separately
-    /// ([`Self::with_corpus`]) because the runner knows the endpoint before
-    /// it has loaded and hashed the dataset.
+    /// A new, empty manifest with the required corpus identity and endpoint.
+    /// The manifest's benchmark comes from the corpus.
     #[must_use]
-    pub fn new(benchmark: impl Into<String>, endpoint: impl Into<String>) -> Self {
+    pub fn new(endpoint: impl Into<String>, corpus: CorpusFingerprint) -> Self {
         Self {
-            benchmark: benchmark.into(),
+            benchmark: corpus.benchmark.clone(),
             endpoint: endpoint.into(),
-            corpus: None,
+            corpus,
             ingest_drain: None,
             ingest: BTreeMap::new(),
             spaces: BTreeMap::new(),
         }
-    }
-
-    /// Attach the corpus identity. Without it [`Self::save`] refuses to
-    /// write, because an unfingerprinted manifest is the artifact this
-    /// module exists to stop producing.
-    #[must_use]
-    pub fn with_corpus(mut self, corpus: CorpusFingerprint) -> Self {
-        self.corpus = Some(corpus);
-        self
     }
 
     /// Record the space a conversation's haystack was ingested under.
@@ -168,7 +152,7 @@ impl SpaceManifest {
         self.spaces.is_empty()
     }
 
-    /// Internal consistency of a loaded manifest.
+    /// Internal consistency of the manifest's corpus identity and space records.
     ///
     /// Checked on [`Self::load`] rather than left to [`Self::space_for`],
     /// which answers `None` for a malformed entry — indistinguishable, in
@@ -177,8 +161,11 @@ impl SpaceManifest {
     ///
     /// # Errors
     ///
-    /// [`std::io::ErrorKind::InvalidData`] with the specific defect.
+    /// [`std::io::ErrorKind::InvalidData`] with the specific defect,
+    /// retaining a typed [`CorpusMismatch`] for invalid identity.
     pub fn validate(&self) -> std::io::Result<()> {
+        fingerprint::validate_corpus(self)
+            .map_err(|error| std::io::Error::new(std::io::ErrorKind::InvalidData, error))?;
         let bad = |msg: String| std::io::Error::new(std::io::ErrorKind::InvalidData, msg);
         if self.spaces.is_empty() {
             return Err(bad(
@@ -216,30 +203,24 @@ impl SpaceManifest {
 
     /// Publish pretty JSON under an exclusive, fail-fast destination lock.
     ///
-    /// The corpus check, uniquely created sibling write, file sync, rename and
+    /// The corpus check, reserved same-directory temporary write, file sync, rename and
     /// parent-directory sync share one guard. A busy writer returns WouldBlock;
     /// same-corpus refresh remains allowed. Corrupt or unverifiable existing
-    /// manifests are never overwritten. The stable lock sidecar is retained.
+    /// manifests are never overwritten. A reserved-prefix persistent lock artifact
+    /// protects each destination without overlapping accepted manifest names.
     ///
     /// Pre-rename failures preserve the previous manifest. A directory-sync
     /// error after rename can leave the complete new manifest visible, without
     /// confirming durable success. Unsupported filesystem operations propagate.
     /// Owned temporary cleanup is attempted on returned errors and unwinding;
-    /// abrupt process termination can leave an ignored unique sibling.
+    /// abrupt process termination can leave an ignored reserved-prefix temporary.
     ///
     /// # Errors
     ///
     /// Filesystem errors retain their causes, including WouldBlock. InvalidData
-    /// refuses missing/different corpus identity or invalid manifest contents.
+    /// refuses different corpus identity or invalid manifest contents.
     pub fn save(&self, path: &Path) -> std::io::Result<()> {
         self.validate()?;
-        if self.corpus.is_none() {
-            return Err(std::io::Error::new(
-                std::io::ErrorKind::InvalidData,
-                "refusing to write a space manifest with no corpus fingerprint: a later \
-                 read-only run could not tell whether its questions match these spaces",
-            ));
-        }
         let json = serde_json::to_string_pretty(self)
             .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
         publication::publish(path, json.as_bytes(), |target| self.check_existing(target))
@@ -251,13 +232,8 @@ impl SpaceManifest {
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
             Err(error) => return Err(error),
         };
-        let existing = existing.corpus.ok_or_else(|| {
-            std::io::Error::new(
-                std::io::ErrorKind::InvalidData,
-                "refusing to overwrite a space manifest with unverifiable corpus identity",
-            )
-        })?;
-        if self.corpus.as_ref() != Some(&existing) {
+        let existing = existing.corpus;
+        if self.corpus != existing {
             return Err(std::io::Error::new(
                 std::io::ErrorKind::InvalidData,
                 format!(
@@ -295,7 +271,17 @@ mod tests {
 
     #[test]
     fn manifest_record_and_lookup() {
-        let mut m = SpaceManifest::new("longmemeval-s", "127.0.0.1:8080");
+        let mut m = SpaceManifest::new(
+            "127.0.0.1:8080",
+            CorpusFingerprint::new(
+                "longmemeval-s",
+                "eval",
+                &[],
+                &CorpusSelector::default(),
+                1,
+                1,
+            ),
+        );
         let space: WireUuid = [7u8; 16];
         m.record("conv-1", space);
         assert_eq!(m.space_for("conv-1"), Some(space));
@@ -306,7 +292,7 @@ mod tests {
     #[test]
     fn manifest_save_load_round_trip() {
         let path = temp_path("round_trip");
-        let mut m = SpaceManifest::new("locomo", "127.0.0.1:18080").with_corpus(fingerprint());
+        let mut m = SpaceManifest::new("127.0.0.1:18080", fingerprint());
         m.record("conv-a", [1u8; 16]);
         m.record("conv-b", [2u8; 16]);
         m.save(&path).unwrap();
@@ -314,26 +300,23 @@ mod tests {
         assert_eq!(loaded.benchmark, "locomo");
         assert_eq!(loaded.space_for("conv-a"), Some([1u8; 16]));
         assert_eq!(loaded.space_for("conv-b"), Some([2u8; 16]));
-        assert_eq!(loaded.corpus.as_ref(), Some(&fingerprint()));
+        assert_eq!(loaded.corpus, fingerprint());
         let _ = std::fs::remove_file(&path);
     }
 
-    /// Deserialising a pre-fingerprint manifest must keep working, so the
-    /// refusal above is reached instead of a parse error that hides it.
     #[test]
-    fn a_legacy_manifest_still_deserialises() {
+    fn missing_fingerprint_is_not_a_manifest() {
         let json = r#"{"benchmark":"locomo","endpoint":"127.0.0.1:9090",
                        "spaces":{"conv-26":"07070707070707070707070707070707"}}"#;
-        let m: SpaceManifest = serde_json::from_str(json).unwrap();
-        assert_eq!(m.space_for("conv-26"), Some([7u8; 16]));
-        assert!(m.corpus.is_none());
+        let error = serde_json::from_str::<SpaceManifest>(json).unwrap_err();
+        assert!(error.to_string().contains("corpus"));
     }
 
     // ---- validation and durability ----
 
     #[test]
     fn an_empty_manifest_is_rejected() {
-        let m = SpaceManifest::new("locomo", "127.0.0.1:9090").with_corpus(fingerprint());
+        let m = SpaceManifest::new("127.0.0.1:9090", fingerprint());
         let err = m.validate().unwrap_err();
         assert_eq!(err.kind(), std::io::ErrorKind::InvalidData);
         assert!(err.to_string().contains("no spaces"), "{err}");
@@ -342,11 +325,9 @@ mod tests {
     #[test]
     fn a_malformed_space_id_is_rejected_at_load() {
         let path = temp_path("malformed");
-        std::fs::write(
-            &path,
-            r#"{"benchmark":"locomo","endpoint":"e","spaces":{"conv-26":"nothex"}}"#,
-        )
-        .unwrap();
+        let mut value = serde_json::to_value(manifest()).unwrap();
+        value["spaces"] = serde_json::json!({"conv-26":"nothex"});
+        std::fs::write(&path, serde_json::to_vec(&value).unwrap()).unwrap();
         let err = SpaceManifest::load(&path).unwrap_err();
         assert!(err.to_string().contains("malformed space id"), "{err}");
         let _ = std::fs::remove_file(&path);
@@ -370,7 +351,7 @@ mod tests {
 
     #[test]
     fn two_conversations_sharing_one_space_are_rejected() {
-        let mut m = SpaceManifest::new("locomo", "127.0.0.1:9090").with_corpus(fingerprint());
+        let mut m = SpaceManifest::new("127.0.0.1:9090", fingerprint());
         m.record("conv-a", [9u8; 16]);
         m.record("conv-b", [9u8; 16]);
         let err = m.validate().unwrap_err();
@@ -386,13 +367,86 @@ mod tests {
     }
 
     #[test]
-    fn saving_without_a_fingerprint_is_refused() {
-        let path = temp_path("unfingerprinted");
-        let mut m = SpaceManifest::new("locomo", "127.0.0.1:9090");
-        m.record("conv-26", [7u8; 16]);
-        let err = m.save(&path).unwrap_err();
-        assert!(err.to_string().contains("no corpus fingerprint"), "{err}");
-        assert!(!path.exists(), "nothing may be written");
+    fn missing_and_null_fingerprint_refuse_load_without_mutating_input() {
+        for null in [false, true] {
+            let path = temp_path("missing_fingerprint");
+            let mut value = serde_json::to_value(manifest()).unwrap();
+            if null {
+                value["corpus"] = serde_json::Value::Null;
+            } else {
+                value.as_object_mut().unwrap().remove("corpus");
+            }
+            let bytes = serde_json::to_vec(&value).unwrap();
+            std::fs::write(&path, &bytes).unwrap();
+            let error = SpaceManifest::load(&path).unwrap_err();
+            assert_eq!(error.kind(), std::io::ErrorKind::InvalidData);
+            let cause = error
+                .get_ref()
+                .and_then(|cause| cause.downcast_ref::<serde_json::Error>())
+                .expect("manifest decode error should retain the serde JSON cause");
+            assert_eq!(cause.classify(), serde_json::error::Category::Data);
+            assert_eq!(std::fs::read(&path).unwrap(), bytes);
+        }
+    }
+
+    #[test]
+    fn invalid_identity_refuses_load_save_and_reuse() {
+        let cases = [
+            ("/benchmark", "benchmark", "manifest", "other".to_owned()),
+            (
+                "/corpus/benchmark",
+                "benchmark",
+                "recorded corpus",
+                String::new(),
+            ),
+            (
+                "/corpus/namespace",
+                "namespace",
+                "recorded corpus",
+                " ".to_owned(),
+            ),
+            (
+                "/corpus/selector",
+                "selector",
+                "recorded corpus",
+                String::new(),
+            ),
+            (
+                "/corpus/dataset_sha256",
+                "dataset_sha256",
+                "recorded corpus",
+                "A".repeat(64),
+            ),
+        ];
+        let expected = fingerprint();
+        for (pointer, field, identity, invalid) in cases {
+            let path = temp_path("invalid_identity");
+            let mut value = serde_json::to_value(manifest()).unwrap();
+            *value.pointer_mut(pointer).unwrap() = serde_json::Value::String(invalid);
+            let bytes = serde_json::to_vec(&value).unwrap();
+            std::fs::write(&path, &bytes).unwrap();
+            let invalid: SpaceManifest = serde_json::from_slice(&bytes).unwrap();
+
+            let mismatch = invalid.verify_for(&expected).unwrap_err();
+            assert!(matches!(
+                &mismatch,
+                CorpusMismatch::InvalidIdentity {
+                    field: actual_field,
+                    identity: actual_identity,
+                    ..
+                } if *actual_field == field && *actual_identity == identity
+            ));
+            let load = SpaceManifest::load(&path).unwrap_err();
+            let save = invalid.save(&path).unwrap_err();
+            for error in [load, save] {
+                assert_eq!(error.kind(), std::io::ErrorKind::InvalidData);
+                assert_eq!(
+                    error.get_ref().unwrap().downcast_ref::<CorpusMismatch>(),
+                    Some(&mismatch)
+                );
+            }
+            assert_eq!(std::fs::read(&path).unwrap(), bytes);
+        }
     }
 
     /// Two runs sharing one `persist_spaces` path: the second must not
@@ -401,7 +455,8 @@ mod tests {
     fn overwriting_a_different_corpus_is_refused() {
         let path = temp_path("clobber");
         manifest().save(&path).unwrap();
-        let mut other = SpaceManifest::new("longmemeval-s", "127.0.0.1:9090").with_corpus(
+        let mut other = SpaceManifest::new(
+            "127.0.0.1:9090",
             CorpusFingerprint::new(
                 "longmemeval-s",
                 "eval",
@@ -426,7 +481,7 @@ mod tests {
     fn overwriting_the_same_corpus_is_allowed() {
         let path = temp_path("refresh");
         manifest().save(&path).unwrap();
-        let mut again = SpaceManifest::new("locomo", "127.0.0.1:9090").with_corpus(fingerprint());
+        let mut again = SpaceManifest::new("127.0.0.1:9090", fingerprint());
         again.record("conv-26", [8u8; 16]);
         again.save(&path).unwrap();
         assert_eq!(
@@ -449,7 +504,7 @@ mod tests {
                     .unwrap()
                     .file_name()
                     .to_string_lossy()
-                    .contains(".tmp.")
+                    .starts_with(".brn0-pub-tmp-")
             }));
         assert!(SpaceManifest::load(&path).is_ok());
         let _ = std::fs::remove_file(&path);
@@ -486,7 +541,8 @@ mod tests {
     #[test]
     fn distinct_space_ids_keep_mixed_case_spellings() {
         let path = temp_path("distinct_case");
-        let value = serde_json::json!({"benchmark":"beam", "endpoint":"e", "spaces":{
+        let value = serde_json::json!({"benchmark":"beam", "endpoint":"e",
+            "corpus": CorpusFingerprint::new("beam", "eval", &[], &CorpusSelector::default(), 2, 1), "spaces":{
             "one":"ABABABABABABABABABABABABABABABAB",
             "two":"cdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcd"}});
         std::fs::write(&path, serde_json::to_vec(&value).unwrap()).unwrap();
@@ -511,7 +567,7 @@ mod tests {
             let error = manifest().save(&path).unwrap_err();
             assert_eq!(error.kind(), std::io::ErrorKind::InvalidData);
             assert_eq!(std::fs::read(&path).unwrap(), bytes);
-            assert!(std::fs::read_dir(path.parent().unwrap()).unwrap().all(|entry| !entry.unwrap().file_name().to_string_lossy().contains(".tmp.")));
+            assert!(std::fs::read_dir(path.parent().unwrap()).unwrap().all(|entry| !entry.unwrap().file_name().to_string_lossy().starts_with(".brn0-pub-tmp-")));
         }
     }
 

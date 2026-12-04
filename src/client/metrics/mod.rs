@@ -6,13 +6,15 @@
 //! the container. brain-eval has no HTTP client dependency, so this issues a
 //! bare `GET /metrics` over a TCP socket and parses the exposition text.
 //!
-//! The parser is deliberately tiny: it strips comments, takes the last
-//! whitespace token of each line as the value, and the family name as the
+//! The parser is deliberately tiny: it strips comments, takes the sample
+//! value before an optional timestamp, and the family name as the
 //! text before `{` (labels) or the first space. Multiple shard-labeled
 //! lines of the same family are summed by [`PrometheusMetrics::sum`].
 
-use std::collections::BTreeMap;
+use std::borrow::Cow;
+use std::collections::{BTreeMap, HashSet};
 use std::net::SocketAddr;
+use std::ops::Range;
 
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
@@ -38,7 +40,9 @@ pub fn metrics_addr_from_env(data_plane: SocketAddr) -> SocketAddr {
 /// A parsed `/metrics` scrape — one private `Sample` per exposition line.
 #[derive(Debug, Clone, Default)]
 pub struct PrometheusMetrics {
+    text: Box<str>,
     samples: Vec<Sample>,
+    labels: Vec<LabelSpan>,
 }
 
 /// One exposition line: family name, its raw `{...}` label body (empty when
@@ -46,9 +50,31 @@ pub struct PrometheusMetrics {
 /// single tier/status series, not just the whole family.
 #[derive(Debug, Clone)]
 struct Sample {
-    name: String,
-    labels: String,
-    value: f64,
+    name: Range<usize>,
+    raw_labels: Range<usize>,
+    labels: Option<Range<usize>>,
+    value: Option<f64>,
+    counter: CounterObservation,
+}
+
+impl Sample {
+    fn name<'a>(&self, text: &'a str) -> &'a str {
+        &text[self.name.clone()]
+    }
+
+    fn raw_labels<'a>(&self, text: &'a str) -> &'a str {
+        &text[self.raw_labels.clone()]
+    }
+
+    fn parsed_labels<'a>(&self, labels: &'a [LabelSpan]) -> Option<&'a [LabelSpan]> {
+        self.labels.as_ref().map(|range| &labels[range.clone()])
+    }
+}
+
+#[derive(Debug, Clone)]
+struct LabelSpan {
+    name: Range<usize>,
+    value: Range<usize>,
 }
 
 impl PrometheusMetrics {
@@ -75,32 +101,70 @@ impl PrometheusMetrics {
     #[must_use]
     pub fn parse(text: &str) -> Self {
         let mut samples = Vec::new();
-        for line in text.lines() {
-            let line = line.trim();
+        let mut labels = Vec::new();
+        let mut offset = 0;
+        for raw_line in text.split_inclusive('\n') {
+            let start = raw_line.trim_start();
+            let line_offset = offset + raw_line.len() - start.len();
+            offset += raw_line.len();
+            let line = start.trim_end();
             if line.is_empty() || line.starts_with('#') {
                 continue;
             }
-            // value is the last whitespace-separated token.
-            let Some(sp) = line.rfind(char::is_whitespace) else {
+            let end = line
+                .find(|c: char| !(c.is_ascii_alphanumeric() || c == '_' || c == ':'))
+                .unwrap_or(line.len());
+            let name = &line[..end];
+            if name.is_empty() || name.as_bytes()[0].is_ascii_digit() {
                 continue;
-            };
-            let Ok(value) = line[sp + 1..].trim().parse::<f64>() else {
-                continue;
-            };
-            let lhs = line[..sp].trim();
-            let (name, labels) = match lhs.split_once('{') {
-                Some((n, rest)) => (n.trim(), rest.to_string()),
-                None => (lhs, String::new()),
-            };
-            if !name.is_empty() {
-                samples.push(Sample {
-                    name: name.to_string(),
-                    labels,
-                    value,
-                });
             }
+            let tail = &line[end..];
+            let tail_offset = line_offset + end;
+            let first_label = labels.len();
+            let (raw_labels, values, labels_valid) = if let Some(body) = tail.strip_prefix('{') {
+                let body_offset = tail_offset + 1;
+                if let Some(values) = parse_label_spans(body, body_offset, &mut labels) {
+                    (
+                        body_offset..body_offset + body.len() - values.len(),
+                        values,
+                        true,
+                    )
+                } else {
+                    labels.truncate(first_label);
+                    let (raw_end, values) =
+                        label_end(tail).map_or((tail.len(), ""), |end| (end + 1, &tail[end + 1..]));
+                    (body_offset..tail_offset + raw_end, values, false)
+                }
+            } else if tail.is_empty() || tail.starts_with(char::is_whitespace) {
+                (tail_offset..tail_offset, tail, true)
+            } else {
+                continue;
+            };
+            let mut tokens = values.split_whitespace();
+            let raw = tokens.next().unwrap_or("");
+            let timestamp = tokens.next();
+            let syntax_valid = values.starts_with(char::is_whitespace)
+                && !raw.is_empty()
+                && timestamp.is_none_or(|timestamp| timestamp.parse::<i64>().is_ok())
+                && tokens.next().is_none();
+            let counter = if !syntax_valid {
+                CounterObservation::Invalid(CounterInvalid::Sample)
+            } else {
+                exact_counter(raw)
+            };
+            samples.push(Sample {
+                name: line_offset..tail_offset,
+                raw_labels,
+                labels: labels_valid.then_some(first_label..labels.len()),
+                value: raw.parse::<f64>().ok(),
+                counter,
+            });
         }
-        Self { samples }
+        Self {
+            text: text.into(),
+            samples,
+            labels,
+        }
     }
 
     /// Sum every sample of `family` (e.g. all per-shard lines of
@@ -109,10 +173,10 @@ impl PrometheusMetrics {
     pub fn sum(&self, family: &str) -> Option<f64> {
         let mut found = false;
         let mut total = 0.0;
-        for s in &self.samples {
-            if s.name == family {
+        for s in self.family_samples(family) {
+            if let Some(value) = s.value {
                 found = true;
-                total += s.value;
+                total += value;
             }
         }
         found.then_some(total)
@@ -126,10 +190,13 @@ impl PrometheusMetrics {
     pub fn sum_where(&self, family: &str, label_contains: &str) -> Option<f64> {
         let mut found = false;
         let mut total = 0.0;
-        for s in &self.samples {
-            if s.name == family && s.labels.contains(label_contains) {
+        for s in self
+            .family_samples(family)
+            .filter(|sample| sample.raw_labels(&self.text).contains(label_contains))
+        {
+            if let Some(value) = s.value {
                 found = true;
-                total += s.value;
+                total += value;
             }
         }
         found.then_some(total)
@@ -150,29 +217,74 @@ impl PrometheusMetrics {
     pub fn sum_by_label(&self, family: &str, label: &str) -> BTreeMap<String, f64> {
         let mut out: BTreeMap<String, f64> = BTreeMap::new();
         let needle = format!("{label}=\"");
-        for s in &self.samples {
-            if s.name != family {
-                continue;
+        for s in self.family_samples(family) {
+            if let Some(value) = s.value {
+                let key = label_value(s.raw_labels(&self.text), &needle).unwrap_or_default();
+                *out.entry(key).or_insert(0.0) += value;
             }
-            // Match the label name at a boundary, not anywhere in the text.
-            // `labels` holds the raw text after `{`, so a name begins either at
-            // 0 or just after a comma. Without the check, asking for `reason`
-            // also matches a family's `drop_reason="..."` and keys the whole
-            // breakdown off the wrong label — which surfaces as plausible
-            // groups rather than as an error.
-            let key = label_value(&s.labels, &needle).unwrap_or_default();
-            *out.entry(key).or_insert(0.0) += s.value;
         }
         out
+    }
+
+    /// Observe a counter family, validating each constituent before checked reduction.
+    #[must_use]
+    pub fn counter(&self, family: &str) -> CounterObservation {
+        self.counter_where(family, &[])
+    }
+
+    /// Observe exact label pairs, independent of label ordering and unrelated labels.
+    /// Malformed labels in the family make selection uncertain and invalidate it.
+    #[must_use]
+    pub fn counter_where(&self, family: &str, labels: &[(&str, &str)]) -> CounterObservation {
+        self.family_samples(family)
+            .fold(CounterObservation::Unobserved, |total, sample| {
+                let Some(spans) = sample.parsed_labels(&self.labels) else {
+                    return total.merge(CounterObservation::Invalid(CounterInvalid::Labels));
+                };
+                if labels.iter().all(|(key, value)| {
+                    self.label_in(spans, key)
+                        .is_some_and(|raw| decode_label_value(raw).as_ref() == *value)
+                }) {
+                    total.merge(sample.counter)
+                } else {
+                    total
+                }
+            })
+    }
+
+    /// Observe each label group independently; invalid groups remain explicit.
+    /// Missing label values use the empty key. Malformed label sets invalidate that key.
+    #[must_use]
+    pub fn counter_by_label(
+        &self,
+        family: &str,
+        label: &str,
+    ) -> BTreeMap<String, CounterObservation> {
+        let mut groups: BTreeMap<String, CounterObservation> = BTreeMap::new();
+        for sample in self.family_samples(family) {
+            let (key, observation) = match sample.parsed_labels(&self.labels) {
+                Some(spans) => (
+                    decode_label_value(self.label_in(spans, label).unwrap_or("")),
+                    sample.counter,
+                ),
+                None => (
+                    Cow::Borrowed(""),
+                    CounterObservation::Invalid(CounterInvalid::Labels),
+                ),
+            };
+            if let Some(total) = groups.get_mut(key.as_ref()) {
+                *total = total.merge(observation);
+            } else {
+                groups.insert(key.into_owned(), observation);
+            }
+        }
+        groups
     }
 
     /// The first sample of `family` (for scalar, unlabeled gauges).
     #[must_use]
     pub fn get(&self, family: &str) -> Option<f64> {
-        self.samples
-            .iter()
-            .find(|s| s.name == family)
-            .map(|s| s.value)
+        self.family_samples(family).find_map(|s| s.value)
     }
 
     /// Whether any sampled family name begins with `prefix` (e.g.
@@ -180,7 +292,9 @@ impl PrometheusMetrics {
     /// whole metric family emits (`worker_*` / `extractor_*` / …).
     #[must_use]
     pub fn has_prefix(&self, prefix: &str) -> bool {
-        self.samples.iter().any(|s| s.name.starts_with(prefix))
+        self.samples
+            .iter()
+            .any(|s| s.name(&self.text).starts_with(prefix))
     }
 
     /// The distinct family names beginning with `prefix`, sorted — for a
@@ -190,12 +304,246 @@ impl PrometheusMetrics {
         let mut names: Vec<String> = self
             .samples
             .iter()
-            .filter(|s| s.name.starts_with(prefix))
-            .map(|s| s.name.clone())
+            .map(|s| s.name(&self.text))
+            .filter(|name| name.starts_with(prefix))
+            .map(str::to_owned)
             .collect();
         names.sort();
         names.dedup();
         names
+    }
+
+    fn family_samples<'a>(&'a self, family: &'a str) -> impl Iterator<Item = &'a Sample> + 'a {
+        self.samples
+            .iter()
+            .filter(move |sample| sample.name(&self.text) == family)
+    }
+
+    fn label_in(&self, labels: &[LabelSpan], name: &str) -> Option<&str> {
+        labels
+            .iter()
+            .find(|label| &self.text[label.name.clone()] == name)
+            .map(|label| &self.text[label.value.clone()])
+    }
+}
+
+/// A counter observation whose selected samples all satisfy the integer domain.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CounterObservation {
+    /// No selected sample was present.
+    Unobserved,
+    /// At least one constituent or the checked reduction was invalid.
+    Invalid(CounterInvalid),
+    /// Exact nonnegative integer total, including explicitly measured zero.
+    Measured(u64),
+}
+
+/// Refusal category for a counter observation.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CounterInvalid {
+    /// A sample is not an exact representable nonnegative integer or has invalid syntax.
+    Sample,
+    /// The selected family contains malformed or duplicate labels.
+    Labels,
+    /// Valid individual counts exceed the aggregate integer range.
+    Overflow,
+}
+
+impl CounterObservation {
+    /// Return a measured integer; absence and invalid observations remain unknown.
+    #[must_use]
+    pub fn value(self) -> Option<u64> {
+        match self {
+            Self::Measured(value) => Some(value),
+            _ => None,
+        }
+    }
+
+    fn merge(self, other: Self) -> Self {
+        match (self, other) {
+            (Self::Invalid(cause), _) | (_, Self::Invalid(cause)) => Self::Invalid(cause),
+            (Self::Unobserved, value) | (value, Self::Unobserved) => value,
+            (Self::Measured(a), Self::Measured(b)) => a
+                .checked_add(b)
+                .map_or(Self::Invalid(CounterInvalid::Overflow), Self::Measured),
+        }
+    }
+}
+
+fn exact_counter(raw: &str) -> CounterObservation {
+    if let Ok(value) = raw.parse::<u64>() {
+        return CounterObservation::Measured(value);
+    }
+    let invalid = CounterObservation::Invalid(CounterInvalid::Sample);
+    let raw = raw.strip_prefix('+').unwrap_or(raw);
+    let (mantissa, exponent) = match raw.split_once(['e', 'E']) {
+        Some((mantissa, exponent)) => match exponent.parse::<i32>() {
+            Ok(exponent) => (mantissa, exponent),
+            Err(_) => return invalid,
+        },
+        None => (raw, 0),
+    };
+    let (whole, fraction) = mantissa.split_once('.').unwrap_or((mantissa, ""));
+    if (whole.is_empty() && fraction.is_empty())
+        || !whole
+            .bytes()
+            .chain(fraction.bytes())
+            .all(|c| c.is_ascii_digit())
+    {
+        return invalid;
+    }
+    let Ok(fraction_len) = i64::try_from(fraction.len()) else {
+        return invalid;
+    };
+    let shift = i64::from(exponent) - fraction_len;
+    let mut digits = whole.bytes().chain(fraction.bytes());
+    if digits.clone().all(|c| c == b'0') {
+        return CounterObservation::Measured(0);
+    }
+    let remove = if shift < 0 {
+        usize::try_from(-shift).unwrap_or(usize::MAX)
+    } else {
+        0
+    };
+    let total_len = whole.len() + fraction.len();
+    if remove > total_len {
+        return invalid;
+    }
+    let keep = total_len - remove;
+    let mut value = 0_u64;
+    for (index, digit) in digits.by_ref().enumerate() {
+        if index >= keep {
+            if digit != b'0' {
+                return invalid;
+            }
+        } else {
+            let Some(next) = value
+                .checked_mul(10)
+                .and_then(|value| value.checked_add(u64::from(digit - b'0')))
+            else {
+                return invalid;
+            };
+            value = next;
+        }
+    }
+    if shift > 20 {
+        return invalid;
+    }
+    for _ in 0..shift.max(0) {
+        let Some(next) = value.checked_mul(10) else {
+            return invalid;
+        };
+        value = next;
+    }
+    CounterObservation::Measured(value)
+}
+
+fn label_end(text: &str) -> Option<usize> {
+    let mut quoted = false;
+    let mut escaped = false;
+    for (index, c) in text.char_indices().skip(1) {
+        if escaped {
+            escaped = false;
+            continue;
+        }
+        if quoted && c == '\\' {
+            escaped = true;
+        } else if c == '"' {
+            quoted = !quoted;
+        } else if c == '}' && !quoted {
+            return Some(index);
+        }
+    }
+    None
+}
+
+fn read_label_value(text: &str) -> Option<(&str, &str)> {
+    let bytes = text.as_bytes();
+    let mut end = 0;
+    loop {
+        match bytes.get(end)? {
+            b'"' => return Some((&text[..end], &text[end + 1..])),
+            b'\\' => {
+                end += 1;
+                if !matches!(bytes.get(end), Some(b'\\' | b'"' | b'n')) {
+                    return None;
+                }
+            }
+            b'\n' => return None,
+            _ => {}
+        }
+        end += 1;
+    }
+}
+
+fn decode_label_value(raw: &str) -> Cow<'_, str> {
+    if !raw.contains('\\') {
+        return Cow::Borrowed(raw);
+    }
+    let mut decoded = String::with_capacity(raw.len());
+    let mut rest = raw;
+    while let Some((head, tail)) = rest.split_once('\\') {
+        decoded.push_str(head);
+        let (escape, tail) = tail.split_at(1);
+        decoded.push_str(if escape == "n" { "\n" } else { escape });
+        rest = tail;
+    }
+    decoded.push_str(rest);
+    Cow::Owned(decoded)
+}
+
+fn parse_label_spans<'a>(
+    mut text: &'a str,
+    body_offset: usize,
+    labels: &mut Vec<LabelSpan>,
+) -> Option<&'a str> {
+    let body_end = body_offset + text.len();
+    let mut inline = [""; 4];
+    let mut inline_len = 0;
+    let mut overflow: Option<HashSet<&str>> = None;
+    loop {
+        text = text.trim_start();
+        if let Some(values) = text.strip_prefix('}') {
+            return Some(values);
+        }
+        let end = text
+            .find(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
+            .unwrap_or(text.len());
+        let key = &text[..end];
+        if key.is_empty() || key.as_bytes()[0].is_ascii_digit() {
+            return None;
+        }
+        let rest = &text[end..];
+        let value_start = rest.strip_prefix("=\"").or_else(|| {
+            rest.trim_start()
+                .strip_prefix('=')?
+                .trim_start()
+                .strip_prefix('"')
+        })?;
+        let (value, remaining) = read_label_value(value_start)?;
+        if let Some(seen) = &mut overflow {
+            if !seen.insert(key) {
+                return None;
+            }
+        } else if inline[..inline_len].contains(&key) {
+            return None;
+        } else if let Some(slot) = inline.get_mut(inline_len) {
+            *slot = key;
+            inline_len += 1;
+        } else {
+            overflow = Some(inline.into_iter().chain([key]).collect());
+        }
+        let key_offset = body_end - text.len();
+        let value_offset = body_end - value_start.len();
+        labels.push(LabelSpan {
+            name: key_offset..key_offset + key.len(),
+            value: value_offset..value_offset + value.len(),
+        });
+        text = remaining.trim_start();
+        if let Some(values) = text.strip_prefix('}') {
+            return Some(values);
+        }
+        text = text.strip_prefix(',')?;
     }
 }
 
@@ -221,6 +569,134 @@ fn label_value(labels: &str, needle: &str) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn counter_samples_validate_before_reduction() {
+        for values in [
+            "-1\nfam 1",
+            "0.5\nfam 0.5",
+            "NaN",
+            "+Inf",
+            "-Inf",
+            "18446744073709551616",
+            "not-a-number",
+            "18446744073709551615\nfam 1",
+        ] {
+            let metrics = PrometheusMetrics::parse(&format!("fam {values}\n"));
+            assert!(
+                matches!(metrics.counter("fam"), CounterObservation::Invalid(_)),
+                "{values}"
+            );
+        }
+        for (raw, expected) in [
+            ("0", 0),
+            ("1.0", 1),
+            ("1e3", 1000),
+            ("9007199254740993", 9007199254740993),
+            ("18446744073709551615", u64::MAX),
+            ("1.8446744073709551615e19", u64::MAX),
+        ] {
+            assert_eq!(
+                PrometheusMetrics::parse(&format!("fam {raw}\n")).counter("fam"),
+                CounterObservation::Measured(expected)
+            );
+        }
+        assert_eq!(
+            PrometheusMetrics::parse("fam 0\nfam 3\n").counter("fam"),
+            CounterObservation::Measured(3)
+        );
+        assert_eq!(
+            PrometheusMetrics::default().counter("fam"),
+            CounterObservation::Unobserved
+        );
+        assert_eq!(
+            PrometheusMetrics::parse("gauge -1\ngauge 0.5\n").sum("gauge"),
+            Some(-0.5)
+        );
+    }
+
+    #[test]
+    fn counter_selection_uses_exact_labels_and_optional_timestamp() {
+        let metrics = PrometheusMetrics::parse(
+            r#"fam{status="ran",shard="0",tier="llm"} 3 123456
+fam{tier="llm-extra",status="ran"} -1
+fam{note="tier=\"llm\",status=\"ran\"",status="other"} -1
+fam{tier="llm",status="failed"} 5
+reason{reason="quote\" slash\\ newline\n"} 2
+"#,
+        );
+        assert_eq!(
+            metrics.counter_where("fam", &[("tier", "llm"), ("status", "ran")]),
+            CounterObservation::Measured(3)
+        );
+        assert_eq!(metrics.sum_where("fam", "shard=\"0\""), Some(3.0));
+        assert_eq!(
+            metrics
+                .counter_by_label("reason", "reason")
+                .get("quote\" slash\\ newline\n"),
+            Some(&CounterObservation::Measured(2))
+        );
+        let metrics = PrometheusMetrics::parse(concat!(
+            "\u{2003}",
+            r#"wide{a="1",b="2",c="3",d="4",zone="東京",reason="café } \"group\""} 4"#,
+            "\r\n",
+        ));
+        assert_eq!(
+            metrics.counter_where("wide", &[("zone", "東京"), ("reason", "café } \"group\"")]),
+            CounterObservation::Measured(4)
+        );
+        assert_eq!(
+            metrics.counter_by_label("wide", "reason")["café } \"group\""],
+            CounterObservation::Measured(4)
+        );
+        assert_eq!(
+            metrics.sum_where("wide", r#"reason="café } \"group\""}"#),
+            Some(4.0)
+        );
+        for raw in [
+            r#"wide{reason="matched",b="2",c="3",d="4",e="5",b="6"} 4"#,
+            r#"wide{reason="matched",b="2",c="3",d="4",e="5",f="bad\q"} 4"#,
+        ] {
+            let metrics = PrometheusMetrics::parse(&format!("{raw}\ncontrol{{reason=\"ok\"}} 2"));
+            let invalid = CounterObservation::Invalid(CounterInvalid::Labels);
+            assert_eq!(
+                metrics.counter_where("wide", &[("reason", "matched")]),
+                invalid
+            );
+            assert_eq!(
+                metrics.counter_by_label("wide", "reason"),
+                BTreeMap::from([(String::new(), invalid)])
+            );
+            assert_eq!(metrics.sum("wide"), Some(4.0));
+            assert_eq!(
+                metrics.counter_where("control", &[("reason", "ok")]),
+                CounterObservation::Measured(2)
+            );
+        }
+        for raw in [
+            r#"fam{tier="llm",tier="other"} 0"#,
+            r#"fam{tier="llm} 0"#,
+            r#"fam{tier="llm"}0"#,
+            r#"fam{tier="llm"} nope 123"#,
+        ] {
+            assert!(
+                matches!(
+                    PrometheusMetrics::parse(raw).counter_where("fam", &[("tier", "llm")]),
+                    CounterObservation::Invalid(_)
+                ),
+                "{raw}"
+            );
+        }
+    }
+
+    #[test]
+    fn counter_reason_groups_preserve_invalid_members() {
+        let metrics = PrometheusMetrics::parse("fam{reason=\"bad\",shard=\"0\"} -1\nfam{reason=\"bad\",shard=\"1\"} 1\nfam{reason=\"good\"} 4\nfam{reason=\"fraction\"} 0.5\nfam{reason=\"fraction\"} 0.5\n");
+        let groups = metrics.counter_by_label("fam", "reason");
+        assert!(matches!(groups["bad"], CounterObservation::Invalid(_)));
+        assert!(matches!(groups["fraction"], CounterObservation::Invalid(_)));
+        assert_eq!(groups["good"], CounterObservation::Measured(4));
+    }
 
     const SAMPLE: &str = "\
 # HELP brain_wal_size_bytes Total bytes across the shard's WAL segment files.

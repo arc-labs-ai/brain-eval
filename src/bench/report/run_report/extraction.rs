@@ -95,18 +95,10 @@ pub struct ExtractionHealth {
     #[serde(default)]
     dropped: DropObservation,
     #[serde(default)]
-    dropped_by_reason: BTreeMap<String, u64>,
+    dropped_by_reason: BTreeMap<String, Option<u64>>,
     entities: Option<u64>,
     statements: Option<u64>,
     relations: Option<u64>,
-}
-
-fn count(value: Option<f64>) -> Option<u64> {
-    value
-        .filter(|value| {
-            value.is_finite() && *value >= 0.0 && value.fract() == 0.0 && *value < u64::MAX as f64
-        })
-        .map(|value| value as u64)
 }
 
 fn observed(value: Option<u64>) -> String {
@@ -121,25 +113,35 @@ impl ExtractionHealth {
     #[must_use]
     pub fn from_metrics(metrics: &PrometheusMetrics) -> Self {
         let ran = |tier: &str| {
-            count(metrics.sum_where(Self::TIER_RUNS, &format!("tier=\"{tier}\",status=\"ran\"")))
+            metrics
+                .counter_where(Self::TIER_RUNS, &[("tier", tier), ("status", "ran")])
+                .value()
         };
         let item = |kind: &str| {
-            count(metrics.sum_where(Self::ITEMS_WRITTEN, &format!("item_kind=\"{kind}\"")))
+            metrics
+                .counter_where(Self::ITEMS_WRITTEN, &[("item_kind", kind)])
+                .value()
         };
         Self {
             tier_ran_pattern: ran("pattern"),
             tier_ran_classifier: ran("classifier"),
             tier_ran_llm: ran("llm"),
-            tier_failed: count(metrics.sum_where(Self::TIER_RUNS, "status=\"failed\"")),
+            tier_failed: metrics
+                .counter_where(Self::TIER_RUNS, &[("status", "failed")])
+                .value(),
             dropped: DropObservation::from_families([
-                count(metrics.sum("brain_extractor_apply_dropped_total")),
-                count(metrics.sum("brain_extractor_drops_total")),
-                count(metrics.sum("brain_extractor_schema_filtered_total")),
+                metrics
+                    .counter("brain_extractor_apply_dropped_total")
+                    .value(),
+                metrics.counter("brain_extractor_drops_total").value(),
+                metrics
+                    .counter("brain_extractor_schema_filtered_total")
+                    .value(),
             ]),
             dropped_by_reason: metrics
-                .sum_by_label("brain_extractor_apply_dropped_total", "reason")
+                .counter_by_label("brain_extractor_apply_dropped_total", "reason")
                 .into_iter()
-                .filter_map(|(reason, value)| count(Some(value)).map(|value| (reason, value)))
+                .map(|(reason, value)| (reason, value.value()))
                 .collect(),
             entities: item("entity"),
             statements: item("statement"),
@@ -199,7 +201,7 @@ impl ExtractionHealth {
         let reasons = self
             .dropped_by_reason
             .iter()
-            .map(|(reason, count)| format!("{reason} {count}"))
+            .map(|(reason, count)| format!("{reason} {}", observed(*count)))
             .collect::<Vec<_>>()
             .join(", ");
         Some(format!("apply-pass drop reasons: {reasons} (a subset of the dropped total; enqueue and schema-filter drops carry no reason label)"))
@@ -243,6 +245,47 @@ brain_extractor_apply_dropped_total 0\nbrain_extractor_drops_total 0\nbrain_extr
 brain_extractor_items_written_total{item_kind=\"entity\"} 0\n\
 brain_extractor_items_written_total{item_kind=\"statement\"} 0\n\
 brain_extractor_items_written_total{item_kind=\"relation\"} 0\n"
+    }
+
+    #[test]
+    fn multiseries_invalid_constituents_never_become_measured() {
+        for selector in [
+            "brain_extractor_tier_runs_total{tier=\"pattern\",status=\"ran\"}",
+            "brain_extractor_tier_runs_total{tier=\"classifier\",status=\"ran\"}",
+            "brain_extractor_tier_runs_total{tier=\"llm\",status=\"ran\"}",
+            "brain_extractor_tier_runs_total{tier=\"llm\",status=\"failed\"}",
+            "brain_extractor_apply_dropped_total{reason=\"invalid\"}",
+            "brain_extractor_drops_total",
+            "brain_extractor_schema_filtered_total",
+            "brain_extractor_items_written_total{item_kind=\"entity\"}",
+            "brain_extractor_items_written_total{item_kind=\"statement\"}",
+            "brain_extractor_items_written_total{item_kind=\"relation\"}",
+        ] {
+            for (first, second) in [
+                ("-1", "1"),
+                ("0.5", "0.5"),
+                ("18446744073709551615", "1"),
+                ("not-a-number", "1"),
+            ] {
+                let health = ExtractionHealth::from_metrics(&PrometheusMetrics::parse(&format!(
+                    "{}{selector} {first}\n{selector} {second}\n",
+                    full_zero()
+                )));
+                assert!(!health.complete(), "{selector}: {first}/{second}");
+                assert!(health.caveat().is_some());
+                assert!(health.health_tag().contains("partial"));
+                if selector.contains("apply_dropped") {
+                    assert_eq!(health.dropped_by_reason.get("invalid"), Some(&None));
+                    assert!(health
+                        .drop_reason_note()
+                        .unwrap()
+                        .contains("invalid unobserved"));
+                }
+                let json = serde_json::to_value(&health).unwrap();
+                let restored: ExtractionHealth = serde_json::from_value(json.clone()).unwrap();
+                assert_eq!(serde_json::to_value(restored).unwrap(), json);
+            }
+        }
     }
 
     #[test]
@@ -331,15 +374,12 @@ brain_extractor_items_written_total{item_kind=\"relation\"} 0\n"
             0.5,
             u64::MAX as f64,
         ] {
-            assert_eq!(count(Some(invalid)), None);
             let scrape = format!("brain_extractor_tier_runs_total{{tier=\"pattern\",status=\"ran\"}} {invalid}\nbrain_extractor_apply_dropped_total {invalid}\n");
             let health = ExtractionHealth::from_metrics(&PrometheusMetrics::parse(&scrape));
             assert_eq!(health.tier_ran_pattern, None);
             assert!(matches!(health.dropped, DropObservation::Unobserved));
             assert!(!health.health_tag().contains("=0"));
         }
-        assert_eq!(count(Some(0.0)), Some(0));
-        assert_eq!(count(Some(u64::MAX as f64 - 2048.0)), Some(u64::MAX - 2047));
     }
 
     #[test]

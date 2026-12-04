@@ -35,7 +35,7 @@ pub struct CorpusSelector<'a> {
 /// ([`SpaceManifest::verify_for`]). Each field is here because changing it
 /// changes the haystack while leaving the space ids — and therefore every
 /// published number — looking untouched.
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CorpusFingerprint {
     /// Benchmark id (e.g. `locomo`). Benchmarks derive conversation keys
     /// independently, so two of them can mint the same key for different
@@ -47,8 +47,8 @@ pub struct CorpusFingerprint {
     /// different one addresses a space that exists but is empty, which
     /// reads as "retrieval failed" rather than as a configuration error.
     pub namespace: String,
-    /// SHA-256 over every loaded dataset bundle's path, size and content
-    /// hash. Hashed from the same [`DatasetBundle`] values the report
+    /// Lowercase SHA-256 hex over every loaded dataset bundle's path, size
+    /// and content hash. Hashed from the same [`DatasetBundle`] values the report
     /// publishes in its comparability block, so a mismatch here and a
     /// changed `sha256` there can never disagree.
     pub dataset_sha256: String,
@@ -138,6 +138,51 @@ impl CorpusFingerprint {
     }
 }
 
+fn validate_fingerprint(
+    fingerprint: &CorpusFingerprint,
+    identity: &'static str,
+) -> Result<(), CorpusMismatch> {
+    for (field, value) in [
+        ("benchmark", fingerprint.benchmark.as_str()),
+        ("namespace", fingerprint.namespace.as_str()),
+        ("selector", fingerprint.selector.as_str()),
+    ] {
+        if value.trim().is_empty() {
+            return Err(CorpusMismatch::InvalidIdentity {
+                identity,
+                field,
+                requirement: "must be nonempty",
+            });
+        }
+    }
+    let digest = &fingerprint.dataset_sha256;
+    if digest.len() != 64
+        || !digest
+            .bytes()
+            .all(|byte| matches!(byte, b'0'..=b'9' | b'a'..=b'f'))
+    {
+        return Err(CorpusMismatch::InvalidIdentity {
+            identity,
+            field: "dataset_sha256",
+            requirement: "must be 64 lowercase hexadecimal characters",
+        });
+    }
+    Ok(())
+}
+
+/// Check the recorded fingerprint and its agreement with the manifest benchmark.
+pub fn validate_corpus(manifest: &SpaceManifest) -> Result<(), CorpusMismatch> {
+    validate_fingerprint(&manifest.corpus, "recorded corpus")?;
+    if manifest.benchmark != manifest.corpus.benchmark {
+        return Err(CorpusMismatch::InvalidIdentity {
+            identity: "manifest",
+            field: "benchmark",
+            requirement: "must match corpus.benchmark",
+        });
+    }
+    Ok(())
+}
+
 impl SpaceManifest {
     /// Whether this manifest's corpus is the one `want` describes.
     ///
@@ -148,14 +193,12 @@ impl SpaceManifest {
     ///
     /// # Errors
     ///
-    /// [`CorpusMismatch`] naming the first field that differs, or
-    /// [`CorpusMismatch::Unfingerprinted`] when the manifest records no
-    /// fingerprint at all.
+    /// [`CorpusMismatch`] naming an invalid identity field or the first
+    /// field that differs between the recorded and requested fingerprints.
     pub fn verify_for(&self, want: &CorpusFingerprint) -> Result<(), CorpusMismatch> {
-        let have = self
-            .corpus
-            .as_ref()
-            .ok_or(CorpusMismatch::Unfingerprinted)?;
+        validate_corpus(self)?;
+        validate_fingerprint(want, "requested corpus")?;
+        let have = &self.corpus;
         let changed =
             |field, recorded: &dyn std::fmt::Display, requested: &dyn std::fmt::Display| {
                 CorpusMismatch::Changed {
@@ -340,7 +383,7 @@ mod tests {
             199,
             1,
         );
-        let m = SpaceManifest::new("locomo", "127.0.0.1:9090").with_corpus(one);
+        let m = SpaceManifest::new("127.0.0.1:9090", one);
         assert!(matches!(
             m.verify_for(&fingerprint()).unwrap_err(),
             CorpusMismatch::Changed {
@@ -353,6 +396,39 @@ mod tests {
     #[test]
     fn a_matching_corpus_verifies() {
         assert_eq!(manifest().verify_for(&fingerprint()), Ok(()));
+    }
+
+    #[test]
+    fn matching_selected_corpus_with_no_instances_or_bundles_verifies() {
+        let selected = CorpusFingerprint::new(
+            "beam",
+            "eval",
+            &[],
+            &CorpusSelector {
+                max_questions: Some(0),
+                only_conversation: Some("conv;questions=3"),
+                ..CorpusSelector::default()
+            },
+            0,
+            1,
+        );
+        let m = SpaceManifest::new("127.0.0.1:9090", selected.clone());
+        assert_eq!(m.benchmark, "beam");
+        assert_eq!(m.verify_for(&selected), Ok(()));
+    }
+
+    #[test]
+    fn an_invalid_requested_fingerprint_is_refused_before_comparison() {
+        let mut want = fingerprint();
+        want.selector.clear();
+        assert!(matches!(
+            manifest().verify_for(&want).unwrap_err(),
+            CorpusMismatch::InvalidIdentity {
+                identity: "requested corpus",
+                field: "selector",
+                ..
+            }
+        ));
     }
 
     /// The headline case: same benchmark, same questions, different dataset
@@ -422,7 +498,7 @@ mod tests {
             32,
             1,
         );
-        let m = SpaceManifest::new("locomo", "127.0.0.1:9090").with_corpus(filtered);
+        let m = SpaceManifest::new("127.0.0.1:9090", filtered);
         let err = m.verify_for(&fingerprint()).unwrap_err();
         assert!(
             matches!(
@@ -446,7 +522,7 @@ mod tests {
             199,
             3,
         );
-        let m = SpaceManifest::new("locomo", "127.0.0.1:9090").with_corpus(doubled);
+        let m = SpaceManifest::new("127.0.0.1:9090", doubled);
         assert!(matches!(
             m.verify_for(&fingerprint()).unwrap_err(),
             CorpusMismatch::Changed {
@@ -456,15 +532,10 @@ mod tests {
         ));
     }
 
-    /// A manifest from before fingerprinting cannot be waved through: the
-    /// absence of evidence is the defect being fixed.
     #[test]
-    fn a_legacy_manifest_without_a_fingerprint_is_refused() {
-        let mut m = SpaceManifest::new("locomo", "127.0.0.1:9090");
-        m.record("conv-26", [7u8; 16]);
-        assert_eq!(
-            m.verify_for(&fingerprint()).unwrap_err(),
-            CorpusMismatch::Unfingerprinted
-        );
+    fn a_missing_fingerprint_is_refused_before_reuse_verification() {
+        let mut value = serde_json::to_value(manifest()).unwrap();
+        value.as_object_mut().unwrap().remove("corpus");
+        assert!(serde_json::from_value::<SpaceManifest>(value).is_err());
     }
 }

@@ -23,12 +23,12 @@ pub fn fingerprint() -> CorpusFingerprint {
 }
 
 pub fn manifest() -> SpaceManifest {
-    let mut m = SpaceManifest::new("locomo", "127.0.0.1:9090").with_corpus(fingerprint());
+    let mut m = SpaceManifest::new("127.0.0.1:9090", fingerprint());
     m.record("conv-26", [7u8; 16]);
     m
 }
 
-/// Owned task-scratch directory, including persistent lock sidecars.
+/// Owned task-scratch directory, including reserved publication artifacts.
 pub struct FixturePath {
     path: std::path::PathBuf,
 }

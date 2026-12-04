@@ -14,6 +14,9 @@ use crate::bench::score::metrics::SignalMetric;
 #[derive(Debug, thiserror::Error)]
 #[non_exhaustive]
 pub enum EvalError {
+    /// Filesystem or execution failure with its original typed cause.
+    #[error("I/O error: {0}")]
+    Io(#[from] std::io::Error),
     /// The dataset file or directory was not found.
     #[error("dataset file not found: {path}")]
     DatasetNotFound {

@@ -672,6 +672,48 @@ mod write_path_caveat_tests {
     /// The smallest report that renders: a read-only run with nothing to say
     /// about the write path, which each test then gives one fact to.
     #[test]
+    fn extraction_availability_rejects_invalid_multiseries() {
+        let controls = r#"brain_extractor_tier_runs_total{tier="pattern",status="ran"} 0
+brain_extractor_tier_runs_total{tier="classifier",status="ran"} 0
+brain_extractor_tier_runs_total{tier="llm",status="ran"} 0
+brain_extractor_tier_runs_total{tier="llm",status="failed"} 0
+brain_extractor_apply_dropped_total 0
+brain_extractor_drops_total 0
+brain_extractor_schema_filtered_total 0
+brain_extractor_items_written_total{item_kind="entity"} 0
+brain_extractor_items_written_total{item_kind="statement"} 0
+brain_extractor_items_written_total{item_kind="relation"} 0
+"#;
+        for (index, selector) in [
+            "brain_extractor_drops_total",
+            "brain_extractor_tier_runs_total{tier=\"llm\",status=\"failed\"}",
+            "brain_extractor_items_written_total{item_kind=\"entity\"}",
+            "brain_extractor_apply_dropped_total{reason=\"<invalid>&\"}",
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            for (pair, (first, second)) in [("-1", "1"), ("0.5", "0.5")].into_iter().enumerate() {
+                let scrape = format!("{controls}{selector} {first}\n{selector} {second}\n");
+                let health = ExtractionHealth::from_metrics(
+                    &crate::client::metrics::PrometheusMetrics::parse(&scrape),
+                );
+                let report = sample_report()
+                    .with_extraction(Some(health))
+                    .expect("raw invalid-series fixture");
+                let output = render(&report, &format!("invalid-series-{index}-{pair}"));
+                assert!(
+                    output.contains("partially observed"),
+                    "case {index}/{pair}: {output}"
+                );
+                if index == 3 {
+                    assert!(output.contains("<invalid>& unobserved"), "{output}");
+                }
+            }
+        }
+    }
+
+    #[test]
     fn extraction_availability_is_not_promoted_to_zero() {
         for (index, (scrape, expected)) in [
             ("", Some("unknown")),
