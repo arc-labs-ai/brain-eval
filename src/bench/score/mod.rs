@@ -1,7 +1,7 @@
 //! Scoring layer — judges, metric shapes, and aggregation.
 //!
 //! - [`judge`]          — heuristic answer judge (always available).
-//! - [`judge_prompt`]   — pinned judge prompts + version/temperature.
+//! - [`judge_prompt`]   — pinned judge prompts and version.
 //! - [`llm_judge`]       — LLM-as-judge (behind the `live-llm` feature).
 //! - [`meta_judge`]      — meta-evaluation of a judge against a gold set.
 //! - [`metrics`]         — aggregate `EvalMetrics` + `compute_full_metrics`.

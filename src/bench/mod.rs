@@ -82,6 +82,15 @@ mod grading {
             }
         }
 
+        /// Explicit sampling temperature sent by the active judge.
+        pub fn request_temperature(&self) -> Option<f64> {
+            match self {
+                Self::Heuristic => None,
+                #[cfg(feature = "live-llm")]
+                Self::Llm(judge) => judge.request_temperature(),
+            }
+        }
+
         /// Grade one answer against the gold.
         pub async fn grade(
             &self,

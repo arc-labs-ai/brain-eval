@@ -6,9 +6,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use serde::{Deserialize, Serialize};
 
 use crate::bench::config::{IngestWaitMode, PipelineCodeProvenance, RepeatScope};
-use crate::bench::score::judge_prompt::{
-    judge_prompt_sha256, JUDGE_PROMPT_VERSION, JUDGE_TEMPERATURE,
-};
+use crate::bench::score::judge_prompt::{judge_prompt_sha256, JUDGE_PROMPT_VERSION};
 use crate::bench::score::metrics::SignalMetric;
 
 use super::assembly::{self, AssemblyRefusal};
@@ -43,9 +41,9 @@ pub struct BenchmarkMeta {
     /// prompt edit (even one that forgets to bump the version) is
     /// detectable by hash mismatch across runs.
     pub judge_prompt_sha256: String,
-    /// Judge sampling temperature (0 = deterministic). Recorded so a run
-    /// can't quietly turn up sampling and claim the same methodology.
-    pub judge_temperature: f64,
+    /// Explicit judge sampling temperature, if recorded.
+    #[serde(default)]
+    pub judge_temperature: Option<f64>,
     /// How many questions the LLM judge silently graded with the heuristic
     /// fallback (failed call / unparseable reply). Non-zero means the run
     /// is NOT fully LLM-judged even when `judge_type` says `llm:...`.
@@ -250,6 +248,26 @@ impl BenchmarkMeta {
         judge_type: &str,
         instance_count: usize,
     ) -> Self {
+        Self::new_with_judge_temperature(
+            benchmark_id,
+            benchmark_name,
+            benchmark_url,
+            judge_type,
+            instance_count,
+            None,
+        )
+    }
+
+    /// Build fresh metadata with the active judge's explicit sampling temperature.
+    #[must_use]
+    pub fn new_with_judge_temperature(
+        benchmark_id: &str,
+        benchmark_name: &str,
+        benchmark_url: &str,
+        judge_type: &str,
+        instance_count: usize,
+        judge_temperature: Option<f64>,
+    ) -> Self {
         let run_started_unix_nanos = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .map_or(0, |d| d.as_nanos());
@@ -269,7 +287,7 @@ impl BenchmarkMeta {
             judge_model,
             judge_prompt_version: JUDGE_PROMPT_VERSION.to_owned(),
             judge_prompt_sha256: judge_prompt_sha256(),
-            judge_temperature: JUDGE_TEMPERATURE,
+            judge_temperature,
             judge_heuristic_fallbacks: 0,
             judge_token_total: None,
             corpus_caveats: Vec::new(),

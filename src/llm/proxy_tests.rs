@@ -200,6 +200,10 @@ async fn provider_overrides_route_structured_requests() {
         .unwrap();
         assert_eq!(request.start_line, format!("POST {path} HTTP/1.1\r\n"));
         assert_auth(&request, model, key);
+        assert_eq!(
+            client.request_temperature(),
+            request.body.get("temperature").and_then(Value::as_f64)
+        );
         if model == OPENAI_MODEL {
             assert_eq!(
                 request.body,

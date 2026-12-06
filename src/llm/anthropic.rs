@@ -9,6 +9,9 @@ use super::{parse_err, CallError, LlmClient};
 /// Tool name used to force structured output on Anthropic.
 const JSON_TOOL: &str = "emit_json";
 
+/// Sampling temperature sent as a JSON integer in every Anthropic request.
+pub const REQUEST_TEMPERATURE: u8 = 0;
+
 pub async fn call_anthropic(
     client: &LlmClient,
     prompt: &str,
@@ -18,8 +21,7 @@ pub async fn call_anthropic(
     let mut body = serde_json::json!({
         "model": client.binding.model.model(),
         "max_tokens": max_tokens,
-        // Deterministic grading/synthesis for reproducible eval numbers.
-        "temperature": 0,
+        "temperature": REQUEST_TEMPERATURE,
         "messages": [{ "role": "user", "content": prompt }],
     });
     if let Some(schema) = json_mode {

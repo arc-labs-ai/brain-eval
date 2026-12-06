@@ -143,6 +143,12 @@ impl LlmJudge {
         format!("llm:{}@{JUDGE_PROMPT_VERSION}", self.client.describe())
     }
 
+    /// Explicit sampling temperature sent by the judge's transport.
+    #[must_use]
+    pub fn request_temperature(&self) -> Option<f64> {
+        self.client.request_temperature()
+    }
+
     /// Grade one answer. Falls back to the heuristic judge on a failed call
     /// or an unparseable reply.
     pub async fn judge(

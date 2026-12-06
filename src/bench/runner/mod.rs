@@ -207,6 +207,23 @@ struct Scoring {
 }
 
 impl Scoring {
+    fn benchmark_meta(
+        &self,
+        benchmark_id: &str,
+        benchmark_name: &str,
+        benchmark_url: &str,
+        instance_count: usize,
+    ) -> BenchmarkMeta {
+        BenchmarkMeta::new_with_judge_temperature(
+            benchmark_id,
+            benchmark_name,
+            benchmark_url,
+            &self.judge.describe(),
+            instance_count,
+            self.judge.request_temperature(),
+        )
+    }
+
     fn from_env() -> Result<Self, LlmClientConfigError> {
         Ok(Self {
             judge: Judge::from_env()?,
@@ -240,6 +257,115 @@ impl Scoring {
             judge: self.judge.for_pass(),
             synth: self.synth.for_pass(),
         }
+    }
+}
+
+#[cfg(test)]
+mod judge_temperature_tests {
+    use super::*;
+    use crate::bench::config::DelegatedRunSettings;
+    use crate::bench::report::format::{html::HtmlReporter, text::TextReporter, Reporter};
+    #[cfg(feature = "live-llm")]
+    use crate::llm::{ValidatedModel, DEFAULT_OPENAI_MODEL};
+
+    #[test]
+    fn report_temperature_follows_the_configured_judge() {
+        assert_report_temperature(None, "heuristic", None, "not set");
+
+        #[cfg(feature = "live-llm")]
+        for (model, judge_model, expected, display) in [
+            (DEFAULT_OPENAI_MODEL, "openai:gpt-6.2-sol", None, "not set"),
+            (
+                "claude-sonnet-4-6",
+                "anthropic:claude-sonnet-4-6",
+                Some(0.0),
+                "0",
+            ),
+        ] {
+            let binding = ProviderBinding::new(
+                ValidatedModel::parse(model).unwrap(),
+                "http://127.0.0.1:1/v1",
+                "synthetic-provider-key",
+            )
+            .unwrap();
+            assert_report_temperature(Some(&binding), judge_model, expected, display);
+        }
+    }
+
+    fn assert_report_temperature(
+        binding: Option<&ProviderBinding>,
+        judge_model: &str,
+        expected: Option<f64>,
+        display: &str,
+    ) {
+        let scoring = Scoring::from_bindings(binding, None).unwrap();
+        let meta = scoring.benchmark_meta("synthetic", "Synthetic", "", 0);
+        assert_eq!(meta.judge_model, judge_model);
+        let summary = BenchmarkReport::build(
+            meta,
+            compute_full_metrics(&[], &[]),
+            Vec::new(),
+            Vec::new(),
+            Vec::new(),
+        )
+        .unwrap();
+        let settings = DelegatedRunSettings::new(None, None, 1, RepeatScope::Read, 0.0).unwrap();
+        let config = DelegatedRunConfig::new(
+            "127.0.0.1:1".parse().unwrap(),
+            "synthetic".to_owned(),
+            settings,
+        );
+        let run = RunReport::new(
+            RunMetadata::from_parts(&summary.meta, config.as_run_config(), RunMode::Ingest, 0),
+            WriteReport::default(),
+            ReadReport::default(),
+            summary.metrics.clone(),
+            Vec::new(),
+        );
+        let mut summary_json = serde_json::to_value(&summary).unwrap();
+        let mut run_json = serde_json::to_value(&run).unwrap();
+        let expected_json = serde_json::json!(expected);
+        assert_eq!(run_json["schema_version"], 3);
+        assert_eq!(
+            summary_json["meta"]
+                .as_object_mut()
+                .unwrap()
+                .remove("judge_temperature"),
+            Some(expected_json.clone())
+        );
+        assert_eq!(
+            run_json["run"]
+                .as_object_mut()
+                .unwrap()
+                .remove("judge_temperature"),
+            Some(expected_json)
+        );
+        let summary_without_temperature: BenchmarkReport =
+            serde_json::from_value(summary_json).unwrap();
+        let run_without_temperature: RunReport = serde_json::from_value(run_json).unwrap();
+        assert_eq!(summary_without_temperature.meta.judge_temperature, None);
+        assert_eq!(run_without_temperature.run.judge_temperature, None);
+
+        let path = std::env::temp_dir().join(format!(
+            "brain-eval-judge-temperature-{}",
+            std::process::id()
+        ));
+        TextReporter.write(&summary, &path).unwrap();
+        let text = std::fs::read_to_string(&path).unwrap();
+        HtmlReporter.write(&summary, &path).unwrap();
+        let html = std::fs::read_to_string(&path).unwrap();
+        HtmlReporter.write_complete(&summary, &run, &path).unwrap();
+        let complete = std::fs::read_to_string(&path).unwrap();
+        std::fs::remove_file(path).unwrap();
+
+        let text_temperature = format!(", temp {display})");
+        assert!(text
+            .lines()
+            .any(|line| line.starts_with("judge prompt:") && line.ends_with(&text_temperature)));
+        let html_temperature = format!(", temp {display})</span>");
+        assert!(html.contains(&html_temperature));
+        assert!(complete.contains(&html_temperature));
+        assert!(complete.contains(&format!("<dt>Judge temperature</dt><dd>{display}</dd>")));
     }
 }
 
@@ -621,38 +747,37 @@ impl EvalRunner {
             IngestWaitMode::Ack => WaitMode::Ack,
         };
 
-        // Reflects the judge that actually ran, not just the feature —
-        // `live-llm` with no API key still scores on the heuristic.
-        let judge_type = scoring.judge.describe();
-        let mut meta = BenchmarkMeta::new(
+        let meta = scoring.benchmark_meta(
             benchmark.id(),
             benchmark.display_name(),
             benchmark.url(),
-            &judge_type,
             instances.len(),
-        )
-        .with_signal_metric(benchmark.signal_metric())
-        .map_err(|error| EvalError::Pipeline(format!("raw report assembly refused: {error}")))?
-        .with_concurrency(concurrency)
-        .map_err(|error| EvalError::Pipeline(format!("raw report assembly refused: {error}")))?
-        .with_full_instance_count(dataset.full_count())
-        .map_err(|error| EvalError::Pipeline(format!("raw report assembly refused: {error}")))?
-        .with_max_questions(self.config.max_questions)
-        .map_err(|error| EvalError::Pipeline(format!("raw report assembly refused: {error}")))?
-        .with_repeat_and_top_k(self.config.repetitions, self.config.max_results)
-        .map_err(|error| EvalError::Pipeline(format!("raw report assembly refused: {error}")))?
-        .with_retrieval_only(self.config.retrieval_only)
-        .map_err(|error| EvalError::Pipeline(format!("raw report assembly refused: {error}")))?
-        .with_repeat_scope(self.config.repeat_scope)
-        .map_err(|error| EvalError::Pipeline(format!("raw report assembly refused: {error}")))?
-        .with_ingest_wait(ingest_wait)
-        .map_err(|error| EvalError::Pipeline(format!("raw report assembly refused: {error}")))?
-        .with_corpus_provenance(
-            pipeline_code_provenance(),
-            question_counts(instances, benchmark),
-            dataset.bundles.clone(),
-        )
-        .map_err(|error| EvalError::Pipeline(format!("raw report assembly refused: {error}")))?;
+        );
+        let mut meta = meta
+            .with_signal_metric(benchmark.signal_metric())
+            .map_err(|error| EvalError::Pipeline(format!("raw report assembly refused: {error}")))?
+            .with_concurrency(concurrency)
+            .map_err(|error| EvalError::Pipeline(format!("raw report assembly refused: {error}")))?
+            .with_full_instance_count(dataset.full_count())
+            .map_err(|error| EvalError::Pipeline(format!("raw report assembly refused: {error}")))?
+            .with_max_questions(self.config.max_questions)
+            .map_err(|error| EvalError::Pipeline(format!("raw report assembly refused: {error}")))?
+            .with_repeat_and_top_k(self.config.repetitions, self.config.max_results)
+            .map_err(|error| EvalError::Pipeline(format!("raw report assembly refused: {error}")))?
+            .with_retrieval_only(self.config.retrieval_only)
+            .map_err(|error| EvalError::Pipeline(format!("raw report assembly refused: {error}")))?
+            .with_repeat_scope(self.config.repeat_scope)
+            .map_err(|error| EvalError::Pipeline(format!("raw report assembly refused: {error}")))?
+            .with_ingest_wait(ingest_wait)
+            .map_err(|error| EvalError::Pipeline(format!("raw report assembly refused: {error}")))?
+            .with_corpus_provenance(
+                pipeline_code_provenance(),
+                question_counts(instances, benchmark),
+                dataset.bundles.clone(),
+            )
+            .map_err(|error| {
+                EvalError::Pipeline(format!("raw report assembly refused: {error}"))
+            })?;
 
         // Identity of the corpus THIS run's inputs describe. Computed from
         // the same `DatasetBundle` values the report publishes, so the

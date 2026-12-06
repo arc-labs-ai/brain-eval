@@ -1,5 +1,5 @@
 //! Pinned judge prompts — the exact templates the LLM judge renders,
-//! plus the version + temperature recorded in every report.
+//! plus the prompt version recorded in every report.
 //!
 //! These live in their own always-compiled module (not behind
 //! `live-llm`) because the report's [`crate::bench::report::shape::BenchmarkMeta`]
@@ -25,13 +25,6 @@ use crate::bench::core::instance::QuestionType;
 /// (temporal off-by-one, knowledge-update latest-value, strict all-present
 /// lists, gold-routed abstention) are spliced in by question category.
 pub const JUDGE_PROMPT_VERSION: &str = "v3";
-
-/// Grading temperature recorded in the report for transparency. This value
-/// is advisory: the judge does not thread it through to the API — the
-/// [`crate::llm::LlmClient`] pins temperature 0 on every call, so verdicts
-/// are deterministic regardless of what this constant says. Keep it at 0 so
-/// the recorded value matches the client's pinned behavior.
-pub const JUDGE_TEMPERATURE: f64 = 0.0;
 
 /// Verdict prompt: grade a system answer against the reference. Binary,
 /// category-aware, structured-JSON. The model reasons BEFORE it decides so

@@ -50,7 +50,8 @@ pub use write::{ConversationWrite, WriteReport};
 ///   per-retrieved-memory [`RetrievedMemory::graph`], and a conversation-wide
 ///   [`ConversationWrite::memory_extractions`] graph export. All additive and optional, so
 ///   a v1 consumer keeps deserializing.
-pub const RUN_REPORT_SCHEMA_VERSION: u32 = 2;
+/// - **v3** — `run.judge_temperature` allows null when no explicit value is recorded.
+pub const RUN_REPORT_SCHEMA_VERSION: u32 = 3;
 
 /// The exhaustive per-run artifact. Serialized to `*.run.json`.
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -159,8 +160,9 @@ pub struct RunMetadata {
     pub judge_prompt_version: String,
     /// Hex sha256 of the rendered judge templates.
     pub judge_prompt_sha256: String,
-    /// Judge sampling temperature.
-    pub judge_temperature: f64,
+    /// Explicit judge sampling temperature, if recorded.
+    #[serde(default)]
+    pub judge_temperature: Option<f64>,
     /// How many questions fell back to the heuristic grader.
     pub judge_heuristic_fallbacks: usize,
     /// Build identifier reported by the measured Brain server.
@@ -281,8 +283,8 @@ mod tests {
     use super::{RunMode, RUN_REPORT_SCHEMA_VERSION};
 
     #[test]
-    fn schema_version_is_two() {
-        assert_eq!(RUN_REPORT_SCHEMA_VERSION, 2);
+    fn schema_version_is_three() {
+        assert_eq!(RUN_REPORT_SCHEMA_VERSION, 3);
     }
 
     #[test]

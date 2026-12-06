@@ -4,6 +4,7 @@
 use std::fs::File;
 use std::io::Write;
 
+use crate::bench::report::format::format_judge_temperature;
 use crate::bench::report::shape::BenchmarkReport;
 
 pub fn meta_block(f: &mut File, report: &BenchmarkReport) -> std::io::Result<()> {
@@ -35,7 +36,7 @@ pub fn meta_block(f: &mut File, report: &BenchmarkReport) -> std::io::Result<()>
         "judge prompt: {} (sha256 {}, temp {})",
         report.meta.judge_prompt_version,
         &report.meta.judge_prompt_sha256[..report.meta.judge_prompt_sha256.len().min(12)],
-        report.meta.judge_temperature,
+        format_judge_temperature(report.meta.judge_temperature),
     )?;
     writeln!(f, "instances   : {}", report.meta.instance_count)?;
     writeln!(f, "server      : {}", report.meta.server_version)?;

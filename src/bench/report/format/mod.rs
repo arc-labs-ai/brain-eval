@@ -18,6 +18,25 @@ pub mod json;
 pub mod run_json;
 pub mod text;
 
+fn format_judge_temperature(temperature: Option<f64>) -> String {
+    match temperature {
+        Some(value) => value.to_string(),
+        None => "not set".to_owned(),
+    }
+}
+
+#[cfg(test)]
+mod judge_temperature_tests {
+    use super::format_judge_temperature;
+
+    #[test]
+    fn formats_recorded_and_absent_judge_temperature() {
+        assert_eq!(format_judge_temperature(Some(0.0)), "0");
+        assert_eq!(format_judge_temperature(Some(0.25)), "0.25");
+        assert_eq!(format_judge_temperature(None), "not set");
+    }
+}
+
 /// Trait every reporter implements. Stateless.
 pub trait Reporter {
     /// Write `report` to `path`. Caller pre-creates the parent dir.

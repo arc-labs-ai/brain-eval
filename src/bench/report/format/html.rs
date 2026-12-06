@@ -12,7 +12,7 @@ use std::fs::File;
 use std::io::{BufWriter, Write};
 use std::path::Path;
 
-use super::{esc, Reporter};
+use super::{esc, format_judge_temperature, Reporter};
 use crate::bench::config::RepeatScope;
 use crate::bench::core::outcome::{AnswerKind, Verdict};
 use crate::bench::report::format::honesty::{
@@ -748,7 +748,7 @@ fn render_prefix(report: &BenchmarkReport) -> String {
             "{} ({}…, temp {})",
             meta.judge_prompt_version,
             &meta.judge_prompt_sha256[..meta.judge_prompt_sha256.len().min(12)],
-            meta.judge_temperature
+            format_judge_temperature(meta.judge_temperature)
         )),
     );
     meta_item(&mut h, "instances", &meta.instance_count.to_string());

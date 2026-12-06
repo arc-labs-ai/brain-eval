@@ -4,6 +4,7 @@ use std::fmt;
 use std::io::{self, Write};
 
 use crate::bench::core::outcome::{AnswerKind, QuestionResult};
+use crate::bench::report::format::format_judge_temperature;
 use crate::bench::report::run_report::{
     ConversationWrite, MemoryGraph, MemoryLifecycle, MemoryLifecycleStage, QuestionRecord, RunMode,
     RunReport,
@@ -62,7 +63,11 @@ fn write_methodology<W: Write>(report: &RunReport, out: &mut W) -> io::Result<()
     field(out, "Retrieval only", &run.retrieval_only.to_string())?;
     field(out, "Judge prompt version", &run.judge_prompt_version)?;
     field(out, "Judge prompt SHA-256", &run.judge_prompt_sha256)?;
-    field(out, "Judge temperature", &run.judge_temperature.to_string())?;
+    field(
+        out,
+        "Judge temperature",
+        &format_judge_temperature(run.judge_temperature),
+    )?;
     field(
         out,
         "Heuristic judge fallbacks",

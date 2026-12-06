@@ -665,6 +665,14 @@ pub fn test_report() -> BenchmarkReport {
 
 #[cfg(test)]
 pub fn test_report_with_signal(context_supported: Option<bool>) -> BenchmarkReport {
+    test_report_with_judge_temperature(context_supported, None)
+}
+
+#[cfg(test)]
+fn test_report_with_judge_temperature(
+    context_supported: Option<bool>,
+    judge_temperature: Option<f64>,
+) -> BenchmarkReport {
     use super::task_completeness;
     use crate::bench::core::{
         instance::QuestionType,
@@ -698,12 +706,19 @@ pub fn test_report_with_signal(context_supported: Option<bool>) -> BenchmarkRepo
         write_deduplicated: 0,
     };
     let results = vec![result];
-    let meta = BenchmarkMeta::new("fixture", "Fixture", "", "llm:fixture", 1)
-        .repetition_fixture(RepeatScope::Full, 1)
-        .with_server_version(Some("fixture-build".to_owned()))
-        .expect("known fixture handshake")
-        .with_task_completeness(task_completeness(&["q1".to_owned()], &results))
-        .expect("raw fixture assembly");
+    let meta = BenchmarkMeta::new_with_judge_temperature(
+        "fixture",
+        "Fixture",
+        "",
+        "llm:fixture",
+        1,
+        judge_temperature,
+    )
+    .repetition_fixture(RepeatScope::Full, 1)
+    .with_server_version(Some("fixture-build".to_owned()))
+    .expect("known fixture handshake")
+    .with_task_completeness(task_completeness(&["q1".to_owned()], &results))
+    .expect("raw fixture assembly");
     BenchmarkReport::build(
         meta,
         compute_full_metrics(&results, &[]),
@@ -817,6 +832,27 @@ mod tests {
             validate(&first, &[], 0.0, RepeatScope::Read),
             Err(RepeatedReportError::IncompatibleRun { run_index: 1, .. })
         ));
+    }
+
+    #[test]
+    fn judge_temperature_is_part_of_repetition_identity() {
+        let absent = test_report_with_judge_temperature(Some(true), None);
+        let zero = test_report_with_judge_temperature(Some(true), Some(0.0));
+
+        for (first, later) in [(&absent, &zero), (&zero, &absent)] {
+            assert!(matches!(
+                validate(first, std::slice::from_ref(later), 0.0, RepeatScope::Full),
+                Err(RepeatedReportError::IncompatibleRun {
+                    run_index: 2,
+                    field: "judge protocol",
+                })
+            ));
+        }
+
+        for (first, temperature) in [(&absent, None), (&zero, Some(0.0))] {
+            let later = test_report_with_judge_temperature(Some(true), temperature);
+            assert!(validate(first, &[later], 0.0, RepeatScope::Full).is_ok());
+        }
     }
 
     #[test]

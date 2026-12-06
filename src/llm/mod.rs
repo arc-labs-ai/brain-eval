@@ -244,6 +244,15 @@ impl LlmClient {
         format!("{}:{}", model.provider().kind(), model.model())
     }
 
+    /// Explicit sampling temperature sent by the configured transport.
+    #[must_use]
+    pub fn request_temperature(&self) -> Option<f64> {
+        match self.binding.model.provider() {
+            ProviderDialect::Anthropic => Some(f64::from(anthropic::REQUEST_TEMPERATURE)),
+            ProviderDialect::OpenAi => None,
+        }
+    }
+
     async fn response_text(&self, request: reqwest::RequestBuilder) -> Result<String, CallError> {
         let response = request.send().await.map_err(net_err)?;
         let status = response.status();
