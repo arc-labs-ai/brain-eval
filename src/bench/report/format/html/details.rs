@@ -1465,7 +1465,9 @@ mod tests {
     #[test]
     fn detailed_report_embeds_all_sections_safely_without_external_resources() {
         let base = report();
+        assert_eq!(base.run.judge_temperature, Some(0.0));
         let html = production_page(&base, "absent");
+        assert!(html.contains("<dt>Judge temperature</dt><dd>0</dd>"));
         assert!(html.contains("id=\"audit-run\""));
         assert!(html.contains("Run report schema version: 2"));
         assert!(html.contains("id=\"audit-write\""));

@@ -264,7 +264,10 @@ impl Scoring {
 mod judge_temperature_tests {
     use super::*;
     use crate::bench::config::DelegatedRunSettings;
-    use crate::bench::report::format::{html::HtmlReporter, text::TextReporter, Reporter};
+    use crate::bench::report::format::{
+        html::HtmlReporter, json::JsonReporter, run_json::JsonRunReporter, text::TextReporter,
+        Reporter,
+    };
     #[cfg(feature = "live-llm")]
     use crate::llm::{ValidatedModel, DEFAULT_OPENAI_MODEL};
 
@@ -322,8 +325,22 @@ mod judge_temperature_tests {
             summary.metrics.clone(),
             Vec::new(),
         );
-        let mut summary_json = serde_json::to_value(&summary).unwrap();
-        let mut run_json = serde_json::to_value(&run).unwrap();
+        let path = std::env::temp_dir().join(format!(
+            "brain-eval-judge-temperature-{}",
+            std::process::id()
+        ));
+        JsonReporter.write(&summary, &path).unwrap();
+        let summary_bytes = std::fs::read(&path).unwrap();
+        let loaded_summary: BenchmarkReport = serde_json::from_slice(&summary_bytes).unwrap();
+        assert_eq!(loaded_summary.meta.judge_temperature, expected);
+
+        JsonRunReporter.write(&run, &path).unwrap();
+        let run_bytes = std::fs::read(&path).unwrap();
+        let loaded_run: RunReport = serde_json::from_slice(&run_bytes).unwrap();
+        assert_eq!(loaded_run.run.judge_temperature, expected);
+
+        let mut summary_json: serde_json::Value = serde_json::from_slice(&summary_bytes).unwrap();
+        let mut run_json: serde_json::Value = serde_json::from_slice(&run_bytes).unwrap();
         let expected_json = serde_json::json!(expected);
         assert_eq!(run_json["schema_version"], 3);
         assert_eq!(
@@ -346,10 +363,6 @@ mod judge_temperature_tests {
         assert_eq!(summary_without_temperature.meta.judge_temperature, None);
         assert_eq!(run_without_temperature.run.judge_temperature, None);
 
-        let path = std::env::temp_dir().join(format!(
-            "brain-eval-judge-temperature-{}",
-            std::process::id()
-        ));
         TextReporter.write(&summary, &path).unwrap();
         let text = std::fs::read_to_string(&path).unwrap();
         HtmlReporter.write(&summary, &path).unwrap();
