@@ -15,6 +15,7 @@ use tokio::sync::Mutex;
 use tracing::warn;
 use uuid::Uuid;
 
+use crate::bench::config::EvalArm;
 use crate::bench::report::run_report::QuestionRecord;
 use crate::bench::report::shape::BenchmarkMeta;
 
@@ -41,6 +42,7 @@ enum Change<'a> {
         repetitions: usize,
         mode: &'static str,
         list_only: bool,
+        progress_arm: Option<EvalArm>,
         question_ids: &'a [String],
     },
     State {
@@ -50,6 +52,8 @@ enum Change<'a> {
     Terminal {
         index: usize,
         state: ProgressState,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        arm: Option<EvalArm>,
         record: &'a QuestionRecord,
     },
 }
@@ -72,6 +76,7 @@ enum ConsoleChange<'a> {
         repetitions: usize,
         mode: &'static str,
         list_only: bool,
+        progress_arm: Option<EvalArm>,
         events_path: std::borrow::Cow<'a, str>,
         partial_path: std::borrow::Cow<'a, str>,
     },
@@ -82,6 +87,8 @@ enum ConsoleChange<'a> {
     Terminal {
         index: usize,
         state: ProgressState,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        arm: Option<EvalArm>,
     },
 }
 
@@ -204,6 +211,7 @@ impl PublicationWarning {
 
 struct Owner {
     model: Model,
+    progress_arm: Option<EvalArm>,
     run_id: Uuid,
     seq: u64,
     events: Sink,
@@ -280,6 +288,7 @@ impl Owner {
                 repetitions,
                 mode,
                 list_only,
+                progress_arm: self.progress_arm,
                 question_ids: self.model.question_ids(),
             },
         };
@@ -296,6 +305,7 @@ impl Owner {
                 repetitions,
                 mode,
                 list_only,
+                progress_arm: self.progress_arm,
                 events_path: self.events.path.to_string_lossy(),
                 partial_path: self.partial.path.to_string_lossy(),
             },
@@ -308,13 +318,19 @@ impl Owner {
         );
     }
 
-    fn publish(&mut self, index: usize, state: ProgressState, record: Option<&QuestionRecord>) {
+    fn publish(
+        &mut self,
+        index: usize,
+        state: ProgressState,
+        record: Option<(&QuestionRecord, Option<EvalArm>)>,
+    ) {
         self.seq += 1;
         let change = match record {
-            Some(record) => Change::Terminal {
+            Some((record, arm)) => Change::Terminal {
                 index,
                 state,
                 record,
+                arm,
             },
             None => Change::State { index, state },
         };
@@ -328,7 +344,7 @@ impl Owner {
         if let Err(error) = self.events.append(&event, &mut self.buffer) {
             self.warning.emit(Some(&self.events.path), &error);
         }
-        if let Some(record) = record {
+        if let Some((record, None | Some(EvalArm::Measured))) = record {
             if let Err(error) = self.partial.append(&record.result, &mut self.buffer) {
                 self.warning.emit(Some(&self.partial.path), &error);
             }
@@ -339,7 +355,7 @@ impl Owner {
             seq: event.seq,
             counts: event.counts,
             change: match record {
-                Some(_) => ConsoleChange::Terminal { index, state },
+                Some((_, arm)) => ConsoleChange::Terminal { index, state, arm },
                 None => ConsoleChange::State { index, state },
             },
         };
@@ -361,10 +377,10 @@ impl LiveProgress {
     pub async fn start(
         output_dir: &Path,
         meta: &BenchmarkMeta,
-        repetition: usize,
-        repetitions: usize,
+        (repetition, repetitions): (usize, usize),
         read_only: bool,
         list_only: bool,
+        progress_arm: Option<EvalArm>,
         question_ids: Vec<String>,
     ) -> Self {
         let output_dir = output_dir.to_owned();
@@ -374,6 +390,7 @@ impl LiveProgress {
         let warning = Arc::new(PublicationWarning::default());
         let owner = Owner {
             model: Model::new(question_ids),
+            progress_arm,
             run_id,
             seq: 0,
             events: Sink::new(output_dir.join(format!("{stem}-{run_id}.progress.jsonl"))),
@@ -429,10 +446,28 @@ impl LiveProgress {
     }
 
     pub async fn finish(&self, index: usize, record: QuestionRecord) -> QuestionRecord {
+        self.finish_record(index, record, None).await
+    }
+
+    pub async fn finish_arm(
+        &self,
+        index: usize,
+        record: QuestionRecord,
+        arm: EvalArm,
+    ) -> QuestionRecord {
+        self.finish_record(index, record, Some(arm)).await
+    }
+
+    async fn finish_record(
+        &self,
+        index: usize,
+        record: QuestionRecord,
+        arm: Option<EvalArm>,
+    ) -> QuestionRecord {
         let record = Arc::new(record);
         let evidence = Arc::clone(&record);
         self.apply(move |owner| match owner.model.finish(index, &evidence) {
-            Ok(state) => owner.publish(index, state, Some(&evidence)),
+            Ok(state) => owner.publish(index, state, Some((&evidence, arm))),
             Err(error) => owner.refused(error),
         })
         .await;
@@ -507,10 +542,10 @@ mod tests {
         let progress = LiveProgress::start(
             &scratch.0,
             &meta,
-            1,
-            2,
+            (1, 2),
             true,
             false,
+            Some(EvalArm::Measured),
             vec!["q1".into(), "q2".into()],
         )
         .await;
@@ -575,10 +610,10 @@ mod tests {
         let progress = LiveProgress::start(
             &scratch.0,
             &meta,
-            1,
-            1,
+            (1, 1),
             false,
             false,
+            Some(EvalArm::Measured),
             vec!["q1".into(), "q2".into()],
         )
         .await;
@@ -652,10 +687,10 @@ mod tests {
             let progress = LiveProgress::start(
                 &blocked.join("output"),
                 &meta,
-                1,
-                1,
+                (1, 1),
                 false,
                 false,
+                Some(EvalArm::Measured),
                 vec!["q1".into()],
             )
             .await;

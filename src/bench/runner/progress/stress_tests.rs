@@ -65,7 +65,16 @@ async fn concurrent_completion_and_duplicate_delivery_preserve_counts() {
     let scratch = Scratch::new();
     let meta = BenchmarkMeta::new("stress", "Stress", "", "heuristic", 6);
     let ids = (0..6).map(|index| format!("q{index}")).collect();
-    let progress = LiveProgress::start(scratch.path(), &meta, 1, 1, false, false, ids).await;
+    let progress = LiveProgress::start(
+        scratch.path(),
+        &meta,
+        (1, 1),
+        false,
+        false,
+        Some(EvalArm::Measured),
+        ids,
+    )
+    .await;
     let (events_path, partial_path) = paths(&progress).await;
     progress
         .advance(&[0, 1, 2, 3, 4], ProgressState::Ingesting)
@@ -192,10 +201,10 @@ async fn read_only_progress(output: &Path, ids: &[&str]) -> LiveProgress {
     LiveProgress::start(
         output,
         &meta,
-        1,
-        1,
+        (1, 1),
         true,
         false,
+        Some(EvalArm::Measured),
         ids.iter().map(|id| (*id).into()).collect(),
     )
     .await
@@ -396,10 +405,10 @@ async fn inventory_and_drill_down_have_bounded_transition_work() {
         let progress = LiveProgress::start(
             &scratch.path().join(format!("pass-{repetition}")),
             &meta,
-            repetition,
-            2,
+            (repetition, 2),
             true,
             false,
+            Some(EvalArm::Measured),
             selected.clone(),
         )
         .await;
@@ -458,10 +467,10 @@ async fn inventory_and_drill_down_have_bounded_transition_work() {
         let progress = LiveProgress::start(
             &scratch.path().join(format!("size-{selected_count}")),
             &meta,
-            1,
-            1,
+            (1, 1),
             false,
             false,
+            Some(EvalArm::Measured),
             ids,
         )
         .await;
@@ -499,4 +508,124 @@ async fn inventory_and_drill_down_have_bounded_transition_work() {
     }
     assert_eq!(observed[0], observed[1]);
     assert_eq!(observed[0], [(1, 1, 0), (1, 1, 0), (1, 1, 0), (2, 1, 1)]);
+}
+
+#[tokio::test]
+async fn measured_evidence_and_pre_arm_failure_both_publish_partial_rows() {
+    let scratch = Scratch::new();
+    let progress = read_only_progress(scratch.path(), &["q0", "q1"]).await;
+    let (events_path, partial_path) = paths(&progress).await;
+    begin_reading(&progress, &[0]).await;
+
+    let mut measured = record("q0", Verdict::Correct, false, false);
+    measured.result.system_answer = "measured answer".into();
+    measured.plan_trace = Some(PlanTrace {
+        trace_text: "measured trace".into(),
+        total_latency_ms: 1.0,
+    });
+    let expected_record = serde_json::to_value(&measured).unwrap();
+    let expected_measured = serde_json::to_value(&measured.result).unwrap();
+    progress.finish_arm(0, measured, EvalArm::Measured).await;
+
+    let events = recover_rows(&events_path);
+    assert_eq!(events[0]["event"], "selected");
+    assert_eq!(events[0]["progress_arm"], "measured");
+    let [terminal] = events
+        .iter()
+        .filter(|row| row["event"] == "terminal")
+        .collect::<Vec<_>>()[..]
+    else {
+        panic!("expected one measured terminal event");
+    };
+    assert_eq!(terminal["index"], 0);
+    assert_eq!(terminal["arm"], "measured");
+    assert_eq!(terminal["record"], expected_record);
+    assert_eq!(
+        recover_rows(&partial_path),
+        std::slice::from_ref(&expected_measured)
+    );
+
+    progress.advance(&[1], ProgressState::CheckingAccess).await;
+    let failure = record("q1", Verdict::Incorrect, true, false);
+    let expected_failure_record = serde_json::to_value(&failure).unwrap();
+    let expected_failure = serde_json::to_value(&failure.result).unwrap();
+    progress.finish(1, failure).await;
+    progress.finish_publication().await;
+
+    let events = recover_rows(&events_path);
+    assert_counts(&events, 2);
+    assert_eq!(
+        events
+            .iter()
+            .filter(|row| row["event"] == "terminal")
+            .count(),
+        2
+    );
+    let terminal = events.last().unwrap();
+    assert_eq!(terminal["event"], "terminal");
+    assert_eq!(terminal["index"], 1);
+    assert_eq!(terminal["state"], "failed");
+    assert!(terminal.get("arm").is_none());
+    assert_eq!(terminal["record"], expected_failure_record);
+    assert_eq!(
+        terminal["counts"],
+        json!({
+            "selected": 2, "pending": 0, "active": 0, "completed": 1,
+            "failed": 1, "done": 2, "graded": 2, "ungraded": 0,
+            "ingest_failed": 1, "retrieval_failed": 0, "accuracy": 0.5,
+        })
+    );
+    assert_eq!(
+        recover_rows(&partial_path),
+        [expected_measured, expected_failure]
+    );
+}
+
+#[tokio::test]
+async fn control_evidence_preserves_full_failed_record_and_skips_partial() {
+    let scratch = Scratch::new();
+    let meta = BenchmarkMeta::new("control", "Control", "", "heuristic", 1);
+    let progress = LiveProgress::start(
+        scratch.path(),
+        &meta,
+        (1, 1),
+        true,
+        false,
+        Some(EvalArm::None),
+        vec!["q0".into()],
+    )
+    .await;
+    let (events_path, partial_path) = paths(&progress).await;
+    begin_reading(&progress, &[0]).await;
+    let mut failed = record("q0", Verdict::Incorrect, false, true);
+    failed.result.system_answer = "unavailable".into();
+    failed.plan_trace = Some(PlanTrace {
+        trace_text: "control trace".into(),
+        total_latency_ms: 1.0,
+    });
+    let expected = serde_json::to_value(&failed).unwrap();
+    progress.finish_arm(0, failed, EvalArm::None).await;
+    progress.finish_publication().await;
+
+    let events = recover_rows(&events_path);
+    assert_counts(&events, 1);
+    assert_eq!(events[0]["progress_arm"], "none");
+    let [terminal] = events
+        .iter()
+        .filter(|row| row["event"] == "terminal")
+        .collect::<Vec<_>>()[..]
+    else {
+        panic!("expected one terminal event");
+    };
+    assert_eq!(terminal["arm"], "none");
+    assert_eq!(terminal["record"], expected);
+    assert_eq!(terminal["state"], "failed");
+    let counts = &terminal["counts"];
+    assert_eq!(counts["done"], 1);
+    assert_eq!(counts["active"], 0);
+    assert_eq!(counts["pending"], 0);
+    assert_eq!(counts["retrieval_failed"], 1);
+    assert_eq!(counts["ingest_failed"], 0);
+    assert_eq!(counts["accuracy"], json!(0.0));
+    assert!(recover_rows(&partial_path).is_empty());
 }

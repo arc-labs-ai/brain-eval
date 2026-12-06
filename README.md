@@ -515,15 +515,22 @@ repetition.
 
 ```sh
 events='path printed by Eval ending in .progress.jsonl'
-tail -n +1 -f "$events" | jq --unbuffered -c '{seq, event, index, state, counts}'
+tail -n +1 -f "$events" | jq --unbuffered -c '{seq, event, progress_arm, index, state, arm, counts}'
 ```
 
 The `selected` event at `seq: 0` lists the inventory in `question_ids`. An
 event's `index` is its zero-based position in that list. `seq` gives the order
 in which Eval accepted updates. Questions can finish out of selected order.
-Each repetition has its own `run_id`, inventory, and files.
-[Event schema](src/bench/runner/progress.rs#L23),
-[path announcement](src/bench/runner/progress.rs#L188).
+Each repetition has its own `run_id`, inventory, and files. The selected
+header's `progress_arm` follows the report headline rule and identifies
+the measured arm when configured or the first configured arm otherwise. Each
+arm-backed terminal row labels its evidence with `arm`. Measured evidence
+appears when the measured arm finishes. For control-only runs the tracked
+arm's record appears once the question finishes all configured arms. Failures
+before an arm produces evidence have no `arm` field.
+[Event schema](src/bench/runner/progress.rs#L28),
+[path announcement](src/bench/runner/progress.rs#L262),
+[headline rule](src/bench/report/shape/arms.rs#L24).
 
 ```sh
 while IFS= read -r line; do printf '%s\n' "$line"; done < "$events" |
@@ -566,6 +573,11 @@ brain-eval summary "$partial"
 ```
 
 The event and partial-summary files describe progress within one repetition.
+Control-arm records are available in the progress event file. The partial
+summary and final per-question ledgers contain measured rows and arm-free
+failure rows. A control-only run without pre-arm failures leaves those
+ledgers empty. The final report still includes metrics for each configured
+arm.
 For completed runs, share the self-contained HTML. Use the compact `.json`
 for benchmark metrics and `.run.json` for exhaustive machine-readable report
 evidence. Eval writes those final artifacts to the configured output directory.

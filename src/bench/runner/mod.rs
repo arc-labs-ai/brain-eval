@@ -894,13 +894,20 @@ impl EvalRunner {
         };
 
         let is_read_only = read_only.is_some();
+        let progress_arm = self
+            .config
+            .arms
+            .iter()
+            .copied()
+            .find(|&arm| arm == EvalArm::Measured)
+            .or_else(|| self.config.arms.first().copied());
         let progress = LiveProgress::start(
             &self.config.output_dir,
             &meta,
-            repetition,
-            repetitions,
+            (repetition, repetitions),
             is_read_only,
             self.config.verify_memory_list,
+            progress_arm,
             instances
                 .iter()
                 .map(|instance| instance.question_id.clone())
@@ -1297,6 +1304,7 @@ impl EvalRunner {
                 if !self.config.verify_memory_list {
                     for &idx in idxs {
                         progress_ref.advance(&[idx], ProgressState::Reading).await;
+                        let mut control_evidence = None;
                         for &arm in &self.config.arms {
                             let run = read::run_question(
                                 self,
@@ -1318,11 +1326,21 @@ impl EvalRunner {
                             out.grading.push(run.judge_tokens());
                             if arm == EvalArm::Measured {
                                 let (record, result) = run.into_record_and_result();
-                                let record = progress_ref.finish(idx, record).await;
+                                let record = progress_ref.finish_arm(idx, record, arm).await;
                                 out.measured.push(idx, record, result);
                             } else {
-                                out.arm_results.entry(arm).or_default().push(run.into_result());
+                                let result = if Some(arm) == progress_arm {
+                                    let (record, result) = run.into_record_and_result();
+                                    control_evidence = Some((record, arm));
+                                    result
+                                } else {
+                                    run.into_result()
+                                };
+                                out.arm_results.entry(arm).or_default().push(result);
                             }
+                        }
+                        if let Some((record, arm)) = control_evidence {
+                            progress_ref.finish_arm(idx, record, arm).await;
                         }
                     }
                 }
