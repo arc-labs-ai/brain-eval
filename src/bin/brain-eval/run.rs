@@ -10,7 +10,6 @@ use brain_eval::bench::runner::PreparedDataset;
 use brain_eval::bench::{EvalRunner, RunConfig};
 use brain_eval::client::drain::DrainVerdict;
 use brain_eval::client::harness::{CheckedService, HarnessOptions};
-use brain_eval::llm::{configured_model, ModelPolicyError, ValidatedModel};
 
 use super::console::print_summary;
 use super::run_config::ResolvedRunPlan;
@@ -36,21 +35,6 @@ pub async fn run_command(plan: ResolvedRunPlan) -> ExitCode {
             ExitCode::from(1)
         }
     }
-}
-
-pub fn validate_model(override_key: &str) -> Result<(), ModelPolicyError> {
-    match std::env::var_os(override_key) {
-        Some(value) => {
-            ValidatedModel::parse(value.to_str().ok_or(ModelPolicyError::NonUnicodeModel)?)
-        }
-        None => configured_model(),
-    }
-    .map(|_| ())
-}
-
-pub fn validate_scoring_models() -> Result<(), ModelPolicyError> {
-    validate_model("BRAIN_EVAL_JUDGE_MODEL")?;
-    validate_model("BRAIN_EVAL_SYNTH_MODEL")
 }
 
 async fn execute(plan: &ResolvedRunPlan) -> Result<(), String> {

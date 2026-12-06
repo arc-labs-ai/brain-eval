@@ -79,6 +79,9 @@ pub enum ProbeError {
     /// An op over the wire failed.
     #[error("sdk: {0}")]
     Sdk(#[from] brain_db_sdk::BrainError),
+    /// The staged probe could not configure its judge before starting benchmark work.
+    #[error("judge configuration: {0}")]
+    JudgeConfiguration(#[source] crate::llm::LlmClientConfigError),
     /// Loading the benchmark's instances failed (staged runs only).
     #[error("load: {0}")]
     Load(String),

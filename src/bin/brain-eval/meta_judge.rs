@@ -3,6 +3,9 @@
 
 use std::process::ExitCode;
 
+#[cfg(feature = "live-llm")]
+use brain_eval::bench::score::llm_judge::LlmJudge;
+
 use crate::not_a_result_exit;
 
 /// How many judge calls `meta-judge` keeps in flight. Gold sets are small
@@ -29,6 +32,41 @@ enum MetaJudgeTarget {
     /// The heuristic judge. Offline, free, always available — so this is the
     /// path that exercises the command without spending anything.
     Heuristic,
+}
+
+enum PreparedJudge {
+    Heuristic,
+    #[cfg(feature = "live-llm")]
+    Llm(LlmJudge),
+}
+
+impl PreparedJudge {
+    fn prepare(target: MetaJudgeTarget) -> Result<Self, String> {
+        match target {
+            MetaJudgeTarget::Heuristic => Ok(Self::Heuristic),
+            #[cfg(feature = "live-llm")]
+            MetaJudgeTarget::Llm => LlmJudge::from_env()
+                .map_err(|error| error.to_string())?
+                .map(Self::Llm)
+                .ok_or_else(|| {
+                    "no LLM judge is configured: set BRAIN__LLM__API_KEY (and optionally \
+                     BRAIN_EVAL_JUDGE_MODEL), or pass --heuristic to meta-evaluate the heuristic judge \
+                     offline"
+                        .to_owned()
+                }),
+            #[cfg(not(feature = "live-llm"))]
+            MetaJudgeTarget::Llm => {
+                brain_eval::llm::model_from_env("BRAIN_EVAL_JUDGE_MODEL")
+                    .map_err(|error| error.to_string())?;
+                Err(
+                    "this binary was built without the `live-llm` feature, so it contains no LLM judge to \
+                     measure. Rebuild with `cargo build --bin brain-eval --features live-llm`, or pass \
+                     --heuristic to meta-evaluate the heuristic judge offline."
+                        .to_owned(),
+                )
+            }
+        }
+    }
 }
 
 impl MetaJudgeTarget {
@@ -171,12 +209,13 @@ pub async fn meta_judge_cmd(rest: &[String]) -> ExitCode {
         }
     };
 
-    if args.target == MetaJudgeTarget::Llm {
-        if let Err(error) = super::run::validate_model("BRAIN_EVAL_JUDGE_MODEL") {
-            eprintln!("error: meta-judge model configuration: {error}");
+    let judge = match PreparedJudge::prepare(args.target) {
+        Ok(judge) => judge,
+        Err(error) => {
+            eprintln!("error: meta-judge: {error}");
             return ExitCode::from(1);
         }
-    }
+    };
 
     let text = match std::fs::read_to_string(&args.gold_path) {
         Ok(text) => text,
@@ -197,17 +236,10 @@ pub async fn meta_judge_cmd(rest: &[String]) -> ExitCode {
     println!("  gold file : {} ({} items)", args.gold_path, items.len());
     println!();
 
-    let graded = match args.target {
-        MetaJudgeTarget::Heuristic => Ok(heuristic_verdicts(&items)),
-        MetaJudgeTarget::Llm => llm_verdicts(&items).await,
-    };
-    let (judge_id, judge_verdicts, heuristic_fallbacks) = match graded {
-        Ok(graded) => graded,
-        Err(error) => {
-            // A missing feature or key is a precondition, not a crash.
-            eprintln!("error: meta-judge: {error}");
-            return ExitCode::from(1);
-        }
+    let (judge_id, judge_verdicts, heuristic_fallbacks) = match judge {
+        PreparedJudge::Heuristic => heuristic_verdicts(&items),
+        #[cfg(feature = "live-llm")]
+        PreparedJudge::Llm(judge) => llm_verdicts(&judge, &items).await,
     };
 
     let labels: Vec<LabeledVerdict> = items
@@ -364,79 +396,37 @@ fn heuristic_verdicts(
     ("heuristic".to_owned(), verdicts, 0)
 }
 
-/// Grade every gold item with the configured LLM judge — the one whose
-/// verdicts headline the reports. `Err` is a precondition failure (no feature,
-/// no key), reported as such rather than panicking.
+/// Grade every gold item with the prepared LLM judge.
 #[cfg(feature = "live-llm")]
 async fn llm_verdicts(
+    judge: &LlmJudge,
     items: &[brain_eval::bench::score::meta_judge::GoldItem],
-) -> Result<
-    (
-        String,
-        Vec<brain_eval::bench::core::outcome::Verdict>,
-        usize,
-    ),
+) -> (
     String,
-> {
+    Vec<brain_eval::bench::core::outcome::Verdict>,
+    usize,
+) {
     use futures::StreamExt;
-
-    use brain_eval::bench::score::llm_judge::LlmJudge;
-
-    let judge = LlmJudge::from_env()
-        .map_err(|error| error.to_string())?
-        .ok_or_else(|| {
-            "no LLM judge is configured: set BRAIN__LLM__API_KEY (and optionally \
-         BRAIN_EVAL_JUDGE_MODEL), or pass --heuristic to meta-evaluate the heuristic judge \
-         offline"
-                .to_owned()
-        })?;
 
     // `buffered`, not `buffer_unordered`: the verdicts are zipped back onto
     // the gold items positionally, so the order is load-bearing.
-    let verdicts = futures::stream::iter(items.iter().map(|item| {
-        let judge = &judge;
-        async move {
-            judge
-                .judge(
-                    &item.id,
-                    item.question_type,
-                    &item.question,
-                    &item.reference_answer,
-                    &item.system_answer,
-                )
-                .await
-                .verdict
-        }
+    let verdicts = futures::stream::iter(items.iter().map(|item| async move {
+        judge
+            .judge(
+                &item.id,
+                item.question_type,
+                &item.question,
+                &item.reference_answer,
+                &item.system_answer,
+            )
+            .await
+            .verdict
     }))
     .buffered(META_JUDGE_CONCURRENCY)
     .collect::<Vec<_>>()
     .await;
 
-    Ok((judge.describe(), verdicts, judge.heuristic_fallback_count()))
-}
-
-/// Without the `live-llm` feature there is no LLM judge in this binary at all.
-/// A clear precondition error, because the alternative — quietly measuring the
-/// heuristic judge and labelling it `llm:…` — is exactly the kind of claim
-/// this command exists to prevent.
-#[cfg(not(feature = "live-llm"))]
-#[allow(clippy::unused_async)]
-async fn llm_verdicts(
-    _items: &[brain_eval::bench::score::meta_judge::GoldItem],
-) -> Result<
-    (
-        String,
-        Vec<brain_eval::bench::core::outcome::Verdict>,
-        usize,
-    ),
-    String,
-> {
-    Err(
-        "this binary was built without the `live-llm` feature, so it contains no LLM judge to \
-         measure. Rebuild with `cargo build --bin brain-eval --features live-llm`, or pass \
-         --heuristic to meta-evaluate the heuristic judge offline."
-            .to_owned(),
-    )
+    (judge.describe(), verdicts, judge.heuristic_fallback_count())
 }
 
 #[cfg(test)]
@@ -445,6 +435,53 @@ mod tests {
 
     fn argv(args: &[&str]) -> Vec<String> {
         args.iter().map(|a| (*a).to_owned()).collect()
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn explicit_heuristic_ignores_invalid_model() {
+        use std::io::Write;
+        use std::process::{Command, Stdio};
+
+        const CHILD: &str = "BRAIN_EVAL_META_JUDGE_HEURISTIC_TEST";
+        const TEST: &str = "meta_judge::tests::explicit_heuristic_ignores_invalid_model";
+        if std::env::var_os(CHILD).is_some() {
+            assert_eq!(
+                crate::dispatch(&argv(&[
+                    "meta-judge",
+                    "/dev/stdin",
+                    "--heuristic",
+                    "--json"
+                ])),
+                ExitCode::SUCCESS
+            );
+            return;
+        }
+
+        let mut child = Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", TEST, "--nocapture"])
+            .env(CHILD, "1")
+            .env("BRAIN_EVAL_JUDGE_MODEL", "gpt-5")
+            .env("BRAIN__LLM__MODEL", "gpt-4")
+            .env_remove("BRAIN__LLM__API_KEY")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        writeln!(
+            child.stdin.take().unwrap(),
+            "{}",
+            r#"{"id":"q1","question_type":"single_hop","question":"Which planet?","system_answer":"Mars","reference_answer":"Mars","gold":"correct"}"#
+        )
+        .unwrap();
+        let output = child.wait_with_output().unwrap();
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        assert!(output.status.success(), "{output:?}");
+        assert!(
+            stdout.contains("1 passed") && stdout.contains("\"judge\": \"heuristic\""),
+            "{stdout}"
+        );
     }
 
     #[test]

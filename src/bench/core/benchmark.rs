@@ -6,15 +6,20 @@
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 use crate::bench::core::instance::EvalInstance;
 use crate::bench::report::shape::DatasetBundle;
 use crate::bench::score::metrics::SignalMetric;
+use crate::llm::LlmClientConfigError;
 
 /// Errors that surface during dataset loading or benchmark execution.
 #[derive(Debug, thiserror::Error)]
 #[non_exhaustive]
 pub enum EvalError {
+    /// Judge or synthesis setup failed before benchmark execution.
+    #[error("scoring configuration: {0}")]
+    ScoringConfiguration(#[source] Arc<LlmClientConfigError>),
     /// Filesystem or execution failure with its original typed cause.
     #[error("I/O error: {0}")]
     Io(#[from] std::io::Error),

@@ -656,7 +656,7 @@ pub mod tests {
     }
 
     fn check_evaluator_model_configuration(case: &str) {
-        use std::{path::Path, sync::Arc};
+        use std::path::Path;
 
         use crate::bench::core::benchmark::{Benchmark, EvalError};
         use crate::bench::core::instance::EvalInstance;
@@ -664,6 +664,7 @@ pub mod tests {
         use crate::bench::runner::PreparedDataset;
         use crate::bench::synthesize::LlmSynthesizer;
         use crate::bench::{EvalRunner, Judge, RunConfig};
+        use crate::llm::ModelPolicyError;
 
         if case == "missing-key" {
             assert!(matches!(Judge::from_env(), Ok(Judge::Heuristic)));
@@ -705,16 +706,12 @@ pub mod tests {
         fn assert_model_error(
             result: Result<crate::bench::report::shape::BenchmarkReport, EvalError>,
         ) {
-            let Err(EvalError::Io(error)) = result else {
+            let Err(EvalError::ScoringConfiguration(error)) = result else {
                 panic!("expected invalid model configuration");
             };
-            assert_eq!(error.kind(), std::io::ErrorKind::InvalidInput);
-            let cause = error
-                .get_ref()
-                .and_then(|cause| cause.downcast_ref::<Arc<LlmClientConfigError>>());
             assert!(matches!(
-                cause.map(Arc::as_ref),
-                Some(LlmClientConfigError::Model(_))
+                error.as_ref(),
+                LlmClientConfigError::Model(ModelPolicyError::InvalidModel)
             ));
         }
 

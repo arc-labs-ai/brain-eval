@@ -24,6 +24,13 @@ use usage::{cost_of, record_attempt};
 
 const MAX_RETRIES: u32 = 3;
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(60);
+
+/// Validate an Eval model slot using its override, then `BRAIN__LLM__MODEL`,
+/// then the OpenAI default. A present blank or non-Unicode value is rejected.
+pub fn model_from_env(model_override_env: &str) -> Result<ValidatedModel, ModelPolicyError> {
+    provider::resolve_model(Some(model_override_env), |key| std::env::var_os(key))
+}
+
 /// A completion: the model's reply plus what producing it cost.
 #[derive(Debug)]
 pub struct CompletionOutput {
@@ -176,6 +183,9 @@ enum CallErrorKind {
 /// Failure to configure an evaluator LLM client.
 #[derive(Debug, thiserror::Error)]
 pub enum LlmClientConfigError {
+    /// A live scoring binding requires a build with live LLM support.
+    #[error("configured scoring requires the live-llm build feature")]
+    LiveScoringUnavailable,
     /// The configured model failed validation.
     #[error(transparent)]
     Model(#[from] ModelPolicyError),
@@ -400,6 +410,47 @@ pub fn truncate(s: &str, max: usize) -> String {
 mod tests {
     use super::usage::{AttemptCost, TokenUsage};
     use super::{truncate, with_retries, CallError, CallErrorKind};
+
+    #[test]
+    fn model_slot_uses_override_then_shared_then_default() {
+        use super::{provider::resolve_model, ModelPolicyError, DEFAULT_OPENAI_MODEL};
+
+        for (override_value, shared_value, expected) in [
+            (Some("claude-sonnet"), Some("gpt-5"), Ok("claude-sonnet")),
+            (None, Some("gpt-6-tiny"), Ok("gpt-6-tiny")),
+            (None, None, Ok(DEFAULT_OPENAI_MODEL)),
+            (
+                Some(""),
+                Some("gpt-6.2-sol"),
+                Err(ModelPolicyError::InvalidModel),
+            ),
+            (None, Some(""), Err(ModelPolicyError::InvalidModel)),
+        ] {
+            let selected = resolve_model(Some("MODEL_OVERRIDE"), |key| match key {
+                "MODEL_OVERRIDE" => override_value.map(Into::into),
+                "BRAIN__LLM__MODEL" => shared_value.map(Into::into),
+                _ => unreachable!(),
+            });
+            assert_eq!(
+                selected.as_ref().map(|model| model.model()),
+                expected.as_ref().copied()
+            );
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn model_slot_refuses_non_unicode_environment_values() {
+        use super::{provider::resolve_model, ModelPolicyError};
+        use std::{ffi::OsString, os::unix::ffi::OsStringExt};
+
+        for variable in ["MODEL_OVERRIDE", "BRAIN__LLM__MODEL"] {
+            let selected = resolve_model(Some("MODEL_OVERRIDE"), |key| {
+                (key == variable).then(|| OsString::from_vec(vec![0xff]))
+            });
+            assert!(matches!(selected, Err(ModelPolicyError::NonUnicodeModel)));
+        }
+    }
 
     fn retryable(cost: AttemptCost) -> CallError {
         CallError {

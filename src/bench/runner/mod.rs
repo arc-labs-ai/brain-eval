@@ -152,6 +152,7 @@ impl PreparedDataset {
 
 /// Wraps the optional `live-llm` answer synthesizer — the synthesis-side
 /// sibling of [`Judge`] (runner-local; only this module synthesizes).
+#[derive(Default)]
 struct SynthSlot {
     #[cfg(feature = "live-llm")]
     synth: Option<crate::bench::synthesize::LlmSynthesizer>,
@@ -159,6 +160,8 @@ struct SynthSlot {
 
 impl SynthSlot {
     fn from_env() -> Result<Self, LlmClientConfigError> {
+        #[cfg(not(feature = "live-llm"))]
+        crate::llm::model_from_env("BRAIN_EVAL_SYNTH_MODEL")?;
         Ok(Self {
             #[cfg(feature = "live-llm")]
             synth: crate::bench::synthesize::LlmSynthesizer::from_env()?,
@@ -203,11 +206,6 @@ struct Scoring {
     synth: SynthSlot,
 }
 
-#[cfg(not(feature = "live-llm"))]
-#[derive(Debug, thiserror::Error)]
-#[error("configured scoring requires the live-llm build feature")]
-struct LiveScoringUnavailable;
-
 impl Scoring {
     fn from_env() -> Result<Self, LlmClientConfigError> {
         Ok(Self {
@@ -219,27 +217,20 @@ impl Scoring {
     fn from_bindings(
         _judge: Option<&ProviderBinding>,
         _synth: Option<&ProviderBinding>,
-    ) -> std::io::Result<Self> {
+    ) -> Result<Self, LlmClientConfigError> {
         #[cfg(not(feature = "live-llm"))]
         if _judge.is_some() || _synth.is_some() {
-            return Err(std::io::Error::new(
-                std::io::ErrorKind::InvalidInput,
-                LiveScoringUnavailable,
-            ));
+            return Err(LlmClientConfigError::LiveScoringUnavailable);
         }
-        #[cfg(feature = "live-llm")]
-        let invalid_input = |error| std::io::Error::new(std::io::ErrorKind::InvalidInput, error);
         let judge = Judge::Heuristic;
         #[cfg(feature = "live-llm")]
-        let judge = crate::bench::score::llm_judge::LlmJudge::from_binding(_judge)
-            .map_err(invalid_input)?
+        let judge = crate::bench::score::llm_judge::LlmJudge::from_binding(_judge)?
             .map_or(judge, Judge::Llm);
         Ok(Self {
             judge,
             synth: SynthSlot {
                 #[cfg(feature = "live-llm")]
-                synth: crate::bench::synthesize::LlmSynthesizer::from_binding(_synth)
-                    .map_err(invalid_input)?,
+                synth: crate::bench::synthesize::LlmSynthesizer::from_binding(_synth)?,
             },
         })
     }
@@ -267,11 +258,14 @@ mod delegated_scoring_tests {
         .unwrap();
         for (judge, synth) in [(Some(&binding), None), (None, Some(&binding))] {
             let error = Scoring::from_bindings(judge, synth).err().unwrap();
-            assert_eq!(error.kind(), std::io::ErrorKind::InvalidInput);
-            assert!(error
-                .get_ref()
-                .and_then(|cause| cause.downcast_ref::<LiveScoringUnavailable>())
-                .is_some());
+            assert!(matches!(
+                error,
+                LlmClientConfigError::LiveScoringUnavailable
+            ));
+            assert_eq!(
+                error.to_string(),
+                "configured scoring requires the live-llm build feature"
+            );
         }
         let scoring = Scoring::from_bindings(None, None).unwrap();
         assert!(matches!(scoring.judge, Judge::Heuristic));
@@ -327,10 +321,18 @@ impl EvalRunner {
     /// New runner with explicit config and competitor table.
     #[must_use]
     pub fn new(config: RunConfig, competitor_fn: CompetitorBaselines) -> Self {
+        let scoring = if config.retrieval_only || config.verify_memory_list {
+            Ok(Scoring {
+                judge: Judge::Heuristic,
+                synth: SynthSlot::default(),
+            })
+        } else {
+            Scoring::from_env().map_err(Arc::new)
+        };
         Self {
             config,
             competitor_fn,
-            scoring: Scoring::from_env().map_err(Arc::new),
+            scoring,
             access: RunAccess::Direct,
             manifest_publisher: ManifestPublisher::new(),
         }
@@ -351,7 +353,8 @@ impl EvalRunner {
                 "configured namespace differs from checked service namespace".into(),
             ));
         }
-        let scoring = Scoring::from_bindings(judge, synth)?;
+        let scoring = Scoring::from_bindings(judge, synth)
+            .map_err(|error| EvalError::ScoringConfiguration(Arc::new(error)))?;
         Ok(Self {
             config,
             competitor_fn,
@@ -375,9 +378,14 @@ impl EvalRunner {
     }
 
     fn scoring(&self) -> Result<&Scoring, EvalError> {
-        self.scoring.as_ref().map_err(|error| {
-            std::io::Error::new(std::io::ErrorKind::InvalidInput, Arc::clone(error)).into()
-        })
+        self.scoring
+            .as_ref()
+            .map_err(|error| EvalError::ScoringConfiguration(Arc::clone(error)))
+    }
+
+    /// Check the stored scoring setup result before preparing a dataset.
+    pub fn check_scoring_configuration(&self) -> Result<(), EvalError> {
+        self.scoring().map(|_| ())
     }
 
     /// Read helpers run only after `run_once` has checked scoring.
@@ -424,7 +432,7 @@ impl EvalRunner {
     ///
     /// # Errors
     ///
-    /// - [`EvalError::Io`] with `InvalidInput` for invalid live scoring configuration.
+    /// - [`EvalError::ScoringConfiguration`] for invalid live scoring configuration.
     /// - [`EvalError::Io`] if report publication fails.
     /// - [`EvalError::DatasetsDirNotSet`] when `BRAIN_EVAL_DATASETS_DIR`
     ///   is not set and no absolute home directory exists to default from.
@@ -450,7 +458,7 @@ impl EvalRunner {
     }
 
     /// Run the section resolved during preflight.
-    /// Invalid live scoring configuration is returned before inspecting the section.
+    /// Returns [`EvalError::ScoringConfiguration`] before inspecting the section if scoring setup fails.
     /// Report publication failures are returned as [`EvalError::Io`].
     pub async fn run_prepared(
         &self,

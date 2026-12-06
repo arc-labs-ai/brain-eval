@@ -226,12 +226,6 @@ async fn dispatch_async(args: &[String]) -> ExitCode {
             // `probe` alone → single controlled pair; `probe <benchmark>` →
             // staged per-stage run over that benchmark.
             let staged = args.get(1).filter(|a| !a.starts_with("--")).cloned();
-            if staged.is_some() {
-                if let Err(error) = run::validate_model("BRAIN_EVAL_JUDGE_MODEL") {
-                    eprintln!("error: probe judge configuration: {error}");
-                    return ExitCode::from(1);
-                }
-            }
             // Connect to a running server by default (the `just docker-serve`
             // Brain on the persistent `brain-data` volume, at DEFAULT_ENDPOINT
             // 127.0.0.1:9090, or `--endpoint` / BRAIN_EVAL_ENDPOINT). Spinning
@@ -316,8 +310,9 @@ async fn dispatch_async(args: &[String]) -> ExitCode {
         config.verify_memory_list = true;
     }
 
-    if let Err(error) = run::validate_scoring_models() {
-        eprintln!("error: evaluator model configuration: {error}");
+    let runner = EvalRunner::new(config.clone(), competitors);
+    if let Err(error) = runner.check_scoring_configuration() {
+        eprintln!("error: {error}");
         return ExitCode::from(1);
     }
     let benchmark: Arc<dyn Benchmark> = Arc::from(benchmark);
@@ -344,10 +339,7 @@ async fn dispatch_async(args: &[String]) -> ExitCode {
     print_cost_preface(&dataset, &config);
     println!();
 
-    match EvalRunner::new(config, competitors)
-        .run_prepared(benchmark.as_ref(), &dataset)
-        .await
-    {
+    match runner.run_prepared(benchmark.as_ref(), &dataset).await {
         Ok(report) => {
             print_summary(&report);
             let all_ingests_failed = report.meta.task_completeness.ingest_failed_conversations > 0
@@ -383,6 +375,57 @@ mod tests {
     use super::*;
 
     #[test]
+    fn bare_benchmark_non_scoring_modes_ignore_model_environment() {
+        use std::process::Command;
+
+        const CASE: &str = "BRAIN_EVAL_CLI_NON_SCORING_TEST_CASE";
+        const TEST: &str = "tests::bare_benchmark_non_scoring_modes_ignore_model_environment";
+        const INVALID: &str = "gpt-5-private-model-marker";
+        if let Ok(mode) = std::env::var(CASE) {
+            let mut args = vec![
+                "smoke",
+                "--endpoint",
+                "127.0.0.1:0",
+                "--only-conversation",
+                "missing-conversation-for-scoring-policy-test",
+            ];
+            if mode == "memory-list" {
+                args.push("--verify-memory-list");
+            }
+            let args = args.into_iter().map(str::to_owned).collect::<Vec<_>>();
+            assert_eq!(super::dispatch(&args), ExitCode::from(1));
+            return;
+        }
+
+        for mode in ["retrieval-only", "memory-list"] {
+            for use_overrides in [true, false] {
+                let mut command = Command::new(std::env::current_exe().unwrap());
+                command
+                    .args(["--exact", TEST, "--nocapture"])
+                    .env_clear()
+                    .env(CASE, mode)
+                    .env("BRAIN__LLM__MODEL", INVALID);
+                if mode == "retrieval-only" {
+                    command.env("BRAIN_EVAL_RETRIEVAL_ONLY", "1");
+                }
+                if use_overrides {
+                    command
+                        .env("BRAIN_EVAL_JUDGE_MODEL", INVALID)
+                        .env("BRAIN_EVAL_SYNTH_MODEL", INVALID);
+                }
+                let output = command.output().unwrap();
+                let stdout = String::from_utf8_lossy(&output.stdout);
+                let stderr = String::from_utf8_lossy(&output.stderr);
+                assert!(output.status.success() && stdout.contains("1 passed"));
+                assert!(stderr.contains("no questions selected from"), "{mode}");
+                assert!(!stderr.contains("Eval requires a GPT-6 OpenAI model ID"));
+                assert!(!stderr.contains(INVALID) && !stdout.contains(INVALID));
+                assert!(!stdout.contains("brain-eval ::"));
+            }
+        }
+    }
+
+    #[test]
     fn run_args_reject_invalid_models_before_work() {
         use std::process::Command;
 
@@ -391,7 +434,7 @@ mod tests {
         const INVALID: &str = "gpt-5-private-model-marker";
         if let Ok(case) = std::env::var(CASE) {
             let args: &[&str] = match case.as_str() {
-                "run" => &[
+                "run-judge" | "run-synth" => &[
                     "run",
                     "smoke",
                     "--dry-run",
@@ -404,36 +447,41 @@ mod tests {
                     "--data-token-env",
                     "BRAIN_EVAL_TEST_DATA_TOKEN",
                     "--retrieval-only",
+                    if case == "run-judge" {
+                        "--judge-model=gpt-5-private-model-marker"
+                    } else {
+                        "--synth-model=gpt-5-private-model-marker"
+                    },
                 ],
                 "benchmark" => &["smoke", "--endpoint", "127.0.0.1:0"],
-                "probe" => &["probe", "smoke", "--self-boot"],
+                "probe-self-boot" => &["probe", "smoke", "--self-boot"],
+                "probe-endpoint" => &["probe", "smoke", "--endpoint", "127.0.0.1:0"],
                 "meta-judge" => &["meta-judge", "missing-gold-for-policy-test.jsonl"],
                 _ => panic!("unknown test case"),
             };
             let args = args.iter().map(|arg| (*arg).to_owned()).collect::<Vec<_>>();
-            let status = if case == "run" { 2 } else { 1 };
+            let status = if case.starts_with("run-") { 2 } else { 1 };
             assert_eq!(super::dispatch(&args), ExitCode::from(status));
             return;
         }
 
         for (case, judge, synth) in [
-            ("run", INVALID, "gpt-6.2-sol"),
-            ("run", "claude-sonnet-4-6", INVALID),
+            ("run-judge", "gpt-6.2-sol", "gpt-6.2-sol"),
+            ("run-synth", "gpt-6.2-sol", "gpt-6.2-sol"),
             ("benchmark", INVALID, "gpt-6.2-sol"),
             ("benchmark", "gpt-6.2-sol", INVALID),
-            ("probe", INVALID, "gpt-6.2-sol"),
+            ("probe-self-boot", INVALID, "gpt-6.2-sol"),
+            ("probe-endpoint", INVALID, "gpt-6.2-sol"),
             ("meta-judge", INVALID, "gpt-6.2-sol"),
         ] {
             let output = Command::new(std::env::current_exe().unwrap())
                 .args(["--exact", TEST, "--nocapture"])
+                .env_clear()
                 .env(CASE, case)
                 .env("BRAIN_EVAL_TEST_DATA_TOKEN", "fixture-token")
                 .env("BRAIN_EVAL_JUDGE_MODEL", judge)
                 .env("BRAIN_EVAL_SYNTH_MODEL", synth)
                 .env("PATH", "")
-                .env_remove("BRAIN_EVAL_CONFIG")
-                .env_remove("BRAIN_EVAL_ENDPOINT")
-                .env_remove("BRAIN__LLM__API_KEY")
                 .output()
                 .unwrap();
             let stdout = String::from_utf8_lossy(&output.stdout);
@@ -446,6 +494,12 @@ mod tests {
                 stderr.contains("Eval requires a GPT-6 OpenAI model ID"),
                 "{case}"
             );
+            if case.starts_with("probe-") {
+                assert!(
+                    stderr.contains("error: probe judge configuration:"),
+                    "{case}"
+                );
+            }
             assert!(
                 !stderr.contains(INVALID) && !stdout.contains(INVALID),
                 "{case}"

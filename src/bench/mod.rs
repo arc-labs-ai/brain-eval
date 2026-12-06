@@ -52,12 +52,14 @@ mod grading {
     }
 
     impl Judge {
-        /// Select the grader, propagating errors from live LLM configuration.
+        /// Validate the configured model and select the available grader.
         pub fn from_env() -> Result<Self, crate::llm::LlmClientConfigError> {
             #[cfg(feature = "live-llm")]
             if let Some(llm) = super::score::llm_judge::LlmJudge::from_env()? {
                 return Ok(Self::Llm(llm));
             }
+            #[cfg(not(feature = "live-llm"))]
+            crate::llm::model_from_env("BRAIN_EVAL_JUDGE_MODEL")?;
             Ok(Self::Heuristic)
         }
 

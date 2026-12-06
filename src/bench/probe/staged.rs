@@ -33,6 +33,7 @@ use crate::bench::core::benchmark::Benchmark;
 use crate::bench::core::instance::EvalInstance;
 use crate::bench::core::outcome::Verdict;
 use crate::bench::synthesize::synthesize_answer;
+use crate::bench::Judge;
 use crate::client::auth::KeyMinter;
 use crate::client::harness::BrainEvalHarness;
 
@@ -46,6 +47,19 @@ const EPISODIC_CAP: usize = 10;
 const DRAIN_ATTEMPTS: u32 = 40;
 const DRAIN_INTERVAL: Duration = Duration::from_secs(3);
 
+/// A staged probe judge resolved before benchmark or server work.
+pub struct PreparedStagedProbe {
+    judge: Judge,
+}
+
+impl PreparedStagedProbe {
+    /// Resolve the judge from Eval's environment and refuse invalid configuration.
+    pub fn from_env() -> Result<Self, ProbeError> {
+        let judge = Judge::from_env().map_err(ProbeError::JudgeConfiguration)?;
+        Ok(Self { judge })
+    }
+}
+
 /// Run the staged analysis over `benchmark`, capped at `max_questions`
 /// (`None` = all). Returns `true` iff every read passed — but the value
 /// of this run is the per-stage report, not the pass/fail bit.
@@ -57,8 +71,30 @@ pub async fn run_staged(
     benchmark: &dyn Benchmark,
     max_questions: Option<usize>,
 ) -> Result<bool, ProbeError> {
-    let judge = crate::bench::Judge::from_env()
-        .map_err(|error| ProbeError::Load(format!("judge configuration: {error}")))?;
+    let prepared = PreparedStagedProbe::from_env()?;
+    run_prepared_staged(
+        prepared,
+        minter,
+        endpoint,
+        metrics_addr,
+        reuse_space,
+        benchmark,
+        max_questions,
+    )
+    .await
+}
+
+/// Run staged analysis with the judge resolved during preflight.
+pub async fn run_prepared_staged(
+    prepared: PreparedStagedProbe,
+    minter: &KeyMinter,
+    endpoint: std::net::SocketAddr,
+    metrics_addr: Option<std::net::SocketAddr>,
+    reuse_space: Option<[u8; 16]>,
+    benchmark: &dyn Benchmark,
+    max_questions: Option<usize>,
+) -> Result<bool, ProbeError> {
+    let PreparedStagedProbe { judge } = prepared;
     println!(
         "brain-eval :: staged probe — per-stage want-vs-got over `{}`",
         benchmark.id()
@@ -657,6 +693,7 @@ mod tests {
     #[test]
     fn staged_probe_refuses_invalid_judge_configuration() {
         use crate::bench::datasets::smoke::SmokeBenchmark;
+        use crate::llm::{LlmClientConfigError, ModelPolicyError};
         use std::process::Command;
 
         const CASE: &str = "BRAIN_EVAL_STAGED_POLICY_TEST";
@@ -677,8 +714,12 @@ mod tests {
                 &SmokeBenchmark,
                 Some(1),
             ));
-            assert!(matches!(result, Err(ProbeError::Load(message))
-                if message.starts_with("judge configuration: Eval requires a GPT-6")));
+            assert!(matches!(
+                result,
+                Err(ProbeError::JudgeConfiguration(LlmClientConfigError::Model(
+                    ModelPolicyError::InvalidModel
+                )))
+            ));
             return;
         }
 

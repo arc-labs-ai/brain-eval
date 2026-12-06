@@ -15,6 +15,7 @@ use brain_eval::bench::datasets::{
     beam::BeamBenchmark, dmr::DmrBenchmark, locomo::LocomoBenchmark, longmemeval::LongMemEvalS,
     smoke::SmokeBenchmark,
 };
+use brain_eval::bench::probe::staged::{run_prepared_staged, PreparedStagedProbe};
 use brain_eval::blackbox::acceptance::{run_acceptance, AcceptanceConfig};
 use brain_eval::blackbox::namespace_wide::run_namespace_wide;
 use brain_eval::blackbox::scale::{prepare_reclaim_corpus, run_reclaim_latency};
@@ -91,6 +92,17 @@ pub async fn probe_cmd(benchmark: Option<&str>, external_endpoint: Option<Socket
         }
     };
 
+    let staged = match bench {
+        Some(benchmark) => match PreparedStagedProbe::from_env() {
+            Ok(prepared) => Some((benchmark, prepared)),
+            Err(error) => {
+                eprintln!("error: probe {error}");
+                return ExitCode::from(1);
+            }
+        },
+        None => None,
+    };
+
     // Reads-only reuse: BRAIN_EVAL_REUSE_SPACE=<uuid> targets an
     // already-ingested space (skip the write). Pair with --endpoint against
     // a kept server.
@@ -150,19 +162,20 @@ pub async fn probe_cmd(benchmark: Option<&str>, external_endpoint: Option<Socket
         }
     }
 
-    let is_staged = bench.is_some();
-    let result = match bench {
+    let is_staged = staged.is_some();
+    let result = match staged {
         None => brain_eval::bench::probe::run_probe(&minter, endpoint).await,
-        Some(b) => {
+        Some((benchmark, prepared)) => {
             let max_q = std::env::var("BRAIN_EVAL_MAX_QUESTIONS")
                 .ok()
                 .and_then(|s| s.parse().ok());
-            brain_eval::bench::probe::staged::run_staged(
+            run_prepared_staged(
+                prepared,
                 &minter,
                 endpoint,
                 Some(metrics_addr),
                 reuse_space,
-                b.as_ref(),
+                benchmark.as_ref(),
                 max_q,
             )
             .await

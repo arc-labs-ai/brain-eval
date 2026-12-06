@@ -7,9 +7,11 @@ use tokio::{
     time::timeout,
 };
 
-use super::{LlmClient, LlmClientConfigError, ProviderBinding, ValidatedModel};
+use super::{
+    LlmClient, LlmClientConfigError, ProviderBinding, ValidatedModel, DEFAULT_OPENAI_MODEL,
+};
 
-const OPENAI_MODEL: &str = "gpt-6.2-sol";
+const OPENAI_MODEL: &str = DEFAULT_OPENAI_MODEL;
 const ANTHROPIC_MODEL: &str = "claude-sonnet";
 const TEST_TIMEOUT: Duration = Duration::from_secs(5);
 
@@ -130,15 +132,21 @@ async fn shared_gateway_routes_and_decodes_both_dialects() {
         assert_eq!(request.start_line, format!("POST /v1/{route} HTTP/1.1\r\n"));
         assert_eq!(request.headers["content-type"], "application/json");
         assert_auth(&request, model, "shared-key");
-        assert_eq!(
-            request.body,
+        let expected_body = if model == OPENAI_MODEL {
+            json!({
+                "model": "gpt-6.2-sol",
+                "max_completion_tokens": 32,
+                "messages": [{"role": "user", "content": "Capital?"}]
+            })
+        } else {
             json!({
                 "model": model,
                 "max_tokens": 32,
                 "temperature": 0,
                 "messages": [{"role": "user", "content": "Capital?"}]
             })
-        );
+        };
+        assert_eq!(request.body, expected_body);
         let output = output.unwrap();
         assert_eq!(output.text, "Berlin");
         assert_eq!(output.usage.total(), Some(5));
@@ -194,11 +202,24 @@ async fn provider_overrides_route_structured_requests() {
         assert_auth(&request, model, key);
         if model == OPENAI_MODEL {
             assert_eq!(
-                request.body["response_format"],
-                json!({"type": "json_object"})
+                request.body,
+                json!({
+                    "model": "gpt-6.2-sol",
+                    "max_completion_tokens": 32,
+                    "messages": [{"role": "user", "content": "Answer?"}],
+                    "response_format": {"type": "json_object"}
+                })
             );
-            assert!(request.body.get("tools").is_none());
         } else {
+            assert_eq!(request.body["model"], ANTHROPIC_MODEL);
+            assert_eq!(request.body["max_tokens"], 32);
+            assert_eq!(request.body["temperature"], 0);
+            assert!(request.body.get("max_completion_tokens").is_none());
+            assert!(request.body.get("response_format").is_none());
+            assert_eq!(
+                request.body["messages"],
+                json!([{"role": "user", "content": "Answer?"}])
+            );
             assert_eq!(request.body["tools"][0]["input_schema"], schema);
             assert_eq!(request.body["tools"][0]["name"], "emit_json");
             assert_eq!(

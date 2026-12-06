@@ -14,8 +14,7 @@ pub async fn call_openai(
 ) -> Result<(String, AttemptCost), CallError> {
     let mut body = serde_json::json!({
         "model": client.binding.model.model(),
-        "max_tokens": max_tokens,
-        "temperature": 0,
+        "max_completion_tokens": max_tokens,
         "messages": [{ "role": "user", "content": prompt }],
     });
     if json_mode {
