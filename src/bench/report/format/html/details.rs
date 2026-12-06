@@ -3,7 +3,7 @@
 use std::fmt;
 use std::io::{self, Write};
 
-use crate::bench::core::outcome::AnswerKind;
+use crate::bench::core::outcome::{AnswerKind, QuestionResult};
 use crate::bench::report::run_report::{
     ConversationWrite, MemoryGraph, MemoryLifecycle, MemoryLifecycleStage, QuestionRecord, RunMode,
     RunReport,
@@ -272,18 +272,14 @@ fn write_question<W: Write>(
         "Context support reasoning",
         &result.context_support_reasoning,
     )?;
-    let read_unavailable = result.retrieval_failed || result.answer_kind == AnswerKind::Error;
     let write_latency = ingest_latency(
         mode,
         result.write_latency_ms,
         result.ingestion_failed,
         result.write_attempted,
+        result.write_stored,
     );
-    let read_latency = if read_unavailable {
-        "Unavailable (read failed or was skipped)".to_owned()
-    } else {
-        result.read_latency_ms.to_string()
-    };
+    let read_latency = read_latency(result);
     field(
         out,
         "Write / read latency (ms)",
@@ -306,7 +302,7 @@ fn write_question<W: Write>(
     out.write_all(b"</dl><h4>Retrieved memories</h4>")?;
     if result.retrieval_failed {
         out.write_all(b"<p>Retrieval evidence unavailable (recall failed or was skipped).</p>")?;
-    } else if read_unavailable {
+    } else if !read_latency.is_measured() {
         out.write_all(b"<p>Retrieval evidence unavailable (no completed read).</p>")?;
     } else if record.retrieved.is_empty() && result.memories_retrieved > 0 {
         write!(
@@ -446,7 +442,11 @@ fn write_writes<W: Write>(report: &RunReport, out: &mut W) -> io::Result<()> {
         out.write_all(b"</tbody></table>")?;
     }
     if write_report.conversations.is_empty() {
-        out.write_all(b"<p>Conversation write records unavailable (none recorded).</p>")?;
+        if report.run.mode == RunMode::ReadOnly {
+            write!(out, "<p>Conversation write records: {SKIPPED_WRITES}.</p>")?;
+        } else {
+            out.write_all(b"<p>Conversation write records unavailable (none recorded).</p>")?;
+        }
     } else {
         out.write_all(b"<nav aria-label=\"Conversation records\"><ul>")?;
         for (index, conversation) in write_report.conversations.iter().enumerate() {
@@ -492,19 +492,59 @@ fn write_drain<W: Write>(
     out.write_all(b"</dl></div>")
 }
 
-fn unconfirmed_write_timing(latency_ms: u64, attempted: u64) -> bool {
-    latency_ms == 0 && attempted == 0
+const SKIPPED_WRITES: &str = "Unavailable (read-only run skipped writes)";
+
+enum Timing {
+    Measured(u64),
+    Partial(u64),
+    Unavailable(&'static str),
 }
 
-fn ingest_latency(mode: RunMode, latency_ms: u64, ingest_failed: bool, attempted: u64) -> String {
-    if mode == RunMode::ReadOnly {
-        "Unavailable (read-only run skipped writes)".to_owned()
-    } else if unconfirmed_write_timing(latency_ms, attempted) {
-        "Unavailable (write timing unconfirmed)".to_owned()
-    } else if ingest_failed {
-        format!("{latency_ms} (partial: successful-session timings only)")
+impl Timing {
+    fn is_measured(&self) -> bool {
+        matches!(self, Self::Measured(_))
+    }
+}
+
+impl fmt::Display for Timing {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Measured(ms) => write!(f, "{ms}"),
+            Self::Partial(ms) => write!(f, "{ms} (partial: successful-session timings only)"),
+            Self::Unavailable(label) => f.write_str(label),
+        }
+    }
+}
+
+fn read_latency(result: &QuestionResult) -> Timing {
+    if result.retrieval_failed {
+        Timing::Unavailable("Unavailable (read failed or was skipped)")
+    } else if result.answer_kind == AnswerKind::Error {
+        Timing::Unavailable("Unavailable (no completed read)")
     } else {
-        latency_ms.to_string()
+        Timing::Measured(result.read_latency_ms)
+    }
+}
+
+fn ingest_latency(
+    mode: RunMode,
+    latency_ms: u64,
+    ingest_failed: bool,
+    attempted: u64,
+    stored: u64,
+) -> Timing {
+    if mode == RunMode::ReadOnly {
+        Timing::Unavailable(SKIPPED_WRITES)
+    } else {
+        let session_confirmed = latency_ms != 0 || attempted != 0 || stored != 0;
+        match (ingest_failed, session_confirmed) {
+            (true, true) => Timing::Partial(latency_ms),
+            (true, false) => Timing::Unavailable("Unavailable (no successful session confirmed)"),
+            (false, true) => Timing::Measured(latency_ms),
+            (false, false) => {
+                Timing::Unavailable("Unavailable (zero duration or write timing unconfirmed)")
+            }
+        }
     }
 }
 
@@ -530,6 +570,7 @@ fn write_conversation<W: Write>(
             conversation.write_latency_ms,
             conversation.ingest_failed,
             conversation.attempted,
+            conversation.stored,
         ),
     )?;
     field(
@@ -788,17 +829,54 @@ fn write_graph_rows<W: Write>(out: &mut W, graph: &MemoryGraph) -> io::Result<()
     Ok(())
 }
 
-fn write_percentiles_have_unconfirmed_timing(report: &RunReport) -> bool {
-    report.run.mode != RunMode::ReadOnly
-        && (report.write.conversations.iter().any(|conversation| {
-            unconfirmed_write_timing(conversation.write_latency_ms, conversation.attempted)
-        }) || report.read.per_question.iter().any(|record| {
-            let result = &record.result;
-            result.answer_kind == AnswerKind::Error
-                && result.retrieval_failed
-                && result.read_latency_ms == 0
-                && unconfirmed_write_timing(result.write_latency_ms, result.write_attempted)
-        }))
+fn percentile_coverage(total: usize, placeholders: usize) -> String {
+    match (total, placeholders) {
+        (0, _) => "no samples".to_owned(),
+        (_, 0) => format!("all {total} samples were measured"),
+        _ => format!("{placeholders} of {total} samples are placeholders"),
+    }
+}
+
+fn write_percentile_coverage(report: &RunReport) -> String {
+    let conversations = &report.write.conversations;
+    let mode = report.run.mode;
+    let has_percentiles = report.metrics.latency.write_p50_ms.is_some()
+        || report.metrics.latency.write_p95_ms.is_some();
+    let placeholders = conversations
+        .iter()
+        .filter(|row| {
+            !ingest_latency(
+                mode,
+                row.write_latency_ms,
+                row.ingest_failed,
+                row.attempted,
+                row.stored,
+            )
+            .is_measured()
+        })
+        .count();
+
+    if mode == RunMode::ReadOnly && has_percentiles && conversations.is_empty() {
+        return "all samples are skipped-write placeholders (sample count unavailable)".to_owned();
+    }
+
+    // Full write coverage is unavailable when a recorded failure may account for
+    // a write sample without a conversation ledger row.
+    let ledger_may_be_incomplete = has_percentiles
+        && (conversations.is_empty()
+            || report.read.per_question.iter().any(|row| {
+                let result = &row.result;
+                result.answer_kind == AnswerKind::Error
+                    && result.retrieval_failed
+                    && result.write_latency_ms == 0
+                    && result.write_attempted == 0
+                    && result.write_stored == 0
+            }));
+    if ledger_may_be_incomplete {
+        format!("{placeholders} of {} recorded conversation samples are placeholders (full percentile coverage unavailable)", conversations.len())
+    } else {
+        percentile_coverage(conversations.len(), placeholders)
+    }
 }
 
 fn write_summary_evidence<W: Write>(report: &RunReport, out: &mut W) -> io::Result<()> {
@@ -835,11 +913,15 @@ fn write_summary_evidence<W: Write>(report: &RunReport, out: &mut W) -> io::Resu
     field(
         out,
         "Write latency p50 / p95 (ms)",
-        &format!(
-            "{} / {}",
-            optional(report.metrics.latency.write_p50_ms),
-            optional(report.metrics.latency.write_p95_ms)
-        ),
+        if report.run.mode == RunMode::ReadOnly {
+            SKIPPED_WRITES.to_owned()
+        } else {
+            format!(
+                "{} / {}",
+                optional(report.metrics.latency.write_p50_ms),
+                optional(report.metrics.latency.write_p95_ms)
+            )
+        },
     )?;
     field(
         out,
@@ -851,15 +933,20 @@ fn write_summary_evidence<W: Write>(report: &RunReport, out: &mut W) -> io::Resu
         ),
     )?;
     field(out, "Average server write / read tokens", "Unmeasured")?;
-    let mut coverage = String::from(
-        "Write percentiles may include zero placeholders for skipped writes and partial ingest totals from successful sessions only.",
-    );
-    if write_percentiles_have_unconfirmed_timing(report) {
-        coverage.push_str(" Write percentiles may include zeroes with unconfirmed write timing.");
-    }
-    coverage
-        .push_str(" Read percentiles may include zero placeholders for failed or skipped reads.");
-    field(out, "Latency percentile coverage", coverage)?;
+    let questions = &report.read.per_question;
+    let read_placeholders = questions
+        .iter()
+        .filter(|row| !read_latency(&row.result).is_measured())
+        .count();
+    field(
+        out,
+        "Latency percentile coverage",
+        format!(
+            "Write: {}. Read: {}.",
+            write_percentile_coverage(report),
+            percentile_coverage(questions.len(), read_placeholders)
+        ),
+    )?;
     if let Some(retrieval) = &report.metrics.retrieval {
         field(
             out,
@@ -1489,7 +1576,7 @@ mod tests {
             assert_eq!(entry.contains(empty), expected == empty, "{label}");
             assert!(entry.contains("Server write / read tokens</dt><dd>Unmeasured</dd>"));
             let timings = match (kind, ingest_failed) {
-                ("error", true) => "Unavailable (write timing unconfirmed) / Unavailable (read failed or was skipped)",
+                ("error", true) => "Unavailable (no successful session confirmed) / Unavailable (no completed read)",
                 ("error", false) => "2 / Unavailable (read failed or was skipped)",
                 (_, true) => "2 (partial: successful-session timings only) / 3",
                 _ => "2 / 3",
@@ -1533,11 +1620,14 @@ mod tests {
             "Write / read latency (ms)</dt><dd>Unavailable (read-only run skipped writes) / 0</dd>"
         ));
         let metrics = typed_entry(&html, "audit-metrics");
-        assert!(metrics.contains("Write latency p50 / p95 (ms)</dt><dd>0 / 0</dd>"));
-        assert!(metrics.contains("Read latency p50 / p95 (ms)</dt><dd>0 / 0</dd>"));
-        assert!(metrics.contains("Write percentiles may include zero placeholders for skipped writes and partial ingest totals from successful sessions only."));
+        assert!(html
+            .contains("Conversation write records: Unavailable (read-only run skipped writes)."));
         assert!(metrics.contains(
-            "Read percentiles may include zero placeholders for failed or skipped reads."
+            "Write latency p50 / p95 (ms)</dt><dd>Unavailable (read-only run skipped writes)</dd>"
+        ));
+        assert!(metrics.contains("Read latency p50 / p95 (ms)</dt><dd>0 / 0</dd>"));
+        assert!(metrics.contains(
+            "Latency percentile coverage</dt><dd>Write: all samples are skipped-write placeholders (sample count unavailable). Read: all 1 samples were measured.</dd>"
         ));
         assert_raw_round_trip(&report, &html);
     }
@@ -1554,7 +1644,16 @@ mod tests {
                 0,
                 false,
                 false,
-                "Unavailable (write timing unconfirmed)",
+                "Unavailable (zero duration or write timing unconfirmed)",
+            ),
+            (
+                "no-successful-session",
+                "ingest",
+                0,
+                0,
+                true,
+                false,
+                "Unavailable (no successful session confirmed)",
             ),
             ("measured-zero", "ingest", 0, 1, false, false, "0"),
             (
@@ -1594,11 +1693,26 @@ mod tests {
             question["ingestion_failed"] = json!(ingest_failed);
             question["retrieval_failed"] = json!(recall_failed);
             question["read_latency_ms"] = json!(if recall_failed { 0 } else { 3 });
+            if recall_failed {
+                question["answer_kind"] = json!("error");
+                question["system_answer"] = json!("");
+                question["verdict"] = json!("incorrect");
+                question["score"] = json!(0.0);
+                question["memories_retrieved"] = json!(0);
+                question["retrieved_memory_contents"] = json!([]);
+                question["retrieved"] = json!([]);
+                question["synth_tokens"] = json!(null);
+                question["plan_trace"] = json!(null);
+            }
             let conversation = &mut value["write"]["conversations"][0];
             conversation["write_latency_ms"] = json!(latency);
             conversation["attempted"] = json!(attempts);
             conversation["stored"] = json!(attempts);
             conversation["ingest_failed"] = json!(ingest_failed);
+            if attempts == 0 {
+                conversation["stored_memory_ids"] = json!([]);
+                conversation["memory_lifecycles"] = json!([]);
+            }
             value["metrics"]["latency"]["write_p50_ms"] = json!(latency);
             value["metrics"]["latency"]["write_p95_ms"] = json!(latency);
 
@@ -1621,15 +1735,29 @@ mod tests {
                 "{label}"
             );
             let metrics = typed_entry(&html, "audit-metrics");
-            assert!(metrics.contains(&format!(
-                "Write latency p50 / p95 (ms)</dt><dd>{latency} / {latency}</dd>"
-            )));
-            assert_eq!(
-                metrics.contains(
-                    "Write percentiles may include zeroes with unconfirmed write timing."
-                ),
-                label == "empty-ingest"
+            let expected_percentiles = if mode == "read_only" {
+                expected_write.to_owned()
+            } else {
+                format!("{latency} / {latency}")
+            };
+            assert!(
+                metrics.contains(&format!(
+                    "Write latency p50 / p95 (ms)</dt><dd>{expected_percentiles}</dd>"
+                )),
+                "{label}"
             );
+            let write_coverage = match label {
+                "measured-zero" | "timed-before-failed-recall" => "all 1 samples were measured",
+                _ => "1 of 1 samples are placeholders",
+            };
+            let read_coverage = if recall_failed {
+                "1 of 1 samples are placeholders"
+            } else {
+                "all 1 samples were measured"
+            };
+            assert!(metrics.contains(&format!(
+                "Latency percentile coverage</dt><dd>Write: {write_coverage}. Read: {read_coverage}.</dd>"
+            )), "{label}");
             assert_raw_round_trip(&report, &html);
         }
     }
@@ -1695,9 +1823,9 @@ mod tests {
             .contains("Write latency (ms)</dt><dd>17</dd>"));
         let metrics = typed_entry(&html, "audit-metrics");
         assert!(metrics.contains("Write latency p50 / p95 (ms)</dt><dd>17 / 17</dd>"));
-        assert!(
-            metrics.contains("Write percentiles may include zeroes with unconfirmed write timing.")
-        );
+        assert!(metrics.contains(
+            "Latency percentile coverage</dt><dd>Write: 0 of 1 recorded conversation samples are placeholders (full percentile coverage unavailable). Read: 1 of 2 samples are placeholders.</dd>"
+        ));
         assert_raw_round_trip(&report, &html);
     }
 
@@ -1712,6 +1840,16 @@ mod tests {
                 0,
                 "Unavailable (no stage timing records captured)",
                 "Unavailable (no stage timing records captured)",
+            ),
+            (
+                "only-timeouts",
+                json!([
+                    {"name": "persist", "status": "timeout", "latency_us": 0},
+                    {"name": "extract", "status": "timeout", "latency_us": 0}
+                ]),
+                0,
+                "Unavailable (1 stage timing record(s) timed out)",
+                "Unavailable (1 stage timing record(s) timed out)",
             ),
             (
                 "synchronous-only",
@@ -1759,7 +1897,7 @@ mod tests {
             );
             assert_eq!(
                 entry.contains("<tr><td>persist</td><td>ok</td><td>0</td></tr>"),
-                label != "no-stage-timings"
+                matches!(label, "synchronous-only" | "synchronous-and-asynchronous")
             );
             assert_raw_round_trip(&report, &html);
         }
