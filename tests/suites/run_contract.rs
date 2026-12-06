@@ -9,6 +9,7 @@ use std::time::{Duration, Instant};
 
 use brain_db_sdk::wire::{types::WaitMode, Opcode};
 use brain_eval::bench::core::outcome::QuestionResult;
+use brain_eval::bench::report::run_report::QuestionRecord;
 use brain_eval::bench::report::shape::ProtocolBlockReason;
 use serde_json::Value;
 use uuid::Uuid;
@@ -16,7 +17,7 @@ use uuid::Uuid;
 #[path = "run_contract/peer.rs"]
 mod peer;
 
-use peer::{Event, Peer, Scenario};
+use peer::{Event, MintPeer, Peer, Scenario};
 
 const ADMIN_TOKEN: &str = "private-admin-token-fixture";
 const TOKEN: &str = "private-data-token-fixture";
@@ -51,12 +52,17 @@ impl Sandbox {
     }
 
     fn command(&self) -> Command {
+        let mut command = self.base_command();
+        command.arg("run");
+        command
+    }
+
+    fn base_command(&self) -> Command {
         let mut command = Command::new(env!("CARGO_BIN_EXE_brain-eval"));
         command
             .env_clear()
             .env("PATH", &self.0)
-            .current_dir(&self.0)
-            .arg("run");
+            .current_dir(&self.0);
         command
     }
 
@@ -795,7 +801,7 @@ fn online_ingest_and_external_replay_reuse_conversation_selectors() {
         assert!(reads
             .iter()
             .all(|event| event.opcode() == Opcode::RecallReq));
-        for pass in reads.chunks_exact(2) {
+        for pass in reads.as_chunks::<2>().0 {
             assert_selector_pair(pass, selectors);
         }
         assert!(
@@ -854,8 +860,6 @@ fn assert_inventory(rows: &[Value], repetition: usize, repetitions: usize) -> Uu
 
 #[test]
 fn live_progress_isolates_event_file_open_failure() {
-    use brain_eval::bench::report::run_report::QuestionRecord;
-
     let sandbox = Sandbox::new();
     write_online_dataset(&sandbox);
     let reports = "reports";
@@ -982,7 +986,7 @@ fn live_progress_isolates_event_file_open_failure() {
 fn live_progress_local_cli() {
     let sandbox = Sandbox::new();
     write_online_dataset(&sandbox);
-    let (peer, gate) = Peer::start_with_recall_gate();
+    let (peer, gate) = Peer::start_with_recall_gate(Scenario::Normal, "Color 1?");
     let mut observed_seq = None;
     let (output, _) = online_run_with_command(
         &sandbox,
@@ -1015,7 +1019,7 @@ fn live_progress_local_cli() {
                     _ => {}
                 }
             }
-            if q1_reading && q2_terminal.is_some() && gate.release_if_entered()? {
+            if q1_reading && q2_terminal.is_some() && gate.release_if_entered(|| Ok(()))? {
                 observed_seq = q2_terminal;
             }
             Ok(())
@@ -1036,18 +1040,7 @@ fn live_progress_local_cli() {
         panic!("expected one progress stream");
     };
     assert_inventory(rows, 1, 1);
-    let console: Vec<Value> = std::str::from_utf8(&output.stdout)
-        .expect("CLI stdout")
-        .lines()
-        .filter_map(|line| line.strip_prefix("eval progress "))
-        .map(|line| serde_json::from_str(line).expect("console progress JSON"))
-        .collect();
-    assert_eq!(console.len(), rows.len());
-    for (line, row) in console.iter().zip(rows) {
-        for field in ["run_id", "seq", "event", "index", "state", "counts"] {
-            assert_eq!(line[field], row[field], "console field {field}");
-        }
-    }
+    assert_progress_console(&output, rows);
     let (_, detailed) = assert_online_report(&sandbox, "live");
     let records = detailed["read"]["per_question"].as_array().unwrap();
     assert_eq!(records[0]["question_id"], "q1");
@@ -1126,6 +1119,144 @@ fn live_progress_local_cli() {
 
     #[cfg(target_os = "macos")]
     measure_local_progress(&sandbox, detailed["read"].clone());
+}
+
+#[test]
+fn live_progress_control_only_waits_for_every_arm() {
+    let sandbox = Sandbox::new();
+    write_online_dataset(&sandbox);
+    let reports = "live-control-only";
+    let (peer, gate) = Peer::start_with_recall_gate(Scenario::Direct, "Color 1 is blue.");
+    let mint = MintPeer::start();
+    let mut command = sandbox.base_command();
+    command
+        .args(["dmr", "--endpoint", &peer.endpoint().to_string()])
+        .env("BRAIN_EVAL_ADMIN_PORT", mint.port().to_string())
+        .env("BRAIN_EVAL_ADMIN_SECRET", ADMIN_TOKEN)
+        .env("BRAIN_EVAL_NAMESPACE", "acme")
+        .env("BRAIN_EVAL_DATASETS_DIR", "datasets")
+        .env("BRAIN_EVAL_OUTPUT_DIR", reports)
+        .env("BRAIN_EVAL_ARMS", "none,oracle")
+        .env("BRAIN_EVAL_CONCURRENCY", "2")
+        .env("BRAIN_EVAL_RETRIEVAL_ONLY", "1")
+        .env("BRAIN_EVAL_REPETITIONS", "1")
+        .env("BRAIN_EVAL_STAGE_SUBSCRIBE", "0")
+        .env("BRAIN_EVAL_WRITE_TRACE", "0")
+        .env("BRAIN_EVAL_INGEST_WAIT", "ack")
+        .env("BRAIN_EVAL_NO_DRAIN", "1");
+    let mut released = false;
+    let output = execute_observed(
+        &mut command,
+        Duration::from_secs(20),
+        Some(&mut || {
+            if !released {
+                released = gate.release_if_entered(|| {
+                    let streams = progress_rows(&sandbox, reports)?;
+                    let [rows] = streams.as_slice() else {
+                        return Err("expected one progress stream at q1 oracle gate".to_owned());
+                    };
+                    let mut last_state = None;
+                    for row in rows.iter().filter(|row| row["index"] == 0) {
+                        if row["event"] == "terminal" {
+                            return Err("q1 terminal before gate release".to_owned());
+                        }
+                        last_state = row["state"].as_str();
+                    }
+                    if last_state != Some("reading") {
+                        return Err(format!(
+                            "expected q1 reading at oracle gate, got {last_state:?}"
+                        ));
+                    }
+                    Ok(())
+                })?;
+            }
+            Ok(())
+        }),
+    );
+    assert!(
+        released,
+        "child exited before q1 entered the oracle recall gate: {}\nstdout:\n{}\nstderr:\n{}",
+        output.status,
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert_success(&output);
+    peer.finish();
+    assert_redacted(&output.stdout);
+    assert_redacted(&output.stderr);
+
+    let streams = progress_rows(&sandbox, reports).expect("published progress");
+    let [rows] = streams.as_slice() else {
+        panic!("expected one progress stream");
+    };
+    assert_inventory(rows, 1, 1);
+    assert_eq!(rows[0]["progress_arm"], "none");
+    assert_progress_console(&output, rows);
+    let mut terminals: Vec<_> = rows
+        .iter()
+        .filter(|row| row["event"] == "terminal")
+        .collect();
+    terminals.sort_by_key(|row| row["index"].as_u64().expect("terminal index"));
+    let [q1, q2] = terminals.as_slice() else {
+        panic!("expected one terminal per selected question");
+    };
+    assert_eq!(q1["index"], 0);
+    assert_eq!(q2["index"], 1);
+    assert_eq!(q1["state"], "completed");
+    assert_eq!(q1["arm"], "none");
+    let record = &q1["record"];
+    let decoded: QuestionRecord =
+        serde_json::from_value(record.clone()).expect("full q1 question record");
+    assert_eq!(
+        serde_json::to_value(decoded).expect("serialize q1 record"),
+        *record
+    );
+    assert_eq!(record["question_id"], "q1");
+    assert_eq!(record["question"], "Color 1?");
+    assert_eq!(record["ground_truth"], "blue");
+    assert_eq!(record["verdict"], "not_judged");
+    assert_eq!(record["system_answer"], "");
+    assert_eq!(record["retrieved"], serde_json::json!([]));
+    assert_eq!(
+        rows.last().expect("final progress row")["counts"],
+        serde_json::json!({
+            "selected": 2, "pending": 0, "active": 0, "done": 2,
+            "completed": 2, "failed": 0, "ingest_failed": 0, "retrieval_failed": 0,
+            "graded": 0, "ungraded": 2, "accuracy": null
+        })
+    );
+
+    let files = report_files(&sandbox, reports);
+    let partial = files
+        .iter()
+        .find(|path| path.to_string_lossy().ends_with(".partial.jsonl"))
+        .expect("partial ledger");
+    assert!(fs::read(partial).expect("read partial ledger").is_empty());
+    let report = read_json(&partial.with_extension("").with_extension("json"));
+    assert_eq!(report["per_question"], serde_json::json!([]));
+    let arms: Vec<_> = report["arms"]
+        .as_array()
+        .expect("report arms")
+        .iter()
+        .map(|arm| arm["arm"].as_str().expect("arm name"))
+        .collect();
+    assert_eq!(arms, ["none", "oracle"]);
+}
+
+fn assert_progress_console(output: &Output, rows: &[Value]) {
+    let console: Vec<serde_json::Map<String, Value>> = std::str::from_utf8(&output.stdout)
+        .expect("CLI stdout")
+        .lines()
+        .filter_map(|line| line.strip_prefix("eval progress "))
+        .map(|line| serde_json::from_str(line).expect("console progress JSON"))
+        .collect();
+    assert_eq!(console.len(), rows.len());
+    for (mut line, row) in console.into_iter().zip(rows) {
+        let mut file = row.as_object().expect("event progress object").clone();
+        line.retain(|field, _| !matches!(field.as_str(), "events_path" | "partial_path"));
+        file.retain(|field, _| !matches!(field.as_str(), "benchmark" | "record"));
+        assert_eq!(line, file, "console progress row {}", row["seq"]);
+    }
 }
 
 fn assert_success(output: &Output) {
@@ -1409,7 +1540,7 @@ fn online_ack_repetition_carries_corpus_wait_identity() {
         assert!(ops[..2]
             .iter()
             .all(|event| event.accepted_write() && event.wait() == Some(wait)));
-        for pass in ops.chunks_exact(2) {
+        for pass in ops.as_chunks::<2>().0 {
             assert_selector_pair(pass, selectors);
         }
     }

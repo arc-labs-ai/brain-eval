@@ -4,7 +4,7 @@ mod model;
 #[cfg(test)]
 mod stress_tests;
 
-use std::fs::{self, File, OpenOptions};
+use std::fs;
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -101,17 +101,81 @@ enum PublishError {
     Io(#[from] io::Error),
 }
 
+mod artifact {
+    use std::fs::{File, OpenOptions};
+    use std::io::{self, Write};
+    use std::path::Path;
+
+    #[cfg(test)]
+    use std::sync::{
+        atomic::{AtomicUsize, Ordering},
+        Arc,
+    };
+
+    pub struct ProgressFile {
+        file: File,
+        #[cfg(test)]
+        sync_attempts: Arc<AtomicUsize>,
+        #[cfg(test)]
+        fail_sync: bool,
+        #[cfg(test)]
+        writer: Option<Box<dyn Write + Send>>,
+    }
+
+    impl ProgressFile {
+        pub fn open(path: &Path) -> io::Result<Self> {
+            Ok(Self {
+                file: OpenOptions::new().write(true).create_new(true).open(path)?,
+                #[cfg(test)]
+                sync_attempts: Arc::default(),
+                #[cfg(test)]
+                fail_sync: false,
+                #[cfg(test)]
+                writer: None,
+            })
+        }
+
+        pub fn write_row(&mut self, row: &[u8]) -> io::Result<()> {
+            #[cfg(test)]
+            if let Some(writer) = &mut self.writer {
+                return writer.write_all(row);
+            }
+            self.file.write_all(row)
+        }
+
+        pub fn sync(&self) -> io::Result<()> {
+            #[cfg(test)]
+            {
+                self.sync_attempts.fetch_add(1, Ordering::Relaxed);
+                if self.fail_sync {
+                    return Err(io::Error::other("injected final sync failure"));
+                }
+            }
+            self.file.sync_data()
+        }
+
+        #[cfg(test)]
+        pub fn sync_attempts(&self) -> Arc<AtomicUsize> {
+            Arc::clone(&self.sync_attempts)
+        }
+
+        #[cfg(test)]
+        pub fn fail_sync(&mut self) {
+            self.fail_sync = true;
+        }
+
+        #[cfg(test)]
+        pub fn replace_writer(&mut self, writer: impl Write + Send + 'static) {
+            self.writer = Some(Box::new(writer));
+        }
+    }
+}
+
 struct Sink {
     path: PathBuf,
-    file: Option<File>,
+    file: Option<artifact::ProgressFile>,
     #[cfg(test)]
     append_count: usize,
-    #[cfg(test)]
-    injected_writer: Option<Box<dyn Write + Send>>,
-    #[cfg(test)]
-    injected_sync: Option<fn(&File) -> io::Result<()>>,
-    #[cfg(test)]
-    sync_count: usize,
 }
 
 impl Sink {
@@ -121,22 +185,11 @@ impl Sink {
             file: None,
             #[cfg(test)]
             append_count: 0,
-            #[cfg(test)]
-            injected_writer: None,
-            #[cfg(test)]
-            injected_sync: None,
-            #[cfg(test)]
-            sync_count: 0,
         }
     }
 
     fn open(&mut self) -> io::Result<()> {
-        self.file = Some(
-            OpenOptions::new()
-                .write(true)
-                .create_new(true)
-                .open(&self.path)?,
-        );
+        self.file = Some(artifact::ProgressFile::open(&self.path)?);
         Ok(())
     }
 
@@ -145,24 +198,14 @@ impl Sink {
             return Ok(());
         };
         #[cfg(test)]
-        let writer: &mut dyn Write = {
+        {
             self.append_count += 1;
-            match self.injected_writer.as_mut() {
-                Some(writer) => writer.as_mut(),
-                None => &mut *file,
-            }
-        };
-        #[cfg(not(test))]
-        let writer = &mut *file;
+        }
         buffer.clear();
         let result = encode_row(row, buffer)
-            .and_then(|()| writer.write_all(buffer).map_err(PublishError::from));
+            .and_then(|()| file.write_row(buffer).map_err(PublishError::from));
         if result.is_err() {
             self.file = None;
-            #[cfg(test)]
-            {
-                self.injected_writer = None;
-            }
         }
         result
     }
@@ -172,20 +215,9 @@ impl Sink {
     // finish. Power loss before that sync may lose rows.
     fn finish(&mut self) -> io::Result<()> {
         if let Some(file) = self.file.take() {
-            self.sync(&file)?;
+            file.sync()?;
         }
         Ok(())
-    }
-
-    fn sync(&mut self, file: &File) -> io::Result<()> {
-        #[cfg(test)]
-        {
-            self.sync_count += 1;
-            if let Some(sync) = self.injected_sync {
-                return sync(file);
-            }
-        }
-        file.sync_data()
     }
 }
 

@@ -1,3 +1,4 @@
+use std::fs::{File, OpenOptions};
 use std::io::{BufRead, BufReader};
 use std::sync::atomic::AtomicUsize;
 
@@ -253,7 +254,7 @@ async fn interruption_and_append_failure_preserve_recoverable_prefix() {
             write_calls: Arc::clone(&write_calls),
         };
         progress
-            .apply(move |owner| owner.events.injected_writer = Some(Box::new(writer)))
+            .apply(move |owner| owner.events.file.as_mut().unwrap().replace_writer(writer))
             .await;
 
         let mut summaries = Vec::new();
@@ -327,26 +328,32 @@ async fn only_orderly_finish_syncs_open_sinks_and_isolates_sync_failure() {
             let (events_path, partial_path) = paths(&progress).await;
             if fail_events {
                 progress
-                    .apply(|owner| {
-                        owner.events.injected_sync =
-                            Some(|_| Err(io::Error::other("injected final sync failure")));
-                    })
+                    .apply(|owner| owner.events.file.as_mut().unwrap().fail_sync())
                     .await;
             }
+            let (event_syncs, partial_syncs) = {
+                let owner = progress.owner.lock().await;
+                (
+                    owner.events.file.as_ref().unwrap().sync_attempts(),
+                    owner.partial.file.as_ref().unwrap().sync_attempts(),
+                )
+            };
 
             begin_reading(&progress, &[0]).await;
             let record = record("q0", Verdict::NotJudged, false, false);
             let evidence = serde_json::to_value(&record).unwrap();
             let summary = serde_json::to_value(&record.result).unwrap();
             let returned = progress.finish(0, record).await;
-            {
-                let owner = progress.owner.lock().await;
-                assert_eq!(owner.events.sync_count, 0, "event append attempted a sync");
-                assert_eq!(
-                    owner.partial.sync_count, 0,
-                    "partial append attempted a sync"
-                );
-            }
+            assert_eq!(
+                event_syncs.load(Ordering::Relaxed),
+                0,
+                "event append attempted a sync"
+            );
+            assert_eq!(
+                partial_syncs.load(Ordering::Relaxed),
+                0,
+                "partial append attempted a sync"
+            );
             assert_eq!(warnings.count(), 0);
             let events = recover_rows(&events_path);
             assert_eq!(events.len(), 5);
@@ -357,8 +364,8 @@ async fn only_orderly_finish_syncs_open_sinks_and_isolates_sync_failure() {
             progress.finish_publication().await;
             progress.finish_publication().await;
             let owner = progress.owner.lock().await;
-            assert_eq!(owner.events.sync_count, 1);
-            assert_eq!(owner.partial.sync_count, 1);
+            assert_eq!(event_syncs.load(Ordering::Relaxed), 1);
+            assert_eq!(partial_syncs.load(Ordering::Relaxed), 1);
             assert!(owner.events.file.is_none());
             assert!(owner.partial.file.is_none());
             assert!(owner.stdout_available);

@@ -1,4 +1,4 @@
-use std::io::{self, Read, Write};
+use std::io::{self, BufRead, BufReader, Read, Write};
 use std::net::{SocketAddr, TcpListener, TcpStream};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::mpsc::{self, Receiver, SyncSender, TryRecvError};
@@ -10,8 +10,9 @@ use brain_db_sdk::wire::cbor::{from_cbor_bytes, from_cbor_prefix, to_cbor_bytes}
 use brain_db_sdk::wire::frame::{FLAG_EOS, HEADER_SIZE, OFF_PAYLOAD_LEN};
 use brain_db_sdk::wire::types::{
     permissions, ActAs, AuthCredentials, AuthOkPayload, AuthPayload, EncodeRequest, EncodeResponse,
-    EncodeTraceStageStatus, ErrorCategoryWire, ErrorCodeWire, ErrorResponse, RecallRequest,
-    SchemaGetRequest, StageKind, WaitMode,
+    EncodeTraceStageStatus, ErrorCategoryWire, ErrorCodeWire, ErrorResponse,
+    LlmCredentialVerifyResponse, RecallRequest, SchemaGetRequest, StageKind, VerifyOutcome,
+    WaitMode,
 };
 use brain_db_sdk::wire::{Frame, Opcode};
 use serde::Deserialize;
@@ -31,6 +32,7 @@ pub enum Scenario {
     SchemaMissing,
     CredentialMissing,
     Normal,
+    Direct,
     WriteEvidence(WaitMode),
     AckWithoutPending,
 }
@@ -72,15 +74,19 @@ pub struct RecallGate {
 }
 
 impl RecallGate {
-    pub fn release_if_entered(&self) -> Result<bool, String> {
+    pub fn release_if_entered(
+        &self,
+        before_release: impl FnOnce() -> Result<(), String>,
+    ) -> Result<bool, String> {
         match self.entered.try_recv() {
             Ok(()) => {}
             Err(TryRecvError::Empty) => return Ok(false),
-            Err(error) => return Err(format!("observe Color 1? recall gate: {error}")),
+            Err(error) => return Err(format!("observe recall gate: {error}")),
         }
+        before_release()?;
         self.release
             .try_send(())
-            .map_err(|error| format!("release Color 1? recall: {error}"))?;
+            .map_err(|error| format!("release gated recall: {error}"))?;
         Ok(true)
     }
 }
@@ -88,6 +94,7 @@ impl RecallGate {
 enum RecallTiming {
     Immediate,
     Gate {
+        cue: String,
         entered: SyncSender<()>,
         release: Mutex<Option<Receiver<()>>>,
     },
@@ -99,10 +106,14 @@ impl RecallTiming {
         match self {
             Self::Immediate => {}
             Self::Delay(delay) => thread::sleep(*delay),
-            Self::Gate { entered, release } => {
+            Self::Gate {
+                cue,
+                entered,
+                release,
+            } => {
                 let (request, _): (RecallRequest, _) =
                     from_cbor_prefix(payload).expect("decode fixture recall cue");
-                if request.cue_text == "Color 1?" {
+                if request.cue_text == *cue {
                     let receiver = release.lock().expect("recall gate").take();
                     if let Some(receiver) = receiver {
                         return entered.try_send(()).is_ok()
@@ -120,12 +131,13 @@ impl Peer {
         Self::start_with_timing(scenario, RecallTiming::Immediate)
     }
 
-    pub fn start_with_recall_gate() -> (Self, RecallGate) {
+    pub fn start_with_recall_gate(scenario: Scenario, cue: &str) -> (Self, RecallGate) {
         let (signal, entered) = mpsc::sync_channel(1);
         let (release, receiver) = mpsc::sync_channel(1);
         let peer = Self::start_with_timing(
-            Scenario::Normal,
+            scenario,
             RecallTiming::Gate {
+                cue: cue.to_owned(),
                 entered: signal,
                 release: Mutex::new(Some(receiver)),
             },
@@ -167,6 +179,70 @@ impl Peer {
             scrapes
         }))
     }
+}
+
+pub struct MintPeer(Worker<()>);
+
+impl MintPeer {
+    pub fn start() -> Self {
+        Self(Worker::start(|listener, stop| {
+            let deadline = Instant::now() + Duration::from_secs(25);
+            for _ in 0..3 {
+                let Some(stream) = accept_until(&listener, stop, deadline) else {
+                    return;
+                };
+                serve_mint(stream);
+            }
+        }))
+    }
+
+    pub fn port(&self) -> u16 {
+        self.0.endpoint.port()
+    }
+}
+
+fn serve_mint(mut stream: TcpStream) {
+    stream
+        .set_read_timeout(Some(IO_TIMEOUT))
+        .expect("bound mint reads");
+    stream
+        .set_write_timeout(Some(IO_TIMEOUT))
+        .expect("bound mint writes");
+    let mut input = BufReader::new(&mut stream).take(MAX_PAYLOAD as u64);
+    let mut line = String::new();
+    input.read_line(&mut line).expect("read mint request line");
+    assert_eq!(line, "POST /v1/api-keys HTTP/1.1\r\n");
+    let mut content_length = None;
+    loop {
+        line.clear();
+        assert!(
+            input
+                .read_line(&mut line)
+                .expect("read mint request header")
+                > 0,
+            "incomplete mint request headers"
+        );
+        if line == "\r\n" {
+            break;
+        }
+        let (name, value) = line.split_once(':').expect("mint header");
+        if name.eq_ignore_ascii_case("content-length") {
+            content_length = Some(value.trim().parse::<usize>().expect("mint body length"));
+        }
+    }
+    let content_length = content_length.expect("mint content length");
+    assert!(content_length <= MAX_PAYLOAD);
+    input
+        .read_exact(&mut vec![0; content_length])
+        .expect("read mint body");
+
+    let body = serde_json::json!({"secret": TOKEN}).to_string();
+    write!(
+        stream,
+        "HTTP/1.1 201 Created\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+        body.len()
+    )
+    .expect("send fixture token");
 }
 
 pub struct MetricsPeer(Worker<usize>);
@@ -306,7 +382,7 @@ fn serve(
         .expect("bound peer writes");
     let mut expected_handshake = Some(Opcode::Hello);
     let mut refused = false;
-    const ALLOWED: [Opcode; 7] = [
+    const ALLOWED: [Opcode; 9] = [
         Opcode::Hello,
         Opcode::Auth,
         Opcode::Bye,
@@ -314,6 +390,8 @@ fn serve(
         Opcode::SchemaGetReq,
         Opcode::EncodeReq,
         Opcode::RecallReq,
+        Opcode::LlmCredentialGetReq,
+        Opcode::LlmCredentialVerifyReq,
     ];
     for _ in 0..MAX_FRAMES {
         let Some(frame) = read_frame(&mut stream, deadline) else {
@@ -334,6 +412,7 @@ fn serve(
         assert!(!refused || opcode == Opcode::Bye, "request after refusal");
 
         let identity = match opcode {
+            _ if matches!(scenario, Scenario::Direct) => None,
             Opcode::GetCapabilitiesReq => Some(delegation(
                 &frame,
                 permissions::ENCODE | permissions::RECALL,
@@ -401,11 +480,32 @@ fn serve(
                 assert_eq!(request.version, 0, "request the active schema");
                 refusal(ErrorCodeWire::MemoryNotFound, ErrorCategoryWire::NotFound)
             }
+            Opcode::LlmCredentialGetReq if matches!(scenario, Scenario::Direct) => (
+                Opcode::LlmCredentialGetResp,
+                FLAG_EOS,
+                include_bytes!(
+                    "../../../../brain-sdk/conformance/corpus/resp_llm_credential_get.bin"
+                )
+                .to_vec(),
+            ),
+            Opcode::LlmCredentialVerifyReq if matches!(scenario, Scenario::Direct) => {
+                let mut response: LlmCredentialVerifyResponse = decode(include_bytes!(
+                    "../../../../brain-sdk/conformance/corpus/resp_llm_credential_verify.bin"
+                ));
+                response.outcome = VerifyOutcome::Ok;
+                (
+                    Opcode::LlmCredentialVerifyResp,
+                    FLAG_EOS,
+                    to_cbor_bytes(&response),
+                )
+            }
             Opcode::EncodeReq if matches!(scenario, Scenario::CredentialMissing) => refusal(
                 ErrorCodeWire::LlmCredentialMissing,
                 ErrorCategoryWire::Conflict,
             ),
-            Opcode::EncodeReq if matches!(scenario, Scenario::Normal) || wait.is_some() => {
+            Opcode::EncodeReq
+                if matches!(scenario, Scenario::Normal | Scenario::Direct) || wait.is_some() =>
+            {
                 let mut response: EncodeResponse = decode(include_bytes!(
                     "../../../../brain-sdk/conformance/corpus/resp_encode.bin"
                 ));
@@ -433,7 +533,8 @@ fn serve(
                 (Opcode::EncodeResp, FLAG_EOS, to_cbor_bytes(&response))
             }
             Opcode::RecallReq
-                if matches!(scenario, Scenario::Normal) || expected_wait.is_some() =>
+                if matches!(scenario, Scenario::Normal | Scenario::Direct)
+                    || expected_wait.is_some() =>
             {
                 (
                     Opcode::RecallResp,
