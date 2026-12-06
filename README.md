@@ -259,17 +259,17 @@ publishes a judge validation that never happened.
 
 ### Producing a gold set
 
-1. **Run the benchmark** and keep the per-question record — the JSON
-   report's `per_question` array, or the streamed
-   `<output_dir>/<id>-<ts>.partial.jsonl`.
+1. **Run the benchmark** and keep the per-question record from the final
+   report or the `.partial.jsonl` path printed for the desired repetition.
 2. **Sample the items**, without looking at the verdicts you are about to
    check:
 
    ```bash
+   partial='path printed by Eval ending in .partial.jsonl'
    jq -c 'select(.verdict != "not_judged")
           | {id: .question_id, question_type, question, system_answer,
              reference_answer: .ground_truth, note: ""}' \
-      target/eval-reports/locomo-*.partial.jsonl \
+      "$partial" \
    | shuf -n 50 > gold/locomo-conv26-human.jsonl
    ```
 
@@ -508,10 +508,67 @@ exposes one. When the endpoint is absent or unavailable, reports mark
 write-path settlement `Unobserved` (`unobserved` in serialized evidence).
 [Metrics observation](src/client/drain/mod.rs#L158).
 
-Eval writes the HTML, text, and JSON reports to the configured output directory.
-The self-contained HTML includes dataset questions, ground truth, generated
-answers, and retrieved memory text. The `.json` report provides the compact
-`BenchmarkReport` and `.run.json` holds detailed run evidence.
+### Follow a run and inspect a question
+
+Use the `events_path` ending in `.progress.jsonl` printed at the start of the
+repetition.
+
+```sh
+events='path printed by Eval ending in .progress.jsonl'
+tail -n +1 -f "$events" | jq --unbuffered -c '{seq, event, index, state, counts}'
+```
+
+The `selected` event at `seq: 0` lists the inventory in `question_ids`. An
+event's `index` is its zero-based position in that list. `seq` gives the order
+in which Eval accepted updates. Questions can finish out of selected order.
+Each repetition has its own `run_id`, inventory, and files.
+[Event schema](src/bench/runner/progress.rs#L23),
+[path announcement](src/bench/runner/progress.rs#L188).
+
+```sh
+while IFS= read -r line; do printf '%s\n' "$line"; done < "$events" |
+  jq -c 'select(.event == "terminal" and .index == 4) | .record'
+```
+
+This filter shows the full terminal record for index 4, including the answer,
+verdict, retrieved memories and their scores, and any per-read trace captured
+by the run.
+[Question record](src/bench/report/run_report/read.rs#L24).
+
+`counts.selected` is the size of the inventory. `pending` includes questions
+waiting to start or awaiting a read after preparation. `active` covers access
+checks, ingestion, and reads in progress. `done` is `completed + failed`.
+The `ingest_failed` and `retrieval_failed` counters count their respective
+flags, so a question with both flags appears in both counters and contributes
+once to `done`. Running accuracy averages the scores of graded verdicts,
+including any graded failures, and is `null` when no graded result exists.
+[Progress counts](src/bench/runner/progress/model.rs#L19),
+[terminal accounting](src/bench/runner/progress/model.rs#L135).
+
+Retrieval-only results use `not_judged` when retrieval produces a result
+without grading. List-only runs skip per-question retrieval and grading for
+conversations that pass preparation, so those questions can remain pending.
+[Retrieval-only verdict](src/bench/runner/read.rs#L123),
+[list-only mode](src/bench/runner/mod.rs#L1163).
+
+After an interruption, read the newline-terminated prefix of the event file
+starting at sequence zero. Stop at the first invalid row or sequence gap.
+A question whose last state was active has an unknown outcome.
+[Event publication](src/bench/runner/progress.rs#L96).
+
+To recompute metrics from the available summary rows, use the `partial_path`
+ending in `.partial.jsonl` printed for that repetition.
+[Summary reader](src/bin/brain-eval/commands.rs#L387).
+
+```sh
+partial='path printed by Eval ending in .partial.jsonl'
+brain-eval summary "$partial"
+```
+
+The event and partial-summary files describe progress within one repetition.
+For completed runs, share the self-contained HTML. Use the compact `.json`
+for benchmark metrics and `.run.json` for exhaustive machine-readable report
+evidence. Eval writes those final artifacts to the configured output directory.
 [Report writer](src/bench/runner/assemble.rs#L29).
 
 ### Select a dataset section

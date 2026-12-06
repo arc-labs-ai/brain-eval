@@ -1,95 +1,355 @@
-//! Partial results on disk and a running tally on stdout while the run is
-//! still going.
+//! Ordered question progress and recoverable per-pass evidence.
 
+mod model;
+#[cfg(test)]
+mod stress_tests;
+
+use std::fs::{self, File, OpenOptions};
+use std::io::{self, Write};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
 
+use serde::Serialize;
+use tokio::sync::Mutex;
 use tracing::warn;
+use uuid::Uuid;
 
-use crate::bench::core::outcome::QuestionResult;
+use crate::bench::report::run_report::QuestionRecord;
 use crate::bench::report::shape::BenchmarkMeta;
 
-/// Streams per-question results to a JSONL sidecar as the run progresses
-/// and prints a running tally. The point is durability of *partial*
-/// results: if the run is interrupted (crash, Ctrl-C, server death) the
-/// `.partial.jsonl` file still holds every question graded so far, so the
-/// metrics aren't all-or-nothing on the final report write.
-pub struct IncrementalTracker {
-    /// `<output_dir>/<benchmark_id>-<run_started_unix_nanos>.partial.jsonl`.
-    path: PathBuf,
-    /// Instances loaded for this run (denominator for progress).
-    total: usize,
-    /// Questions recorded so far.
-    done: usize,
-    /// Running sum of judge scores (numerator for running accuracy).
-    score_sum: f64,
+use model::{Counts, Model, TransitionError};
+
+pub use model::State as ProgressState;
+
+#[derive(Serialize)]
+struct Event<'a> {
+    version: u8,
+    run_id: Uuid,
+    seq: u64,
+    counts: &'a Counts,
+    #[serde(flatten)]
+    change: Change<'a>,
 }
 
-impl IncrementalTracker {
-    /// The partial-result sidecar this tracker appends to.
-    pub fn path(&self) -> &Path {
-        &self.path
-    }
-    /// Loaded instance count used as the progress denominator.
-    pub fn total(&self) -> usize {
-        self.total
-    }
+#[derive(Serialize)]
+#[serde(tag = "event", rename_all = "snake_case")]
+enum Change<'a> {
+    Selected {
+        benchmark: &'a str,
+        repetition: usize,
+        repetitions: usize,
+        mode: &'static str,
+        list_only: bool,
+        question_ids: &'a [String],
+    },
+    State {
+        index: usize,
+        state: ProgressState,
+    },
+    Terminal {
+        index: usize,
+        state: ProgressState,
+        record: &'a QuestionRecord,
+    },
+}
 
-    pub fn new(output_dir: &Path, meta: &BenchmarkMeta) -> Self {
-        let path = output_dir.join(format!(
-            "{}-{}.partial.jsonl",
-            meta.benchmark_id, meta.run_started_unix_nanos
-        ));
+#[derive(thiserror::Error, Debug)]
+enum PublishError {
+    #[error("serialize progress row: {0}")]
+    Serialize(#[from] serde_json::Error),
+    #[error("write progress artifact: {0}")]
+    Io(#[from] io::Error),
+}
+
+struct Sink {
+    path: PathBuf,
+    file: Option<File>,
+    #[cfg(test)]
+    append_count: usize,
+    #[cfg(test)]
+    injected_writer: Option<Box<dyn Write + Send>>,
+}
+
+impl Sink {
+    fn new(path: PathBuf) -> Self {
         Self {
             path,
-            total: meta.instance_count,
-            done: 0,
-            score_sum: 0.0,
+            file: None,
+            #[cfg(test)]
+            append_count: 0,
+            #[cfg(test)]
+            injected_writer: None,
         }
     }
 
-    /// Append one result as a JSON line and print a progress line. Both
-    /// are best-effort: a write failure warns but never aborts the run.
-    pub fn record(&mut self, result: &QuestionResult) {
-        self.done += 1;
-        self.score_sum += result.score;
-        #[allow(clippy::cast_precision_loss)]
-        let running_acc = self.score_sum / self.done as f64;
-
-        if let Err(e) = self.append_line(result) {
-            warn!(path = %self.path.display(), error = %e, "incremental result append failed");
-        }
-
-        let flag = if result.ingestion_failed {
-            " INGEST-FAIL"
-        } else if result.retrieval_failed {
-            " RETRIEVAL-FAIL"
-        } else {
-            ""
-        };
-        println!(
-            "[{:>4}/{}] {:<9} {:<10} acc={:.3} q={}{}",
-            self.done,
-            self.total,
-            format!("{:?}", result.verdict),
-            result.answer_kind,
-            running_acc,
-            result.question_id,
-            flag,
+    fn open(&mut self) -> io::Result<()> {
+        self.file = Some(
+            OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(&self.path)?,
         );
-        use std::io::Write as _;
-        let _ = std::io::stdout().flush();
+        Ok(())
     }
 
-    fn append_line(&self, result: &QuestionResult) -> std::io::Result<()> {
-        use std::io::Write;
-        let line = serde_json::to_string(result)
-            .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
-        let mut f = std::fs::OpenOptions::new()
-            .create(true)
-            .append(true)
-            .open(&self.path)?;
-        writeln!(f, "{line}")?;
-        f.flush()
+    fn append(&mut self, row: &impl Serialize, buffer: &mut Vec<u8>) -> Result<(), PublishError> {
+        let Some(file) = self.file.as_mut() else {
+            return Ok(());
+        };
+        #[cfg(test)]
+        let writer: &mut dyn Write = {
+            self.append_count += 1;
+            match self.injected_writer.as_mut() {
+                Some(writer) => writer.as_mut(),
+                None => &mut *file,
+            }
+        };
+        #[cfg(not(test))]
+        let writer = &mut *file;
+        let result = append_row(writer, row, buffer)
+            .and_then(|()| file.sync_data().map_err(PublishError::from));
+        if result.is_err() {
+            self.file = None;
+            #[cfg(test)]
+            {
+                self.injected_writer = None;
+            }
+        }
+        result
+    }
+}
+
+fn append_row(
+    writer: &mut (impl Write + ?Sized),
+    row: &impl Serialize,
+    buffer: &mut Vec<u8>,
+) -> Result<(), PublishError> {
+    buffer.clear();
+    serde_json::to_writer(&mut *buffer, row)?;
+    buffer.push(b'\n');
+    writer.write_all(buffer)?;
+    Ok(())
+}
+
+#[derive(Default)]
+struct PublicationWarning(AtomicBool);
+
+impl PublicationWarning {
+    fn emit(&self, path: Option<&Path>, error: &dyn std::error::Error) {
+        if !self.0.swap(true, Ordering::Relaxed) {
+            warn!(
+                path = path.and_then(Path::to_str),
+                %error,
+                "evaluation progress publication failed"
+            );
+        }
+    }
+}
+
+struct Owner {
+    model: Model,
+    run_id: Uuid,
+    seq: u64,
+    events: Sink,
+    partial: Sink,
+    stdout_available: bool,
+    integrity_warned: bool,
+    warning: Arc<PublicationWarning>,
+}
+
+impl Owner {
+    fn refused(&mut self, error: TransitionError) {
+        if !std::mem::replace(&mut self.integrity_warned, true) {
+            warn!(run_id = %self.run_id, %error, "evaluation progress transition refused");
+        }
+    }
+
+    fn console(&mut self, row: &serde_json::Value) {
+        if self.stdout_available {
+            let mut stdout = io::stdout().lock();
+            if let Err(error) =
+                writeln!(stdout, "eval progress {row}").and_then(|()| stdout.flush())
+            {
+                self.stdout_available = false;
+                self.warning.emit(None, &error);
+            }
+        }
+    }
+
+    fn selected(
+        &mut self,
+        benchmark: &str,
+        repetition: usize,
+        repetitions: usize,
+        read_only: bool,
+        list_only: bool,
+    ) {
+        for sink in [&mut self.events, &mut self.partial] {
+            if let Err(error) = sink.open() {
+                self.warning.emit(Some(&sink.path), &error);
+            }
+        }
+        let mode = if read_only {
+            "read_only"
+        } else {
+            "ingest_and_read"
+        };
+        let event = Event {
+            version: 1,
+            run_id: self.run_id,
+            seq: 0,
+            counts: self.model.counts(),
+            change: Change::Selected {
+                benchmark,
+                repetition,
+                repetitions,
+                mode,
+                list_only,
+                question_ids: self.model.question_ids(),
+            },
+        };
+        if let Err(error) = self.events.append(&event, &mut Vec::new()) {
+            self.warning.emit(Some(&self.events.path), &error);
+        }
+        self.console(&serde_json::json!({
+            "version": 1,
+            "event": "selected",
+            "run_id": self.run_id,
+            "seq": 0,
+            "repetition": repetition,
+            "repetitions": repetitions,
+            "mode": mode,
+            "list_only": list_only,
+            "counts": self.model.counts(),
+            "events_path": self.events.path.to_string_lossy(),
+            "partial_path": self.partial.path.to_string_lossy(),
+        }));
+    }
+
+    fn publish(
+        &mut self,
+        index: usize,
+        state: ProgressState,
+        record: Option<&QuestionRecord>,
+        buffer: &mut Vec<u8>,
+    ) {
+        self.seq += 1;
+        let change = match record {
+            Some(record) => Change::Terminal {
+                index,
+                state,
+                record,
+            },
+            None => Change::State { index, state },
+        };
+        let event = Event {
+            version: 1,
+            run_id: self.run_id,
+            seq: self.seq,
+            counts: self.model.counts(),
+            change,
+        };
+        if let Err(error) = self.events.append(&event, buffer) {
+            self.warning.emit(Some(&self.events.path), &error);
+        }
+        if let Some(record) = record {
+            if let Err(error) = self.partial.append(&record.result, buffer) {
+                self.warning.emit(Some(&self.partial.path), &error);
+            }
+        }
+        self.console(&serde_json::json!({
+            "version": 1,
+            "event": if record.is_some() { "terminal" } else { "state" },
+            "run_id": self.run_id,
+            "seq": self.seq,
+            "index": index,
+            "state": state,
+            "counts": self.model.counts(),
+        }));
+    }
+}
+
+pub struct LiveProgress {
+    owner: Arc<Mutex<Owner>>,
+    warning: Arc<PublicationWarning>,
+}
+
+impl LiveProgress {
+    pub async fn start(
+        output_dir: &Path,
+        meta: &BenchmarkMeta,
+        repetition: usize,
+        repetitions: usize,
+        read_only: bool,
+        list_only: bool,
+        question_ids: Vec<String>,
+    ) -> Self {
+        let output_dir = output_dir.to_owned();
+        let benchmark = meta.benchmark_id.clone();
+        let stem = format!("{}-{}", benchmark, meta.run_started_unix_nanos);
+        let run_id = Uuid::now_v7();
+        let warning = Arc::new(PublicationWarning::default());
+        let owner = Owner {
+            model: Model::new(question_ids),
+            run_id,
+            seq: 0,
+            events: Sink::new(output_dir.join(format!("{stem}-{run_id}.progress.jsonl"))),
+            partial: Sink::new(output_dir.join(format!("{stem}.partial.jsonl"))),
+            stdout_available: true,
+            integrity_warned: false,
+            warning: Arc::clone(&warning),
+        };
+        let progress = Self {
+            owner: Arc::new(Mutex::new(owner)),
+            warning,
+        };
+        progress
+            .apply(move |owner| {
+                if let Err(error) = fs::create_dir_all(&output_dir) {
+                    owner.warning.emit(Some(&output_dir), &error);
+                }
+                owner.selected(&benchmark, repetition, repetitions, read_only, list_only);
+            })
+            .await;
+        progress
+    }
+
+    async fn apply(&self, action: impl FnOnce(&mut Owner) + Send + 'static) {
+        let mut owner = Arc::clone(&self.owner).lock_owned().await;
+        let span = tracing::Span::current();
+        let dispatch = tracing::dispatcher::get_default(Clone::clone);
+        let job = tokio::task::spawn_blocking(move || {
+            tracing::dispatcher::with_default(&dispatch, || span.in_scope(|| action(&mut owner)));
+        });
+        if let Err(error) = job.await {
+            self.warning.emit(None, &error);
+        }
+    }
+
+    pub async fn advance(&self, indexes: &[usize], to: ProgressState) {
+        let indexes = indexes.to_vec();
+        self.apply(move |owner| {
+            let mut buffer = Vec::new();
+            for index in indexes {
+                match owner.model.advance(index, to) {
+                    Ok(state) => owner.publish(index, state, None, &mut buffer),
+                    Err(error) => owner.refused(error),
+                }
+            }
+        })
+        .await;
+    }
+
+    pub async fn finish(&self, index: usize, record: QuestionRecord) -> QuestionRecord {
+        let record = Arc::new(record);
+        let evidence = Arc::clone(&record);
+        self.apply(move |owner| match owner.model.finish(index, &evidence) {
+            Ok(state) => owner.publish(index, state, Some(&evidence), &mut Vec::new()),
+            Err(error) => owner.refused(error),
+        })
+        .await;
+        Arc::unwrap_or_clone(record)
     }
 }
 
@@ -97,18 +357,25 @@ impl IncrementalTracker {
 mod tests {
     use super::*;
     use crate::bench::core::instance::{EvalInstance, QuestionType};
-    use crate::bench::runner::ingest::failed_question_result;
+    use crate::bench::core::outcome::{QuestionResult, Verdict};
+    use crate::bench::runner::ingest::{failed_question_result, failed_record};
+    use serde_json::{json, Value};
+    use tracing::instrument::WithSubscriber;
 
-    struct Scratch(PathBuf);
+    pub struct Scratch(PathBuf);
     impl Scratch {
-        fn new() -> Self {
+        pub fn new() -> Self {
             let root = Path::new(env!("CARGO_MANIFEST_DIR"))
                 .parent()
                 .unwrap()
-                .join(".work/scratchpad/080-brain-eval-pr-14-integration")
+                .join(".work/scratchpad/100-brain-eval-live-progress")
                 .join(format!("progress-test-{}", uuid::Uuid::now_v7()));
             std::fs::create_dir_all(&root).unwrap();
             Self(root)
+        }
+
+        pub fn path(&self) -> &Path {
+            &self.0
         }
     }
     impl Drop for Scratch {
@@ -117,9 +384,19 @@ mod tests {
         }
     }
     fn result() -> QuestionResult {
-        failed_question_result(
+        question_result("q1", Verdict::Incorrect, 0.0, false, true)
+    }
+
+    pub fn question_result(
+        id: &str,
+        verdict: Verdict,
+        score: f64,
+        ingest_failed: bool,
+        retrieval_failed: bool,
+    ) -> QuestionResult {
+        let mut result = failed_question_result(
             &EvalInstance {
-                question_id: "q1".into(),
+                question_id: id.into(),
                 question: "where".into(),
                 answer: "here".into(),
                 question_type: QuestionType::SingleHop,
@@ -128,47 +405,200 @@ mod tests {
                 sessions: Vec::new().into(),
             },
             "read unavailable".into(),
-            false,
-        )
+            ingest_failed,
+        );
+        result.verdict = verdict;
+        result.score = score;
+        result.retrieval_failed = retrieval_failed;
+        result
     }
-    fn tracker(path: PathBuf) -> IncrementalTracker {
-        IncrementalTracker {
-            path,
-            total: 2,
-            done: 0,
-            score_sum: 0.0,
+
+    #[tokio::test]
+    async fn progress_serializes_versioned_header_and_terminal_evidence() {
+        let scratch = Scratch::new();
+        let meta = BenchmarkMeta::new("test", "Test", "", "heuristic", 3);
+        let progress = LiveProgress::start(
+            &scratch.0,
+            &meta,
+            1,
+            2,
+            true,
+            false,
+            vec!["q1".into(), "q2".into()],
+        )
+        .await;
+        let (events_path, partial_path) = {
+            let owner = progress.owner.lock().await;
+            (owner.events.path.clone(), owner.partial.path.clone())
+        };
+        let header = &rows(&events_path)[0];
+        assert_eq!(header["version"], 1);
+        assert_eq!(header["event"], "selected");
+        assert_eq!(header["seq"], 0);
+        assert_eq!(header["question_ids"], json!(["q1", "q2"]));
+        assert_eq!(header["mode"], "read_only");
+        assert_eq!(header["repetitions"], 2);
+        assert_eq!(
+            header["counts"],
+            json!({
+                "selected": 2, "pending": 2, "active": 0, "completed": 0, "failed": 0,
+                "done": 0, "graded": 0, "ungraded": 0, "ingest_failed": 0,
+                "retrieval_failed": 0, "accuracy": null,
+            })
+        );
+        assert_eq!(
+            partial_path,
+            scratch.0.join(format!(
+                "test-{}.partial.jsonl",
+                meta.run_started_unix_nanos,
+            ))
+        );
+
+        let ungraded = failed_record(question_result("q1", Verdict::NotJudged, 0.5, false, false));
+        let evidence = serde_json::to_value(&ungraded).unwrap();
+        let summary = serde_json::to_value(&ungraded.result).unwrap();
+        progress.advance(&[0], ProgressState::CheckingAccess).await;
+        progress.advance(&[0], ProgressState::AwaitingRead).await;
+        progress.advance(&[0], ProgressState::Reading).await;
+        assert_eq!(
+            serde_json::to_value(progress.finish(0, ungraded).await).unwrap(),
+            evidence
+        );
+
+        let events = rows(&events_path);
+        assert_eq!(events.len(), 5);
+        for (seq, event) in events.iter().enumerate() {
+            assert_eq!(event["seq"], json!(seq));
+            assert_eq!(event["run_id"], header["run_id"]);
+        }
+        let terminal = &events[4];
+        assert_eq!(terminal["event"], "terminal");
+        assert_eq!(terminal["state"], "completed");
+        assert_eq!(terminal["index"], 0);
+        assert_eq!(terminal["record"], evidence);
+        assert_eq!(terminal["counts"]["ungraded"], 1);
+        assert_eq!(terminal["counts"]["accuracy"], Value::Null);
+        assert_eq!(rows(&partial_path), vec![summary]);
+    }
+
+    #[tokio::test]
+    async fn progress_refuses_invalid_transitions_without_changing_counts_or_sequence() {
+        let scratch = Scratch::new();
+        let meta = BenchmarkMeta::new("test", "Test", "", "heuristic", 2);
+        let progress = LiveProgress::start(
+            &scratch.0,
+            &meta,
+            1,
+            1,
+            false,
+            false,
+            vec!["q1".into(), "q2".into()],
+        )
+        .await;
+        progress.advance(&[0], ProgressState::Ingesting).await;
+        progress.advance(&[0], ProgressState::AwaitingRead).await;
+        progress.advance(&[0], ProgressState::Reading).await;
+        progress.finish(0, failed_record(result())).await;
+        progress.advance(&[1], ProgressState::Ingesting).await;
+
+        let (events_path, partial_path, counts) = {
+            let owner = progress.owner.lock().await;
+            assert_eq!(owner.seq, 5);
+            assert!(!owner.integrity_warned);
+            (
+                owner.events.path.clone(),
+                owner.partial.path.clone(),
+                serde_json::to_value(owner.model.counts()).unwrap(),
+            )
+        };
+        assert_eq!(counts["failed"], 1);
+        assert_eq!(counts["retrieval_failed"], 1);
+        assert_eq!(counts["graded"], 1);
+        assert_eq!(counts["accuracy"], json!(0.0));
+        let events = std::fs::read(&events_path).unwrap();
+        let partial = std::fs::read(&partial_path).unwrap();
+
+        progress.advance(&[2], ProgressState::Ingesting).await;
+        progress.advance(&[1], ProgressState::Reading).await;
+        progress.finish(1, failed_record(result())).await;
+        progress.finish(0, failed_record(result())).await;
+        let owner = progress.owner.lock().await;
+        assert!(owner.integrity_warned);
+        assert_eq!(owner.seq, 5);
+        assert_eq!(serde_json::to_value(owner.model.counts()).unwrap(), counts);
+        assert_eq!(std::fs::read(events_path).unwrap(), events);
+        assert_eq!(std::fs::read(partial_path).unwrap(), partial);
+    }
+
+    #[derive(Clone, Default)]
+    pub struct WarningCount(Arc<std::sync::atomic::AtomicUsize>);
+
+    impl WarningCount {
+        pub fn count(&self) -> usize {
+            self.0.load(Ordering::Relaxed)
         }
     }
 
-    #[test]
-    fn progress_owner_queries_preserve_actual_append_records() {
-        let scratch = Scratch::new();
-        let path = scratch.0.join("partial.jsonl");
-        let mut progress = tracker(path.clone());
-        assert_eq!(progress.path(), path);
-        assert_eq!(progress.total(), 2);
-        progress.record(&result());
-        progress.record(&result());
-        assert_eq!(progress.done, 2);
-        assert_eq!(progress.total(), 2);
-        let contents = std::fs::read_to_string(progress.path()).unwrap();
-        let rows: Vec<serde_json::Value> = contents
-            .lines()
-            .map(|line| serde_json::from_str(line).unwrap())
-            .collect();
-        assert_eq!(rows.len(), 2);
-        assert!(rows
-            .iter()
-            .all(|row| row["question_id"] == "q1" && row["retrieval_failed"] == true));
+    impl<S: tracing::Subscriber> tracing_subscriber::Layer<S> for WarningCount {
+        fn on_event(
+            &self,
+            event: &tracing::Event<'_>,
+            _: tracing_subscriber::layer::Context<'_, S>,
+        ) {
+            if *event.metadata().level() == tracing::Level::WARN {
+                self.0.fetch_add(1, Ordering::Relaxed);
+            }
+        }
     }
 
-    #[test]
-    fn progress_owner_append_failure_keeps_best_effort_progress() {
+    #[tokio::test]
+    async fn publication_open_failure_keeps_terminal_evidence() {
+        use tracing_subscriber::prelude::*;
+        let warnings = WarningCount::default();
+        let subscriber = tracing_subscriber::registry().with(warnings.clone());
+
         let scratch = Scratch::new();
-        let mut progress = tracker(scratch.0.join("absent/partial.jsonl"));
-        progress.record(&result());
-        assert_eq!(progress.done, 1);
-        assert_eq!(progress.total(), 2);
-        assert!(!progress.path().exists());
+        let blocked = scratch.0.join("blocked");
+        std::fs::write(&blocked, "regular file").unwrap();
+        let meta = BenchmarkMeta::new("test", "Test", "", "heuristic", 1);
+        async {
+            let progress = LiveProgress::start(
+                &blocked.join("output"),
+                &meta,
+                1,
+                1,
+                false,
+                false,
+                vec!["q1".into()],
+            )
+            .await;
+            progress.advance(&[0], ProgressState::Ingesting).await;
+            let record = failed_record(question_result("q1", Verdict::Incorrect, 0.0, true, false));
+            let evidence = serde_json::to_value(&record).unwrap();
+            assert_eq!(
+                serde_json::to_value(progress.finish(0, record).await).unwrap(),
+                evidence
+            );
+            let owner = progress.owner.lock().await;
+            let counts = serde_json::to_value(owner.model.counts()).unwrap();
+            assert_eq!(owner.seq, 2);
+            assert_eq!(counts["done"], 1);
+            assert_eq!(counts["failed"], 1);
+            assert_eq!(counts["ingest_failed"], 1);
+            assert!(owner.events.file.is_none());
+            assert!(owner.partial.file.is_none());
+            assert!(owner.stdout_available);
+        }
+        .with_subscriber(subscriber)
+        .await;
+        assert_eq!(warnings.count(), 1);
+    }
+
+    fn rows(path: &Path) -> Vec<Value> {
+        std::fs::read_to_string(path)
+            .unwrap()
+            .lines()
+            .map(|line| serde_json::from_str(line).unwrap())
+            .collect()
     }
 }

@@ -40,11 +40,9 @@ use self::assemble::{
 };
 use self::capture::capture_conversation_graph;
 use self::guards::guard_repetitions;
-use self::ingest::{
-    failed_question_result, failed_record, ingest_sessions, record_failed, ConvWrite,
-};
+use self::ingest::{failed_question_result, failed_record, ingest_sessions, ConvWrite};
 use self::measured::MeasuredRows;
-use self::progress::IncrementalTracker;
+use self::progress::{LiveProgress, ProgressState};
 use self::provision::{
     delegated_credential_refusal, ensure_namespace_credential, load_delegated_manifest,
     load_space_manifest, mint_or_cached, missing_llm_credential_message, save_space_manifest,
@@ -485,7 +483,9 @@ impl EvalRunner {
         }
         let ingest_wait = self.resolve_ingest_wait();
         if self.config.repetitions <= 1 {
-            let (report, run_report) = self.run_once(benchmark, dataset, ingest_wait).await?;
+            let (report, run_report) = self
+                .run_once(benchmark, dataset, ingest_wait, 1, self.config.repetitions)
+                .await?;
             return publish_reports(&self.config, report, run_report).await;
         }
 
@@ -528,7 +528,7 @@ impl EvalRunner {
                     let ingest_config = self.config.for_ingest_subrun(&manifest_path);
                     let ingest_runner = self.for_pass(ingest_config, scoring);
                     let (report, run_report) = ingest_runner
-                        .run_once(benchmark, dataset, ingest_wait)
+                        .run_once(benchmark, dataset, ingest_wait, 1, self.config.repetitions)
                         .await?;
                     reports.push(report);
                     first = Some(run_report);
@@ -541,7 +541,13 @@ impl EvalRunner {
                     let read_config = self.config.for_read_subrun(&manifest_path, corpus_wait);
                     let read_runner = self.for_pass(read_config, scoring);
                     let (read_report, read_run_report) = read_runner
-                        .run_once(benchmark, dataset, read_runner.config.ingest_wait)
+                        .run_once(
+                            benchmark,
+                            dataset,
+                            read_runner.config.ingest_wait,
+                            reports.len() + 1,
+                            self.config.repetitions,
+                        )
                         .await?;
                     reports.push(read_report);
                     if first.is_none() {
@@ -554,11 +560,17 @@ impl EvalRunner {
             RepeatScope::Full => {
                 // Full scope bounds the complete benchmark, including ingest.
                 let mut run_report = None;
-                for _ in 0..self.config.repetitions {
+                for repetition in 1..=self.config.repetitions {
                     let full_config = self.config.for_full_subrun();
                     let full_runner = self.for_pass(full_config, scoring);
                     let (full_report, full_run_report) = full_runner
-                        .run_once(benchmark, dataset, ingest_wait)
+                        .run_once(
+                            benchmark,
+                            dataset,
+                            ingest_wait,
+                            repetition,
+                            self.config.repetitions,
+                        )
                         .await?;
                     if run_report.is_none() {
                         run_report = Some(full_run_report);
@@ -597,6 +609,8 @@ impl EvalRunner {
         benchmark: &dyn Benchmark,
         dataset: &PreparedDataset,
         ingest_wait: IngestWaitMode,
+        repetition: usize,
+        repetitions: usize,
     ) -> Result<(BenchmarkReport, RunReport), EvalError> {
         let scoring = self.scoring()?;
         let instances = dataset.instances();
@@ -754,6 +768,21 @@ impl EvalRunner {
             None => None,
         };
 
+        let is_read_only = read_only.is_some();
+        let progress = LiveProgress::start(
+            &self.config.output_dir,
+            &meta,
+            repetition,
+            repetitions,
+            is_read_only,
+            self.config.verify_memory_list,
+            instances
+                .iter()
+                .map(|instance| instance.question_id.clone())
+                .collect(),
+        )
+        .await;
+
         let full_trace = if delegated {
             self.config.full_trace()
         } else {
@@ -861,19 +890,6 @@ impl EvalRunner {
             }
         }
 
-        // Incremental tracking: append each result to a JSONL sidecar and
-        // print a running tally as we go, so an interrupted or crashed run
-        // still leaves partial metrics on disk instead of nothing.
-        if let Err(e) = std::fs::create_dir_all(&self.config.output_dir) {
-            warn!(error = %e, "could not create output dir; incremental results disabled");
-        }
-        let mut tracker = IncrementalTracker::new(&self.config.output_dir, &meta);
-        println!(
-            "eval: {} questions; streaming partial results to {}",
-            tracker.total(),
-            tracker.path().display()
-        );
-
         // ---- phase 1: connect + ingest, bounded-concurrently ----
         //
         // Each conversation writes into its own `SpaceId`, so no ingest can
@@ -890,14 +906,22 @@ impl EvalRunner {
             cw: ConvWrite,
             failure: Option<String>,
             server_version: Option<String>,
+            failed_records: Vec<QuestionRecord>,
         }
 
-        let is_read_only = read_only.is_some();
+        let progress_ref = &progress;
         let ingest_conversation = |Planned {
                                        conv_key,
                                        idxs,
                                        access,
                                    }| async move {
+            let phase = if is_read_only {
+                ProgressState::CheckingAccess
+            } else {
+                ProgressState::Ingesting
+            };
+            progress_ref.advance(&idxs, phase).await;
+
             let (access, cw, failure, server_version) = match access {
                 Err(reason) => (None, ConvWrite::skipped(), Some(reason.to_owned()), None),
                 Ok(access) => match access.connect(self.config.endpoint).await {
@@ -939,6 +963,24 @@ impl EvalRunner {
                     }
                 },
             };
+            let failed_records = if access.is_none() || failure.is_some() {
+                let reason = failure.as_deref().unwrap_or("conversation unavailable");
+                let mut records = Vec::with_capacity(idxs.len());
+                for &idx in &idxs {
+                    let record = failed_record(failed_question_result(
+                        &instances[idx],
+                        reason.to_owned(),
+                        true,
+                    ));
+                    records.push(progress_ref.finish(idx, record).await);
+                }
+                records
+            } else {
+                progress_ref
+                    .advance(&idxs, ProgressState::AwaitingRead)
+                    .await;
+                Vec::new()
+            };
             Ok(IngestOutcome {
                 conv_key,
                 idxs,
@@ -946,6 +988,7 @@ impl EvalRunner {
                 cw,
                 failure,
                 server_version,
+                failed_records,
             })
         };
 
@@ -1030,19 +1073,9 @@ impl EvalRunner {
                             ingest_failure_cause = failure.clone();
                         }
                     }
-                    let reason = failure.unwrap_or_else(|| "conversation unavailable".to_owned());
-                    for &idx in &o.idxs {
-                        let r = failed_question_result(
-                            &instances[idx],
-                            reason.clone(),
-                            /* ingest_failed = */ true,
-                        );
-                        record_failed(
-                            &mut tracker,
-                            &mut question_results,
-                            &mut question_records,
-                            r,
-                        );
+                    for record in o.failed_records {
+                        question_results.push(record.result.clone());
+                        question_records.push(record);
                     }
                 }
             }
@@ -1119,7 +1152,9 @@ impl EvalRunner {
                                 format!("read-back reconnect failed: {e}"),
                                 false,
                             );
-                            out.skipped_records.push((idx, failed_record(r)));
+                            progress_ref.advance(&[idx], ProgressState::Reading).await;
+                            let record = progress_ref.finish(idx, failed_record(r)).await;
+                            out.skipped_records.push((idx, record));
                         }
                         return Ok(out);
                     }
@@ -1136,6 +1171,7 @@ impl EvalRunner {
                 // (LLM-judged, paid) per-question pass entirely.
                 if !self.config.verify_memory_list {
                     for &idx in idxs {
+                        progress_ref.advance(&[idx], ProgressState::Reading).await;
                         for &arm in &self.config.arms {
                             let run = read::run_question(
                                 self,
@@ -1157,6 +1193,7 @@ impl EvalRunner {
                             out.grading.push(run.judge_tokens());
                             if arm == EvalArm::Measured {
                                 let (record, result) = run.into_record_and_result();
+                                let record = progress_ref.finish(idx, record).await;
                                 out.measured.push(idx, record, result);
                             } else {
                                 out.arm_results.entry(arm).or_default().push(run.into_result());
@@ -1274,7 +1311,6 @@ impl EvalRunner {
             .collect::<Vec<_>>();
         restore_instance_order(&mut merged, |(idx, _, _)| *idx);
         for (_, record, result) in merged {
-            tracker.record(&result);
             question_records.push(record);
             question_results.push(result);
         }

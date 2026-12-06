@@ -8,6 +8,7 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use brain_db_sdk::wire::{types::WaitMode, Opcode};
+use brain_eval::bench::core::outcome::QuestionResult;
 use brain_eval::bench::report::shape::ProtocolBlockReason;
 use serde_json::Value;
 use uuid::Uuid;
@@ -86,6 +87,16 @@ impl Drop for Sandbox {
 }
 
 fn execute(command: &mut Command, timeout: Duration) -> Output {
+    execute_observed(command, timeout, None)
+}
+
+type Observer<'a> = Option<&'a mut dyn FnMut() -> Result<(), String>>;
+
+fn execute_observed(
+    command: &mut Command,
+    timeout: Duration,
+    mut observer: Observer<'_>,
+) -> Output {
     let capture = command
         .get_current_dir()
         .expect("subprocess sandbox")
@@ -100,7 +111,8 @@ fn execute(command: &mut Command, timeout: Duration) -> Output {
         .expect("launch brain-eval");
     let deadline = Instant::now() + timeout;
     loop {
-        match child.try_wait() {
+        let result = child.try_wait();
+        let failure = match result {
             Ok(Some(status)) => {
                 return Output {
                     status,
@@ -108,19 +120,29 @@ fn execute(command: &mut Command, timeout: Duration) -> Output {
                     stderr: fs::read(stderr).expect("read subprocess stderr"),
                 };
             }
-            Ok(None) if Instant::now() < deadline => thread::sleep(Duration::from_millis(10)),
-            result => {
-                let killed = child.kill();
-                if killed.is_err() {
-                    assert!(child
-                        .try_wait()
-                        .expect("poll brain-eval after kill")
-                        .is_some());
+            Ok(None) if Instant::now() < deadline => {
+                match observer.as_mut().map(|observe| observe()) {
+                    Some(Err(error)) => error,
+                    _ => {
+                        thread::sleep(Duration::from_millis(10));
+                        continue;
+                    }
                 }
-                child.wait().expect("reap brain-eval");
-                panic!("brain-eval did not exit normally before deadline: {result:?}");
             }
+            result => format!("brain-eval did not exit normally before deadline: {result:?}"),
+        };
+        if child.kill().is_err() {
+            assert!(child
+                .try_wait()
+                .expect("poll brain-eval after kill")
+                .is_some());
         }
+        child.wait().expect("reap brain-eval");
+        panic!(
+            "{failure}\nstdout:\n{}\nstderr:\n{}",
+            String::from_utf8_lossy(&fs::read(stdout).expect("read subprocess stdout")),
+            String::from_utf8_lossy(&fs::read(stderr).expect("read subprocess stderr")),
+        );
     }
 }
 
@@ -412,50 +434,71 @@ fn online_run_with_peer(
     write_trace: bool,
     extra: &[&str],
 ) -> (Output, Vec<Event>) {
+    let mut command = sandbox.command();
+    let extra = [&["--concurrency", "2"][..], extra].concat();
+    online_run_with_command(
+        sandbox,
+        peer,
+        reports,
+        write_trace,
+        &extra,
+        &mut command,
+        None,
+    )
+}
+
+fn online_run_with_command(
+    sandbox: &Sandbox,
+    peer: Peer,
+    reports: &str,
+    write_trace: bool,
+    extra: &[&str],
+    command: &mut Command,
+    observer: Observer<'_>,
+) -> (Output, Vec<Event>) {
     let admin = TcpListener::bind(("127.0.0.1", 0)).expect("bind admin observer");
     admin
         .set_nonblocking(true)
         .expect("observe admin without blocking");
-    let output = execute(
-        sandbox
-            .command()
-            .env("BRAIN_EVAL_FIXTURE_TOKEN", TOKEN)
-            .env(
-                "BRAIN_EVAL_ADMIN_PORT",
-                admin
-                    .local_addr()
-                    .expect("admin address")
-                    .port()
-                    .to_string(),
-            )
-            .env("BRAIN_EVAL_ADMIN_SECRET", ADMIN_TOKEN)
-            .args([
-                "dmr",
-                "--endpoint",
-                &peer.endpoint().to_string(),
-                "--namespace",
-                "acme",
-                "--service-space-id",
-                "22222222-2222-2222-2222-222222222222",
-                "--data-token-env",
-                "BRAIN_EVAL_FIXTURE_TOKEN",
-                "--datasets-dir",
-                "datasets",
-                "--output-dir",
-                reports,
-                "--retrieval-only",
-                if write_trace {
-                    "--write-trace=true"
-                } else {
-                    "--write-trace=false"
-                },
-                "--stage-subscribe=false",
-                "--concurrency",
-                "2",
-            ])
-            .args(extra),
-        Duration::from_secs(20),
-    );
+    command
+        .env("BRAIN_EVAL_FIXTURE_TOKEN", TOKEN)
+        .env(
+            "BRAIN_EVAL_ADMIN_PORT",
+            admin
+                .local_addr()
+                .expect("admin address")
+                .port()
+                .to_string(),
+        )
+        .env("BRAIN_EVAL_ADMIN_SECRET", ADMIN_TOKEN)
+        .args([
+            "dmr",
+            "--endpoint",
+            &peer.endpoint().to_string(),
+            "--namespace",
+            "acme",
+            "--service-space-id",
+            "22222222-2222-2222-2222-222222222222",
+            "--data-token-env",
+            "BRAIN_EVAL_FIXTURE_TOKEN",
+            "--datasets-dir",
+            "datasets",
+            "--output-dir",
+            reports,
+            "--retrieval-only",
+            if write_trace {
+                "--write-trace=true"
+            } else {
+                "--write-trace=false"
+            },
+            "--stage-subscribe=false",
+        ])
+        .args(extra);
+    let output = if observer.is_some() {
+        execute_observed(command, Duration::from_secs(20), observer)
+    } else {
+        execute(command, Duration::from_secs(20))
+    };
     let events = peer.finish();
     assert_redacted(&output.stdout);
     assert_redacted(&output.stderr);
@@ -718,6 +761,326 @@ fn online_ingest_and_external_replay_reuse_conversation_selectors() {
             fs::read(sandbox.0.join("spaces.json")).expect("replayed manifest") == bytes,
             "replay changed the persisted manifest"
         );
+    }
+}
+
+fn progress_rows(sandbox: &Sandbox, reports: &str) -> Result<Vec<Vec<Value>>, String> {
+    let entries = match fs::read_dir(sandbox.0.join(reports)) {
+        Ok(entries) => entries,
+        Err(error) if error.kind() == ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(error) => return Err(format!("read progress directory: {error}")),
+    };
+    let mut streams = Vec::new();
+    for entry in entries {
+        let path = entry.map_err(|error| error.to_string())?.path();
+        if !path.to_string_lossy().ends_with(".progress.jsonl") {
+            continue;
+        }
+        let bytes = fs::read(&path).map_err(|error| format!("read {}: {error}", path.display()))?;
+        let complete = bytes.iter().rposition(|byte| *byte == b'\n');
+        let rows = match complete {
+            Some(end) => bytes[..end]
+                .split(|byte| *byte == b'\n')
+                .map(serde_json::from_slice)
+                .collect::<Result<Vec<Value>, _>>()
+                .map_err(|error| format!("parse {}: {error}", path.display()))?,
+            None => Vec::new(),
+        };
+        streams.push(rows);
+    }
+    Ok(streams)
+}
+
+fn assert_inventory(rows: &[Value], repetition: usize, repetitions: usize) -> Uuid {
+    let selected = &rows[0];
+    assert_eq!(selected["event"], "selected");
+    assert_eq!(selected["question_ids"], serde_json::json!(["q1", "q2"]));
+    assert_eq!(selected["counts"]["selected"], 2);
+    assert_eq!(selected["counts"]["pending"], 2);
+    assert_eq!(selected["repetition"], repetition);
+    assert_eq!(selected["repetitions"], repetitions);
+    let run_id: Uuid = serde_json::from_value(selected["run_id"].clone()).expect("progress UUID");
+    for (seq, row) in rows.iter().enumerate() {
+        assert_eq!(row["version"], 1);
+        assert_eq!(row["seq"], seq);
+        assert_eq!(row["run_id"], selected["run_id"]);
+        if seq > 0 {
+            assert_ne!(row["event"], "selected");
+        }
+    }
+    run_id
+}
+
+#[test]
+fn live_progress_local_cli() {
+    let sandbox = Sandbox::new();
+    write_online_dataset(&sandbox);
+    let (peer, gate) = Peer::start_with_recall_gate();
+    let mut observed_seq = None;
+    let (output, _) = online_run_with_command(
+        &sandbox,
+        peer,
+        "live",
+        false,
+        &["--concurrency", "2", "--persist-spaces", "spaces.json"],
+        &mut sandbox.command(),
+        Some(&mut || {
+            if observed_seq.is_some() {
+                return Ok(());
+            }
+            let streams = progress_rows(&sandbox, "live")?;
+            let rows = match streams.as_slice() {
+                [] => return Ok(()),
+                [rows] => rows,
+                _ => return Err("expected one live progress stream".to_owned()),
+            };
+            let mut q1_reading = false;
+            let mut q2_terminal = None;
+            for row in rows {
+                match (row["event"].as_str(), row["index"].as_u64()) {
+                    (Some("terminal"), Some(0)) => {
+                        return Err("q1 became terminal before recall gate release".to_owned());
+                    }
+                    (Some("state"), Some(0)) => q1_reading = row["state"] == "reading",
+                    (Some("terminal"), Some(1)) if row["state"] == "completed" => {
+                        q2_terminal = row["seq"].as_u64();
+                    }
+                    _ => {}
+                }
+            }
+            if q1_reading && q2_terminal.is_some() && gate.release_if_entered()? {
+                observed_seq = q2_terminal;
+            }
+            Ok(())
+        }),
+    );
+    let observed_seq = observed_seq.unwrap_or_else(|| {
+        panic!(
+            "child exited before q2 completed with q1 gated: {}\nstdout:\n{}\nstderr:\n{}",
+            output.status,
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        )
+    });
+    assert_success(&output);
+
+    let streams = progress_rows(&sandbox, "live").expect("published progress");
+    let [rows] = streams.as_slice() else {
+        panic!("expected one progress stream");
+    };
+    assert_inventory(rows, 1, 1);
+    let console: Vec<Value> = std::str::from_utf8(&output.stdout)
+        .expect("CLI stdout")
+        .lines()
+        .filter_map(|line| line.strip_prefix("eval progress "))
+        .map(|line| serde_json::from_str(line).expect("console progress JSON"))
+        .collect();
+    assert_eq!(console.len(), rows.len());
+    for (line, row) in console.iter().zip(rows) {
+        for field in ["run_id", "seq", "event", "index", "state", "counts"] {
+            assert_eq!(line[field], row[field], "console field {field}");
+        }
+    }
+    let (_, detailed) = assert_online_report(&sandbox, "live");
+    let records = detailed["read"]["per_question"].as_array().unwrap();
+    assert_eq!(records[0]["question_id"], "q1");
+    assert_eq!(records[1]["question_id"], "q2");
+    let terminal: Vec<_> = rows
+        .iter()
+        .filter(|row| row["event"] == "terminal")
+        .collect();
+    assert_eq!(terminal.len(), 2);
+    assert_eq!(terminal[0]["seq"], observed_seq);
+    assert_eq!(terminal[0]["index"], 1);
+    assert_eq!(terminal[1]["index"], 0);
+    let counts = &terminal[1]["counts"];
+    for (field, expected) in [
+        ("done", 2),
+        ("completed", 2),
+        ("active", 0),
+        ("pending", 0),
+        ("graded", 0),
+        ("ungraded", 2),
+        ("ingest_failed", 0),
+        ("retrieval_failed", 0),
+    ] {
+        assert_eq!(counts[field], expected, "terminal count {field}");
+    }
+    assert_eq!(counts["accuracy"], Value::Null);
+    let partial = report_files(&sandbox, "live")
+        .into_iter()
+        .find(|path| path.to_string_lossy().ends_with(".partial.jsonl"))
+        .expect("legacy partial results");
+    let partial = fs::read_to_string(partial).expect("read legacy partial results");
+    assert_eq!(partial.lines().count(), terminal.len());
+    for (row, line) in terminal.into_iter().zip(partial.lines()) {
+        let index = row["index"].as_u64().unwrap() as usize;
+        assert_eq!(row["record"], records[index], "full question evidence");
+        assert!(row["record"]["retrieved"].is_array());
+        assert_eq!(row["record"]["question_id"], records[index]["question_id"]);
+        let result: QuestionResult = serde_json::from_str(line).expect("legacy QuestionResult");
+        let expected: QuestionResult = serde_json::from_value(records[index].clone()).unwrap();
+        assert_eq!(
+            serde_json::to_value(result).unwrap(),
+            serde_json::to_value(expected).unwrap()
+        );
+    }
+
+    let (output, events) = online_run(
+        &sandbox,
+        Scenario::Normal,
+        "live-replay",
+        &["--read-only-spaces", "spaces.json", "--repetitions", "2"],
+    );
+    assert_success(&output);
+    report_files(&sandbox, "live-replay");
+    let mut replay = progress_rows(&sandbox, "live-replay").expect("read replay streams");
+    assert_eq!(replay.len(), 2);
+    replay.sort_by_key(|rows| rows[0]["repetition"].as_u64().unwrap());
+    let ids = [
+        assert_inventory(&replay[0], 1, 2),
+        assert_inventory(&replay[1], 2, 2),
+    ];
+    assert_ne!(ids[0], ids[1]);
+    for rows in replay {
+        assert!(rows.iter().all(|row| row["state"] != "ingesting"));
+        assert_eq!(
+            rows.iter()
+                .filter(|row| row["state"] == "completed")
+                .count(),
+            2
+        );
+    }
+    let reads = benchmark_events(&events);
+    assert_eq!(reads.len(), 4);
+    assert!(reads
+        .iter()
+        .all(|event| event.opcode() == Opcode::RecallReq));
+
+    #[cfg(target_os = "macos")]
+    measure_local_progress(&sandbox, detailed["read"].clone());
+}
+
+fn assert_success(output: &Output) {
+    assert!(
+        output.status.success(),
+        "child exit {}\nstdout:\n{}\nstderr:\n{}",
+        output.status,
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+}
+
+#[cfg(target_os = "macos")]
+fn measure_local_progress(sandbox: &Sandbox, mut expected_read: Value) {
+    let mut binaries = vec![("candidate", PathBuf::from(env!("CARGO_BIN_EXE_brain-eval")))];
+    if let Some(baseline) = std::env::var_os("BRAIN_EVAL_PROGRESS_BASELINE_BIN") {
+        let baseline = PathBuf::from(baseline)
+            .canonicalize()
+            .expect("resolve baseline binary");
+        binaries.push(("baseline", baseline));
+    }
+    remove_question_timing(&mut expected_read);
+    for (variant, binary) in binaries {
+        let mut table = format!(
+            "binary\t{}\nconcurrency\trun\telapsed_s\tquestions_per_s\tpeak_rss_bytes\tevents\n",
+            binary.display()
+        );
+        for concurrency in ["1", "2"] {
+            let mut rates = Vec::new();
+            let mut max_rss = 0;
+            let mut event_total = 0;
+            for run in 0..=5 {
+                let reports = format!("timed-{variant}-{concurrency}-{run}");
+                let mut command = Command::new("/usr/bin/time");
+                command
+                    .env_clear()
+                    .env("PATH", &sandbox.0)
+                    .current_dir(&sandbox.0)
+                    .arg("-l")
+                    .arg(&binary)
+                    .arg("run");
+                let (output, _) = online_run_with_command(
+                    sandbox,
+                    Peer::start_with_recall_delay(Duration::from_millis(100)),
+                    &reports,
+                    false,
+                    &["--concurrency", concurrency],
+                    &mut command,
+                    None,
+                );
+                assert_success(&output);
+                let (_, mut report) = assert_online_report(sandbox, &reports);
+                remove_question_timing(&mut report["read"]);
+                assert_eq!(report["read"], expected_read, "{reports} read semantics");
+                let streams = progress_rows(sandbox, &reports).expect("timed progress files");
+                let events = if variant == "candidate" {
+                    let [rows] = streams.as_slice() else {
+                        panic!("expected one timed candidate progress stream");
+                    };
+                    assert_inventory(rows, 1, 1);
+                    assert_eq!(rows.last().unwrap()["counts"]["done"], 2);
+                    rows.len()
+                } else {
+                    streams.iter().map(Vec::len).sum()
+                };
+                let stderr = std::str::from_utf8(&output.stderr).expect("time -l output");
+                let elapsed: f64 = stderr
+                    .lines()
+                    .find_map(|line| {
+                        let mut fields = line.split_whitespace();
+                        let value = fields.next()?;
+                        (fields.next()? == "real").then(|| value.parse().expect("elapsed seconds"))
+                    })
+                    .expect("time -l real time");
+                let rss: u64 = stderr
+                    .lines()
+                    .find_map(|line| {
+                        let (value, label) = line.trim().split_once(char::is_whitespace)?;
+                        (label.trim() == "maximum resident set size")
+                            .then(|| value.parse().expect("peak RSS bytes"))
+                    })
+                    .expect("time -l maximum resident set size");
+                assert!(elapsed.is_finite() && elapsed > 0.0);
+                assert!(rss > 0);
+                let rate = 2.0 / elapsed;
+                let label = if run == 0 {
+                    "warmup".to_owned()
+                } else {
+                    run.to_string()
+                };
+                table.push_str(&format!(
+                    "{concurrency}\t{label}\t{elapsed}\t{rate:.3}\t{rss}\t{events}\n"
+                ));
+                if run != 0 {
+                    rates.push(rate);
+                    max_rss = max_rss.max(rss);
+                    event_total += events;
+                }
+            }
+            rates.sort_by(f64::total_cmp);
+            table.push_str(&format!(
+                "{concurrency}\tmedian/max/total\t\t{:.3}\t{max_rss}\t{event_total}\n",
+                rates[2]
+            ));
+        }
+        let destination = sandbox.0.with_extension(format!("{variant}.timings.tsv"));
+        let staged = sandbox.0.join("measurement.tsv");
+        fs::write(&staged, table).expect("stage local timing data");
+        fs::rename(staged, &destination).expect("publish local timing data");
+        println!("local CLI timing data: {}", destination.display());
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn remove_question_timing(read: &mut Value) {
+    for row in read["per_question"]
+        .as_array_mut()
+        .expect("reported questions")
+    {
+        let row = row.as_object_mut().expect("question record");
+        row.remove("write_latency_ms");
+        row.remove("read_latency_ms");
     }
 }
 

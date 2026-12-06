@@ -1,6 +1,7 @@
 use std::io::{self, Read, Write};
 use std::net::{SocketAddr, TcpListener, TcpStream};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::mpsc::{self, Receiver, SyncSender, TryRecvError};
 use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
@@ -9,8 +10,8 @@ use brain_db_sdk::wire::cbor::{from_cbor_bytes, from_cbor_prefix, to_cbor_bytes}
 use brain_db_sdk::wire::frame::{FLAG_EOS, HEADER_SIZE, OFF_PAYLOAD_LEN};
 use brain_db_sdk::wire::types::{
     permissions, ActAs, AuthCredentials, AuthOkPayload, AuthPayload, EncodeRequest, EncodeResponse,
-    EncodeTraceStageStatus, ErrorCategoryWire, ErrorCodeWire, ErrorResponse, SchemaGetRequest,
-    StageKind, WaitMode,
+    EncodeTraceStageStatus, ErrorCategoryWire, ErrorCodeWire, ErrorResponse, RecallRequest,
+    SchemaGetRequest, StageKind, WaitMode,
 };
 use brain_db_sdk::wire::{Frame, Opcode};
 use serde::Deserialize;
@@ -65,12 +66,83 @@ pub struct Peer {
     recalls: Arc<AtomicUsize>,
 }
 
+pub struct RecallGate {
+    entered: Receiver<()>,
+    release: SyncSender<()>,
+}
+
+impl RecallGate {
+    pub fn release_if_entered(&self) -> Result<bool, String> {
+        match self.entered.try_recv() {
+            Ok(()) => {}
+            Err(TryRecvError::Empty) => return Ok(false),
+            Err(error) => return Err(format!("observe Color 1? recall gate: {error}")),
+        }
+        self.release
+            .try_send(())
+            .map_err(|error| format!("release Color 1? recall: {error}"))?;
+        Ok(true)
+    }
+}
+
+enum RecallTiming {
+    Immediate,
+    Gate {
+        entered: SyncSender<()>,
+        release: Mutex<Option<Receiver<()>>>,
+    },
+    Delay(Duration),
+}
+
+impl RecallTiming {
+    fn before_reply(&self, payload: &[u8]) -> bool {
+        match self {
+            Self::Immediate => {}
+            Self::Delay(delay) => thread::sleep(*delay),
+            Self::Gate { entered, release } => {
+                let (request, _): (RecallRequest, _) =
+                    from_cbor_prefix(payload).expect("decode fixture recall cue");
+                if request.cue_text == "Color 1?" {
+                    let receiver = release.lock().expect("recall gate").take();
+                    if let Some(receiver) = receiver {
+                        return entered.try_send(()).is_ok()
+                            && receiver.recv_timeout(IO_TIMEOUT).is_ok();
+                    }
+                }
+            }
+        }
+        true
+    }
+}
+
 impl Peer {
     pub fn start(scenario: Scenario) -> Self {
+        Self::start_with_timing(scenario, RecallTiming::Immediate)
+    }
+
+    pub fn start_with_recall_gate() -> (Self, RecallGate) {
+        let (signal, entered) = mpsc::sync_channel(1);
+        let (release, receiver) = mpsc::sync_channel(1);
+        let peer = Self::start_with_timing(
+            Scenario::Normal,
+            RecallTiming::Gate {
+                entered: signal,
+                release: Mutex::new(Some(receiver)),
+            },
+        );
+        (peer, RecallGate { entered, release })
+    }
+
+    pub fn start_with_recall_delay(delay: Duration) -> Self {
+        Self::start_with_timing(Scenario::Normal, RecallTiming::Delay(delay))
+    }
+
+    fn start_with_timing(scenario: Scenario, timing: RecallTiming) -> Self {
         let recalls = Arc::new(AtomicUsize::new(0));
         let observed = Arc::clone(&recalls);
-        let worker =
-            Worker::start(move |listener, stop| record(listener, stop, scenario, &observed));
+        let worker = Worker::start(move |listener, stop| {
+            record(listener, stop, scenario, &observed, &timing)
+        });
         Self { worker, recalls }
     }
 
@@ -204,6 +276,7 @@ fn record(
     stop: &AtomicBool,
     scenario: Scenario,
     recalls: &AtomicUsize,
+    timing: &RecallTiming,
 ) -> Vec<Event> {
     let events = Mutex::new(Vec::new());
     let deadline = Instant::now() + Duration::from_secs(25);
@@ -213,7 +286,7 @@ fn record(
             connections += 1;
             assert!(connections <= MAX_CONNECTIONS, "too many peer connections");
             let events = &events;
-            scope.spawn(move || serve(stream, events, scenario, recalls));
+            scope.spawn(move || serve(stream, events, scenario, recalls, timing));
         }
     });
     events.into_inner().expect("recording peer events")
@@ -224,8 +297,9 @@ fn serve(
     events: &Mutex<Vec<Event>>,
     scenario: Scenario,
     recalls: &AtomicUsize,
+    timing: &RecallTiming,
 ) {
-    let deadline = Instant::now() + IO_TIMEOUT;
+    let mut deadline = Instant::now() + IO_TIMEOUT;
     stream.set_nonblocking(false).expect("use timed peer reads");
     stream
         .set_write_timeout(Some(IO_TIMEOUT))
@@ -380,6 +454,12 @@ fn serve(
             wait,
         });
         if opcode == Opcode::RecallReq {
+            if !timing.before_reply(&frame.payload) {
+                return;
+            }
+            if !matches!(timing, RecallTiming::Immediate) {
+                deadline = Instant::now() + IO_TIMEOUT;
+            }
             recalls.fetch_add(1, Ordering::Release);
         }
         let reply = Frame::new(reply.0.as_u16(), reply.1, frame.stream_id, reply.2);

@@ -3,7 +3,6 @@
 
 use tracing::warn;
 
-use super::progress::IncrementalTracker;
 use super::provision::is_missing_llm_credential;
 use crate::bench::core::instance::EvalInstance;
 use crate::bench::core::outcome::{AnswerKind, QuestionResult, Verdict};
@@ -227,9 +226,7 @@ pub fn failed_question_result(
     }
 }
 
-/// The record shape for a question that never produced a reading — the
-/// same empty-trace form `record_failed` writes, hoisted so the concurrent
-/// read-back phase can build one without touching shared accumulators.
+/// Evidence for a question that failed before retrieval.
 pub fn failed_record(r: QuestionResult) -> QuestionRecord {
     QuestionRecord {
         result: r,
@@ -237,22 +234,6 @@ pub fn failed_record(r: QuestionResult) -> QuestionRecord {
         fail_stage: None,
         plan_trace: None,
     }
-}
-
-pub fn record_failed(
-    tracker: &mut IncrementalTracker,
-    results: &mut Vec<QuestionResult>,
-    records: &mut Vec<QuestionRecord>,
-    r: QuestionResult,
-) {
-    tracker.record(&r);
-    records.push(QuestionRecord {
-        result: r.clone(),
-        retrieved: Vec::new(),
-        fail_stage: None,
-        plan_trace: None,
-    });
-    results.push(r);
 }
 
 #[cfg(test)]
