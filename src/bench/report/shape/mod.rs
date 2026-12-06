@@ -361,17 +361,23 @@ impl BenchmarkReport {
         series.finish(tolerance, scope)
     }
 
-    /// Attach synthetic statistics for renderer fixtures without asserting raw observations.
-    #[cfg(test)]
-    #[must_use]
-    pub fn with_stability_fixture(mut self, stability: StabilityReport) -> Self {
-        self.meta = meta::finalize_repetitions(
-            self.meta,
-            repetition::fixture_evidence(stability.repetition_count()),
-        );
+    fn finalize_repetitions(
+        mut self,
+        evidence: RepetitionEvidence,
+        stability: StabilityReport,
+    ) -> Self {
+        self.meta = meta::finalize_repetitions(self.meta, evidence);
         self.comparability = comparability::finalize_repetitions(self.comparability, &self.meta);
         self.stability = Some(stability);
         self
+    }
+
+    /// Attach synthetic statistics for renderer fixtures without asserting raw observations.
+    #[cfg(test)]
+    #[must_use]
+    pub fn with_stability_fixture(self, stability: StabilityReport) -> Self {
+        let evidence = repetition::fixture_evidence(stability.repetition_count());
+        self.finalize_repetitions(evidence, stability)
     }
 
     /// One measured raw run for owner and presentation regressions.

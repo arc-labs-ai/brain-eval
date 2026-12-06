@@ -13,7 +13,7 @@ use crate::bench::score::stats::StabilityReport;
 use crate::client::drain::DrainVerdict;
 
 use super::comparability::{protocol_blockers, repeated_protocol_inputs, ProtocolBlockReason};
-use super::{comparability, meta, BenchmarkMeta, BenchmarkReport};
+use super::{BenchmarkMeta, BenchmarkReport};
 
 /// Accumulates one full report and the observations needed for repeatability.
 #[derive(Default)]
@@ -62,7 +62,7 @@ impl BenchmarkSeries {
         scope: RepeatScope,
     ) -> Result<BenchmarkReport, RepeatedReportError> {
         let repetitions = self.len();
-        let mut first = self.first.ok_or(RepeatedReportError::Empty)?;
+        let first = self.first.ok_or(RepeatedReportError::Empty)?;
         let first_run = RunObservation::from_report(&first);
         let later = self.later.iter().map(RepetitionSample::observation);
         validate_observations(first_run, later.clone(), tolerance, scope)?;
@@ -78,10 +78,7 @@ impl BenchmarkSeries {
             &stability,
             scope,
         );
-        first.meta = meta::finalize_repetitions(first.meta, evidence);
-        first.comparability = comparability::finalize_repetitions(first.comparability, &first.meta);
-        first.stability = Some(stability);
-        Ok(first)
+        Ok(first.finalize_repetitions(evidence, stability))
     }
 }
 

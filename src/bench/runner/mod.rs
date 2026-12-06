@@ -18,6 +18,7 @@ mod capture;
 mod guards;
 mod ingest;
 mod manifest_publication;
+mod measured;
 mod progress;
 mod provision;
 mod selection;
@@ -42,6 +43,7 @@ use self::guards::guard_repetitions;
 use self::ingest::{
     failed_question_result, failed_record, ingest_sessions, record_failed, ConvWrite,
 };
+use self::measured::MeasuredRows;
 use self::progress::IncrementalTracker;
 use self::provision::{
     delegated_credential_refusal, ensure_namespace_credential, load_delegated_manifest,
@@ -1068,9 +1070,9 @@ impl EvalRunner {
         struct GroupOutcome {
             conversation_write: Option<ConversationWrite>,
             write_counts: ConversationWriteCounts,
-            /// Measured records in the same order as the measured arm's summaries.
-            measured_records: Vec<(usize, QuestionRecord)>,
-            /// Connection failures before retrieval are only in the run ledger.
+            measured: MeasuredRows,
+            /// Connection failures before retrieval appear in report rows and failure
+            /// tracking and are excluded from arm metrics.
             skipped_records: Vec<(usize, QuestionRecord)>,
             arm_results: BTreeMap<EvalArm, Vec<QuestionResult>>,
             /// What grading every question in this group cost, over every arm.
@@ -1096,7 +1098,7 @@ impl EvalRunner {
                         stored: cw.stored(),
                         deduplicated: cw.deduplicated(),
                     },
-                    measured_records: Vec::new(),
+                    measured: MeasuredRows::default(),
                     skipped_records: Vec::new(),
                     arm_results: BTreeMap::new(),
                     grading: GradingSpend::default(),
@@ -1153,14 +1155,12 @@ impl EvalRunner {
                             // billed: counting only the measured arm would
                             // report a fraction of what the run actually spent.
                             out.grading.push(run.judge_tokens());
-                            let result = if arm == EvalArm::Measured {
+                            if arm == EvalArm::Measured {
                                 let (record, result) = run.into_record_and_result();
-                                out.measured_records.push((idx, record));
-                                result
+                                out.measured.push(idx, record, result);
                             } else {
-                                run.into_result()
-                            };
-                            out.arm_results.entry(arm).or_default().push(result);
+                                out.arm_results.entry(arm).or_default().push(run.into_result());
+                            }
                         }
                     }
                 }
@@ -1245,7 +1245,7 @@ impl EvalRunner {
         let mut outcomes = futures::stream::iter(group_futures).buffer_unordered(concurrency);
         // Merge as each group finishes, then restore stable conversation and
         // question order before publishing.
-        let mut measured_records = Vec::new();
+        let mut measured = MeasuredRows::default();
         let mut skipped_records = Vec::new();
         let mut arm_results: BTreeMap<EvalArm, Vec<QuestionResult>> = BTreeMap::new();
         let mut grading = GradingSpend::default();
@@ -1256,21 +1256,17 @@ impl EvalRunner {
             }
             grading.merge(o.grading);
             conversation_write_counts.push(o.write_counts);
-            measured_records.extend(o.measured_records);
+            measured.append(o.measured);
             skipped_records.extend(o.skipped_records);
             for (arm, results) in o.arm_results {
                 arm_results.entry(arm).or_default().extend(results);
             }
         }
         conversation_writes.sort_by(|a, b| a.conversation_id.cmp(&b.conversation_id));
-        let measured = arm_results.remove(&EvalArm::Measured).unwrap_or_default();
-        let mut measured_metrics =
-            (!measured.is_empty()).then(|| metrics_for_arm(&measured, &conversation_write_counts));
-        debug_assert_eq!(measured_records.len(), measured.len());
-        let mut merged = measured_records
-            .into_iter()
-            .zip(measured)
-            .map(|((idx, record), result)| (idx, record, result))
+        let mut measured_metrics = (!measured.is_empty())
+            .then(|| metrics_for_arm(measured.results(), &conversation_write_counts));
+        let mut merged = measured
+            .into_rows()
             .chain(skipped_records.into_iter().map(|(idx, record)| {
                 let result = record.result.clone();
                 (idx, record, result)
