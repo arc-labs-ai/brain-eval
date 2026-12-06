@@ -77,6 +77,7 @@ enum ConsoleChange<'a> {
         mode: &'static str,
         list_only: bool,
         progress_arm: Option<EvalArm>,
+        question_ids: &'a [String],
         events_path: std::borrow::Cow<'a, str>,
         partial_path: std::borrow::Cow<'a, str>,
     },
@@ -277,6 +278,7 @@ impl Owner {
         } else {
             "ingest_and_read"
         };
+        let question_ids = self.model.question_ids();
         let event = Event {
             version: 1,
             run_id: self.run_id,
@@ -289,7 +291,7 @@ impl Owner {
                 mode,
                 list_only,
                 progress_arm: self.progress_arm,
-                question_ids: self.model.question_ids(),
+                question_ids,
             },
         };
         if let Err(error) = self.events.append(&event, &mut self.buffer) {
@@ -306,6 +308,7 @@ impl Owner {
                 mode,
                 list_only,
                 progress_arm: self.progress_arm,
+                question_ids,
                 events_path: self.events.path.to_string_lossy(),
                 partial_path: self.partial.path.to_string_lossy(),
             },

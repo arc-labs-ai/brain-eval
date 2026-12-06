@@ -853,6 +853,132 @@ fn assert_inventory(rows: &[Value], repetition: usize, repetitions: usize) -> Uu
 }
 
 #[test]
+fn live_progress_isolates_event_file_open_failure() {
+    use brain_eval::bench::report::run_report::QuestionRecord;
+
+    let sandbox = Sandbox::new();
+    write_online_dataset(&sandbox);
+    let reports = "reports";
+    fs::create_dir(sandbox.0.join(reports)).expect("create report destination");
+    let limit = Command::new("getconf")
+        .args(["PATH_MAX", "."])
+        .current_dir(&sandbox.0)
+        .output()
+        .expect("query host pathname limit");
+    assert_success(&limit);
+    let limit: usize = std::str::from_utf8(&limit.stdout)
+        .expect("PATH_MAX output")
+        .trim()
+        .parse()
+        .expect("numeric PATH_MAX");
+    let stem = format!(
+        "dmr-{}",
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .expect("current report timestamp")
+            .as_nanos()
+    );
+    let padding = limit
+        .checked_sub(reports.len() + 1 + stem.len() + ".partial.jsonl".len() + 1)
+        .expect("PATH_MAX accommodates the longest report artifact and terminator");
+    let padded = format!("{reports}/{}", "./".repeat(padding / 2));
+    let event_suffix = format!("-{}.progress.jsonl", Uuid::nil());
+    assert!(padded.len() + stem.len() + event_suffix.len() > limit);
+    for suffix in [".partial.jsonl", ".run.json", ".json", ".html", ".txt"] {
+        assert!(
+            padded.len() + stem.len() + suffix.len() < limit,
+            "{suffix} must fit within PATH_MAX={limit}"
+        );
+    }
+
+    let (output, _) = online_run_with_command(
+        &sandbox,
+        Peer::start(Scenario::Normal),
+        &padded,
+        false,
+        &["--concurrency", "2"],
+        sandbox.command().env("RUST_LOG", "info"),
+        None,
+    );
+    assert_success(&output);
+
+    let rows: Vec<Value> = std::str::from_utf8(&output.stdout)
+        .expect("CLI stdout")
+        .lines()
+        .filter_map(|line| line.strip_prefix("eval progress "))
+        .map(|line| serde_json::from_str(line).expect("console progress JSON"))
+        .collect();
+    let run_id = assert_inventory(&rows, 1, 1);
+    let event_path = rows[0]["events_path"].as_str().expect("event path");
+    assert!(event_path.starts_with(&padded));
+    assert!(event_path.ends_with(&format!("-{run_id}.progress.jsonl")));
+    assert!(event_path.len() > limit);
+
+    let stderr = std::str::from_utf8(&output.stderr).expect("CLI stderr");
+    let warnings: Vec<_> = stderr
+        .lines()
+        .filter(|line| line.contains("evaluation progress publication failed"))
+        .collect();
+    let [warning] = warnings.as_slice() else {
+        panic!("expected one progress publication warning: {stderr}");
+    };
+    assert!(warning.contains("WARN"), "{warning}");
+    assert!(warning.contains(event_path), "{warning}");
+    assert!(warning.contains("File name too long"), "{warning}");
+    assert!(progress_rows(&sandbox, reports)
+        .expect("list event files")
+        .is_empty());
+
+    let terminals: Vec<_> = rows
+        .iter()
+        .filter(|row| row["event"] == "terminal")
+        .collect();
+    assert_eq!(terminals.len(), 2);
+    for index in 0..2 {
+        assert_eq!(
+            terminals
+                .iter()
+                .filter(|row| row["index"] == index && row["state"] == "completed")
+                .count(),
+            1
+        );
+    }
+    assert_eq!(
+        rows.last().expect("final progress row")["counts"],
+        serde_json::json!({
+            "selected": 2, "pending": 0, "active": 0, "done": 2,
+            "completed": 2, "failed": 0, "ingest_failed": 0, "retrieval_failed": 0,
+            "graded": 0, "ungraded": 2, "accuracy": null
+        })
+    );
+
+    let (_, detailed) = assert_online_report(&sandbox, reports);
+    let records: Vec<QuestionRecord> =
+        serde_json::from_value(detailed["read"]["per_question"].clone())
+            .expect("full final question records");
+    let partial_path = rows[0]["partial_path"].as_str().expect("partial path");
+    let partial_name = Path::new(partial_path)
+        .file_name()
+        .expect("partial filename");
+    let partial = fs::read_to_string(sandbox.0.join(reports).join(partial_name))
+        .expect("read unaffected partial results");
+    assert_eq!(partial.lines().count(), terminals.len());
+    for (line, terminal) in partial.lines().zip(terminals) {
+        let actual: QuestionResult = serde_json::from_str(line).expect("partial question result");
+        let index = terminal["index"].as_u64().expect("question index") as usize;
+        let expected = &records[index].result;
+        assert_eq!(
+            actual.question_id,
+            rows[0]["question_ids"][index].as_str().unwrap()
+        );
+        assert_eq!(
+            serde_json::to_value(actual).unwrap(),
+            serde_json::to_value(expected).unwrap()
+        );
+    }
+}
+
+#[test]
 fn live_progress_local_cli() {
     let sandbox = Sandbox::new();
     write_online_dataset(&sandbox);
