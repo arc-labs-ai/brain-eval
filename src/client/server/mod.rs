@@ -82,7 +82,7 @@ pub struct ServerHandle {
     namespace: String,
 }
 
-/// Errors from booting or probing a docker-backed server.
+/// Errors from managing a docker-backed server.
 #[derive(Debug, thiserror::Error)]
 #[non_exhaustive]
 pub enum ServerError {
@@ -93,6 +93,36 @@ pub enum ServerError {
         context: String,
         /// Stderr / spawn-error detail.
         detail: String,
+    },
+    /// The Docker removal client exceeded its deadline.
+    #[error("docker rm -fv exceeded {timeout:?}")]
+    RemovalTimeout {
+        /// Deadline for a single removal attempt.
+        timeout: Duration,
+        /// Timer error from waiting for the Docker client.
+        #[source]
+        source: tokio::time::error::Elapsed,
+    },
+    /// Explicit teardown could not confirm removal after retrying.
+    #[error("Docker container {container_id} removal unconfirmed: {source}")]
+    RemovalUnconfirmed {
+        /// Immutable ID of the container whose removal could not be confirmed.
+        container_id: String,
+        /// Error from the final explicit removal attempt.
+        #[source]
+        source: Box<ServerError>,
+    },
+    /// Checked teardown requires an owned container.
+    #[error("checked Docker teardown requires an owned container")]
+    NoOwnedContainer,
+    /// Boot failed after acquiring a container whose removal is unconfirmed.
+    #[error("{boot}; cleanup failed: {cleanup}")]
+    BootCleanup {
+        /// Error that prevented the server from booting.
+        #[source]
+        boot: Box<ServerError>,
+        /// Error that prevented confirmation of container removal.
+        cleanup: Box<ServerError>,
     },
     /// The container never reached the `healthy` state in time.
     ///
@@ -330,10 +360,13 @@ impl ServerHandle {
                 handle.registrar = Some(registrar);
                 Ok(handle)
             }
-            Err(error) => {
-                handle.stop().await;
-                Err(error)
-            }
+            Err(boot) => match handle.remove_container().await {
+                Ok(()) => Err(boot),
+                Err(cleanup) => Err(ServerError::BootCleanup {
+                    boot: Box::new(boot),
+                    cleanup: Box::new(cleanup),
+                }),
+            },
         }
     }
 
@@ -433,41 +466,58 @@ impl ServerHandle {
         Ok(minter)
     }
 
-    /// Stop and remove the container (no-op for an external server).
-    /// Idempotent; also runs on drop.
-    ///
-    /// `rm -fv` so the anonymous volumes the image's `VOLUME` directive
-    /// creates go with the container. Without `-v` every booted container
-    /// left two dangling volumes behind, which is why a day of suite runs
-    /// accumulated 61 of them. Named volumes — the persistent data volume
-    /// the chaos and restart-recovery scenarios reuse across boots — are
-    /// explicitly *not* removed by `docker rm -v`; those stay the caller's
-    /// to clean up through [`remove_volume`].
-    pub async fn stop(mut self) {
-        let _ = self.remove_container().await;
+    /// Force removal of an owned container and log any unconfirmed removal.
+    /// External and kept servers are left running.
+    pub async fn stop(self) {
+        if self.container.is_some() {
+            if let Err(error) = self.stop_checked().await {
+                tracing::warn!(%error, "Docker teardown failed");
+            }
+        }
+    }
+
+    /// Confirm removal of an owned container before reusing or deleting its named volume.
+    pub async fn stop_checked(mut self) -> Result<(), ServerError> {
+        self.remove_container().await
     }
 
     async fn remove_container(&mut self) -> Result<(), ServerError> {
+        self.container
+            .as_ref()
+            .ok_or(ServerError::NoOwnedContainer)?
+            .remove()
+            .await?;
         if let Some(container) = self.container.take() {
-            run_docker(&container.remove_args()).await?;
             container.release();
         }
         Ok(())
     }
 
-    /// Gracefully stop the container: `docker stop` sends SIGTERM and gives the
-    /// server its shutdown-drain window (then SIGKILLs after docker's timeout),
-    /// after which the container is removed — the volume is untouched. Contrast
-    /// [`Self::stop`], which is `docker rm -f` (immediate SIGKILL, the crash
-    /// path). Returns whether both stop and removal succeeded. A no-op (returns `true`) for external
-    /// or kept servers.
-    pub async fn stop_graceful(mut self) -> bool {
-        let Some(container) = &self.container else {
+    /// Return whether graceful shutdown and removal succeeded.
+    /// External and kept servers are left running and return `true`.
+    pub async fn stop_graceful(self) -> bool {
+        if self.container.is_none() {
             return true;
-        };
+        }
+        match self.stop_graceful_checked().await {
+            Ok(stopped) => stopped,
+            Err(error) => {
+                tracing::warn!(%error, "Docker teardown failed");
+                false
+            }
+        }
+    }
+
+    /// Confirm removal and report whether Docker accepted the graceful stop.
+    /// `Ok(false)` means removal succeeded after graceful stop failed.
+    pub async fn stop_graceful_checked(mut self) -> Result<bool, ServerError> {
+        let container = self
+            .container
+            .as_ref()
+            .ok_or(ServerError::NoOwnedContainer)?;
         let stopped = run_docker(&["stop", container.id()]).await.is_ok();
-        let removed = self.remove_container().await.is_ok();
-        stopped && removed
+        self.remove_container().await?;
+        Ok(stopped)
     }
 }
 
@@ -491,6 +541,172 @@ mod forwarded_env_tests {
     use tokio::process::Command;
 
     use super::*;
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn explicit_docker_teardown() {
+        use std::os::unix::fs::PermissionsExt;
+        use std::path::PathBuf;
+
+        const FIXTURE: &str = "BRAIN_EVAL_TEARDOWN_FIXTURE";
+        const CASE: &str = "BRAIN_EVAL_TEARDOWN_CASE";
+        const ID: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+
+        if let Some(dir) = std::env::var_os(FIXTURE).map(PathBuf::from) {
+            let case = std::env::var(CASE).unwrap();
+            let calls = || std::fs::read_to_string(dir.join("calls")).unwrap_or_default();
+            let wait_for_calls = |expected: &'static str| async move {
+                tokio::time::timeout(Duration::from_secs(3), async {
+                    while calls() != expected {
+                        tokio::time::sleep(Duration::from_millis(10)).await;
+                    }
+                })
+                .await
+                .expect("fake Docker call log");
+            };
+            let new_handle = || ServerHandle::external(SocketAddr::from(([127, 0, 0, 1], 8080)));
+            if case == "boot" {
+                let Err(ServerError::BootCleanup { boot, cleanup }) =
+                    ServerHandle::start_docker(DockerServerOpts::default()).await
+                else {
+                    panic!("expected both boot and cleanup failures");
+                };
+                assert!(boot.to_string().contains("injected start refusal"));
+                assert!(cleanup.to_string().contains("injected rm refusal"));
+                assert!(cleanup.to_string().contains(ID));
+                assert!(calls().starts_with("start\nrm\nrm\n"));
+                wait_for_calls("start\nrm\nrm\nrm\n").await;
+                return;
+            }
+
+            let mut handle = new_handle();
+            handle.container = Some(
+                OwnedContainer::create(&DockerServerOpts::default(), None, ProviderEnv::default())
+                    .await
+                    .unwrap(),
+            );
+            match case.as_str() {
+                "retry" => {
+                    handle.stop().await;
+                    assert_eq!(calls(), "rm\nrm\nremoved\n");
+                }
+                "refusal" => {
+                    assert!(!handle.stop_graceful().await);
+                    let calls = calls();
+                    assert!(calls.starts_with("stop\nrm\nrm\n"));
+                    assert!(!calls.contains("removed"));
+                    wait_for_calls("stop\nrm\nrm\nrm\n").await;
+                }
+                "deadline" => {
+                    let error = handle.stop_checked().await.unwrap_err();
+                    let ServerError::RemovalUnconfirmed {
+                        container_id,
+                        source,
+                    } = error
+                    else {
+                        panic!("expected unconfirmed removal");
+                    };
+                    assert_eq!(container_id, ID);
+                    assert!(matches!(*source, ServerError::RemovalTimeout { .. }));
+                    assert!(calls().starts_with("rm\nrm\n"));
+                    wait_for_calls("rm\nrm\nrm\nremoved\n").await;
+                }
+                "graceful" => {
+                    assert!(!handle.stop_graceful_checked().await.unwrap());
+                    assert_eq!(calls(), "stop\nrm\nremoved\n");
+                }
+                "cancel" => {
+                    tokio::select! {
+                        _ = handle.stop_checked() => panic!("removal completed before cancellation"),
+                        () = wait_for_calls("rm\n") => {}
+                    }
+                    wait_for_calls("rm\nrm\nremoved\n").await;
+                }
+                "unowned" => {
+                    handle.keep_alive();
+                    assert!(matches!(
+                        handle.stop_checked().await,
+                        Err(ServerError::NoOwnedContainer)
+                    ));
+                    new_handle().stop().await;
+                    assert!(new_handle().stop_graceful().await);
+                    assert!(calls().is_empty());
+                }
+                _ => panic!("unknown teardown fixture"),
+            }
+            if case == "retry" {
+                tokio::time::sleep(Duration::from_millis(100)).await;
+                assert_eq!(calls(), "rm\nrm\nremoved\n");
+            }
+            return;
+        }
+
+        for case in [
+            "retry", "refusal", "deadline", "graceful", "cancel", "unowned", "boot",
+        ] {
+            let dir =
+                std::env::temp_dir().join(format!("eval-docker-teardown-{}", uuid::Uuid::now_v7()));
+            std::fs::create_dir(&dir).unwrap();
+            let docker = dir.join("docker");
+            std::fs::write(
+                &docker,
+                r#"#!/bin/sh
+set -eu
+log="$BRAIN_EVAL_TEARDOWN_FIXTURE/calls"
+mode="$BRAIN_EVAL_TEARDOWN_CASE"
+id=aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa
+case "$1" in
+  create) printf '%s\n' "$id" ;;
+  start|stop)
+    [ "$2" = "$id" ]
+    printf '%s\n' "$1" >> "$log"
+    printf 'injected %s refusal\n' "$1" >&2
+    exit 17
+    ;;
+  rm)
+    [ "$2" = -fv ]
+    [ "$3" = "$id" ]
+    printf 'rm\n' >> "$log"
+    count=$(/usr/bin/grep -c '^rm$' "$log")
+    case "$mode:$count" in
+      retry:1|refusal:*|boot:*)
+        printf 'injected rm refusal\n' >&2
+        exit 18
+        ;;
+      deadline:1|deadline:2|cancel:1) exec /bin/sleep 30 ;;
+    esac
+    printf 'removed\n' >> "$log"
+    ;;
+  *) exit 2 ;;
+esac
+"#,
+            )
+            .unwrap();
+            std::fs::set_permissions(&docker, std::fs::Permissions::from_mode(0o700)).unwrap();
+            let output = Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    "client::server::forwarded_env_tests::explicit_docker_teardown",
+                    "--nocapture",
+                ])
+                .env(FIXTURE, &dir)
+                .env(CASE, case)
+                .env("PATH", &dir)
+                .env("BRAIN__LLM__API_KEY", "synthetic-llm-key")
+                .env("BRAIN_EMBED_OPENAI_KEY", "synthetic-embedding-key")
+                .kill_on_drop(true)
+                .output()
+                .await
+                .unwrap();
+            std::fs::remove_dir_all(dir).unwrap();
+            assert!(
+                output.status.success(),
+                "isolated {case} test failed:\n{}\n{}",
+                String::from_utf8_lossy(&output.stdout),
+                String::from_utf8_lossy(&output.stderr),
+            );
+        }
+    }
 
     #[tokio::test]
     async fn docker_boot_refuses_a_missing_llm_key_before_invoking_docker() {

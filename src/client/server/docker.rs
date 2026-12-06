@@ -1,11 +1,15 @@
 //! Every `docker` subprocess invocation the handle makes.
 
+use std::time::Duration;
+
 use tokio::process::Command;
 
 use super::byok::{LOOPBACK_CONFIDENTIAL_ENV, RELAY_PORT};
 use super::opts::{MODELS_MOUNT, RERANK_DIR_ENV, XDG_ENV};
 use super::secrets::SecretEnvFile;
 use super::{DockerServerOpts, ServerError};
+
+const REMOVE_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// Remove a named docker volume (best-effort). Use after the last
 /// container on it is gone to clean up a restart-recovery scenario.
@@ -152,8 +156,31 @@ impl OwnedContainer {
         self.remove_on_drop = false;
     }
 
+    pub async fn remove(&self) -> Result<(), ServerError> {
+        if let Err(error) = self.remove_once().await {
+            tracing::warn!(container_id = self.id(), %error, "Docker removal failed; retrying");
+            self.remove_once()
+                .await
+                .map_err(|source| ServerError::RemovalUnconfirmed {
+                    container_id: self.id.clone(),
+                    source: Box::new(source),
+                })?;
+        }
+        Ok(())
+    }
+
+    async fn remove_once(&self) -> Result<(), ServerError> {
+        tokio::time::timeout(REMOVE_TIMEOUT, run_docker(&self.remove_args()))
+            .await
+            .map_err(|source| ServerError::RemovalTimeout {
+                timeout: REMOVE_TIMEOUT,
+                source,
+            })??;
+        Ok(())
+    }
+
     /// `-v` removes anonymous image volumes and preserves named volumes.
-    pub fn remove_args(&self) -> [&str; 3] {
+    fn remove_args(&self) -> [&str; 3] {
         ["rm", "-fv", &self.id]
     }
 }
