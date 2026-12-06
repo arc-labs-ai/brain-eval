@@ -308,6 +308,66 @@ async fn interruption_and_append_failure_preserve_recoverable_prefix() {
     assert_eq!(warnings.count(), 1);
 }
 
+#[tokio::test]
+async fn only_orderly_finish_syncs_open_sinks_and_isolates_sync_failure() {
+    let scratch = Scratch::new();
+    for (directory, fail_events) in [("finish", false), ("sync-fault", true)] {
+        let warnings = WarningCount::default();
+        async {
+            let progress = read_only_progress(&scratch.path().join(directory), &["q0"]).await;
+            let (events_path, partial_path) = paths(&progress).await;
+            if fail_events {
+                progress
+                    .apply(|owner| {
+                        owner.events.injected_sync =
+                            Some(|_| Err(io::Error::other("injected final sync failure")));
+                    })
+                    .await;
+            }
+
+            begin_reading(&progress, &[0]).await;
+            let record = record("q0", Verdict::NotJudged, false, false);
+            let evidence = serde_json::to_value(&record).unwrap();
+            let summary = serde_json::to_value(&record.result).unwrap();
+            let returned = progress.finish(0, record).await;
+            {
+                let owner = progress.owner.lock().await;
+                assert_eq!(owner.events.sync_count, 0, "event append attempted a sync");
+                assert_eq!(
+                    owner.partial.sync_count, 0,
+                    "partial append attempted a sync"
+                );
+            }
+            assert_eq!(warnings.count(), 0);
+            let events = recover_rows(&events_path);
+            assert_eq!(events.len(), 5);
+            assert_counts(&events, 1);
+            assert_eq!(events[4]["record"], evidence);
+            assert_eq!(recover_rows(&partial_path), std::slice::from_ref(&summary));
+
+            progress.finish_publication().await;
+            progress.finish_publication().await;
+            let owner = progress.owner.lock().await;
+            assert_eq!(owner.events.sync_count, 1);
+            assert_eq!(owner.partial.sync_count, 1);
+            assert!(owner.events.file.is_none());
+            assert!(owner.partial.file.is_none());
+            assert!(owner.stdout_available);
+            assert_eq!(owner.seq, 4);
+            assert_eq!(
+                serde_json::to_value(owner.model.counts()).unwrap(),
+                events[4]["counts"]
+            );
+            assert_eq!(serde_json::to_value(returned).unwrap(), evidence);
+            assert_eq!(recover_rows(&events_path), events);
+            assert_eq!(recover_rows(&partial_path), [summary]);
+        }
+        .with_subscriber(tracing_subscriber::registry().with(warnings.clone()))
+        .await;
+        assert_eq!(warnings.count(), usize::from(fail_events));
+    }
+}
+
 async fn work(progress: &LiveProgress) -> (usize, usize, usize) {
     let owner = progress.owner.lock().await;
     (

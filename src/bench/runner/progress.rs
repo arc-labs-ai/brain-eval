@@ -54,6 +54,37 @@ enum Change<'a> {
     },
 }
 
+#[derive(Serialize)]
+struct ConsoleEvent<'a> {
+    version: u8,
+    run_id: Uuid,
+    seq: u64,
+    counts: &'a Counts,
+    #[serde(flatten)]
+    change: ConsoleChange<'a>,
+}
+
+#[derive(Serialize)]
+#[serde(tag = "event", rename_all = "snake_case")]
+enum ConsoleChange<'a> {
+    Selected {
+        repetition: usize,
+        repetitions: usize,
+        mode: &'static str,
+        list_only: bool,
+        events_path: std::borrow::Cow<'a, str>,
+        partial_path: std::borrow::Cow<'a, str>,
+    },
+    State {
+        index: usize,
+        state: ProgressState,
+    },
+    Terminal {
+        index: usize,
+        state: ProgressState,
+    },
+}
+
 #[derive(thiserror::Error, Debug)]
 enum PublishError {
     #[error("serialize progress row: {0}")]
@@ -69,6 +100,10 @@ struct Sink {
     append_count: usize,
     #[cfg(test)]
     injected_writer: Option<Box<dyn Write + Send>>,
+    #[cfg(test)]
+    injected_sync: Option<fn(&File) -> io::Result<()>>,
+    #[cfg(test)]
+    sync_count: usize,
 }
 
 impl Sink {
@@ -80,6 +115,10 @@ impl Sink {
             append_count: 0,
             #[cfg(test)]
             injected_writer: None,
+            #[cfg(test)]
+            injected_sync: None,
+            #[cfg(test)]
+            sync_count: 0,
         }
     }
 
@@ -107,8 +146,9 @@ impl Sink {
         };
         #[cfg(not(test))]
         let writer = &mut *file;
-        let result = append_row(writer, row, buffer)
-            .and_then(|()| file.sync_data().map_err(PublishError::from));
+        buffer.clear();
+        let result = encode_row(row, buffer)
+            .and_then(|()| writer.write_all(buffer).map_err(PublishError::from));
         if result.is_err() {
             self.file = None;
             #[cfg(test)]
@@ -118,17 +158,32 @@ impl Sink {
         }
         result
     }
+
+    // Rows are written immediately, so process interruption leaves a
+    // kernel-visible prefix. Each open sink attempts one sync at orderly
+    // finish. Power loss before that sync may lose rows.
+    fn finish(&mut self) -> io::Result<()> {
+        if let Some(file) = self.file.take() {
+            self.sync(&file)?;
+        }
+        Ok(())
+    }
+
+    fn sync(&mut self, file: &File) -> io::Result<()> {
+        #[cfg(test)]
+        {
+            self.sync_count += 1;
+            if let Some(sync) = self.injected_sync {
+                return sync(file);
+            }
+        }
+        file.sync_data()
+    }
 }
 
-fn append_row(
-    writer: &mut (impl Write + ?Sized),
-    row: &impl Serialize,
-    buffer: &mut Vec<u8>,
-) -> Result<(), PublishError> {
-    buffer.clear();
+fn encode_row(row: &impl Serialize, buffer: &mut Vec<u8>) -> Result<(), PublishError> {
     serde_json::to_writer(&mut *buffer, row)?;
     buffer.push(b'\n');
-    writer.write_all(buffer)?;
     Ok(())
 }
 
@@ -154,6 +209,7 @@ struct Owner {
     events: Sink,
     partial: Sink,
     stdout_available: bool,
+    buffer: Vec<u8>,
     integrity_warned: bool,
     warning: Arc<PublicationWarning>,
 }
@@ -165,14 +221,32 @@ impl Owner {
         }
     }
 
-    fn console(&mut self, row: &serde_json::Value) {
-        if self.stdout_available {
-            let mut stdout = io::stdout().lock();
-            if let Err(error) =
-                writeln!(stdout, "eval progress {row}").and_then(|()| stdout.flush())
-            {
-                self.stdout_available = false;
-                self.warning.emit(None, &error);
+    fn console(
+        available: &mut bool,
+        warning: &PublicationWarning,
+        row: &ConsoleEvent<'_>,
+        buffer: &mut Vec<u8>,
+    ) {
+        if *available {
+            buffer.clear();
+            buffer.extend_from_slice(b"eval progress ");
+            let result = encode_row(row, buffer).and_then(|()| {
+                let mut stdout = io::stdout().lock();
+                stdout.write_all(buffer)?;
+                stdout.flush()?;
+                Ok(())
+            });
+            if let Err(error) = result {
+                *available = false;
+                warning.emit(None, &error);
+            }
+        }
+    }
+
+    fn finish_publication(&mut self) {
+        for sink in [&mut self.events, &mut self.partial] {
+            if let Err(error) = sink.finish() {
+                self.warning.emit(Some(&sink.path), &error);
             }
         }
     }
@@ -209,31 +283,32 @@ impl Owner {
                 question_ids: self.model.question_ids(),
             },
         };
-        if let Err(error) = self.events.append(&event, &mut Vec::new()) {
+        if let Err(error) = self.events.append(&event, &mut self.buffer) {
             self.warning.emit(Some(&self.events.path), &error);
         }
-        self.console(&serde_json::json!({
-            "version": 1,
-            "event": "selected",
-            "run_id": self.run_id,
-            "seq": 0,
-            "repetition": repetition,
-            "repetitions": repetitions,
-            "mode": mode,
-            "list_only": list_only,
-            "counts": self.model.counts(),
-            "events_path": self.events.path.to_string_lossy(),
-            "partial_path": self.partial.path.to_string_lossy(),
-        }));
+        let row = ConsoleEvent {
+            version: event.version,
+            run_id: event.run_id,
+            seq: event.seq,
+            counts: event.counts,
+            change: ConsoleChange::Selected {
+                repetition,
+                repetitions,
+                mode,
+                list_only,
+                events_path: self.events.path.to_string_lossy(),
+                partial_path: self.partial.path.to_string_lossy(),
+            },
+        };
+        Self::console(
+            &mut self.stdout_available,
+            &self.warning,
+            &row,
+            &mut self.buffer,
+        );
     }
 
-    fn publish(
-        &mut self,
-        index: usize,
-        state: ProgressState,
-        record: Option<&QuestionRecord>,
-        buffer: &mut Vec<u8>,
-    ) {
+    fn publish(&mut self, index: usize, state: ProgressState, record: Option<&QuestionRecord>) {
         self.seq += 1;
         let change = match record {
             Some(record) => Change::Terminal {
@@ -250,23 +325,30 @@ impl Owner {
             counts: self.model.counts(),
             change,
         };
-        if let Err(error) = self.events.append(&event, buffer) {
+        if let Err(error) = self.events.append(&event, &mut self.buffer) {
             self.warning.emit(Some(&self.events.path), &error);
         }
         if let Some(record) = record {
-            if let Err(error) = self.partial.append(&record.result, buffer) {
+            if let Err(error) = self.partial.append(&record.result, &mut self.buffer) {
                 self.warning.emit(Some(&self.partial.path), &error);
             }
         }
-        self.console(&serde_json::json!({
-            "version": 1,
-            "event": if record.is_some() { "terminal" } else { "state" },
-            "run_id": self.run_id,
-            "seq": self.seq,
-            "index": index,
-            "state": state,
-            "counts": self.model.counts(),
-        }));
+        let row = ConsoleEvent {
+            version: event.version,
+            run_id: event.run_id,
+            seq: event.seq,
+            counts: event.counts,
+            change: match record {
+                Some(_) => ConsoleChange::Terminal { index, state },
+                None => ConsoleChange::State { index, state },
+            },
+        };
+        Self::console(
+            &mut self.stdout_available,
+            &self.warning,
+            &row,
+            &mut self.buffer,
+        );
     }
 }
 
@@ -297,6 +379,7 @@ impl LiveProgress {
             events: Sink::new(output_dir.join(format!("{stem}-{run_id}.progress.jsonl"))),
             partial: Sink::new(output_dir.join(format!("{stem}.partial.jsonl"))),
             stdout_available: true,
+            buffer: Vec::new(),
             integrity_warned: false,
             warning: Arc::clone(&warning),
         };
@@ -321,19 +404,23 @@ impl LiveProgress {
         let dispatch = tracing::dispatcher::get_default(Clone::clone);
         let job = tokio::task::spawn_blocking(move || {
             tracing::dispatcher::with_default(&dispatch, || span.in_scope(|| action(&mut owner)));
+            drop(owner);
         });
         if let Err(error) = job.await {
             self.warning.emit(None, &error);
         }
     }
 
+    pub async fn finish_publication(&self) {
+        self.apply(Owner::finish_publication).await;
+    }
+
     pub async fn advance(&self, indexes: &[usize], to: ProgressState) {
         let indexes = indexes.to_vec();
         self.apply(move |owner| {
-            let mut buffer = Vec::new();
             for index in indexes {
                 match owner.model.advance(index, to) {
-                    Ok(state) => owner.publish(index, state, None, &mut buffer),
+                    Ok(state) => owner.publish(index, state, None),
                     Err(error) => owner.refused(error),
                 }
             }
@@ -345,7 +432,7 @@ impl LiveProgress {
         let record = Arc::new(record);
         let evidence = Arc::clone(&record);
         self.apply(move |owner| match owner.model.finish(index, &evidence) {
-            Ok(state) => owner.publish(index, state, Some(&evidence), &mut Vec::new()),
+            Ok(state) => owner.publish(index, state, Some(&evidence)),
             Err(error) => owner.refused(error),
         })
         .await;

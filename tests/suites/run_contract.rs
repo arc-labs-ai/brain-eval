@@ -597,11 +597,52 @@ fn online_refusals_stop_at_the_relevant_boundary() {
             .expect("check refused manifest"));
         let artifacts = report_files(&sandbox, "reports");
         if matches!(scenario, Scenario::CredentialMissing) {
-            assert!(artifacts.iter().all(|path| path
-                .file_name()
-                .expect("artifact name")
-                .to_string_lossy()
-                .ends_with(".partial.jsonl")));
+            assert_eq!(
+                artifacts.len(),
+                2,
+                "credential refusal artifacts: {artifacts:?}"
+            );
+            let partial = artifacts
+                .iter()
+                .find(|path| path.to_string_lossy().ends_with(".partial.jsonl"))
+                .expect("credential refusal partial file");
+            assert!(fs::read(partial)
+                .expect("read refused partial file")
+                .is_empty());
+            let progress = artifacts
+                .iter()
+                .find(|path| path.to_string_lossy().ends_with(".progress.jsonl"))
+                .expect("credential refusal progress file");
+            let progress = fs::read_to_string(progress).expect("read refused progress file");
+            assert!(
+                progress.ends_with('\n'),
+                "progress must end on a complete row"
+            );
+            let rows = progress
+                .lines()
+                .map(serde_json::from_str)
+                .collect::<Result<Vec<Value>, _>>()
+                .expect("parse refused progress rows");
+            assert_eq!(rows.len(), 2);
+            let selected = &rows[0];
+            assert_eq!(selected["event"], "selected");
+            assert_eq!(selected["question_ids"], serde_json::json!(["q1"]));
+            assert_eq!(selected["counts"]["pending"], 1);
+            let run_id: Uuid =
+                serde_json::from_value(selected["run_id"].clone()).expect("progress UUID");
+            for (seq, row) in rows.iter().enumerate() {
+                assert_eq!(row["version"], 1);
+                assert_eq!(row["seq"], seq);
+                assert_eq!(row["run_id"], serde_json::json!(run_id));
+                assert_eq!(row["counts"]["selected"], 1);
+                assert_eq!(row["counts"]["done"], 0);
+            }
+            let unresolved = &rows[1];
+            assert_eq!(unresolved["event"], "state");
+            assert_eq!(unresolved["index"], 0);
+            assert_eq!(unresolved["state"], "ingesting");
+            assert_eq!(unresolved["counts"]["active"], 1);
+            assert_eq!(unresolved["counts"]["pending"], 0);
         } else {
             assert!(artifacts.is_empty(), "early refusal published artifacts");
         }

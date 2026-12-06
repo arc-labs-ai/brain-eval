@@ -1424,6 +1424,7 @@ impl EvalRunner {
                 arm_results.entry(arm).or_default().extend(results);
             }
         }
+        progress.finish_publication().await;
         conversation_writes.sort_by(|a, b| a.conversation_id.cmp(&b.conversation_id));
         let mut measured_metrics = (!measured.is_empty())
             .then(|| metrics_for_arm(measured.results(), &conversation_write_counts));
