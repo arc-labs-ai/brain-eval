@@ -32,7 +32,9 @@
 //! defines `model` and `credentials`. Brain refuses to boot when a
 //! `BRAIN__` variable names an unknown config field.
 
+use std::fmt::Display;
 use std::net::SocketAddr;
+use std::process::ExitCode;
 use std::time::Duration;
 
 use brain_db_sdk::wire::types::WireUuid;
@@ -535,6 +537,45 @@ impl ServerHandle {
     }
 }
 
+/// Confirm removal of a self-booted server and report the probe exit code.
+pub async fn finish_probe(
+    handle: Option<ServerHandle>,
+    result: Result<bool, impl Display>,
+    is_staged: bool,
+) -> ExitCode {
+    let cleanup_failed = if let Some(handle) = handle {
+        match handle.stop_checked().await {
+            Ok(()) => false,
+            Err(error) => {
+                eprintln!("error: probe cleanup failed: {error}");
+                true
+            }
+        }
+    } else {
+        false
+    };
+
+    let verdict = match result {
+        Ok(true) => ExitCode::SUCCESS,
+        // Staged report is the deliverable — completing is success.
+        Ok(false) if is_staged => ExitCode::SUCCESS,
+        Ok(false) => {
+            eprintln!("probe: FAIL — a stage did not produce the expected result");
+            ExitCode::from(1)
+        }
+        Err(e) => {
+            eprintln!("error: probe failed: {e}");
+            ExitCode::from(1)
+        }
+    };
+
+    if cleanup_failed {
+        ExitCode::from(1)
+    } else {
+        verdict
+    }
+}
+
 async fn published_endpoint(
     id: &str,
     host_port: u16,
@@ -551,7 +592,7 @@ async fn published_endpoint(
 }
 
 #[cfg(test)]
-mod forwarded_env_tests {
+mod teardown_tests {
     use tokio::process::Command;
 
     use super::*;
@@ -635,6 +676,13 @@ mod forwarded_env_tests {
                     handle.stop().await;
                     assert_eq!(calls(), "rm\nrm\nremoved\n");
                 }
+                "probe-cleanup" => {
+                    assert_eq!(
+                        finish_probe(Some(handle), Ok::<_, &str>(true), false).await,
+                        ExitCode::from(1)
+                    );
+                    wait_for_calls("rm\nrm\nrm\n").await;
+                }
                 "refusal" => {
                     assert!(!handle.stop_graceful().await);
                     let calls = calls();
@@ -653,6 +701,7 @@ mod forwarded_env_tests {
                     };
                     assert_eq!(container_id, ID);
                     assert!(matches!(*source, ServerError::RemovalTimeout { .. }));
+                    assert_eq!(source.to_string(), "docker rm -fv exceeded 5 seconds");
                     assert!(calls().starts_with("rm\nrm\n"));
                     wait_for_calls("rm\nrm\nrm\nremoved\n").await;
                 }
@@ -688,6 +737,7 @@ mod forwarded_env_tests {
 
         for case in [
             "retry",
+            "probe-cleanup",
             "refusal",
             "deadline",
             "graceful",
@@ -733,7 +783,7 @@ case "$1" in
     printf 'rm\n' >> "$log"
     count=$(/usr/bin/grep -c '^rm$' "$log")
     case "$mode:$count" in
-      retry:1|refusal:*|boot:*)
+      retry:1|refusal:*|boot:*|probe-cleanup:*)
         printf 'injected rm refusal\n' >&2
         exit 18
         ;;
@@ -750,7 +800,7 @@ esac
             let output = Command::new(std::env::current_exe().unwrap())
                 .args([
                     "--exact",
-                    "client::server::forwarded_env_tests::explicit_docker_teardown",
+                    "client::server::teardown_tests::explicit_docker_teardown",
                     "--nocapture",
                 ])
                 .env(FIXTURE, &dir)
@@ -769,6 +819,15 @@ esac
                 String::from_utf8_lossy(&output.stdout),
                 String::from_utf8_lossy(&output.stderr),
             );
+            if case == "probe-cleanup" {
+                let stderr = String::from_utf8_lossy(&output.stderr);
+                assert!(
+                    stderr.contains(&format!(
+                        "error: probe cleanup failed: Docker container {ID} removal unconfirmed:"
+                    )) && stderr.contains("injected rm refusal"),
+                    "{stderr}"
+                );
+            }
             if case == "volume-busy" {
                 let stdout = String::from_utf8_lossy(&output.stdout);
                 assert!(

@@ -111,6 +111,71 @@ impl ScenarioOutcome {
     }
 }
 
+enum VolumeScenarioError {
+    Scenario(String),
+    Retain {
+        scenario: Option<String>,
+        cleanup: crate::client::server::ServerError,
+    },
+}
+
+impl From<String> for VolumeScenarioError {
+    fn from(detail: String) -> Self {
+        Self::Scenario(detail)
+    }
+}
+
+impl VolumeScenarioError {
+    fn boot(context: &str, error: crate::client::server::ServerError) -> Self {
+        use crate::client::server::ServerError;
+
+        match error {
+            ServerError::BootCleanup { boot, cleanup } => Self::Retain {
+                scenario: Some(format!("{context}: {boot}")),
+                cleanup: *cleanup,
+            },
+            error @ ServerError::CreateUnconfirmed { .. } => Self::Retain {
+                scenario: Some(context.to_owned()),
+                cleanup: error,
+            },
+            error => Self::Scenario(format!("{context}: {error}")),
+        }
+    }
+
+    fn after_stop<T>(
+        result: Result<T, String>,
+        stop: Result<(), crate::client::server::ServerError>,
+    ) -> Result<T, Self> {
+        match stop {
+            Ok(()) => result.map_err(Self::Scenario),
+            Err(cleanup) => Err(Self::Retain {
+                scenario: result.err(),
+                cleanup,
+            }),
+        }
+    }
+}
+
+async fn finish_volume_scenario(
+    name: &'static str,
+    volume: &str,
+    result: Result<ScenarioOutcome, VolumeScenarioError>,
+) -> ScenarioOutcome {
+    let outcome = match result {
+        Err(VolumeScenarioError::Retain { scenario, cleanup }) => {
+            let detail = match scenario {
+                Some(scenario) => format!("{scenario}; cleanup unconfirmed: {cleanup}"),
+                None => format!("cleanup unconfirmed: {cleanup}"),
+            };
+            return ScenarioOutcome::fail(name, format!("{detail}; retained volume {volume}"));
+        }
+        Ok(outcome) => outcome,
+        Err(VolumeScenarioError::Scenario(detail)) => ScenarioOutcome::fail(name, detail),
+    };
+    crate::client::server::remove_volume(volume).await;
+    outcome
+}
+
 /// Run the core black-box scenarios against `server`.
 pub async fn run_core_scenarios(server: &ServerHandle) -> Vec<ScenarioOutcome> {
     vec![
@@ -143,5 +208,157 @@ mod tests {
     fn outcome_constructors() {
         assert!(ScenarioOutcome::pass("x", "ok").passed);
         assert!(!ScenarioOutcome::fail("x", "bad").passed);
+    }
+}
+
+#[cfg(all(test, unix))]
+mod named_volume_teardown_tests {
+    use std::fs;
+    use std::os::unix::fs::PermissionsExt;
+    use std::time::Duration;
+
+    use tokio::process::Command;
+
+    use super::*;
+    use crate::client::server::{DockerServerOpts, ServerError};
+
+    const CASE: &str = "BRAIN_EVAL_NAMED_VOLUME_CASE";
+    const VOLUME: &str = "fixture-volume";
+    const ID: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+
+    #[tokio::test]
+    async fn malformed() {
+        if std::env::var_os(CASE).is_none() {
+            run_fixture("malformed").await;
+            return;
+        }
+
+        let outcome = storage_footprint(opts(), 1, None).await;
+        assert_retained(&outcome, &["did not return a full container ID"]);
+    }
+
+    #[tokio::test]
+    async fn boot_refused() {
+        if std::env::var_os(CASE).is_none() {
+            run_fixture("boot_refused").await;
+            return;
+        }
+
+        let outcome = restart_recovery(opts()).await;
+        assert_retained(
+            &outcome,
+            &["injected start refusal", "injected rm refusal 2", ID],
+        );
+
+        let result = VolumeScenarioError::after_stop(
+            Err::<ScenarioOutcome, _>("scenario assertion failed".into()),
+            Err(ServerError::NoOwnedContainer),
+        );
+        let outcome = finish_volume_scenario("fixture", VOLUME, result).await;
+        assert_retained(
+            &outcome,
+            &["scenario assertion failed", "requires an owned container"],
+        );
+    }
+
+    fn opts() -> DockerServerOpts {
+        DockerServerOpts {
+            data_volume: Some(VOLUME.into()),
+            ..DockerServerOpts::default()
+        }
+    }
+
+    fn assert_retained(outcome: &ScenarioOutcome, causes: &[&str]) {
+        assert!(!outcome.passed && !outcome.advisory);
+        for cause in causes {
+            assert!(outcome.detail.contains(cause), "{}", outcome.detail);
+        }
+        assert!(
+            outcome
+                .detail
+                .ends_with(&format!("retained volume {VOLUME}")),
+            "{}",
+            outcome.detail
+        );
+    }
+
+    async fn run_fixture(case: &str) {
+        let dir =
+            std::env::temp_dir().join(format!("eval-named-volume-{case}-{}", uuid::Uuid::now_v7()));
+        fs::create_dir(&dir).unwrap();
+        let docker = dir.join("docker");
+        let calls = dir.join("calls");
+        fs::write(&calls, "").unwrap();
+        fs::write(
+            &docker,
+            r#"#!/bin/sh
+set -eu
+printf '%s\n' "$1" >> "$BRAIN_EVAL_NAMED_VOLUME_CALLS"
+id=aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa
+case "$1" in
+  create)
+    if [ "$BRAIN_EVAL_NAMED_VOLUME_CASE" = malformed ]; then
+      printf 'not-an-id\n'
+    else
+      printf '%s\n' "$id"
+    fi
+    ;;
+  start)
+    [ "$2" = "$id" ]
+    printf 'injected start refusal\n' >&2
+    exit 17
+    ;;
+  rm)
+    [ "$2" = -fv ]
+    [ "$3" = "$id" ]
+    count=$(/usr/bin/grep -c '^rm$' "$BRAIN_EVAL_NAMED_VOLUME_CALLS")
+    printf 'injected rm refusal %s\n' "$count" >&2
+    exit 18
+    ;;
+  *) exit 2 ;;
+esac
+"#,
+        )
+        .unwrap();
+        fs::set_permissions(&docker, fs::Permissions::from_mode(0o700)).unwrap();
+
+        let output = tokio::time::timeout(
+            Duration::from_secs(5),
+            Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    &format!("blackbox::system::named_volume_teardown_tests::{case}"),
+                ])
+                .env(CASE, case)
+                .env("BRAIN_EVAL_NAMED_VOLUME_CALLS", &calls)
+                .env("PATH", &dir)
+                .env("BRAIN__LLM__API_KEY", "synthetic-llm-key")
+                .env("BRAIN_EMBED_OPENAI_KEY", "synthetic-embedding-key")
+                .kill_on_drop(true)
+                .output(),
+        )
+        .await;
+        let log = fs::read_to_string(calls);
+        fs::remove_dir_all(dir).unwrap();
+
+        let output = output.expect("fixture exceeded five seconds").unwrap();
+        assert!(
+            output.status.success(),
+            "isolated {case} fixture failed:\n{}\n{}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr),
+        );
+        let log = log.unwrap();
+        if case == "malformed" {
+            assert_eq!(log, "create\n");
+        } else {
+            assert!(
+                matches!(
+                    log.as_str(),
+                    "create\nstart\nrm\nrm\n" | "create\nstart\nrm\nrm\nrm\n"
+                ),
+                "{log:?}"
+            );
+        }
     }
 }

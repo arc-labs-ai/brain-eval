@@ -9,16 +9,16 @@ use std::time::Duration;
 
 use brain_db_sdk::EncodeBuilder;
 
-use super::ScenarioOutcome;
+use super::{finish_volume_scenario, ScenarioOutcome, VolumeScenarioError};
 use crate::client::harness::BrainEvalHarness;
-use crate::client::server::{remove_volume, DockerServerOpts, ServerHandle};
+use crate::client::server::{DockerServerOpts, ServerHandle};
 
 /// Memories written before a restart must survive it (WAL replay), with no
 /// data loss. Boots a server on a persistent volume, writes N memories,
 /// removes the container (keeping the volume), boots a fresh container on
 /// the same volume, and recalls — every memory must come back.
 ///
-/// Owns its server lifecycle and cleans up the volume on the way out.
+/// Cleans up the volume after confirmed container removal.
 /// `opts` should carry a unique container name / ports / `data_volume` so
 /// the scenario can run alongside other servers.
 pub async fn restart_recovery(opts: DockerServerOpts) -> ScenarioOutcome {
@@ -30,26 +30,20 @@ pub async fn restart_recovery(opts: DockerServerOpts) -> ScenarioOutcome {
         );
     };
 
-    let result = run_restart_recovery(NAME, opts, &volume).await;
-    // Always try to clean the volume up, whatever happened.
-    remove_volume(&volume).await;
-    match result {
-        Ok(outcome) => outcome,
-        Err(detail) => ScenarioOutcome::fail(NAME, detail),
-    }
+    let result = run_restart_recovery(NAME, opts).await;
+    finish_volume_scenario(NAME, &volume, result).await
 }
 
 async fn run_restart_recovery(
     name: &'static str,
     opts: DockerServerOpts,
-    _volume: &str,
-) -> Result<ScenarioOutcome, String> {
+) -> Result<ScenarioOutcome, VolumeScenarioError> {
     const N: usize = 25;
 
     // --- boot #1, write N memories ------------------------------------
     let server1 = ServerHandle::start_docker(opts.clone())
         .await
-        .map_err(|e| format!("first boot: {e}"))?;
+        .map_err(|error| VolumeScenarioError::boot("first boot", error))?;
 
     // One space id, reused across the restart so the second connection
     // queries the same shard slice the first wrote to.
@@ -77,15 +71,14 @@ async fn run_restart_recovery(
     .await;
 
     // --- kill the container, keep the volume --------------------------
-    server1.stop().await;
-    written?;
+    VolumeScenarioError::after_stop(written, server1.stop_checked().await)?;
     // Brief settle so docker fully releases the port mapping before re-bind.
     tokio::time::sleep(Duration::from_secs(1)).await;
 
     // --- boot #2 on the same volume -----------------------------------
     let server2 = ServerHandle::start_docker(opts.clone())
         .await
-        .map_err(|e| format!("restart boot: {e}"))?;
+        .map_err(|error| VolumeScenarioError::boot("restart boot", error))?;
 
     let recovered = async {
         let h =
@@ -106,20 +99,19 @@ async fn run_restart_recovery(
     }
     .await;
 
-    server2.stop().await;
-    let recovered = recovered?;
-
-    if recovered >= N {
-        Ok(ScenarioOutcome::pass(
-            name,
-            format!("all {N} memories survived a container restart (WAL replay)"),
-        ))
-    } else {
-        Ok(ScenarioOutcome::fail(
-            name,
-            format!("data loss after restart: recovered {recovered}/{N} memories"),
-        ))
-    }
+    let outcome = recovered.and_then(|recovered| {
+        if recovered >= N {
+            Ok(ScenarioOutcome::pass(
+                name,
+                format!("all {N} memories survived a container restart (WAL replay)"),
+            ))
+        } else {
+            Err(format!(
+                "data loss after restart: recovered {recovered}/{N} memories"
+            ))
+        }
+    });
+    VolumeScenarioError::after_stop(outcome, server2.stop_checked().await)
 }
 
 /// Graceful-shutdown-drain scaffold (§19/06 storage/shutdown depth).
@@ -139,8 +131,8 @@ async fn run_restart_recovery(
 ///   behaviour to confirm on a live run, not gate blind — so a shortfall here
 ///   is reported as an observation, not a failure.
 ///
-/// Owns its server lifecycle and cleans up the volume. `opts` should carry a
-/// unique name / ports / `data_volume`.
+/// Cleans up the volume after confirmed container removal.
+/// `opts` should carry a unique name / ports / `data_volume`.
 pub async fn graceful_shutdown_drain(opts: DockerServerOpts) -> ScenarioOutcome {
     const NAME: &str = "graceful_shutdown_drain";
     let Some(volume) = opts.data_volume.clone() else {
@@ -150,22 +142,18 @@ pub async fn graceful_shutdown_drain(opts: DockerServerOpts) -> ScenarioOutcome 
         );
     };
     let result = run_graceful_drain(NAME, opts).await;
-    remove_volume(&volume).await;
-    match result {
-        Ok(outcome) => outcome,
-        Err(detail) => ScenarioOutcome::fail(NAME, detail),
-    }
+    finish_volume_scenario(NAME, &volume, result).await
 }
 
 async fn run_graceful_drain(
     name: &'static str,
     opts: DockerServerOpts,
-) -> Result<ScenarioOutcome, String> {
+) -> Result<ScenarioOutcome, VolumeScenarioError> {
     const N: usize = 25;
 
     let server1 = ServerHandle::start_docker(opts.clone())
         .await
-        .map_err(|e| format!("first boot: {e}"))?;
+        .map_err(|error| VolumeScenarioError::boot("first boot", error))?;
 
     let space_id = brain_db_sdk::new_id();
     let marker = format!("drain-marker-{}", crate::blackbox::marker::hex16(space_id));
@@ -187,17 +175,23 @@ async fn run_graceful_drain(
     }
     .await;
     if let Err(error) = written {
-        server1.stop().await;
-        return Err(error);
+        return VolumeScenarioError::after_stop(Err(error), server1.stop_checked().await);
     }
 
     // Graceful stop (SIGTERM + drain window), not a kill.
-    let stopped_cleanly = server1.stop_graceful().await;
+    let stopped_cleanly =
+        server1
+            .stop_graceful_checked()
+            .await
+            .map_err(|cleanup| VolumeScenarioError::Retain {
+                scenario: None,
+                cleanup,
+            })?;
     tokio::time::sleep(Duration::from_secs(1)).await;
 
     let server2 = ServerHandle::start_docker(opts.clone())
         .await
-        .map_err(|e| format!("restart boot: {e}"))?;
+        .map_err(|error| VolumeScenarioError::boot("restart boot", error))?;
 
     // First read immediately after reboot: if the drain flushed derivation,
     // everything is recallable now with no settle.
@@ -229,25 +223,24 @@ async fn run_graceful_drain(
     }
     .await;
 
-    server2.stop().await;
-    let (immediate, settled) = recovered?;
+    let outcome = recovered.and_then(|(immediate, settled)| {
+        // Safe invariant: no data loss after a graceful stop.
+        if settled < N {
+            return Err(format!(
+                "data loss after graceful shutdown: recovered {settled}/{N} (immediate {immediate})"
+            ));
+        }
 
-    // Safe invariant: no data loss after a graceful stop.
-    if settled < N {
-        return Ok(ScenarioOutcome::fail(
+        // Flagged: did the drain flush derivation (immediate == settled == N)?
+        Ok(ScenarioOutcome::advisory(
             name,
-            format!("data loss after graceful shutdown: recovered {settled}/{N} (immediate {immediate})"),
-        ));
-    }
-
-    // Flagged: did the drain flush derivation (immediate == settled == N)?
-    Ok(ScenarioOutcome::advisory(
-        name,
-        format!(
-            "graceful stop clean={stopped_cleanly}; no data loss ({settled}/{N}). \
-             OBSERVED immediate-recall={immediate}/{N} vs after-settle={settled}/{N}. \
-             FLAGGED: immediate<settled means the drain left derivation to finish post-reboot \
-             rather than flushing it — confirm the intended drain contract live."
-        ),
-    ))
+            format!(
+                "graceful stop clean={stopped_cleanly}; no data loss ({settled}/{N}). \
+                 OBSERVED immediate-recall={immediate}/{N} vs after-settle={settled}/{N}. \
+                 FLAGGED: immediate<settled means the drain left derivation to finish post-reboot \
+                 rather than flushing it — confirm the intended drain contract live."
+            ),
+        ))
+    });
+    VolumeScenarioError::after_stop(outcome, server2.stop_checked().await)
 }

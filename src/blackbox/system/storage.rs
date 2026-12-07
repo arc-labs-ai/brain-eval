@@ -16,17 +16,17 @@
 //! `None` and treat the numbers as informational — the point of the smoke
 //! is to prove the gauges emit and the accounting holds.
 //!
-//! Owns its server lifecycle and cleans up the volume on exit. `opts` must
-//! carry a unique container name / ports / `data_volume`.
+//! Cleans up the volume after confirmed container removal. `opts` must carry
+//! a unique container name / ports / `data_volume`.
 
 use std::net::SocketAddr;
 
 use brain_db_sdk::EncodeBuilder;
 
-use super::ScenarioOutcome;
+use super::{finish_volume_scenario, ScenarioOutcome, VolumeScenarioError};
 use crate::client::harness::BrainEvalHarness;
 use crate::client::metrics::PrometheusMetrics;
-use crate::client::server::{remove_volume, DockerServerOpts, ServerHandle};
+use crate::client::server::{DockerServerOpts, ServerHandle};
 
 const NAME: &str = "storage_footprint";
 
@@ -47,11 +47,7 @@ pub async fn storage_footprint(
     };
 
     let result = run(opts, metrics_addr, n, max_bytes_per_memory).await;
-    remove_volume(&volume).await;
-    match result {
-        Ok(o) => o,
-        Err(detail) => ScenarioOutcome::fail(NAME, detail),
-    }
+    finish_volume_scenario(NAME, &volume, result).await
 }
 
 async fn run(
@@ -59,41 +55,50 @@ async fn run(
     metrics_addr: SocketAddr,
     n: usize,
     max_bytes_per_memory: Option<f64>,
-) -> Result<ScenarioOutcome, String> {
+) -> Result<ScenarioOutcome, VolumeScenarioError> {
     let server = ServerHandle::start_docker(opts)
         .await
-        .map_err(|e| format!("boot: {e}"))?;
+        .map_err(|error| VolumeScenarioError::boot("boot", error))?;
 
-    let gauges = async {
-        let baseline = PrometheusMetrics::scrape(metrics_addr)
-            .await
-            .map_err(|e| format!("baseline scrape: {e}"))?;
-        let meta_before = baseline.sum("brain_metadata_size_bytes").unwrap_or(0.0);
+    let outcome = measure(&server, metrics_addr, n, max_bytes_per_memory).await;
+    VolumeScenarioError::after_stop(outcome, server.stop_checked().await)
+}
 
-        let h = BrainEvalHarness::connect_minted(
-            &server.key_minter(),
-            server.endpoint(),
-            brain_db_sdk::new_id(),
-        )
+async fn measure(
+    server: &ServerHandle,
+    metrics_addr: SocketAddr,
+    n: usize,
+    max_bytes_per_memory: Option<f64>,
+) -> Result<ScenarioOutcome, String> {
+    let baseline = PrometheusMetrics::scrape(metrics_addr)
         .await
-        .map_err(|e| format!("connect: {e}"))?;
-        for i in 0..n {
-            let text = format!("footprint item {i}: a durable memory carrying ordinary prose");
-            let req = EncodeBuilder::new(text.as_str()).build();
-            if let Err(e) = h.client().encode(&req).await {
-                let _ = h.close().await;
-                return Err(format!("encode #{i}: {e}"));
-            }
+        .map_err(|e| format!("baseline scrape: {e}"))?;
+    let meta_before = baseline.sum("brain_metadata_size_bytes").unwrap_or(0.0);
+
+    let h = BrainEvalHarness::connect_minted(
+        &server.key_minter(),
+        server.endpoint(),
+        brain_db_sdk::new_id(),
+    )
+    .await
+    .map_err(|e| format!("connect: {e}"))?;
+    for i in 0..n {
+        let text = format!("footprint item {i}: a durable memory carrying ordinary prose");
+        let req = EncodeBuilder::new(text.as_str()).build();
+        if let Err(e) = h.client().encode(&req).await {
+            let detail = format!("encode #{i}: {e}");
+            return match h.close().await {
+                Ok(()) => Err(detail),
+                Err(close) => Err(format!("{detail}; close: {close}")),
+            };
         }
-        let _ = h.close().await;
-        let after = PrometheusMetrics::scrape(metrics_addr)
-            .await
-            .map_err(|e| format!("post-ingest scrape: {e}"))?;
-        Ok((meta_before, after))
     }
-    .await;
-    server.stop().await;
-    let (meta_before, m) = gauges?;
+    if let Err(error) = h.close().await {
+        tracing::debug!(%error, "Storage measurement client close failed");
+    }
+    let m = PrometheusMetrics::scrape(metrics_addr)
+        .await
+        .map_err(|e| format!("post-ingest scrape: {e}"))?;
 
     // Every storage gauge must be present — that's the end-to-end proof the
     // new /metrics block emits.
@@ -106,28 +111,22 @@ async fn run(
 
     // Accounting sanity (scale-invariant).
     if (slots_used as usize) < n {
-        return Ok(ScenarioOutcome::fail(
-            NAME,
-            format!("arena_slots_used={slots_used} < {n} ingested — a memory took no slot"),
+        return Err(format!(
+            "arena_slots_used={slots_used} < {n} ingested — a memory took no slot"
         ));
     }
     if metadata <= meta_before {
-        return Ok(ScenarioOutcome::fail(
-            NAME,
-            format!("metadata did not grow with data (before={meta_before}, after={metadata})"),
+        return Err(format!(
+            "metadata did not grow with data (before={meta_before}, after={metadata})"
         ));
     }
     if wal <= 0.0 || segments < 1.0 {
-        return Ok(ScenarioOutcome::fail(
-            NAME,
-            format!("WAL gauges look empty (size={wal}, segments={segments})"),
+        return Err(format!(
+            "WAL gauges look empty (size={wal}, segments={segments})"
         ));
     }
     if capacity < arena_used {
-        return Ok(ScenarioOutcome::fail(
-            NAME,
-            format!("arena capacity {capacity} < used {arena_used}"),
-        ));
+        return Err(format!("arena capacity {capacity} < used {arena_used}"));
     }
 
     // Per-memory footprint of the data-bearing files.
@@ -136,12 +135,9 @@ async fn run(
 
     if let Some(ceiling) = max_bytes_per_memory {
         if per_memory > ceiling {
-            return Ok(ScenarioOutcome::fail(
-                NAME,
-                format!(
-                    "disk footprint {per_memory:.0} B/memory exceeds the {ceiling:.0} B budget \
+            return Err(format!(
+                "disk footprint {per_memory:.0} B/memory exceeds the {ceiling:.0} B budget \
                      (wal={wal:.0} meta={metadata:.0} arena_used={arena_used:.0}, n={n})"
-                ),
             ));
         }
     }

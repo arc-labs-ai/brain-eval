@@ -18,17 +18,18 @@
 //! crashes (replaying an already-replayed WAL must not lose or duplicate
 //! state).
 //!
-//! Owns its server lifecycle and cleans up the volume on exit. `opts` must
-//! carry a unique container name / ports / `data_volume`.
+//! Cleans up the volume after confirmed container removal. `opts` must carry
+//! a unique container name / ports / `data_volume`.
 
 use std::net::SocketAddr;
 use std::time::Duration;
 
 use brain_db_sdk::wire::types::EncodeRequest;
 use brain_db_sdk::{new_id, Auth, BrainClient, ClientConfig};
+use tracing::Instrument;
 
-use super::ScenarioOutcome;
-use crate::client::server::{remove_volume, DockerServerOpts, ServerHandle};
+use super::{finish_volume_scenario, ScenarioOutcome, VolumeScenarioError};
+use crate::client::server::{DockerServerOpts, ServerHandle};
 
 const NAME: &str = "kill_during_write";
 /// Crash/restart cycles. Each writes a fresh batch, is SIGKILLed mid-stream,
@@ -52,16 +53,11 @@ pub async fn kill_during_write(opts: DockerServerOpts) -> ScenarioOutcome {
             "kill_during_write requires opts.data_volume (a persistent volume)",
         );
     };
-    let result = run(opts, &volume).await;
-    // Always try to clean the volume up, whatever happened.
-    remove_volume(&volume).await;
-    match result {
-        Ok(o) => o,
-        Err(detail) => ScenarioOutcome::fail(NAME, detail),
-    }
+    let result = run(opts).await;
+    finish_volume_scenario(NAME, &volume, result).await
 }
 
-async fn run(opts: DockerServerOpts, _volume: &str) -> Result<ScenarioOutcome, String> {
+async fn run(opts: DockerServerOpts) -> Result<ScenarioOutcome, VolumeScenarioError> {
     // One space id for the whole run → one shard slice on the volume.
     let space_id = new_id();
     let marker = format!("chaos-{}", crate::blackbox::marker::hex16(space_id));
@@ -73,7 +69,7 @@ async fn run(opts: DockerServerOpts, _volume: &str) -> Result<ScenarioOutcome, S
         // of every prior (crashed) cycle.
         let server = ServerHandle::start_docker(opts.clone())
             .await
-            .map_err(|e| format!("cycle {cycle}: boot: {e}"))?;
+            .map_err(|error| VolumeScenarioError::boot(&format!("cycle {cycle}: boot"), error))?;
 
         let pre_write = async {
             let token = server
@@ -94,38 +90,30 @@ async fn run(opts: DockerServerOpts, _volume: &str) -> Result<ScenarioOutcome, S
         let (token, survived) = match pre_write {
             Ok(value) => value,
             Err(error) => {
-                server.stop().await;
-                return Err(error);
+                return VolumeScenarioError::after_stop(Err(error), server.stop_checked().await);
             }
         };
         if survived != acked.len() {
-            server.stop().await;
-            return Ok(ScenarioOutcome::fail(
-                NAME,
-                format!(
-                    "data loss after restart (entering cycle {cycle}): {survived}/{} ACKed \
-                     writes survived",
-                    acked.len()
-                ),
-            ));
+            let detail = format!(
+                "data loss after restart (entering cycle {cycle}): {survived}/{} ACKed \
+                 writes survived",
+                acked.len()
+            );
+            return VolumeScenarioError::after_stop(Err(detail), server.stop_checked().await);
         }
 
         // Write a fresh batch in a spawned task; SIGKILL mid-stream.
         let endpoint = server.endpoint();
         let marker_c = marker.clone();
         let token_c = token.clone();
-        let writer = tokio::spawn(async move {
-            write_until_dead(endpoint, &token_c, &marker_c, next_index).await
-        });
+        let writer = tokio::spawn(
+            async move { write_until_dead(endpoint, &token_c, &marker_c, next_index).await }
+                .in_current_span(),
+        );
         tokio::time::sleep(KILL_DELAY).await;
-        server.stop().await; // SIGKILL — no graceful flush.
-        let batch = writer
-            .await
-            .map_err(|e| format!("cycle {cycle}: writer task join: {e}"))?;
+        let batch = finish_crash(server, writer, cycle).await?;
         if batch.is_empty() {
-            return Err(format!(
-                "cycle {cycle}: no writes were ACKed before the kill"
-            ));
+            return Err(format!("cycle {cycle}: no writes were ACKed before the kill").into());
         }
         next_index += batch.len() + 16;
         acked.extend(batch);
@@ -135,7 +123,7 @@ async fn run(opts: DockerServerOpts, _volume: &str) -> Result<ScenarioOutcome, S
     // Final restart: the last cycle's ACKs must survive too.
     let server = ServerHandle::start_docker(opts.clone())
         .await
-        .map_err(|e| format!("final boot: {e}"))?;
+        .map_err(|error| VolumeScenarioError::boot("final boot", error))?;
     let survived = async {
         let token = server
             .key_minter()
@@ -147,27 +135,44 @@ async fn run(opts: DockerServerOpts, _volume: &str) -> Result<ScenarioOutcome, S
             .map_err(|e| format!("final verify: {e}"))
     }
     .await;
-    server.stop().await;
-    let survived = survived?;
-
-    if survived == acked.len() {
-        Ok(ScenarioOutcome::pass(
-            NAME,
-            format!(
-                "invariant #1: {} ACKed writes across {CYCLES} SIGKILL/restart cycles all \
+    let outcome = survived.and_then(|survived| {
+        if survived == acked.len() {
+            Ok(ScenarioOutcome::pass(
+                NAME,
+                format!(
+                    "invariant #1: {} ACKed writes across {CYCLES} SIGKILL/restart cycles all \
                  survived (WAL-before-ack; recovery idempotent across repeated crashes)",
-                acked.len()
-            ),
-        ))
-    } else {
-        Ok(ScenarioOutcome::fail(
-            NAME,
-            format!(
+                    acked.len()
+                ),
+            ))
+        } else {
+            Err(format!(
                 "data loss after final restart: {survived}/{} ACKed writes survived",
                 acked.len()
-            ),
-        ))
+            ))
+        }
+    });
+    VolumeScenarioError::after_stop(outcome, server.stop_checked().await)
+}
+
+async fn finish_crash<T>(
+    server: ServerHandle,
+    writer: tokio::task::JoinHandle<T>,
+    cycle: usize,
+) -> Result<T, VolumeScenarioError> {
+    if let Err(cleanup) = server.stop_checked().await {
+        writer.abort();
+        let scenario = match writer.await {
+            Err(error) if !error.is_cancelled() => {
+                Some(format!("cycle {cycle}: writer task join: {error}"))
+            }
+            _ => None,
+        };
+        return Err(VolumeScenarioError::Retain { scenario, cleanup });
     }
+    writer
+        .await
+        .map_err(|error| format!("cycle {cycle}: writer task join: {error}").into())
 }
 
 /// Encode a stream until the connection dies (the SIGKILL). Returns the
@@ -236,5 +241,53 @@ fn encode_req(text: &str) -> EncodeRequest {
         act_as: None,
         wait: brain_db_sdk::wire::types::WaitMode::Ack,
         allow_duplicates: false,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::{
+        atomic::{AtomicBool, Ordering},
+        Arc,
+    };
+
+    use super::*;
+    use crate::client::server::ServerError;
+
+    #[tokio::test]
+    async fn crash_removal_failure_joins_writer() {
+        struct Dropped(Arc<AtomicBool>);
+
+        impl Drop for Dropped {
+            fn drop(&mut self) {
+                self.0.store(true, Ordering::SeqCst);
+            }
+        }
+
+        let dropped = Arc::new(AtomicBool::new(false));
+        let guard_flag = Arc::clone(&dropped);
+        let (ready, started) = tokio::sync::oneshot::channel();
+        let writer = tokio::spawn(
+            async move {
+                let _guard = Dropped(guard_flag);
+                ready.send(()).expect("writer readiness receiver");
+                std::future::pending::<()>().await;
+            }
+            .in_current_span(),
+        );
+        started.await.expect("writer started");
+
+        let server = ServerHandle::external(([127, 0, 0, 1], 8080).into());
+        let result = tokio::time::timeout(Duration::from_secs(1), finish_crash(server, writer, 0))
+            .await
+            .expect("crash teardown finished");
+        assert!(matches!(
+            result,
+            Err(VolumeScenarioError::Retain {
+                scenario: None,
+                cleanup: ServerError::NoOwnedContainer,
+            })
+        ));
+        assert!(dropped.load(Ordering::SeqCst), "writer still active");
     }
 }

@@ -20,6 +20,7 @@ use brain_eval::blackbox::acceptance::{run_acceptance, AcceptanceConfig};
 use brain_eval::blackbox::namespace_wide::run_namespace_wide;
 use brain_eval::blackbox::scale::{prepare_reclaim_corpus, run_reclaim_latency};
 use brain_eval::blackbox::soak::{run_soak, SoakConfig};
+use brain_eval::client::server::finish_probe;
 use brain_eval::client::{admin::AdminClient, auth::KeyMinter, ServerHandle};
 
 use crate::args::{resolve_endpoint, ReclaimLatencyArgs, ReclaimMode};
@@ -65,6 +66,8 @@ pub fn matrix_cmd() -> ExitCode {
 /// [`ServerHandle::start_docker`] registers the LLM key through an in-container
 /// loopback relay on one extra published port. The key stays out of the
 /// container's environment and launch arguments.
+/// A self-booted probe exits 1 if removal cannot be confirmed.
+/// `BRAIN_EVAL_KEEP_SERVER` leaves the container available for reuse.
 ///
 /// `benchmark = None` → single controlled write+read (a correctness gate).
 /// `Some(name)` → staged per-stage run; the report is the deliverable, so
@@ -182,35 +185,18 @@ pub async fn probe_cmd(benchmark: Option<&str>, external_endpoint: Option<Socket
         }
     };
 
-    // Tear down a self-booted container — unless keep_alive() was set, in
-    // which case stop() is a no-op and we print how to reuse/clean it up.
-    if let Some(h) = handle {
-        h.stop().await;
-        if keep {
-            println!();
-            println!("server kept for reuse (data lives only while it runs):");
-            println!(
-                "  reads-only re-run: BRAIN_EVAL_REUSE_SPACE=<space printed above> \\
+    if keep && handle.is_some() {
+        println!();
+        println!("server kept for reuse (data lives only while it runs):");
+        println!(
+            "  reads-only re-run: BRAIN_EVAL_REUSE_SPACE=<space printed above> \\
     BRAIN_EVAL_ADMIN_SECRET=eval-admin-secret BRAIN_EVAL_ADMIN_PORT=19092 \\
     BRAIN_EVAL_DRAIN_ADMIN_PORT=19091 … probe <bench> --endpoint 127.0.0.1:18080"
-            );
-            println!("  stop when done:    docker rm -fv brain-eval-server");
-        }
+        );
+        println!("  stop when done:    docker rm -fv brain-eval-server");
     }
 
-    match result {
-        Ok(true) => ExitCode::SUCCESS,
-        // Staged report is the deliverable — completing is success.
-        Ok(false) if is_staged => ExitCode::SUCCESS,
-        Ok(false) => {
-            eprintln!("probe: FAIL — a stage did not produce the expected result");
-            ExitCode::from(1)
-        }
-        Err(e) => {
-            eprintln!("error: probe failed: {e}");
-            ExitCode::from(1)
-        }
-    }
+    finish_probe(if keep { None } else { handle }, result, is_staged).await
 }
 
 /// Select the acceptance config: `--full`/`--scale` picks the
