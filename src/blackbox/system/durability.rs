@@ -11,7 +11,7 @@ use brain_db_sdk::EncodeBuilder;
 
 use super::{finish_volume_scenario, ScenarioOutcome, VolumeScenarioError};
 use crate::client::harness::BrainEvalHarness;
-use crate::client::server::{DockerServerOpts, ServerHandle};
+use crate::client::server::{DockerServerOpts, ServerError, ServerHandle};
 
 /// Memories written before a restart must survive it (WAL replay), with no
 /// data loss. Boots a server on a persistent volume, writes N memories,
@@ -179,14 +179,13 @@ async fn run_graceful_drain(
     }
 
     // Graceful stop (SIGTERM + drain window), not a kill.
-    let stopped_cleanly =
-        server1
-            .stop_graceful_checked()
-            .await
-            .map_err(|cleanup| VolumeScenarioError::Retain {
-                scenario: None,
-                cleanup,
-            })?;
+    let stopped_cleanly = server1.stop_graceful_checked().await.map_err(|error| {
+        let (scenario, cleanup) = match error {
+            ServerError::StopCleanup { stop, cleanup } => (Some(stop.to_string()), *cleanup),
+            cleanup => (None, cleanup),
+        };
+        VolumeScenarioError::Retain { scenario, cleanup }
+    })?;
     tokio::time::sleep(Duration::from_secs(1)).await;
 
     let server2 = ServerHandle::start_docker(opts.clone())

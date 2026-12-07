@@ -140,6 +140,15 @@ pub enum ServerError {
         /// Error that prevented confirmation of container removal.
         cleanup: Box<ServerError>,
     },
+    /// Graceful stop failed and container removal could not be confirmed.
+    #[error("{stop}; cleanup failed: {cleanup}")]
+    StopCleanup {
+        /// Error from the graceful stop command.
+        #[source]
+        stop: Box<ServerError>,
+        /// Error that prevented confirmation of container removal.
+        cleanup: Box<ServerError>,
+    },
     /// The container never reached the `healthy` state in time.
     ///
     /// Carries the container's log tail, which the harness captures before
@@ -526,14 +535,21 @@ impl ServerHandle {
 
     /// Confirm removal and report whether Docker accepted the graceful stop.
     /// `Ok(false)` means removal succeeded after graceful stop failed.
+    /// If both operations fail, the error carries both causes.
     pub async fn stop_graceful_checked(mut self) -> Result<bool, ServerError> {
         let container = self
             .container
             .as_ref()
             .ok_or(ServerError::NoOwnedContainer)?;
-        let stopped = run_docker(&["stop", container.id()]).await.is_ok();
-        self.remove_container().await?;
-        Ok(stopped)
+        let stop = run_docker(&["stop", container.id()]).await;
+        match (stop, self.remove_container().await) {
+            (stop, Ok(())) => Ok(stop.is_ok()),
+            (Ok(_), Err(cleanup)) => Err(cleanup),
+            (Err(stop), Err(cleanup)) => Err(ServerError::StopCleanup {
+                stop: Box::new(stop),
+                cleanup: Box::new(cleanup),
+            }),
+        }
     }
 }
 
@@ -709,6 +725,32 @@ mod teardown_tests {
                     assert!(!handle.stop_graceful_checked().await.unwrap());
                     assert_eq!(calls(), "stop\nrm\nremoved\n");
                 }
+                "graceful-refusal" => {
+                    let error = handle.stop_graceful_checked().await.unwrap_err();
+                    let ServerError::StopCleanup { stop, cleanup } = error else {
+                        panic!("expected stop and removal failures, got {error}");
+                    };
+                    assert!(matches!(
+                        *stop,
+                        ServerError::Docker { context, detail }
+                            if context == "stop" && detail.contains("injected stop refusal")
+                    ));
+                    let ServerError::RemovalUnconfirmed {
+                        container_id,
+                        source,
+                    } = *cleanup
+                    else {
+                        panic!("expected unconfirmed removal, got {cleanup}");
+                    };
+                    assert_eq!(container_id, ID);
+                    assert!(matches!(
+                        *source,
+                        ServerError::Docker { context, detail }
+                            if context == "rm" && detail.contains("injected rm refusal")
+                    ));
+                    assert!(calls().starts_with("stop\nrm\nrm\n"));
+                    wait_for_calls("stop\nrm\nrm\nrm\n").await;
+                }
                 "cancel" => {
                     tokio::select! {
                         _ = handle.stop_checked() => panic!("removal completed before cancellation"),
@@ -741,6 +783,7 @@ mod teardown_tests {
             "refusal",
             "deadline",
             "graceful",
+            "graceful-refusal",
             "cancel",
             "unowned",
             "volume-deadline",
@@ -783,7 +826,7 @@ case "$1" in
     printf 'rm\n' >> "$log"
     count=$(/usr/bin/grep -c '^rm$' "$log")
     case "$mode:$count" in
-      retry:1|refusal:*|boot:*|probe-cleanup:*)
+      retry:1|refusal:*|graceful-refusal:*|boot:*|probe-cleanup:*)
         printf 'injected rm refusal\n' >&2
         exit 18
         ;;

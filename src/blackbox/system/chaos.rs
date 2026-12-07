@@ -112,9 +112,6 @@ async fn run(opts: DockerServerOpts) -> Result<ScenarioOutcome, VolumeScenarioEr
         );
         tokio::time::sleep(KILL_DELAY).await;
         let batch = finish_crash(server, writer, cycle).await?;
-        if batch.is_empty() {
-            return Err(format!("cycle {cycle}: no writes were ACKed before the kill").into());
-        }
         next_index += batch.len() + 16;
         acked.extend(batch);
         tokio::time::sleep(SETTLE).await;
@@ -155,24 +152,32 @@ async fn run(opts: DockerServerOpts) -> Result<ScenarioOutcome, VolumeScenarioEr
     VolumeScenarioError::after_stop(outcome, server.stop_checked().await)
 }
 
-async fn finish_crash<T>(
+async fn finish_crash(
     server: ServerHandle,
-    writer: tokio::task::JoinHandle<T>,
+    writer: tokio::task::JoinHandle<Vec<(u128, String)>>,
     cycle: usize,
-) -> Result<T, VolumeScenarioError> {
-    if let Err(cleanup) = server.stop_checked().await {
+) -> Result<Vec<(u128, String)>, VolumeScenarioError> {
+    let stop = server.stop_checked().await;
+    if stop.is_err() {
         writer.abort();
-        let scenario = match writer.await {
-            Err(error) if !error.is_cancelled() => {
-                Some(format!("cycle {cycle}: writer task join: {error}"))
-            }
-            _ => None,
-        };
-        return Err(VolumeScenarioError::Retain { scenario, cleanup });
     }
-    writer
-        .await
-        .map_err(|error| format!("cycle {cycle}: writer task join: {error}").into())
+    let (joined, stop) = match (writer.await, stop) {
+        (Err(error), Err(cleanup)) if error.is_cancelled() => {
+            return Err(VolumeScenarioError::Retain {
+                scenario: None,
+                cleanup,
+            });
+        }
+        result => result,
+    };
+    let outcome = match joined {
+        Ok(batch) if batch.is_empty() => Err(format!(
+            "cycle {cycle}: no writes were ACKed before the kill"
+        )),
+        Ok(batch) => Ok(batch),
+        Err(error) => Err(format!("cycle {cycle}: writer task join: {error}")),
+    };
+    VolumeScenarioError::after_stop(outcome, stop)
 }
 
 /// Encode a stream until the connection dies (the SIGKILL). Returns the
@@ -255,6 +260,31 @@ mod tests {
     use crate::client::server::ServerError;
 
     #[tokio::test]
+    async fn crash_removal_failure_retains_empty_writer_cause() {
+        let writer = tokio::spawn(async { Vec::new() }.in_current_span());
+        tokio::time::timeout(Duration::from_secs(1), async {
+            while !writer.is_finished() {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("empty writer finished");
+
+        let server = ServerHandle::external(([127, 0, 0, 1], 8080).into());
+        let result = finish_crash(server, writer, 2)
+            .await
+            .map(|_| ScenarioOutcome::pass("chaos", "writes ACKed"));
+        assert!(matches!(&result, Err(VolumeScenarioError::Retain { .. })));
+        let outcome = finish_volume_scenario("chaos", "fixture-volume", result).await;
+        assert!(!outcome.passed);
+        assert_eq!(
+            outcome.detail,
+            "cycle 2: no writes were ACKed before the kill; cleanup unconfirmed: checked Docker \
+             teardown requires an owned container; retained volume fixture-volume"
+        );
+    }
+
+    #[tokio::test]
     async fn crash_removal_failure_joins_writer() {
         struct Dropped(Arc<AtomicBool>);
 
@@ -271,7 +301,7 @@ mod tests {
             async move {
                 let _guard = Dropped(guard_flag);
                 ready.send(()).expect("writer readiness receiver");
-                std::future::pending::<()>().await;
+                std::future::pending().await
             }
             .in_current_span(),
         );
