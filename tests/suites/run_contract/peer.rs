@@ -11,13 +11,16 @@ use brain_db_sdk::wire::frame::{FLAG_EOS, HEADER_SIZE, OFF_PAYLOAD_LEN};
 use brain_db_sdk::wire::types::{
     permissions, ActAs, AuthCredentials, AuthOkPayload, AuthPayload, EncodeRequest, EncodeResponse,
     EncodeTraceStageStatus, ErrorCategoryWire, ErrorCodeWire, ErrorResponse,
-    LlmCredentialVerifyResponse, RecallRequest, SchemaGetRequest, StageKind, VerifyOutcome,
-    WaitMode,
+    LlmCredentialVerifyResponse, MemoryKindWire, MemoryResult, RecallRequest, RecallResponseFrame,
+    SchemaGetRequest, StageKind, VerifyOutcome, WaitMode,
 };
 use brain_db_sdk::wire::{Frame, Opcode};
 use serde::Deserialize;
 
 use super::TOKEN;
+
+pub const Q1_ORACLE_CUE: &str = "Color 1 is blue.";
+pub const Q1_ORACLE_MEMORY: &str = "q1 oracle-only fixture memory";
 
 const IO_TIMEOUT: Duration = Duration::from_secs(5);
 const MAX_CONNECTIONS: usize = 16;
@@ -191,7 +194,7 @@ impl MintPeer {
                 let Some(stream) = accept_until(&listener, stop, deadline) else {
                     return;
                 };
-                serve_mint(stream);
+                serve_mint(stream).expect("serve fixture mint request");
             }
         }))
     }
@@ -201,25 +204,19 @@ impl MintPeer {
     }
 }
 
-fn serve_mint(mut stream: TcpStream) {
-    stream
-        .set_read_timeout(Some(IO_TIMEOUT))
-        .expect("bound mint reads");
-    stream
-        .set_write_timeout(Some(IO_TIMEOUT))
-        .expect("bound mint writes");
+fn serve_mint(mut stream: TcpStream) -> io::Result<()> {
+    stream.set_nonblocking(false)?;
+    stream.set_read_timeout(Some(IO_TIMEOUT))?;
+    stream.set_write_timeout(Some(IO_TIMEOUT))?;
     let mut input = BufReader::new(&mut stream).take(MAX_PAYLOAD as u64);
     let mut line = String::new();
-    input.read_line(&mut line).expect("read mint request line");
+    input.read_line(&mut line)?;
     assert_eq!(line, "POST /v1/api-keys HTTP/1.1\r\n");
     let mut content_length = None;
     loop {
         line.clear();
         assert!(
-            input
-                .read_line(&mut line)
-                .expect("read mint request header")
-                > 0,
+            input.read_line(&mut line)? > 0,
             "incomplete mint request headers"
         );
         if line == "\r\n" {
@@ -232,9 +229,7 @@ fn serve_mint(mut stream: TcpStream) {
     }
     let content_length = content_length.expect("mint content length");
     assert!(content_length <= MAX_PAYLOAD);
-    input
-        .read_exact(&mut vec![0; content_length])
-        .expect("read mint body");
+    input.read_exact(&mut vec![0; content_length])?;
 
     let body = serde_json::json!({"secret": TOKEN}).to_string();
     write!(
@@ -242,7 +237,6 @@ fn serve_mint(mut stream: TcpStream) {
         "HTTP/1.1 201 Created\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
         body.len()
     )
-    .expect("send fixture token");
 }
 
 pub struct MetricsPeer(Worker<usize>);
@@ -536,13 +530,23 @@ fn serve(
                 if matches!(scenario, Scenario::Normal | Scenario::Direct)
                     || expected_wait.is_some() =>
             {
-                (
-                    Opcode::RecallResp,
-                    FLAG_EOS,
-                    include_bytes!("../../../../brain-sdk/conformance/corpus/frame_recall_eos.bin")
-                        [HEADER_SIZE..]
-                        .to_vec(),
-                )
+                let empty = &include_bytes!(
+                    "../../../../brain-sdk/conformance/corpus/frame_recall_eos.bin"
+                )[HEADER_SIZE..];
+                let payload = if matches!(
+                    (scenario, timing),
+                    (Scenario::Direct, RecallTiming::Gate { .. })
+                ) {
+                    let request: RecallRequest = decode(&frame.payload);
+                    if request.cue_text == Q1_ORACLE_CUE {
+                        q1_oracle_reply(empty)
+                    } else {
+                        empty.to_vec()
+                    }
+                } else {
+                    empty.to_vec()
+                };
+                (Opcode::RecallResp, FLAG_EOS, payload)
             }
             Opcode::Bye => return,
             _ => panic!("unexpected {opcode:?} for recording peer scenario"),
@@ -569,6 +573,37 @@ fn serve(
             .expect("send fixture response");
     }
     panic!("peer connection exceeded its frame budget");
+}
+
+fn q1_oracle_reply(empty: &[u8]) -> Vec<u8> {
+    let mut response: RecallResponseFrame = decode(empty);
+    response.memories.push(MemoryResult {
+        memory_id: 1,
+        text: Q1_ORACLE_MEMORY.to_owned(),
+        similarity_score: 0.875,
+        confidence: 0.75,
+        salience: 0.5,
+        kind: MemoryKindWire::Semantic,
+        space_id: [1; 16],
+        session_id: 0,
+        created_at_unix_nanos: 1,
+        last_accessed_at_unix_nanos: 1,
+        edges: None,
+        contributing_retrievers: vec![],
+        fused_score: 0.625,
+        rerank_score: None,
+        salience_initial: 0.5,
+        access_count: 0,
+        lsn: 1,
+        flags: 0,
+        consolidated_at_unix_nanos: None,
+        occurred_at_unix_nanos: None,
+        edges_out_count: 0,
+        edges_in_count: 0,
+        graph: None,
+    });
+    response.cumulative_count = 1;
+    to_cbor_bytes(&response)
 }
 
 #[derive(Deserialize)]

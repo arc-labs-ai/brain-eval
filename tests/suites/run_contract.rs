@@ -17,7 +17,7 @@ use uuid::Uuid;
 #[path = "run_contract/peer.rs"]
 mod peer;
 
-use peer::{Event, MintPeer, Peer, Scenario};
+use peer::{Event, MintPeer, Peer, Scenario, Q1_ORACLE_CUE, Q1_ORACLE_MEMORY};
 
 const ADMIN_TOKEN: &str = "private-admin-token-fixture";
 const TOKEN: &str = "private-data-token-fixture";
@@ -1126,7 +1126,7 @@ fn live_progress_control_only_waits_for_every_arm() {
     let sandbox = Sandbox::new();
     write_online_dataset(&sandbox);
     let reports = "live-control-only";
-    let (peer, gate) = Peer::start_with_recall_gate(Scenario::Direct, "Color 1 is blue.");
+    let (peer, gate) = Peer::start_with_recall_gate(Scenario::Direct, Q1_ORACLE_CUE);
     let mint = MintPeer::start();
     let mut command = sandbox.base_command();
     command
@@ -1216,7 +1216,14 @@ fn live_progress_control_only_waits_for_every_arm() {
     assert_eq!(record["ground_truth"], "blue");
     assert_eq!(record["verdict"], "not_judged");
     assert_eq!(record["system_answer"], "");
-    assert_eq!(record["retrieved"], serde_json::json!([]));
+    let retrieved = record["retrieved"].as_array().expect("q1 retrieved list");
+    assert!(
+        retrieved
+            .iter()
+            .all(|memory| memory["text"] != Q1_ORACLE_MEMORY),
+        "q1 none terminal contains oracle-only fixture memory"
+    );
+    assert!(retrieved.is_empty(), "q1 none terminal retrieved memories");
     assert_eq!(
         rows.last().expect("final progress row")["counts"],
         serde_json::json!({
