@@ -1,5 +1,6 @@
 //! Every `docker` subprocess invocation the handle makes.
 
+use std::future::Future;
 use std::time::Duration;
 
 use tokio::process::Command;
@@ -16,9 +17,17 @@ const REMOVE_TIMEOUT: Duration = Duration::from_secs(5);
 /// container on it is gone to clean up a restart-recovery scenario.
 /// All removal attempts and backoff share a two-second deadline.
 pub async fn remove_volume(volume: &str) {
+    let args = ["volume", "rm", "-f", volume];
+    remove_volume_with(volume, || run_docker(&args)).await;
+}
+
+async fn remove_volume_with<F>(volume: &str, mut attempt: impl FnMut() -> F)
+where
+    F: Future<Output = Result<String, ServerError>>,
+{
     let deadline = Instant::now() + Duration::from_secs(2);
     loop {
-        let result = timeout_at(deadline, run_docker(&["volume", "rm", "-f", volume]))
+        let result = timeout_at(deadline, attempt())
             .await
             .map_err(|source| ServerError::VolumeRemovalTimeout { source })
             .and_then(|result| result);
@@ -41,6 +50,58 @@ pub async fn remove_volume(volume: &str) {
 
 fn volume_in_use(error: &ServerError) -> bool {
     matches!(error, ServerError::Docker { detail, .. } if detail.contains("volume is in use"))
+}
+
+#[cfg(test)]
+mod volume_cleanup_tests {
+    use std::future::pending;
+
+    use super::*;
+
+    const DEADLINE: Duration = Duration::from_secs(2);
+    const TIMER_RESOLUTION: Duration = Duration::from_millis(1);
+
+    #[tokio::test(start_paused = true)]
+    async fn busy_backoff_stops_at_cleanup_deadline() {
+        let start = Instant::now();
+        let mut attempts = 0;
+        remove_volume_with("fixture-volume", || {
+            attempts += 1;
+            async {
+                sleep_until(start + Duration::from_millis(1_950)).await;
+                Err(ServerError::Docker {
+                    context: "volume".into(),
+                    detail: "volume is in use".into(),
+                })
+            }
+        })
+        .await;
+
+        let elapsed = start.elapsed();
+        assert!(
+            (DEADLINE..=DEADLINE + TIMER_RESOLUTION).contains(&elapsed),
+            "busy cleanup must stop at the original two-second deadline, took {elapsed:?}"
+        );
+        assert_eq!(attempts, 1);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn stalled_attempt_stops_at_cleanup_deadline() {
+        let start = Instant::now();
+        let mut attempts = 0;
+        remove_volume_with("fixture-volume", || {
+            attempts += 1;
+            pending()
+        })
+        .await;
+
+        let elapsed = start.elapsed();
+        assert!(
+            (DEADLINE..=DEADLINE + TIMER_RESOLUTION).contains(&elapsed),
+            "stalled cleanup must stop at the original two-second deadline, took {elapsed:?}"
+        );
+        assert_eq!(attempts, 1);
+    }
 }
 
 /// Tail of a container's log, merging both streams.
