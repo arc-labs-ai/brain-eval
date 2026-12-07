@@ -94,8 +94,22 @@ pub enum ServerError {
         /// Stderr / spawn-error detail.
         detail: String,
     },
+    /// Docker create did not yield a confirmed container ID.
+    #[error("Docker container creation unconfirmed: {source}")]
+    CreateUnconfirmed {
+        /// Error from creating the container or receiving the ID.
+        #[source]
+        source: Box<ServerError>,
+    },
+    /// The Docker volume removal client exceeded the cleanup deadline.
+    #[error("docker volume rm -f exceeded the cleanup deadline")]
+    VolumeRemovalTimeout {
+        /// Timer error from waiting for the Docker client.
+        #[source]
+        source: tokio::time::error::Elapsed,
+    },
     /// The Docker removal client exceeded its deadline.
-    #[error("docker rm -fv exceeded {timeout:?}")]
+    #[error("docker rm -fv exceeded {} seconds", timeout.as_secs())]
     RemovalTimeout {
         /// Deadline for a single removal attempt.
         timeout: Duration,
@@ -542,6 +556,18 @@ mod forwarded_env_tests {
 
     use super::*;
 
+    #[tokio::test]
+    async fn removal_timeout_displays_whole_seconds() {
+        let source = tokio::time::timeout(Duration::ZERO, std::future::pending::<()>())
+            .await
+            .unwrap_err();
+        let error = ServerError::RemovalTimeout {
+            timeout: Duration::from_secs(5),
+            source,
+        };
+        assert_eq!(error.to_string(), "docker rm -fv exceeded 5 seconds");
+    }
+
     #[cfg(unix)]
     #[tokio::test]
     async fn explicit_docker_teardown() {
@@ -565,6 +591,25 @@ mod forwarded_env_tests {
                 .expect("fake Docker call log");
             };
             let new_handle = || ServerHandle::external(SocketAddr::from(([127, 0, 0, 1], 8080)));
+            if matches!(case.as_str(), "volume-deadline" | "volume-busy") {
+                if case == "volume-busy" {
+                    tracing_subscriber::fmt()
+                        .with_ansi(false)
+                        .with_max_level(tracing::Level::WARN)
+                        .init();
+                }
+                tokio::time::timeout(Duration::from_secs(5), remove_volume("fixture-volume"))
+                    .await
+                    .expect("volume removal should return within 5 seconds");
+                let log = calls();
+                if case == "volume-busy" {
+                    assert!(log.lines().count() > 1, "expected retries, got {log:?}");
+                    assert!(log.lines().all(|line| line == "volume"), "{log:?}");
+                } else {
+                    assert_eq!(log, "volume\n");
+                }
+                return;
+            }
             if case == "boot" {
                 let Err(ServerError::BootCleanup { boot, cleanup }) =
                     ServerHandle::start_docker(DockerServerOpts::default()).await
@@ -642,7 +687,15 @@ mod forwarded_env_tests {
         }
 
         for case in [
-            "retry", "refusal", "deadline", "graceful", "cancel", "unowned", "boot",
+            "retry",
+            "refusal",
+            "deadline",
+            "graceful",
+            "cancel",
+            "unowned",
+            "volume-deadline",
+            "volume-busy",
+            "boot",
         ] {
             let dir =
                 std::env::temp_dir().join(format!("eval-docker-teardown-{}", uuid::Uuid::now_v7()));
@@ -662,6 +715,17 @@ case "$1" in
     printf '%s\n' "$1" >> "$log"
     printf 'injected %s refusal\n' "$1" >&2
     exit 17
+    ;;
+  volume)
+    [ "$2" = rm ]
+    [ "$3" = -f ]
+    [ "$4" = fixture-volume ]
+    printf 'volume\n' >> "$log"
+    if [ "$mode" = volume-busy ]; then
+      printf 'Error response from daemon: remove fixture-volume: volume is in use\n' >&2
+      exit 1
+    fi
+    exec /bin/sleep 30
     ;;
   rm)
     [ "$2" = -fv ]
@@ -705,6 +769,13 @@ esac
                 String::from_utf8_lossy(&output.stdout),
                 String::from_utf8_lossy(&output.stderr),
             );
+            if case == "volume-busy" {
+                let stdout = String::from_utf8_lossy(&output.stdout);
+                assert!(
+                    stdout.contains("Docker volume cleanup deadline exhausted"),
+                    "{stdout}"
+                );
+            }
         }
     }
 

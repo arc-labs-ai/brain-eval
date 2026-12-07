@@ -3,6 +3,7 @@
 use std::time::Duration;
 
 use tokio::process::Command;
+use tokio::time::{sleep_until, timeout_at, Instant};
 
 use super::byok::{LOOPBACK_CONFIDENTIAL_ENV, RELAY_PORT};
 use super::opts::{MODELS_MOUNT, RERANK_DIR_ENV, XDG_ENV};
@@ -13,16 +14,22 @@ const REMOVE_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// Remove a named docker volume (best-effort). Use after the last
 /// container on it is gone to clean up a restart-recovery scenario.
+/// All removal attempts and backoff share a two-second deadline.
 pub async fn remove_volume(volume: &str) {
-    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(2);
+    let deadline = Instant::now() + Duration::from_secs(2);
     loop {
-        match run_docker(&["volume", "rm", "-f", volume]).await {
+        let result = timeout_at(deadline, run_docker(&["volume", "rm", "-f", volume]))
+            .await
+            .map_err(|source| ServerError::VolumeRemovalTimeout { source })
+            .and_then(|result| result);
+        match result {
             Ok(_) => return,
-            Err(ServerError::Docker { detail, .. })
-                if detail.contains("volume is in use")
-                    && tokio::time::Instant::now() < deadline =>
-            {
-                tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+            Err(error) if volume_in_use(&error) => {
+                sleep_until(deadline.min(Instant::now() + Duration::from_millis(100))).await;
+                if Instant::now() >= deadline {
+                    tracing::warn!(volume, %error, "Docker volume cleanup deadline exhausted");
+                    return;
+                }
             }
             Err(error) => {
                 tracing::warn!(volume, %error, "Docker volume cleanup failed");
@@ -30,6 +37,10 @@ pub async fn remove_volume(volume: &str) {
             }
         }
     }
+}
+
+fn volume_in_use(error: &ServerError) -> bool {
+    matches!(error, ServerError::Docker { detail, .. } if detail.contains("volume is in use"))
 }
 
 /// Tail of a container's log, merging both streams.
@@ -128,10 +139,16 @@ impl OwnedContainer {
                 context: "create".into(),
                 detail: format!("could not start create worker: {error}"),
             })?;
-        receive.await.map_err(|error| ServerError::Docker {
-            context: "create".into(),
-            detail: format!("create worker did not return: {error}"),
-        })?
+        receive
+            .await
+            .map_err(|error| ServerError::Docker {
+                context: "create".into(),
+                detail: format!("create worker did not return: {error}"),
+            })
+            .and_then(|result| result)
+            .map_err(|source| ServerError::CreateUnconfirmed {
+                source: Box::new(source),
+            })
     }
 
     fn from_create_output(output: &str) -> Result<Self, ServerError> {
