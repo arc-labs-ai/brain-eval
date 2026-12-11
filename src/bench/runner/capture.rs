@@ -20,7 +20,7 @@ use brain_db_sdk::wire::types::{
     permissions, ActAs, GraphEdge, GraphFetchRequest, GraphFetchResponseFrame, GraphNode,
     QueryRequest, QueryTraceRequest, RetrieverSelectionWire,
 };
-use brain_db_sdk::RecallBuilder;
+use brain_db_sdk::{CallOptions, RecallBuilder};
 
 /// Capture the server's `QUERY_TRACE` for this question's cue. Best-effort:
 /// a trace failure warns and yields `None`.
@@ -33,8 +33,12 @@ pub async fn capture_plan_trace(
         query: trace_query_request(&instance.question, runner.config.max_results),
         act_as: harness.act_as(permissions::RECALL),
     };
-    match harness.client().query_trace(&req).await {
-        Ok(resp) => Some(PlanTrace::from_wire(&resp)),
+    match harness
+        .client()
+        .query_trace(&req, &CallOptions::default())
+        .await
+    {
+        Ok(resp) => Some(PlanTrace::from_wire(&resp.value)),
         Err(e) => {
             warn!(
                 question_id = %instance.question_id,
@@ -61,8 +65,8 @@ pub async fn attach_retrieved_graph(
         .include_text(true)
         .build();
     req.act_as = harness.act_as(permissions::RECALL);
-    let enriched = match harness.client().recall(&req).await {
-        Ok(a) => a,
+    let enriched = match harness.client().recall(&req, &CallOptions::default()).await {
+        Ok(answer) => answer.value,
         Err(e) => {
             warn!(
                 question_id = %instance.question_id,
@@ -122,8 +126,12 @@ pub async fn capture_conversation_graph(harness: &BrainEvalHarness) -> GraphCapt
 
     for _ in 0..GRAPH_FETCH_MAX_PAGES {
         let request = graph_fetch_request(cursor, harness.act_as(permissions::RECALL));
-        let frames = match harness.client().graph_fetch_frames(&request).await {
-            Ok(frames) => frames,
+        let frames = match harness
+            .client()
+            .graph_fetch_frames(&request, &CallOptions::default())
+            .await
+        {
+            Ok(answer) => answer.value,
             Err(error) => {
                 warn!(error = %error, "GRAPH_FETCH failed; extraction capture is incomplete");
                 collector.push(Err(error.to_string()));
@@ -349,7 +357,6 @@ fn trace_query_request(text: &str, limit: u32) -> QueryRequest {
         limit,
         retrievers: RetrieverSelectionWire::Auto,
         fusion_config: None,
-        request_id: brain_db_sdk::new_id(),
     }
 }
 

@@ -27,6 +27,7 @@ use manifest_publication::ManifestPublisher;
 mod read;
 
 use std::collections::BTreeMap;
+use std::num::NonZeroU64;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -34,9 +35,8 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use tracing::warn;
 
 use self::assemble::{
-    bracket_metric, bracket_value, file_bundles, generated_bundle, incomplete_derivation_counts,
-    memory_lifecycle_report, metrics_for_arm, publish_reports, question_counts,
-    restore_instance_order,
+    bracket_metric, bracket_value, file_bundles, generated_bundle, memory_lifecycle_report,
+    metrics_for_arm, publish_reports, question_counts, restore_instance_order,
 };
 use self::capture::capture_conversation_graph;
 use self::guards::guard_repetitions;
@@ -44,8 +44,9 @@ use self::ingest::{failed_question_result, failed_record, ingest_sessions, ConvW
 use self::measured::MeasuredRows;
 use self::progress::{LiveProgress, ProgressState};
 use self::provision::{
-    delegated_credential_refusal, ensure_namespace_credential, load_delegated_manifest,
-    load_space_manifest, mint_or_cached, missing_llm_credential_message, save_space_manifest,
+    create_delegated_space, delegated_credential_refusal, ensure_namespace_credential,
+    load_delegated_manifest, load_space_manifest, mint_or_cached, missing_llm_credential_message,
+    save_space_manifest,
 };
 use self::read::{shuffled_index, verify_memory_list, GradingSpend};
 use self::selection::SelectedInstances;
@@ -55,6 +56,7 @@ use crate::bench::config::{
 use crate::bench::core::benchmark::{Benchmark, EvalError};
 use crate::bench::core::instance::{EvalInstance, QuestionType};
 use crate::bench::core::outcome::{JudgeResult, QuestionResult, SupportGrade};
+use crate::bench::lanes::load_conversations;
 use crate::bench::report::baselines::CompetitorBaselines;
 use crate::bench::report::run_report::{
     ConversationWrite, ExtractionHealth, FailureAttribution, MemoryExtraction, QuestionRecord,
@@ -62,27 +64,74 @@ use crate::bench::report::run_report::{
 };
 use crate::bench::report::shape::{
     measured_at_or_below_floor, ArmReport, BenchmarkMeta, BenchmarkReport, BenchmarkSeries,
-    CapabilityBracket, ContractEvidence, DatasetBundle, DerivationObservations, IngestObservations,
-    TaskCompleteness,
+    CapabilityBracket, ContractEvidence, DatasetBundle, IngestObservations, TaskCompleteness,
 };
-use crate::bench::score::metrics::{compute_full_metrics, ConversationWriteCounts};
+use crate::bench::score::metrics::{compute_evidence_metrics, ConversationWriteCounts};
+use crate::bench::score::retrieval::EvidenceTurns;
 use crate::bench::score::stats::{aggregate_stage_latency, StageLatencySample};
 use crate::bench::space_manifest::{
     ConversationIngest, CorpusFingerprint, CorpusSelector, SpaceManifest,
 };
 use crate::bench::synthesize::{synthesize_answer, SynthOutput};
 use crate::client::drain::{
-    drain_write_path_declared, merge_declared_stages, observe_write_path_with_scrapes,
-    DeclaredStageLedger, DrainBarrierStats,
+    drain_write_path_with_stage_source, merge_declared_stages,
+    observe_write_path_with_stage_source, DeclaredStageLedger, DrainBarrierStats, DrainLimits,
+    DrainVerdict,
 };
 use crate::client::harness::{
-    BrainEvalHarness, CheckedService, HarnessError, MemoryWriteLifecycle, RecallOutcome,
+    stage_replay_anchor, BrainEvalHarness, CheckedService, HarnessError, MemoryWriteLifecycle,
+    RecallOutcome,
 };
 use crate::client::metrics::PrometheusMetrics;
+use crate::client::new_id;
 use brain_db_sdk::wire::types::WaitMode;
 
 use crate::bench::Judge;
 use crate::llm::{LlmClientConfigError, ProviderBinding};
+
+/// Holds a conversation's ingest connection open until the run-wide drain barrier returns,
+/// along with its declared stage ledger and replay anchor for unresolved stage completions.
+struct HeldIngest {
+    harness: BrainEvalHarness,
+    stages: Option<DeclaredStageLedger>,
+    replay_anchor: Option<NonZeroU64>,
+}
+
+impl HeldIngest {
+    fn new(harness: BrainEvalHarness, cw: &mut ConvWrite) -> Self {
+        Self {
+            harness,
+            stages: cw.take_declared_stages(),
+            replay_anchor: stage_replay_anchor(cw.memory_lifecycles()),
+        }
+    }
+
+    async fn replay_into(
+        &mut self,
+        cw: &mut ConvWrite,
+        deadline: tokio::time::Instant,
+    ) -> Option<DeclaredStageLedger> {
+        if let Some(previous) = self.stages {
+            self.stages = Some(
+                cw.record_stage_replay(&self.harness, previous, deadline)
+                    .await,
+            );
+        }
+        self.stages
+    }
+
+    fn stages(&self) -> Option<DeclaredStageLedger> {
+        self.stages
+    }
+
+    fn replay_anchor(&self) -> Option<NonZeroU64> {
+        self.replay_anchor
+    }
+
+    async fn close(self) -> Result<(), HarnessError> {
+        self.harness.close().await
+    }
+}
 
 /// Validated dataset section shared by preflight and every repetition.
 pub struct PreparedDataset {
@@ -91,6 +140,7 @@ pub struct PreparedDataset {
     datasets_path: Option<PathBuf>,
     selected: SelectedInstances,
     bundles: Vec<DatasetBundle>,
+    evidence: Option<EvidenceTurns>,
 }
 
 impl PreparedDataset {
@@ -115,12 +165,30 @@ impl PreparedDataset {
                 file_bundles(files)?
             };
         }
+        let evidence = if benchmark.id() == "locomo" {
+            let source = path.join("locomo").join("locomo10.json");
+            let conversations =
+                load_conversations(&source).map_err(|reason| EvalError::ParseError {
+                    path: source.display().to_string(),
+                    reason,
+                })?;
+            Some(EvidenceTurns::for_questions(
+                conversations,
+                selected
+                    .instances
+                    .iter()
+                    .map(|instance| instance.question_id.as_str()),
+            ))
+        } else {
+            None
+        };
         Ok(Self {
             benchmark_id: benchmark.id(),
             selection_identity: selection.section_identity(),
             datasets_path,
             selected,
             bundles,
+            evidence,
         })
     }
 
@@ -268,6 +336,7 @@ mod judge_temperature_tests {
         html::HtmlReporter, json::JsonReporter, run_json::JsonRunReporter, text::TextReporter,
         Reporter,
     };
+    use crate::bench::score::metrics::compute_full_metrics;
     #[cfg(feature = "live-llm")]
     use crate::llm::{ValidatedModel, DEFAULT_OPENAI_MODEL};
 
@@ -620,7 +689,11 @@ impl EvalRunner {
                 "prepared dataset does not match the requested benchmark and selection".into(),
             ));
         }
-        let ingest_wait = self.resolve_ingest_wait();
+        let ingest_wait = if self.config.read_only_spaces.is_some() {
+            self.config.ingest_wait
+        } else {
+            IngestWaitMode::Ack
+        };
         if self.config.repetitions <= 1 {
             let (report, run_report) = self
                 .run_once(benchmark, dataset, ingest_wait, 1, self.config.repetitions)
@@ -726,23 +799,6 @@ impl EvalRunner {
         publish_reports(&self.config, report, run_report).await
     }
 
-    fn resolve_ingest_wait(&self) -> IngestWaitMode {
-        let RunAccess::Delegated { service, .. } = &self.access else {
-            return self.config.ingest_wait;
-        };
-        if self.config.read_only_spaces.is_some() {
-            return self.config.ingest_wait;
-        }
-        let configured_wait = match self.config.ingest_wait {
-            IngestWaitMode::Derived => WaitMode::Derived,
-            IngestWaitMode::Ack => WaitMode::Ack,
-        };
-        match service.effective_encode_wait(configured_wait) {
-            WaitMode::Derived => IngestWaitMode::Derived,
-            WaitMode::Ack => IngestWaitMode::Ack,
-        }
-    }
-
     async fn run_once(
         &self,
         benchmark: &dyn Benchmark,
@@ -755,10 +811,6 @@ impl EvalRunner {
         let instances = dataset.instances();
         let groups = &dataset.selected.groups;
         let concurrency = dataset.concurrency(self.config.concurrency);
-        let encode_wait = match ingest_wait {
-            IngestWaitMode::Derived => WaitMode::Derived,
-            IngestWaitMode::Ack => WaitMode::Ack,
-        };
 
         let meta = scoring.benchmark_meta(
             benchmark.id(),
@@ -819,16 +871,16 @@ impl EvalRunner {
         // conversation. This is the only evidence keyed to the memories this
         // run wrote; the drain barrier's other inputs are server-wide.
         let mut declared_stages = Some(DeclaredStageLedger::default());
+        let mut stages_without_held_connection = Some(DeclaredStageLedger::default());
 
-        // What phase 1 (connect + ingest) hands to phase 2 (read back and
-        // judge). The connection is deliberately NOT carried: phase 2
-        // reconnects on the cached token, so a run of N conversations never
-        // holds N sockets at once.
+        // Successful ingest connections stay open until the barrier returns.
+        // Phase 2 reconnects with the conversation's access.
         struct Prepared<'a> {
             conv_key: String,
             idxs: Vec<usize>,
             access: ConversationAccess<'a>,
             cw: ConvWrite,
+            held: Option<HeldIngest>,
         }
         let mut prepared: Vec<Prepared<'_>> = Vec::with_capacity(groups.len());
         // Whether any conversation actually wrote. A read-only run ingests
@@ -945,7 +997,7 @@ impl EvalRunner {
         let mut planned = Vec::with_capacity(groups.len());
         match &self.access {
             RunAccess::Delegated { service, .. } => {
-                let corpus_id = uuid::Uuid::from_bytes(brain_db_sdk::new_id());
+                let corpus_id = uuid::Uuid::from_bytes(new_id());
                 for (ordinal, (conv_key, idxs)) in groups.iter().enumerate() {
                     let selector = if let Some(manifest) = &read_only {
                         manifest
@@ -976,7 +1028,7 @@ impl EvalRunner {
             }
             RunAccess::Direct => {
                 let minter = self.config.key_minter();
-                if let Err(e) = minter.mint(brain_db_sdk::new_id()).await {
+                if let Err(e) = minter.mint(new_id()).await {
                     return Err(EvalError::Pipeline(format!(
                         "preflight: cannot mint data-plane keys via the admin plane — {e}. \
                          The docker-boot harness sets the admin secret automatically; for an \
@@ -988,7 +1040,7 @@ impl EvalRunner {
                 for (conv_key, idxs) in groups {
                     let space = match &read_only {
                         Some(manifest) => manifest.space_for(conv_key),
-                        None => Some(brain_db_sdk::new_id()),
+                        None => Some(new_id()),
                     };
                     let access = match space {
                         Some(space_id) => {
@@ -1052,6 +1104,7 @@ impl EvalRunner {
             failure: Option<String>,
             server_version: Option<String>,
             failed_records: Vec<QuestionRecord>,
+            held: Option<HeldIngest>,
         }
 
         let progress_ref = &progress;
@@ -1067,6 +1120,7 @@ impl EvalRunner {
             };
             progress_ref.advance(&idxs, phase).await;
 
+            let mut held = None;
             let (access, cw, failure, server_version) = match access {
                 Err(reason) => (None, ConvWrite::skipped(), Some(reason.to_owned()), None),
                 Ok(access) => match access.connect(self.config.endpoint).await {
@@ -1081,11 +1135,12 @@ impl EvalRunner {
                         )
                     }
                     Ok(harness) => {
-                        let cw = if is_read_only {
+                        let mut cw = if is_read_only {
                             ConvWrite::skipped()
                         } else {
+                            create_delegated_space(&harness).await?;
                             let ingest =
-                                ingest_sessions(&harness, &instances[idxs[0]], encode_wait).await;
+                                ingest_sessions(&harness, &instances[idxs[0]], WaitMode::Ack).await;
                             if ingest.missing_llm_credential() {
                                 return Err(if delegated {
                                     delegated_credential_refusal(&self.config.namespace)
@@ -1098,7 +1153,9 @@ impl EvalRunner {
                             ConvWrite::from_ingest(ingest)
                         };
                         let server_version = Some(harness.server_id().to_owned());
-                        if let Err(error) = harness.close().await {
+                        if !is_read_only && !cw.ingest_failed() {
+                            held = Some(HeldIngest::new(harness, &mut cw));
+                        } else if let Err(error) = harness.close().await {
                             if delegated {
                                 return Err(EvalError::Harness(error));
                             }
@@ -1134,6 +1191,7 @@ impl EvalRunner {
                 failure,
                 server_version,
                 failed_records,
+                held,
             })
         };
 
@@ -1156,7 +1214,7 @@ impl EvalRunner {
             ingest_outcomes.push(outcome?);
         }
 
-        let read_time_drain = if delegated && !is_read_only && encode_wait == WaitMode::Ack {
+        let completion_gap = if delegated && !is_read_only {
             ingest_outcomes
                 .iter()
                 .find_map(|outcome| ack_completion_gap(outcome.cw.memory_lifecycles()))
@@ -1198,7 +1256,25 @@ impl EvalRunner {
                     }
                 }
             }
-            declared_stages = merge_declared_stages(declared_stages, o.cw.take_declared_stages());
+            let conversation_stages = match &o.held {
+                Some(held) => {
+                    if let Some(anchor) = held.replay_anchor() {
+                        tracing::debug!(
+                            conversation = %o.conv_key,
+                            replay_anchor_lsn = anchor.get(),
+                            "retained ingest connection"
+                        );
+                    }
+                    held.stages()
+                }
+                None => {
+                    let stages = o.cw.take_declared_stages();
+                    stages_without_held_connection =
+                        merge_declared_stages(stages_without_held_connection, stages);
+                    stages
+                }
+            };
+            declared_stages = merge_declared_stages(declared_stages, conversation_stages);
             match (o.access, o.failure) {
                 (Some(access), None) => {
                     if !is_read_only {
@@ -1209,6 +1285,7 @@ impl EvalRunner {
                         idxs: o.idxs,
                         access,
                         cw: o.cw,
+                        held: o.held,
                     });
                 }
                 (_, failure) => {
@@ -1225,6 +1302,80 @@ impl EvalRunner {
                 }
             }
         }
+
+        // Reads start only after the write-path barrier returns.
+        let mut delegated_extraction = None;
+        let mut stage_source = async |at_gate: bool, remaining: std::time::Duration| {
+            if at_gate
+                && declared_stages
+                    .as_ref()
+                    .is_none_or(|ledger| ledger.unreported > 0)
+            {
+                let deadline = tokio::time::Instant::now() + remaining;
+                let replays = prepared.iter_mut().filter_map(|conversation| {
+                    let held = conversation.held.as_mut()?;
+                    let cw = &mut conversation.cw;
+                    Some(held.replay_into(cw, deadline))
+                });
+                let mut replays = futures::stream::iter(replays).buffer_unordered(concurrency);
+                declared_stages = stages_without_held_connection;
+                while let Some(ledger) = replays.next().await {
+                    declared_stages = merge_declared_stages(declared_stages, ledger);
+                }
+            }
+            declared_stages
+        };
+        let drain = match &self.access {
+            RunAccess::Delegated { metrics_url, .. } if !is_read_only => Some(
+                observe_write_path_with_stage_source(
+                    metrics_url.as_ref(),
+                    "all-conversations",
+                    &mut stage_source,
+                    |sample| {
+                        ExtractionHealth::record_observation(&mut delegated_extraction, sample)
+                    },
+                )
+                .await,
+            ),
+            RunAccess::Direct if ingested_any => match drain_metrics_addr {
+                Some(addr) => Some(
+                    drain_write_path_with_stage_source(
+                        addr,
+                        "all-conversations",
+                        DrainLimits::DEFAULT,
+                        &mut stage_source,
+                    )
+                    .await,
+                ),
+                None => None,
+            },
+            _ => None,
+        };
+        let close_futures = prepared
+            .iter_mut()
+            .filter_map(|conversation| conversation.held.take())
+            .map(HeldIngest::close);
+        let mut closing = futures::stream::iter(close_futures).buffer_unordered(concurrency);
+        let mut close_failure = None;
+        while let Some(result) = closing.next().await {
+            if let Err(error) = result {
+                if delegated {
+                    if close_failure.is_none() {
+                        close_failure = Some(error);
+                    }
+                } else {
+                    warn!(%error, "harness close failed");
+                }
+            }
+        }
+        drop(closing);
+        if let Some(error) = close_failure {
+            return Err(EvalError::Harness(error));
+        }
+        let drain = match drain.map(|outcome| outcome.stats) {
+            Some(stats) if stats.verdict != Some(DrainVerdict::Unobserved) => Some(stats),
+            unobserved => completion_gap.or(unobserved),
+        };
 
         // ---- phase 2: read back and judge, bounded-concurrently ----
         //
@@ -1457,8 +1608,14 @@ impl EvalRunner {
         }
         progress.finish_publication().await;
         conversation_writes.sort_by(|a, b| a.conversation_id.cmp(&b.conversation_id));
-        let mut measured_metrics = (!measured.is_empty())
-            .then(|| metrics_for_arm(measured.results(), &conversation_write_counts));
+        let score_questions = |results: &[QuestionResult]| match &dataset.evidence {
+            Some(evidence) => {
+                compute_evidence_metrics(results, &conversation_write_counts, evidence)
+            }
+            None => metrics_for_arm(results, &conversation_write_counts),
+        };
+        let mut measured_metrics =
+            (!measured.is_empty()).then(|| score_questions(measured.results()));
         let mut merged = measured
             .into_rows()
             .chain(skipped_records.into_iter().map(|(idx, record)| {
@@ -1472,28 +1629,6 @@ impl EvalRunner {
             question_results.push(result);
         }
 
-        let mut delegated_extraction = None;
-        let drain = match &self.access {
-            RunAccess::Delegated { metrics_url, .. } if !is_read_only => Some(
-                observe_write_path_with_scrapes(
-                    metrics_url.as_ref(),
-                    "all-conversations",
-                    declared_stages.as_ref(),
-                    |sample| {
-                        ExtractionHealth::record_observation(&mut delegated_extraction, sample)
-                    },
-                )
-                .await,
-            ),
-            RunAccess::Direct if ingested_any => match drain_metrics_addr {
-                Some(addr) => Some(
-                    drain_write_path_declared(addr, "all-conversations", declared_stages.as_ref())
-                        .await,
-                ),
-                None => None,
-            },
-            _ => None,
-        };
         // Record how many questions the LLM judge graded with its heuristic
         // fallback, so a run where the judge died partway can never look
         // fully LLM-judged in the saved report.
@@ -1517,7 +1652,7 @@ impl EvalRunner {
             } else {
                 arm_results
                     .remove(arm)
-                    .map(|results| metrics_for_arm(&results, &conversation_write_counts))
+                    .map(|results| score_questions(&results))
             };
             if let Some(metrics) = metrics {
                 arm_reports.push(ArmReport {
@@ -1527,28 +1662,17 @@ impl EvalRunner {
                 });
             }
         }
-        let metrics = ArmReport::headline(&arm_reports).map_or_else(
-            || compute_full_metrics(&question_results, &conversation_write_counts),
-            |a| a.metrics.clone(),
-        );
+        let metrics = ArmReport::headline(&arm_reports)
+            .map_or_else(|| score_questions(&question_results), |a| a.metrics.clone());
         let contract = ContractEvidence::from_results(&question_results, self.config.max_results);
         let expected_ids = instances
             .iter()
             .map(|instance| instance.question_id.clone())
             .collect::<Vec<_>>();
-        let derivation = incomplete_derivation_counts(&conversation_writes);
         let completeness = TaskCompleteness::from_observations(
             &expected_ids,
             &question_results,
             IngestObservations::new(ingest_failed_conversations, ingest_failure_cause),
-            DerivationObservations::new(
-                derivation.failed(),
-                derivation.timed_out(),
-                derivation.unobserved(),
-            )
-            .map_err(|error| {
-                EvalError::Pipeline(format!("derivation observations refused: {error}"))
-            })?,
         );
         meta = meta
             .with_execution_evidence(contract, completeness)
@@ -1659,7 +1783,7 @@ impl EvalRunner {
             summary: report.metrics.write_quality.clone(),
             conversations: conversation_writes,
             extraction,
-            drain: read_time_drain.or_else(|| drain.map(|outcome| outcome.stats)),
+            drain,
             stage_latency,
         };
         report = attach_write_evidence(report, &write, persist.as_mut())?;
@@ -1973,6 +2097,30 @@ mod datasets_dir_tests {
     use super::{resolve_datasets_dir, PreparedDataset, RunConfig, DATASETS_DIR_VAR};
     use crate::bench::core::benchmark::EvalError;
     use crate::bench::datasets::{dmr::DmrBenchmark, ContentDigest};
+
+    #[test]
+    fn locomo_preflight_refuses_malformed_evidence() {
+        use crate::bench::datasets::locomo::LocomoBenchmark;
+
+        let root = std::env::temp_dir().join(format!("eval-evidence-{}", uuid::Uuid::now_v7()));
+        let path = root.join("locomo/locomo10.json");
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(
+            &path,
+            r#"[{"sample_id":"conv-26","conversation":{"session_1":[{"dia_id":"D1:3","speaker":"Caroline","text":"I went yesterday."}]},"qa":[{"question":"When?","answer":"7 May 2023","category":2,"evidence":42}]}]"#,
+        )
+        .unwrap();
+        let config = RunConfig::default_for("127.0.0.1:9090".parse().unwrap())
+            .with_datasets_dir(root.clone());
+        let prepared = PreparedDataset::load(&LocomoBenchmark, &config);
+        std::fs::remove_dir_all(root).unwrap();
+
+        assert!(matches!(
+            prepared,
+            Err(EvalError::ParseError { path: source, reason })
+                if Path::new(&source) == path && reason.contains("invalid type")
+        ));
+    }
 
     #[test]
     fn a_prepared_section_keeps_the_digest_of_the_source_it_parsed() {

@@ -7,10 +7,10 @@ use std::time::Duration;
 use brain_db_sdk::wire::types::{
     permissions, ErrorCodeWire, GetCapabilitiesRequest, SchemaGetRequest, WaitMode, WireUuid,
 };
-use brain_db_sdk::{Auth, BrainClient, BrainError, ClientConfig};
+use brain_db_sdk::{Auth, BrainClient, BrainError, CallOptions, ClientConfig};
 
 use crate::client::auth::{KeyMinter, Secret};
-use crate::client::CredentialRegistrar;
+use crate::client::{new_id, CredentialRegistrar};
 
 use super::{
     BrainEvalHarness, ConversationIdentity, HarnessError, HarnessIdentity, HarnessOptions,
@@ -92,26 +92,31 @@ impl CheckedService {
 
     async fn preflight(&self, require_namespace_schema: bool) -> Result<(), HarnessError> {
         let client = self.connect_principal().await?;
-        let probe_selector = format!(
-            "eval-preflight:{}",
-            uuid::Uuid::from_bytes(brain_db_sdk::new_id()),
-        );
+        let probe_selector = format!("eval-preflight:{}", uuid::Uuid::from_bytes(new_id()));
         let probe = ConversationIdentity::new(&self.namespace, probe_selector)?;
-        client
-            .capabilities(&GetCapabilitiesRequest {
-                act_as: Some(probe.act_as(permissions::ENCODE | permissions::RECALL)),
-            })
+        let _ = client
+            .capabilities(
+                &GetCapabilitiesRequest {
+                    act_as: Some(probe.act_as(permissions::ENCODE | permissions::RECALL)),
+                },
+                &CallOptions::default(),
+            )
             .await
-            .map_err(HarnessError::DelegationProbe)?;
+            .map_err(HarnessError::DelegationProbe)?
+            .value;
         if require_namespace_schema {
-            client
-                .get_schema(&SchemaGetRequest {
-                    namespace: self.namespace.clone(),
-                    version: 0,
-                    act_as: Some(probe.act_as(permissions::RECALL)),
-                })
+            let _ = client
+                .get_schema(
+                    &SchemaGetRequest {
+                        namespace: self.namespace.clone(),
+                        version: 0,
+                        act_as: Some(probe.act_as(permissions::RECALL)),
+                    },
+                    &CallOptions::default(),
+                )
                 .await
-                .map_err(map_required_schema_error)?;
+                .map_err(map_required_schema_error)?
+                .value;
         }
         client
             .close()
@@ -153,6 +158,7 @@ fn map_required_schema_error(error: BrainError) -> HarnessError {
 async fn connect_data_plane(addr: SocketAddr, token: Vec<u8>) -> Result<BrainClient, BrainError> {
     let mut config = ClientConfig::new(Auth::Token(token));
     config.request_timeout = Some(REQUEST_TIMEOUT);
+    config.derived_write_timeout = Some(REQUEST_TIMEOUT);
     BrainClient::connect_with(addr, config).await
 }
 
@@ -162,7 +168,7 @@ impl BrainEvalHarness {
     /// environment — see [`KeyMinter::from_external_env`]). Drives the
     /// HELLO → WELCOME → AUTH → AUTH_OK handshake before returning.
     pub async fn connect(addr: SocketAddr) -> Result<Self, HarnessError> {
-        let space_id = brain_db_sdk::new_id();
+        let space_id = new_id();
         Self::connect_with_space(addr, space_id).await
     }
 
@@ -248,12 +254,15 @@ mod tests {
             token: Arc::new(Secret::new("fixture-token")),
             options: HarnessOptions::new(true, true),
         };
-        for (write_trace, expected) in [(false, WaitMode::Ack), (true, WaitMode::Derived)] {
+        for write_trace in [false, true] {
             for stage_subscribe in [false, true] {
                 let service = service
                     .clone()
                     .with_harness_options(HarnessOptions::new(write_trace, stage_subscribe));
-                assert_eq!(service.effective_encode_wait(WaitMode::Derived), expected);
+                assert_eq!(
+                    service.effective_encode_wait(WaitMode::Derived),
+                    WaitMode::Ack
+                );
                 assert_eq!(service.effective_encode_wait(WaitMode::Ack), WaitMode::Ack);
             }
         }
@@ -313,7 +322,7 @@ mod tests {
             .unwrap();
         let result = runtime.block_on(BrainEvalHarness::connect_in_namespace(
             "127.0.0.1:1".parse().unwrap(),
-            brain_db_sdk::new_id(),
+            new_id(),
             "test_namespace",
         ));
         let Err(error @ HarnessError::Credential(CredentialError::MissingKey)) = result else {

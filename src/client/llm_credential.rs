@@ -2,8 +2,10 @@ use std::env::{self, VarError};
 use std::fmt;
 use std::net::{IpAddr, SocketAddr};
 
-use brain_db_sdk::wire::types::{LlmCredentialPutRequest, WireUuid};
-use brain_db_sdk::{new_id, Auth, BrainClient, BrainError};
+use brain_db_sdk::wire::types::LlmCredentialPutRequest;
+use brain_db_sdk::{Auth, BrainClient, BrainError, CallOptions};
+
+use crate::client::new_id;
 
 use super::auth::{KeyMinter, MintError, Secret};
 
@@ -175,7 +177,7 @@ impl NamespaceLlmCredential {
     }
 
     /// Build a registration request for the authenticated namespace.
-    pub fn to_request(&self, request_id: WireUuid) -> LlmCredentialPutRequest {
+    pub fn to_request(&self) -> LlmCredentialPutRequest {
         let kind = self.dialect.kind();
         LlmCredentialPutRequest {
             kind: kind.to_owned(),
@@ -187,7 +189,6 @@ impl NamespaceLlmCredential {
                 .to_owned(),
             model: self.model.clone(),
             api_key: self.api_key.expose_secret().to_owned(),
-            request_id,
             act_as: None,
         }
     }
@@ -253,13 +254,13 @@ impl CredentialRegistrar {
         let client = BrainClient::connect(self.endpoint, Auth::Token(token.into_bytes()))
             .await
             .map_err(CredentialError::Connect)?;
-        let request = self.credential.to_request(new_id());
+        let request = self.credential.to_request();
         let registration = client
-            .put_llm_credential(&request)
+            .put_llm_credential(&request, &CallOptions::default())
             .await
             .map_err(CredentialError::Refused);
         let close = client.close().await.map_err(CredentialError::Close);
-        registration?;
+        let _ = registration?.value;
         close
     }
 }
@@ -361,19 +362,18 @@ mod tests {
 
         let credential = NamespaceLlmCredential::from_env().unwrap();
         assert!(!format!("{credential:?}").contains(key));
-        let request = credential.to_request([7; 16]);
+        let request = credential.to_request();
         assert_eq!(request.model, "gpt-4o-mini");
         assert_eq!(request.kind, "openai");
         assert_eq!(request.provider, "openai");
         assert_eq!(request.base_url, "https://api.openai.com/v1");
         assert!(request.api_key == key);
         assert!(!format!("{request:?}").contains(key));
-        assert_eq!(request.request_id, [7; 16]);
         assert!(request.act_as.is_none());
 
         env::set_var(ENV_MODEL, "claude-sonnet-4");
         let credential = NamespaceLlmCredential::from_env().unwrap();
-        let request = credential.to_request([8; 16]);
+        let request = credential.to_request();
         assert_eq!(request.model, "claude-sonnet-4");
         assert_eq!(request.kind, "anthropic");
         assert_eq!(request.provider, "anthropic");

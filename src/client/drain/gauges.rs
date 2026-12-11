@@ -3,54 +3,74 @@
 
 use crate::client::metrics::PrometheusMetrics;
 
-/// Workers whose queue must be empty before a read sees a settled graph.
-///
-/// The write pipeline is: ENCODE acks, then the extractor builds the typed
-/// graph, then statement embedding makes it matchable, then the derived-edge
-/// workers link it. Anything else on the scheduler (decay, GC, snapshots) is
-/// background housekeeping that never gates a read, so waiting on it would
-/// only add dead time.
+const PENDING_WORK: &str = "brain_worker_pending_work";
+
+/// ENCODE enqueues extraction, auto, temporal, and causal edges, and space
+/// links on these workers. Other scheduler workers handle housekeeping such as
+/// decay, garbage collection, snapshots, and reclamation. Their work never
+/// gates a read, so the barrier does not wait on them.
 pub const DRAIN_WORKERS: [&str; 5] = [
     "extractor",
-    "statement_embed",
     "auto_edge",
     "temporal_edge",
     "causal_edge",
+    "space_link",
 ];
 
-/// Total queued work across the write-path workers, or `None` when the
-/// server publishes no `brain_worker_pending_work` gauge at all.
-///
-/// The `None` case is the one that matters for safety. An absent family and
-/// an empty queue are both "no samples", and conflating them would make the
-/// barrier declare a settling pipeline flushed — every read would then race
-/// the extractor and the benchmark would silently measure a half-built
-/// graph. So absence is reported as absence, and the caller falls back to
-/// the slower counter plateau rather than guessing.
-#[must_use]
-pub fn pending_write_work(m: &PrometheusMetrics) -> Option<f64> {
-    let mut total: Option<f64> = None;
-    for w in DRAIN_WORKERS {
-        if let Some(v) = m.sum_where("brain_worker_pending_work", w) {
-            *total.get_or_insert(0.0) += v;
-        }
-    }
-    total
+/// A write-path worker without a queue-depth sample.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct MissingWorker {
+    worker: &'static str,
 }
 
-/// Per-worker queued work, for the workers whose series the scrape carries.
+impl MissingWorker {
+    /// The worker the gauge carried no sample for.
+    #[must_use]
+    pub fn worker(&self) -> &'static str {
+        self.worker
+    }
+}
+
+impl std::fmt::Display for MissingWorker {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "the queue-depth gauge carries no sample for write-path worker `{}`",
+            self.worker
+        )
+    }
+}
+
+impl std::error::Error for MissingWorker {}
+
+/// Total queued work across the write-path workers.
 ///
-/// The total alone cannot say WHICH stage was still working, and that is the
-/// question a give-up leaves open: `tier_ran_* = 419` on the LoCoMo runs in
-/// `reports/` says every extraction tier completed, so the residue that held
-/// those barriers open for the full cap was most likely the derived-edge
-/// workers — a thing the artifacts cannot settle, because only the boolean
-/// was recorded.
+/// An absent gauge family yields `Ok(None)`. The caller falls back to the
+/// counter plateau so an absent gauge cannot mark a settling pipeline flushed.
+///
+/// # Errors
+///
+/// Returns the first expected worker without a sample when the gauge is present.
+pub fn pending_write_work(m: &PrometheusMetrics) -> Result<Option<f64>, MissingWorker> {
+    if m.sum(PENDING_WORK).is_none() {
+        return Ok(None);
+    }
+
+    let by_worker = m.sum_by_label(PENDING_WORK, "worker");
+    let mut total = 0.0;
+    for worker in DRAIN_WORKERS {
+        total += by_worker.get(worker).ok_or(MissingWorker { worker })?;
+    }
+    Ok(Some(total))
+}
+
+/// Per-worker queued work for the write-path workers present in the scrape.
 #[must_use]
 pub fn pending_by_worker(m: &PrometheusMetrics) -> Vec<(&'static str, f64)> {
+    let by_worker = m.sum_by_label(PENDING_WORK, "worker");
     DRAIN_WORKERS
-        .iter()
-        .filter_map(|w| m.sum_where("brain_worker_pending_work", w).map(|v| (*w, v)))
+        .into_iter()
+        .filter_map(|worker| by_worker.get(worker).map(|&value| (worker, value)))
         .collect()
 }
 
@@ -67,72 +87,93 @@ mod drain_barrier_tests {
     use super::{pending_write_work, DRAIN_WORKERS};
     use crate::client::metrics::PrometheusMetrics;
 
-    fn metrics(body: &str) -> PrometheusMetrics {
-        PrometheusMetrics::parse(body)
+    fn worker_samples(mut depth: impl FnMut(&str) -> Option<u32>) -> String {
+        DRAIN_WORKERS
+            .into_iter()
+            .filter_map(|worker| {
+                depth(worker).map(|value| {
+                    format!(
+                        "brain_worker_pending_work{{shard=\"0\",worker=\"{worker}\"}} {value}\n"
+                    )
+                })
+            })
+            .collect()
     }
 
     #[test]
-    fn an_idle_pipeline_reports_zero_queued_work() {
-        let text = DRAIN_WORKERS
-            .iter()
-            .map(|w| format!("brain_worker_pending_work{{shard=\"0\",worker=\"{w}\"}} 0\n"))
-            .collect::<String>();
-        assert_eq!(pending_write_work(&metrics(&text)), Some(0.0));
+    fn missing_expected_worker_is_an_error() {
+        let omitted = "space_link";
+        let mut text = worker_samples(|worker| (worker != omitted).then_some(0));
+        text.push_str("brain_worker_pending_work{other_worker=\"space_link\"} 0\n");
+        text.push_str("brain_worker_pending_work{worker=\"space_link_extra\"} 0\n");
+        let error = pending_write_work(&PrometheusMetrics::parse(&text)).unwrap_err();
+        assert_eq!(error.worker(), omitted);
+        assert!(error.to_string().contains(omitted));
+    }
+
+    #[test]
+    fn all_present_and_zero_is_settled() {
+        let text = worker_samples(|_| Some(0));
+        assert_eq!(
+            pending_write_work(&PrometheusMetrics::parse(&text)),
+            Ok(Some(0.0))
+        );
+    }
+
+    #[test]
+    fn absent_family_is_none() {
+        let text = "brain_extractor_items_written_total{shard=\"0\"} 58\n";
+        assert_eq!(
+            pending_write_work(&PrometheusMetrics::parse(text)),
+            Ok(None)
+        );
     }
 
     #[test]
     fn queued_work_on_any_write_worker_is_counted() {
-        for w in DRAIN_WORKERS {
-            let text = format!("brain_worker_pending_work{{shard=\"0\",worker=\"{w}\"}} 7\n");
+        for worker in DRAIN_WORKERS {
+            let text = worker_samples(|name| Some(if name == worker { 7 } else { 0 }));
             assert_eq!(
-                pending_write_work(&metrics(&text)),
-                Some(7.0),
-                "{w} must gate the barrier"
+                pending_write_work(&PrometheusMetrics::parse(&text)),
+                Ok(Some(7.0)),
+                "{worker} must gate the barrier"
             );
         }
     }
 
     #[test]
-    fn an_absent_gauge_is_none_not_zero() {
-        // The safety property. If absence collapsed to `Some(0.0)` the
-        // barrier would declare a settling pipeline flushed and every read
-        // in the benchmark would race the extractor — the measurement would
-        // silently be of a half-built graph.
-        let text = "brain_extractor_items_written_total{shard=\"0\"} 58\n";
-        assert_eq!(pending_write_work(&metrics(text)), None);
-    }
-
-    #[test]
     fn housekeeping_workers_do_not_gate_the_barrier() {
-        // decay / GC / snapshots run forever on their own cadence; waiting
-        // for them would mean waiting for a queue that is never reliably
-        // empty, which is how a barrier turns into a timeout.
-        let text = "brain_worker_pending_work{shard=\"0\",worker=\"decay\"} 500\n\
-                    brain_worker_pending_work{shard=\"0\",worker=\"snapshot\"} 12\n";
+        let mut text = worker_samples(|_| Some(0));
+        text.push_str("brain_worker_pending_work{shard=\"0\",worker=\"decay\"} 500\n");
+        text.push_str("brain_worker_pending_work{shard=\"0\",worker=\"snapshot\"} 12\n");
         assert_eq!(
-            pending_write_work(&metrics(text)),
-            None,
-            "only write-path workers may gate a read"
+            pending_write_work(&PrometheusMetrics::parse(&text)),
+            Ok(Some(0.0))
         );
     }
 
-    /// Which worker is behind is the question a give-up leaves open, so the
-    /// breakdown must survive the summing the total does.
     #[test]
     fn queued_work_is_also_reported_per_worker() {
-        let text = "brain_worker_pending_work{shard=\"0\",worker=\"extractor\"} 0\n\
-                    brain_worker_pending_work{shard=\"0\",worker=\"causal_edge\"} 412\n";
+        let text = worker_samples(|name| Some(if name == "causal_edge" { 412 } else { 0 }));
         assert_eq!(
-            super::pending_by_worker(&metrics(text)),
-            vec![("extractor", 0.0), ("causal_edge", 412.0)]
+            super::pending_by_worker(&PrometheusMetrics::parse(&text)),
+            vec![
+                ("extractor", 0.0),
+                ("auto_edge", 0.0),
+                ("temporal_edge", 0.0),
+                ("causal_edge", 412.0),
+                ("space_link", 0.0),
+            ]
         );
-        assert_eq!(pending_write_work(&metrics(text)), Some(412.0));
     }
 
     #[test]
     fn queued_work_sums_across_shards() {
-        let text = "brain_worker_pending_work{shard=\"0\",worker=\"extractor\"} 3\n\
-                    brain_worker_pending_work{shard=\"1\",worker=\"extractor\"} 4\n";
-        assert_eq!(pending_write_work(&metrics(text)), Some(7.0));
+        let mut text = worker_samples(|name| Some(if name == "extractor" { 3 } else { 0 }));
+        text.push_str("brain_worker_pending_work{shard=\"1\",worker=\"extractor\"} 4\n");
+        assert_eq!(
+            pending_write_work(&PrometheusMetrics::parse(&text)),
+            Ok(Some(7.0))
+        );
     }
 }

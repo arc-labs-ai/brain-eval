@@ -83,25 +83,20 @@ answered "I don't know.", run 3 returned four and answered "Mental health",
 which is correct. So that row is the membership band flipping on drifted
 scores, not retrieval scrambling — a zero Jaccard against an empty set.
 
-**The corpus was not actually unchanged, and that is the mechanism.** The 419
-memories were fixed; their *derived* indexes were not. Brain regenerates a
-memory's HyPE question vectors whenever that memory's typed-graph neighbourhood
-changes, on a round-robin sweep that runs every extractor cycle — and both
-ingesting runs recorded `drain.flushed: false`, so extraction had not settled.
-The semantic lane scores a memory as `max(direct cosine, best HyPE cosine)`, so
-a regenerated question changes its score and its lane membership.
-
-The evidence is in these artifacts: 74 cases where the same memory, same
-question and same lane set report a *different* cosine — 39 rose and 35 fell.
-A direct passage cosine cannot change for a fixed vector and a fixed query, so
-only the HyPE term can. The churn is bimodal, 418 slots at ranks 41-50 and 322
-at ranks 1-10, which is exactly HyPE's two insertion points. And the four
-accuracies are monotone: 0.4925, 0.6281, 0.6482, 0.6734. That is **drift with a
-direction, not noise**. (The first of those four is the heuristic row, the only
+The 419 memories were fixed, and both ingesting runs recorded
+`drain.flushed: false`. The artifacts show 74 cases where the same memory,
+same question and same lane set report a *different* cosine — 39 rose and
+35 fell. The churn is bimodal, 418 slots at ranks 41-50 and 322 at ranks 1-10.
+The four accuracies are monotone: 0.4925, 0.6281, 0.6482, 0.6734. That is **drift
+with a direction, not noise**. (The first of those four is the heuristic row, the only
 partial-credit figure among them, so that series crosses judges and scoring
 regimes as well as runs; the three LLM-judge figures are monotone on their own,
 and the heuristic row re-scored binary is 0.1759, far enough below them that it
 carries no part of the trend.)
+
+The original analysis attributed the drift to regeneration of HyPE question
+vectors. Brain has since removed that feature, so the explanation no longer
+applies.
 
 So the honest statement is narrower than "reads are not exact". These reads ran
 over an index that was still being derived. Whether reads over a *settled* index

@@ -18,7 +18,7 @@
 //! Two negative checks assert the route validates its inputs: a start with no
 //! `extractors` list is a `400`, and a cancel of a non-hex id is a `400`.
 
-use brain_db_sdk::EncodeBuilder;
+use brain_db_sdk::{CallOptions, EncodeBuilder};
 
 use super::support::snippet;
 use super::ScenarioOutcome;
@@ -78,7 +78,10 @@ async fn run(server: &ServerHandle) -> Result<ScenarioOutcome, BackfillScenarioE
     ];
     for s in &seeds {
         h.client()
-            .encode(&EncodeBuilder::new(s.as_str()).build())
+            .encode(
+                &EncodeBuilder::new(s.as_str()).build(),
+                &CallOptions::default(),
+            )
             .await?;
     }
 

@@ -396,8 +396,7 @@ fn docker_create_args(
         args.push("-v");
         args.push(mount);
     }
-    // Embeddings come from the configured endpoint. HyPE tuning uses
-    // config overrides.
+    // Embeddings come from the configured endpoint.
     args.extend_from_slice(&[
         // Set the XDG data home for classifier discovery when the
         // classifier model path is unset or empty.
@@ -408,8 +407,6 @@ fn docker_create_args(
         // reranker cannot load.
         "-e",
         &rerank_env,
-        "-e",
-        "BRAIN__EXTRACTORS__HYPE__NUM_QUESTIONS=6",
         "-e",
         &arena_env,
         "-e",

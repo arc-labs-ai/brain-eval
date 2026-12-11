@@ -206,7 +206,14 @@ mod tests {
         };
 
         let json = serde_json::to_string(&record).expect("serialize");
+        assert!(json.contains(r#""score":1.0"#));
         let back: QuestionRecord = serde_json::from_str(&json).expect("deserialize");
+        assert!((back.result.score - 1.0).abs() < f64::EPSILON);
+
+        let string_score = json.replace(r#""score":1.0"#, r#""score":"1.0""#);
+        assert!(serde_json::from_str::<QuestionRecord>(&string_score).is_err());
+        let overflowing_score = json.replace(r#""score":1.0"#, r#""score":1e400"#);
+        assert!(serde_json::from_str::<QuestionRecord>(&overflowing_score).is_err());
 
         let pt = back.plan_trace.expect("plan_trace preserved");
         assert!(pt.trace_text.contains("fusion: rrf"));

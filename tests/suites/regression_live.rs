@@ -38,6 +38,7 @@ use brain_db_sdk::{Auth, BrainClient, ClientConfig};
 use brain_eval::blackbox::scale::{
     no_regression, run_recall_quality, RecallQualityReport, RecallTargets,
 };
+use brain_eval::client::new_id;
 use brain_eval::client::server::{DockerServerOpts, ServerHandle};
 
 const BASELINE_PATH: &str = concat!(
@@ -86,7 +87,7 @@ async fn recall_quality_no_regression() {
         // Mint a data-plane key through the booted server's admin plane.
         let token = server
             .key_minter()
-            .mint(brain_db_sdk::new_id())
+            .mint(new_id())
             .await
             .expect("mint data-plane key");
         let mut config = ClientConfig::new(Auth::Token(token.into_bytes()));

@@ -12,7 +12,7 @@ use crate::bench::capability::Capability;
 use crate::bench::core::instance::QuestionType;
 use crate::bench::core::outcome::{JudgeResult, QuestionResult};
 use crate::bench::score::context_recall::{compute_context_recall, ContextRecallStats};
-use crate::bench::score::retrieval::{compute_retrieval_stats, RetrievalStats};
+use crate::bench::score::retrieval::RetrievalStats;
 
 /// Whether a capability has any benchmark questions to measure it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -66,7 +66,10 @@ pub struct DimensionMetrics {
     pub incorrect: usize,
 }
 
-pub fn aggregate_capabilities(results: &[QuestionResult]) -> Vec<CapabilityMetrics> {
+pub fn aggregate_capabilities(
+    results: &[QuestionResult],
+    retrieval: impl Fn(&[QuestionResult]) -> Option<RetrievalStats>,
+) -> Vec<CapabilityMetrics> {
     Capability::ALL
         .into_iter()
         .map(|capability| {
@@ -99,7 +102,7 @@ pub fn aggregate_capabilities(results: &[QuestionResult]) -> Vec<CapabilityMetri
                 graded_count,
                 accuracy,
                 context_recall: compute_context_recall(&selected),
-                retrieval: compute_retrieval_stats(&selected),
+                retrieval: retrieval(&selected),
                 low_confidence: !selected.is_empty()
                     && selected.len() < CAPABILITY_MIN_CONFIDENCE_COUNT,
             }

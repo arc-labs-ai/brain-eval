@@ -2,12 +2,13 @@
 //! everyone sees after it, and whose space a delegated commit lands in.
 
 use brain_db_sdk::wire::types::{permissions, ActAs, TxnBeginRequest, TxnCommitRequest};
-use brain_db_sdk::{new_id, EncodeBuilder, RecallBuilder};
+use brain_db_sdk::{CallOptions, EncodeBuilder, RecallBuilder};
 
 use super::support::{any_text_contains, poll_recall_until};
 use super::ScenarioOutcome;
 use crate::blackbox::marker::hex16;
 use crate::client::harness::{BrainEvalHarness, HarnessError};
+use crate::client::new_id;
 use crate::client::server::ServerHandle;
 
 /// A write buffered in a txn is visible to reads in that txn, and to
@@ -28,16 +29,19 @@ async fn run_txn(server: &ServerHandle) -> Result<ScenarioOutcome, HarnessError>
 
     let txn_id = new_id();
     h.client()
-        .txn_begin(&TxnBeginRequest {
-            txn_id,
-            timeout_seconds: 30,
-            act_as: None,
-        })
+        .txn_begin(
+            &TxnBeginRequest {
+                txn_id,
+                timeout_seconds: 30,
+                act_as: None,
+            },
+            &CallOptions::default(),
+        )
         .await?;
 
     let mut enc = EncodeBuilder::new(text.as_str()).wait_derived().build();
     enc.txn_id = Some(txn_id);
-    h.client().encode(&enc).await?;
+    h.client().encode(&enc, &CallOptions::default()).await?;
 
     // Read inside the txn must see the buffered write.
     let mut in_txn = RecallBuilder::new(marker.as_str())
@@ -45,9 +49,16 @@ async fn run_txn(server: &ServerHandle) -> Result<ScenarioOutcome, HarnessError>
         .include_text(true)
         .build();
     in_txn.txn_id = Some(txn_id);
-    let in_txn_hits = h.client().recall(&in_txn).await?.memories;
+    let in_txn_hits = h
+        .client()
+        .recall(&in_txn, &CallOptions::default())
+        .await?
+        .value
+        .memories;
 
-    h.client().txn_commit(&TxnCommitRequest { txn_id }).await?;
+    h.client()
+        .txn_commit(&TxnCommitRequest { txn_id }, &CallOptions::default())
+        .await?;
 
     // After commit, a plain (no-txn) read must see it. The commit is durable
     // but does not block for post-commit derivation, so poll briefly.
@@ -129,11 +140,14 @@ async fn run_delegated_txn(server: &ServerHandle) -> Result<ScenarioOutcome, Har
     // BEGIN as the delegated identity; delegation is fixed for the whole txn.
     let txn_id = new_id();
     h.client()
-        .txn_begin(&TxnBeginRequest {
-            txn_id,
-            timeout_seconds: 60,
-            act_as: Some(delegated.clone()),
-        })
+        .txn_begin(
+            &TxnBeginRequest {
+                txn_id,
+                timeout_seconds: 60,
+                act_as: Some(delegated.clone()),
+            },
+            &CallOptions::default(),
+        )
         .await?;
 
     // The selector routes ENCODE to the shard where BEGIN opened the transaction.
@@ -141,8 +155,15 @@ async fn run_delegated_txn(server: &ServerHandle) -> Result<ScenarioOutcome, Har
     let mut enc = EncodeBuilder::new(text.as_str()).wait_derived().build();
     enc.txn_id = Some(txn_id);
     enc.act_as = Some(delegated.clone());
-    let mem = h.client().encode(&enc).await?.memory_id;
-    h.client().txn_commit(&TxnCommitRequest { txn_id }).await?;
+    let mem = h
+        .client()
+        .encode(&enc, &CallOptions::default())
+        .await?
+        .value
+        .memory_id;
+    h.client()
+        .txn_commit(&TxnCommitRequest { txn_id }, &CallOptions::default())
+        .await?;
 
     // The delegated identity must see the committed memory. The commit is
     // durable but does not block for post-commit derivation, so poll briefly.

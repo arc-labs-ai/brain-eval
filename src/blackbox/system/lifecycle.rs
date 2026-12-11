@@ -1,6 +1,6 @@
 //! A memory's life: written, retrievable, and unreachable once forgotten.
 
-use brain_db_sdk::{EncodeBuilder, ForgetBuilder};
+use brain_db_sdk::{CallOptions, EncodeBuilder, ForgetBuilder};
 
 use super::support::any_text_contains;
 use super::ScenarioOutcome;
@@ -25,8 +25,12 @@ async fn run_forget(server: &ServerHandle) -> Result<ScenarioOutcome, HarnessErr
 
     let enc = h
         .client()
-        .encode(&EncodeBuilder::new(text.as_str()).wait_derived().build())
-        .await?;
+        .encode(
+            &EncodeBuilder::new(text.as_str()).wait_derived().build(),
+            &CallOptions::default(),
+        )
+        .await?
+        .value;
 
     let before = h.recall(&marker, 10).await?;
     if !any_text_contains(&before.memories, &marker) {
@@ -38,7 +42,10 @@ async fn run_forget(server: &ServerHandle) -> Result<ScenarioOutcome, HarnessErr
     }
 
     h.client()
-        .forget(&ForgetBuilder::new(enc.memory_id).hard().build())
+        .forget(
+            &ForgetBuilder::new(enc.memory_id).hard().build(),
+            &CallOptions::default(),
+        )
         .await?;
 
     let after = h.recall(&marker, 10).await?;

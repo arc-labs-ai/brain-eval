@@ -1,22 +1,14 @@
 //! Settlement proved from the server's own stage-completion events, for the
 //! exact writes a run made.
 //!
-//! An ENCODE acknowledgement carries `pending_stages`: the background stages
-//! still outstanding for THAT write. A `StageCompleted` event on SUBSCRIBE
-//! names the `memory_id` whose stage finished. So this evidence answers one
-//! question exactly — did the stages these writes declared finish? — and it
-//! cannot answer any other.
-//!
-//! What falls outside it is work no write asked for. The HyPE refresh sweep
-//! revisits already-encoded memories round-robin and regenerates their
-//! question vectors when the typed-graph neighbourhood changes, including
-//! memories whose declared stages completed long ago: the sweep publishes no
-//! completion event, so the event stream is silent about it even while it
-//! changes what a read returns. Three read-only runs over one "static" 419-memory
-//! corpus drifted 0.6281 → 0.6482 → 0.6734 with the event stream healthy
-//! throughout. That gap is why
-//! [`DRAIN_HYPE_QUIET_POLLS`](super::DRAIN_HYPE_QUIET_POLLS) still gates
-//! every settled verdict, this one included.
+//! The ledger reconciles ENCODE's `pending_stages` with SUBSCRIBE's
+//! `StageCompleted` events by memory ID. The evidence answers only whether
+//! the stages these writes declared finished. Work no write declared is
+//! outside the ledger's scope.
+
+use brain_db_sdk::wire::types::StageKind;
+
+use crate::client::harness::MemoryWriteLifecycle;
 
 /// What a run's writes declared outstanding at ENCODE, and how much of that
 /// the subscription stream reported complete.
@@ -39,6 +31,10 @@ pub struct DeclaredStageLedger {
     pub declared: u64,
     /// Declared stages for which no completion event ever arrived.
     pub unreported: u64,
+    unreported_auto_edge: u64,
+    unreported_temporal_edge: u64,
+    unreported_extractor: u64,
+    unreported_other: u64,
     /// Whether the completion stream was dropped, or ended with stages still
     /// outstanding. Set means the absences counted above may be events that
     /// were missed rather than work that never finished — which is the same
@@ -47,16 +43,58 @@ pub struct DeclaredStageLedger {
 }
 
 impl DeclaredStageLedger {
-    /// Account for one write: how many background stages its ENCODE declared
-    /// outstanding, and how many of those never reported a completion.
-    pub fn record_write(&mut self, declared: usize, unreported: usize) {
+    /// Summarize declarations and observed completions for the supplied writes.
+    pub fn from_lifecycles(
+        lifecycles: &[MemoryWriteLifecycle],
+        observation_incomplete: bool,
+    ) -> Self {
+        let mut ledger = Self {
+            observation_incomplete,
+            ..Self::default()
+        };
+        for lifecycle in lifecycles {
+            ledger.record_lifecycle(lifecycle);
+        }
+        ledger
+    }
+
+    /// Account for one write and its still-unreported stage kinds.
+    fn record_lifecycle(&mut self, lifecycle: &MemoryWriteLifecycle) {
+        self.record_declarations(lifecycle.pending_stages.len());
+        for stage in lifecycle.unobserved_pending_stages() {
+            self.unreported = self.unreported.saturating_add(1);
+            #[allow(unreachable_patterns)]
+            let count = match stage {
+                StageKind::AutoEdge => &mut self.unreported_auto_edge,
+                StageKind::TemporalEdge => &mut self.unreported_temporal_edge,
+                StageKind::Extractor => &mut self.unreported_extractor,
+                _ => &mut self.unreported_other,
+            };
+            *count = count.saturating_add(1);
+        }
+    }
+
+    fn record_declarations(&mut self, declared: usize) {
         self.writes = self.writes.saturating_add(1);
-        self.declared = self
-            .declared
-            .saturating_add(u64::try_from(declared).unwrap_or(u64::MAX));
-        self.unreported = self
-            .unreported
-            .saturating_add(u64::try_from(unreported).unwrap_or(u64::MAX));
+        self.declared = self.declared.saturating_add(declared as u64);
+    }
+
+    /// Account for fixture counts without attributing them to a known kind.
+    #[cfg(test)]
+    pub fn record_write(&mut self, declared: usize, unreported: usize) {
+        self.record_declarations(declared);
+        self.unreported = self.unreported.saturating_add(unreported as u64);
+        self.unreported_other = self.unreported_other.saturating_add(unreported as u64);
+    }
+
+    /// Counts for auto edge, temporal edge, extractor, and other, in that order.
+    pub fn unreported_by_kind(&self) -> (u64, u64, u64, u64) {
+        (
+            self.unreported_auto_edge,
+            self.unreported_temporal_edge,
+            self.unreported_extractor,
+            self.unreported_other,
+        )
     }
 
     /// Record that the completion stream was unavailable or ended before the
@@ -70,6 +108,16 @@ impl DeclaredStageLedger {
         self.writes = self.writes.saturating_add(other.writes);
         self.declared = self.declared.saturating_add(other.declared);
         self.unreported = self.unreported.saturating_add(other.unreported);
+        self.unreported_auto_edge = self
+            .unreported_auto_edge
+            .saturating_add(other.unreported_auto_edge);
+        self.unreported_temporal_edge = self
+            .unreported_temporal_edge
+            .saturating_add(other.unreported_temporal_edge);
+        self.unreported_extractor = self
+            .unreported_extractor
+            .saturating_add(other.unreported_extractor);
+        self.unreported_other = self.unreported_other.saturating_add(other.unreported_other);
         self.observation_incomplete |= other.observation_incomplete;
     }
 

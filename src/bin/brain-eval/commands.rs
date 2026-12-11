@@ -21,7 +21,7 @@ use brain_eval::blackbox::namespace_wide::run_namespace_wide;
 use brain_eval::blackbox::scale::{prepare_reclaim_corpus, run_reclaim_latency};
 use brain_eval::blackbox::soak::{run_soak, SoakConfig};
 use brain_eval::client::server::finish_probe;
-use brain_eval::client::{admin::AdminClient, auth::KeyMinter, ServerHandle};
+use brain_eval::client::{admin::AdminClient, auth::KeyMinter, new_id, ServerHandle};
 
 use crate::args::{resolve_endpoint, ReclaimLatencyArgs, ReclaimMode};
 use crate::console::print_metrics;
@@ -136,10 +136,6 @@ pub async fn probe_cmd(benchmark: Option<&str>, external_endpoint: Option<Socket
         }
         None => {
             println!("brain-eval :: booting brain:latest in Docker (--self-boot)…");
-            // Default arena (256MiB) is ample — even a 400-turn conversation
-            // plus HyPE question vectors uses <10MB of arena. Keeping it small
-            // leaves headroom for the embed + GLiNER models under Docker
-            // Desktop's memory ceiling.
             let opts = DockerServerOpts::default();
             // The image publishes its metrics plane (9091) at 19091 on the host.
             let metrics: SocketAddr = "127.0.0.1:19091"
@@ -459,7 +455,7 @@ pub async fn reclaim_latency_cmd(args: &[String]) -> ExitCode {
     let minter = KeyMinter::from_external_env(endpoint);
     let space = match options.mode() {
         ReclaimMode::Prepare { memories, spaces } => {
-            let space = uuid::Uuid::from_bytes(brain_db_sdk::new_id());
+            let space = uuid::Uuid::from_bytes(new_id());
             if let Err(error) =
                 writeln!(io::stdout(), "recall space {space}").and_then(|()| io::stdout().flush())
             {

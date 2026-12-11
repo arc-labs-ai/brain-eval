@@ -5,9 +5,9 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use brain_db_sdk::wire::types::{
     MemoryListDirWire, MemoryListRequest, MemoryListSortWire, MemoryListTimeAxisWire,
-    RecallCandidateKind, RecallTraceRetrieverStatus, RetrieverNameWire, WireUuid,
+    RecallCandidateKind, RecallTrace, RecallTraceRetrieverStatus, RetrieverNameWire, WireUuid,
 };
-use brain_db_sdk::RecallBuilder;
+use brain_db_sdk::{CallOptions, RecallBuilder};
 
 use crate::bench::lanes::gold::{
     identify_conversation, load_conversations, resolve_gold, GoldQuestion, GoldSet,
@@ -217,7 +217,11 @@ pub async fn memories_by_text(
             text_contains: String::new(),
             act_as: None,
         };
-        let frames = harness.client().memory_list_frames(&request).await?;
+        let frames = harness
+            .client()
+            .memory_list_frames(&request, &CallOptions::default())
+            .await?
+            .value;
         for frame in &frames {
             for item in &frame.items {
                 let ids = result.entry(item.text.clone()).or_default();
@@ -283,14 +287,15 @@ pub async fn run_lanes(
                 .build();
             let frames = harness
                 .client()
-                .recall_frames(&request)
+                .recall_frames(&request, &CallOptions::default())
                 .await
-                .map_err(|e| e.to_string())?;
+                .map_err(|e| e.to_string())?
+                .value;
             let returned = frames
                 .iter()
                 .flat_map(|frame| frame.memories.iter().map(|memory| memory.memory_id))
                 .collect::<Vec<_>>();
-            let Some(trace) = frames.last().and_then(|frame| frame.trace.as_ref()) else {
+            let Some(trace) = frames.last().and_then(|frame| frame.trace.as_deref()) else {
                 return Err(format!(
                     "question {}: engine returned no trace, so no lane can be attributed",
                     question.question_id
@@ -437,10 +442,7 @@ fn candidate_kind_name(kind: RecallCandidateKind) -> &'static str {
     }
 }
 
-fn dropped_gold(
-    trace: &brain_db_sdk::wire::types::RecallTrace,
-    gold: &BTreeSet<u128>,
-) -> BTreeMap<String, Vec<u128>> {
+fn dropped_gold(trace: &RecallTrace, gold: &BTreeSet<u128>) -> BTreeMap<String, Vec<u128>> {
     let fc = &trace.filter_chain;
     let raw: [(&str, Vec<u128>); 7] = [
         ("type", fc.dropped_by_type.to_vec()),

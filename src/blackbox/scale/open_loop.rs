@@ -8,7 +8,7 @@ use std::time::Duration;
 use brain_db_sdk::retry::{with_retry, RetryPolicy};
 use brain_db_sdk::wire::types::ErrorCodeWire;
 use brain_db_sdk::{
-    new_id, Auth, BrainClient, BrainError, ClientConfig, EncodeBuilder, ForgetBuilder,
+    Auth, BrainClient, BrainError, CallOptions, ClientConfig, EncodeBuilder, ForgetBuilder,
     RecallBuilder,
 };
 use futures::{future::try_join_all, stream::FuturesUnordered, StreamExt};
@@ -21,6 +21,7 @@ use super::LoadGenerator;
 use crate::client::admin::AdminClient;
 use crate::client::auth::{KeyMinter, MintError};
 use crate::client::metrics::{PrometheusMetrics, DEFAULT_METRICS_PORT};
+use crate::client::new_id;
 
 const RUN_NOW: &str = "/v1/workers/frame_reclaim/run-now";
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
@@ -28,6 +29,7 @@ const PREPARE_RETRY: RetryPolicy = RetryPolicy {
     max_attempts: 60,
     base_delay: Duration::from_millis(100),
     max_delay: Duration::from_secs(10),
+    max_total_wait: Duration::from_secs(590),
 };
 const SECOND: Duration = Duration::from_secs(1);
 const RSS_METRIC: &str = "process_memory_resident_bytes";
@@ -972,19 +974,29 @@ pub async fn prepare_reclaim_corpus(
         };
         let client = connect(endpoint, minter, space).await?;
         let prepared = async {
+            let client = &client;
             let mut forgotten = Vec::new();
             for (local_index, i) in (index..memories).step_by(spaces).enumerate() {
                 let request = EncodeBuilder::new(LoadGenerator::memory(i))
                     .wait_derived()
                     .build();
-                let response = with_retry(&PREPARE_RETRY, || client.encode(&request)).await?;
+                let response = with_retry(&PREPARE_RETRY, |options| {
+                    let request = &request;
+                    async move { client.encode(request, &options).await }
+                })
+                .await?
+                .value;
                 if local_index % 2 == 1 {
                     forgotten.push(response.memory_id);
                 }
             }
             for id in forgotten {
                 let request = ForgetBuilder::new(id).hard().build();
-                with_retry(&PREPARE_RETRY, || client.forget(&request)).await?;
+                with_retry(&PREPARE_RETRY, |options| {
+                    let request = &request;
+                    async move { client.forget(request, &options).await }
+                })
+                .await?;
             }
             Ok::<_, BrainError>(())
         }
@@ -1060,8 +1072,13 @@ pub async fn run_reclaim_latency(
                         .max_results(10)
                         .include_text(false)
                         .build();
-                    issue_with_admission_retry(|| async { recall.recall(&req).await.map(|_| ()) })
-                        .await
+                    issue_with_admission_retry(|| async {
+                        recall
+                            .recall(&req, &CallOptions::default())
+                            .await
+                            .map(|_| ())
+                    })
+                    .await
                 }
                 (Verb::Encode, Some(client)) => {
                     let text = format!(
@@ -1070,8 +1087,13 @@ pub async fn run_reclaim_latency(
                         LoadGenerator::memory(issue.sequence as usize)
                     );
                     let req = EncodeBuilder::new(text).build();
-                    issue_with_admission_retry(|| async { client.encode(&req).await.map(|_| ()) })
-                        .await
+                    issue_with_admission_retry(|| async {
+                        client
+                            .encode(&req, &CallOptions::default())
+                            .await
+                            .map(|_| ())
+                    })
+                    .await
                 }
                 (Verb::Encode, None) => (false, Err("encode stream has no client".into())),
             }

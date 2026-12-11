@@ -6,7 +6,7 @@ use brain_db_sdk::wire::types::{
     EntityCreateRequest, EntityResolveRequest, EvidenceRefWire, RelationCreateRequest,
     StatementCreateRequest, StatementKindWire, StatementObjectWire, StatementValueWire,
 };
-use brain_db_sdk::{new_id, BrainClient, BrainError, EncodeBuilder};
+use brain_db_sdk::{BrainClient, BrainError, CallOptions, EncodeBuilder};
 
 use super::ConcurrentConfig;
 use crate::blackbox::marker::{short_hex, unix_nanos_now};
@@ -185,7 +185,7 @@ pub async fn run_one(client: &BrainClient, plan: &WorkerPlan, seq: u64) -> Resul
         WorkerPlan::Encode => {
             let text = format!("tput encode {} {seq}", short_hex(client.space_id()));
             let req = EncodeBuilder::new(text.as_str()).build();
-            client.encode(&req).await?;
+            client.encode(&req, &CallOptions::default()).await?;
             Ok(())
         }
         WorkerPlan::Resolve(name) => {
@@ -194,10 +194,9 @@ pub async fn run_one(client: &BrainClient, plan: &WorkerPlan, seq: u64) -> Resul
                 resolution_context: String::new(),
                 entity_type_hint: PERSON_TYPE_ID,
                 allow_create: false,
-                request_id: new_id(),
                 act_as: None,
             };
-            client.resolve_entity(&req).await?;
+            client.resolve_entity(&req, &CallOptions::default()).await?;
             Ok(())
         }
         WorkerPlan::Statement(subject) => {
@@ -215,10 +214,11 @@ pub async fn run_one(client: &BrainClient, plan: &WorkerPlan, seq: u64) -> Resul
                 valid_to_unix_nanos: 0,
                 event_at_unix_nanos: 0,
                 schema_version: 0,
-                request_id: new_id(),
                 act_as: None,
             };
-            client.create_statement(&req).await?;
+            client
+                .create_statement(&req, &CallOptions::default())
+                .await?;
             Ok(())
         }
         WorkerPlan::Relation(from, to) => {
@@ -233,10 +233,11 @@ pub async fn run_one(client: &BrainClient, plan: &WorkerPlan, seq: u64) -> Resul
                 confidence: 0.9,
                 valid_from_unix_nanos: unix_nanos_now().saturating_add(seq),
                 valid_to_unix_nanos: 0,
-                request_id: new_id(),
                 act_as: None,
             };
-            client.create_relation(&req).await?;
+            client
+                .create_relation(&req, &CallOptions::default())
+                .await?;
             Ok(())
         }
     }
@@ -244,17 +245,18 @@ pub async fn run_one(client: &BrainClient, plan: &WorkerPlan, seq: u64) -> Resul
 
 /// Create a Person entity and return its id.
 async fn create_entity(client: &BrainClient, name: &str) -> Result<[u8; 16], BrainError> {
+    let req = EntityCreateRequest {
+        session_id: 0,
+        entity_type_id: PERSON_TYPE_ID,
+        canonical_name: name.to_string(),
+        aliases: Vec::new(),
+        attributes_blob: Vec::new(),
+        act_as: None,
+    };
     let resp = client
-        .create_entity(&EntityCreateRequest {
-            session_id: 0,
-            entity_type_id: PERSON_TYPE_ID,
-            canonical_name: name.to_string(),
-            aliases: Vec::new(),
-            attributes_blob: Vec::new(),
-            request_id: new_id(),
-            act_as: None,
-        })
-        .await?;
+        .create_entity(&req, &CallOptions::default())
+        .await?
+        .value;
     Ok(resp.entity_id)
 }
 

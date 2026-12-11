@@ -22,6 +22,7 @@ use std::time::Duration;
 
 use brain_eval::bench::core::outcome::AnswerKind;
 use brain_eval::client::harness::BrainEvalHarness;
+use brain_eval::client::new_id;
 use brain_eval::client::server::{DockerServerOpts, ServerHandle};
 use brain_eval::client::turn::TurnRecord;
 
@@ -52,13 +53,9 @@ async fn server_for(
 
 /// A harness bound to a fresh space on `server`.
 async fn harness_on(server: &ServerHandle) -> BrainEvalHarness {
-    BrainEvalHarness::connect_minted(
-        &server.key_minter(),
-        server.endpoint(),
-        brain_db_sdk::new_id(),
-    )
-    .await
-    .expect("connect to booted server")
+    BrainEvalHarness::connect_minted(&server.key_minter(), server.endpoint(), new_id())
+        .await
+        .expect("connect to booted server")
 }
 
 fn turns(lines: &[&str]) -> Vec<TurnRecord> {

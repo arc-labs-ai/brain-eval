@@ -22,7 +22,7 @@
 //! don't collide on persistent state.
 
 use brain_db_sdk::wire::types::{MemoryKindWire, RecallTraceFilterChain};
-use brain_db_sdk::{EncodeBuilder, RecallBuilder};
+use brain_db_sdk::{CallOptions, EncodeBuilder, RecallBuilder};
 
 use super::super::ScenarioOutcome;
 use crate::blackbox::marker::hex16;
@@ -72,9 +72,14 @@ async fn run(server: &ServerHandle) -> Result<ScenarioOutcome, HarnessError> {
         format!("{marker}: the staging database owner is the platform team"),
     ];
     for t in &texts {
-        h.client()
-            .encode(&EncodeBuilder::new(t.as_str()).wait_derived().build())
-            .await?;
+        let _ = h
+            .client()
+            .encode(
+                &EncodeBuilder::new(t.as_str()).wait_derived().build(),
+                &CallOptions::default(),
+            )
+            .await?
+            .value;
     }
 
     // --- TRACE as a gate --------------------------------------------------
@@ -83,7 +88,11 @@ async fn run(server: &ServerHandle) -> Result<ScenarioOutcome, HarnessError> {
         .include_text(true)
         .trace(true)
         .build();
-    let frames = h.client().recall_frames(&trace_req).await?;
+    let frames = h
+        .client()
+        .recall_frames(&trace_req, &CallOptions::default())
+        .await?
+        .value;
     let trace = frames.iter().rev().find_map(|f| f.trace.clone());
     let Some(trace) = trace else {
         h.close().await?;
@@ -125,7 +134,11 @@ async fn run(server: &ServerHandle) -> Result<ScenarioOutcome, HarnessError> {
         .include_text(true)
         .kinds(vec![MemoryKindWire::Episodic])
         .build();
-    let epi = h.client().recall(&epi_req).await?;
+    let epi = h
+        .client()
+        .recall(&epi_req, &CallOptions::default())
+        .await?
+        .value;
     if let Some(bad) = epi
         .memories
         .iter()
@@ -156,8 +169,10 @@ async fn run(server: &ServerHandle) -> Result<ScenarioOutcome, HarnessError> {
                 .max_results(10)
                 .confidence_threshold(0.0)
                 .build(),
+            &CallOptions::default(),
         )
-        .await?;
+        .await?
+        .value;
     let high_conf = h
         .client()
         .recall(
@@ -165,8 +180,10 @@ async fn run(server: &ServerHandle) -> Result<ScenarioOutcome, HarnessError> {
                 .max_results(10)
                 .confidence_threshold(0.95)
                 .build(),
+            &CallOptions::default(),
         )
-        .await?;
+        .await?
+        .value;
     if high_conf.memories.len() > base_conf.memories.len() {
         h.close().await?;
         return Ok(ScenarioOutcome::fail(

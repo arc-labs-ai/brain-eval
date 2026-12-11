@@ -101,6 +101,7 @@ mod tests {
             .per_dimension
             .extend(dimension("single_hop", Some(0.8), 8, 0, 2));
         metrics.retrieval = Some(RetrievalStats {
+            scoring: crate::bench::score::retrieval::RetrievalScoring::EvidenceTurns,
             recall_at_1: 0.0653,
             recall_at_5: 0.1055,
             recall_at_10: 0.1457,
@@ -167,10 +168,12 @@ mod stability_presentation_tests {
     use crate::bench::capability::Capability;
     use crate::bench::config::RepeatScope;
     use crate::bench::report::format::Reporter;
+    use crate::bench::report::run_report::DrainBarrierStats;
     use crate::bench::report::shape::{BenchmarkMeta, BenchmarkReport, CompetitorRow};
     use crate::bench::report::stability::UNGATED_FIGURES;
     use crate::bench::score::metrics::{compute_full_metrics, CapabilityCoverage};
     use crate::bench::score::stats::{metric_stability, ConfidenceInterval, StabilityReport};
+    use crate::client::drain::DrainVerdict;
 
     /// `label` must be unique per test, as in `write_path_caveat_tests`: these
     /// run in parallel in one process and a shared path lets one test read
@@ -233,6 +236,12 @@ mod stability_presentation_tests {
             .repetition_fixture(RepeatScope::Full, 5);
         BenchmarkReport::build(meta, metrics, Vec::new(), Vec::new(), Vec::new())
             .expect("raw fixture assembly")
+            .with_drain(Some(DrainBarrierStats {
+                flushed: true,
+                verdict: Some(DrainVerdict::QueuesEmpty),
+                ..DrainBarrierStats::default()
+            }))
+            .expect("raw fixture drain")
             .with_stability_fixture(stability())
     }
 
@@ -829,14 +838,13 @@ brain_extractor_items_written_total{item_kind="relation"} 0
         );
     }
 
-    /// The six verdicts are six different things to go and fix, and the line
-    /// has to carry which one — a reader handed only "not proven settled"
+    /// Each unsettled verdict is a different thing to go and fix, and the
+    /// line has to carry which one — a reader handed only "not proven settled"
     /// goes looking at the extractor whatever actually happened.
     #[test]
     fn every_unsettled_verdict_names_itself_in_the_summary() {
         for (label, verdict) in [
             ("queues", DrainVerdict::QueuesNotEmpty),
-            ("hype", DrainVerdict::HypeStillRefreshing),
             ("counters", DrainVerdict::CountersStillMoving),
             ("gauge", DrainVerdict::GaugeLost),
             ("unscraped", DrainVerdict::NeverScraped),
@@ -914,9 +922,8 @@ brain_extractor_items_written_total{item_kind="relation"} 0
         );
     }
 
-    /// The publication bar is task completeness AND a settled write path. A
-    /// run whose reads raced extraction was publishable — and directly
-    /// comparable to a settled one — on task completeness alone.
+    /// The publication bar requires task completeness and a settled write
+    /// path. An ingesting run needs a recorded settled drain to qualify.
     #[test]
     fn an_unflushed_drain_fails_the_publication_bar() {
         let mut report = sample_report();
@@ -924,9 +931,16 @@ brain_extractor_items_written_total{item_kind="relation"} 0
         report = report
             .with_task_completeness(task_evidence)
             .expect("raw fixture assembly");
+        report = report
+            .with_drain(Some(DrainBarrierStats {
+                flushed: true,
+                verdict: Some(DrainVerdict::QueuesEmpty),
+                ..DrainBarrierStats::default()
+            }))
+            .expect("raw fixture assembly");
         assert!(
             report.meets_publication_bar(),
-            "a complete run with no drain recorded clears the bar"
+            "a complete run with a settled drain clears the bar"
         );
         let observed_write_path = Some(DrainBarrierStats {
             extractor_items_written: Some(5315),
@@ -940,8 +954,12 @@ brain_extractor_items_written_total{item_kind="relation"} 0
         assert!(!report.meets_publication_bar());
         let text = render(&report, "bar");
         assert!(text.contains("publication_bar=false"), "{text}");
+        let cause = format!(
+            "write path not settled: {}",
+            DrainVerdict::QueuesNotEmpty.as_str()
+        );
         assert!(
-            text.contains("the write path was never proven settled"),
+            text.contains(&cause),
             "the line must name which half of the bar failed: {text}"
         );
     }

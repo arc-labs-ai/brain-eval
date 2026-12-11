@@ -6,13 +6,14 @@ use std::iter::once;
 use serde::{Deserialize, Serialize};
 
 use crate::bench::config::{EvalArm, RepeatScope};
-use crate::bench::report::run_report::DrainBarrierStats;
 use crate::bench::report::stability::build_stability_from_metrics;
 use crate::bench::score::metrics::{EvalMetrics, SignalMetric};
 use crate::bench::score::stats::StabilityReport;
 use crate::client::drain::DrainVerdict;
 
-use super::comparability::{protocol_blockers, repeated_protocol_inputs, ProtocolBlockReason};
+use super::comparability::{
+    protocol_blockers, repeated_protocol_inputs, IngestSettlement, ProtocolBlockReason,
+};
 use super::{BenchmarkMeta, BenchmarkReport};
 
 /// Accumulates one full report and the observations needed for repeatability.
@@ -46,10 +47,11 @@ impl BenchmarkSeries {
             self.first = Some(report);
         } else {
             let flags = RepetitionFlags::from_report(&report);
+            let settlement = report.ingest_settlement();
             self.later.push(RepetitionSample {
                 meta: report.meta,
                 metrics: report.metrics,
-                drain: report.drain,
+                settlement,
                 flags,
             });
         }
@@ -85,7 +87,7 @@ impl BenchmarkSeries {
 struct RepetitionSample {
     meta: BenchmarkMeta,
     metrics: EvalMetrics,
-    drain: Option<DrainBarrierStats>,
+    settlement: IngestSettlement,
     flags: RepetitionFlags,
 }
 
@@ -94,7 +96,7 @@ impl RepetitionSample {
         RunObservation {
             meta: &self.meta,
             metrics: &self.metrics,
-            drain: self.drain.as_ref(),
+            settlement: self.settlement,
             flags: self.flags,
         }
     }
@@ -104,7 +106,7 @@ impl RepetitionSample {
 struct RunObservation<'a> {
     meta: &'a BenchmarkMeta,
     metrics: &'a EvalMetrics,
-    drain: Option<&'a DrainBarrierStats>,
+    settlement: IngestSettlement,
     flags: RepetitionFlags,
 }
 
@@ -113,7 +115,7 @@ impl<'a> RunObservation<'a> {
         Self {
             meta: &report.meta,
             metrics: &report.metrics,
-            drain: report.drain.as_ref(),
+            settlement: report.ingest_settlement(),
             flags: RepetitionFlags::from_report(report),
         }
     }
@@ -223,15 +225,6 @@ pub enum RepetitionBlockReason {
         /// Original ingest failure detail, when recorded.
         cause: Option<String>,
     },
-    /// Fresh memories lack successful HyPE derivation.
-    IncompleteDerivation {
-        /// Memories with an explicitly failed derivation.
-        failed: usize,
-        /// Memories whose successful derivation was never observed.
-        unobserved: usize,
-        /// Live timeouts recorded separately from blocking incomplete work.
-        timed_out: usize,
-    },
     /// Recorded observations do not prove task completeness.
     UnknownCompleteness,
     /// The write path was not observed settled.
@@ -268,19 +261,29 @@ impl std::fmt::Display for RepetitionBlockReason {
             Self::FailedTasks { count } => write!(f, "{count} failed task(s)"),
             Self::MissingTasks { count } => write!(f, "{count} missing task(s)"),
             Self::DuplicatedTasks { count } => write!(f, "{count} duplicated task(s)"),
-            Self::FailedIngest { conversations, cause } => {
+            Self::FailedIngest {
+                conversations,
+                cause,
+            } => {
                 write!(f, "{conversations} conversation(s) failed ingest")?;
-                if let Some(cause) = cause { write!(f, ": {cause}")?; }
+                if let Some(cause) = cause {
+                    write!(f, ": {cause}")?;
+                }
                 Ok(())
             }
-            Self::IncompleteDerivation { failed, unobserved, timed_out } => write!(f,
-                "incomplete HyPE derivation: {failed} failed, {unobserved} unobserved ({timed_out} live timeouts recorded separately)"),
             Self::UnknownCompleteness => f.write_str("task completeness not proven"),
-            Self::UnsettledDrain { verdict } => write!(f, "write path not settled: {}",
-                verdict.map_or("verdict not recorded", DrainVerdict::as_str)),
+            Self::UnsettledDrain { verdict } => write!(
+                f,
+                "write path not settled: {}",
+                verdict.map_or("verdict not recorded", DrainVerdict::as_str)
+            ),
             Self::Protocol { reason } => f.write_str(reason.description()),
-            Self::UnobservedQuestionSelection => f.write_str("selected question population was not observed"),
-            Self::IncompleteQuestionPopulation => f.write_str("result question population is incomplete or inconsistent"),
+            Self::UnobservedQuestionSelection => {
+                f.write_str("selected question population was not observed")
+            }
+            Self::IncompleteQuestionPopulation => {
+                f.write_str("result question population is incomplete or inconsistent")
+            }
             Self::UnobservedBuild => f.write_str("server build was not observed"),
             Self::MissingSignal { .. } => f.write_str("declared measured signal missing"),
             Self::NonfiniteSignal { .. } => f.write_str("declared measured signal nonfinite"),
@@ -330,10 +333,13 @@ impl RepetitionEvidence {
     }
     /// True only when every contributing run satisfies the comparison protocol.
     pub fn protocol_permits_comparison(&self) -> bool {
-        !self
-            .blockers
-            .iter()
-            .any(|b| matches!(b.reason, RepetitionBlockReason::Protocol { .. }))
+        !self.blockers.iter().any(|b| {
+            matches!(
+                b.reason,
+                RepetitionBlockReason::Protocol { .. }
+                    | RepetitionBlockReason::UnsettledDrain { .. }
+            )
+        })
     }
     /// Domain refusal narrative shared by every report representation.
     pub fn refusal(&self) -> Option<String> {
@@ -389,41 +395,16 @@ impl RepetitionEvidence {
                     cause: task.ingest_failure_cause.clone(),
                 });
             }
-            if task.incomplete_derivation > 0
-                || task.incomplete_derivation_failed > 0
-                || task.incomplete_derivation_unobserved > 0
-            {
-                push(RepetitionBlockReason::IncompleteDerivation {
-                    failed: task.incomplete_derivation_failed,
-                    unobserved: task.incomplete_derivation_unobserved,
-                    timed_out: task.incomplete_derivation_timed_out,
-                });
-            }
-            if match super::DerivationObservations::new(
-                task.incomplete_derivation_failed,
-                task.incomplete_derivation_timed_out,
-                task.incomplete_derivation_unobserved,
-            ) {
-                Ok(observations) => observations.incomplete_count() != task.incomplete_derivation,
-                Err(_) => true,
-            } {
-                push(RepetitionBlockReason::UnknownCompleteness);
-            }
             if !task.meets_publication_bar
                 && task.failed == 0
                 && task.missing == 0
                 && task.duplicated == 0
                 && task.ingest_failed_conversations == 0
-                && task.incomplete_derivation == 0
             {
                 push(RepetitionBlockReason::UnknownCompleteness);
             }
-            if let Some(drain) = report.drain {
-                if !drain.flushed {
-                    push(RepetitionBlockReason::UnsettledDrain {
-                        verdict: drain.verdict,
-                    });
-                }
+            if let Some(reason) = report.settlement.blocker() {
+                push(reason);
             }
             for reason in
                 protocol_blockers(repeated_protocol_inputs(report.meta, repetitions, scope))
@@ -659,6 +640,15 @@ fn identity_mismatch(a: &BenchmarkMeta, b: &BenchmarkMeta) -> Option<&'static st
 }
 
 #[cfg(test)]
+pub fn settled_drain_fixture() -> crate::client::drain::DrainBarrierStats {
+    crate::client::drain::DrainBarrierStats {
+        flushed: true,
+        verdict: Some(DrainVerdict::QueuesEmpty),
+        ..Default::default()
+    }
+}
+
+#[cfg(test)]
 pub fn test_report() -> BenchmarkReport {
     test_report_with_signal(Some(true))
 }
@@ -727,18 +717,19 @@ fn test_report_with_judge_temperature(
         Vec::new(),
     )
     .expect("raw fixture assembly")
+    .with_drain(Some(settled_drain_fixture()))
+    .expect("raw fixture drain")
 }
 
 /// A measured three-run fixture whose middle ingest failed.
 #[cfg(test)]
 pub fn blocked_test_report() -> BenchmarkReport {
-    use super::{DerivationObservations, IngestObservations, TaskCompleteness};
+    use super::{IngestObservations, TaskCompleteness};
     let failed = test_report()
         .with_task_completeness(TaskCompleteness::from_observations(
             &[],
             &[],
             IngestObservations::new(1, Some("middle failed".to_owned())),
-            DerivationObservations::default(),
         ))
         .expect("raw failed-ingest fixture");
     BenchmarkReport::from_repetitions(
@@ -751,7 +742,7 @@ pub fn blocked_test_report() -> BenchmarkReport {
 
 #[cfg(test)]
 mod tests {
-    use super::super::{DerivationObservations, IngestObservations, TaskCompleteness};
+    use super::super::{IngestObservations, TaskCompleteness};
     use super::*;
     use crate::bench::report::build_stability_report;
 
@@ -799,7 +790,6 @@ mod tests {
                 &[],
                 &[],
                 IngestObservations::new(1, Some("fixture ingest refused".to_owned())),
-                DerivationObservations::default(),
             ))
             .expect("raw fixture assembly");
         assert!(validate(
@@ -876,7 +866,7 @@ mod tests {
 
 #[cfg(test)]
 mod observed_build_tests {
-    use super::super::{DerivationObservations, IngestObservations, TaskCompleteness};
+    use super::super::{IngestObservations, TaskCompleteness};
     use super::*;
 
     fn raw(build: Option<&str>, failed: bool) -> BenchmarkReport {
@@ -888,7 +878,6 @@ mod observed_build_tests {
                 usize::from(failed),
                 failed.then(|| "connect to space failed".to_owned()),
             ),
-            DerivationObservations::default(),
         );
         let meta = BenchmarkMeta::new("fixture", "Fixture", "", "llm:fixture", 1)
             .repetition_fixture(RepeatScope::Full, 1)
@@ -903,6 +892,8 @@ mod observed_build_tests {
             report.per_question,
             report.arms,
         )
+        .unwrap()
+        .with_drain(report.drain)
         .unwrap()
     }
 
@@ -994,7 +985,7 @@ mod observed_build_tests {
 
 #[cfg(test)]
 mod selected_population_tests {
-    use super::super::{DerivationObservations, IngestObservations, TaskCompleteness};
+    use super::super::{IngestObservations, TaskCompleteness};
     use super::*;
     use crate::bench::core::outcome::QuestionResult;
     use crate::bench::score::metrics::compute_full_metrics;
@@ -1016,7 +1007,6 @@ mod selected_population_tests {
                 usize::from(failed),
                 failed.then(|| "original ingest cause".to_owned()),
             ),
-            DerivationObservations::default(),
         );
         let meta = BenchmarkMeta::new("fixture", "Fixture", "", "llm:fixture", selected.len())
             .repetition_fixture(RepeatScope::Full, 1)
@@ -1031,6 +1021,8 @@ mod selected_population_tests {
             results,
             Vec::new(),
         )
+        .unwrap()
+        .with_drain(Some(settled_drain_fixture()))
         .unwrap()
     }
 
@@ -1157,6 +1149,8 @@ mod headline_population_tests {
             report.per_question,
             arms,
         )
+        .unwrap()
+        .with_drain(report.drain)
         .unwrap()
     }
 

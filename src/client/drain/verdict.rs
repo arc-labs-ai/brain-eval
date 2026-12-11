@@ -17,15 +17,10 @@ use super::gauges::busy_label;
 /// why the two counters are optional rather than zero-initialised.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct DrainBarrierStats {
-    /// `brain_extractor_items_written_total` at the plateau (all item
-    /// kinds). For resolved metrics, `None` denotes an absent or invalid counter.
-    ///
-    /// All kinds: this is the whole metric family, while
-    /// `ExtractionHealth` filters on `item_kind=` and reports three of them.
-    /// The family also carries `Mention` and `HyPe`, which is why the two
-    /// read 5315 against 675 entity + statement + relation rows on the same
-    /// LoCoMo run in `reports/conv26-final`. They are not comparable
-    /// figures, however adjacent a report prints them.
+    /// The entire `brain_extractor_items_written_total` family at the plateau.
+    /// `ExtractionHealth` filters by `item_kind`, so its figures describe
+    /// different populations. For resolved metrics, `None` denotes an absent
+    /// or invalid counter.
     pub extractor_items_written: Option<u64>,
     /// `brain_statement_embed_rows_embedded_total` at the plateau.
     ///
@@ -86,31 +81,6 @@ pub const DRAIN_MAX_WAIT: Duration = Duration::from_secs(600);
 /// reached on a server that publishes no queue-depth gauge.
 pub const DRAIN_PLATEAU_WINDOW: Duration = Duration::from_secs(60);
 
-/// Consecutive polls with no HyPE write required before a settled verdict.
-///
-/// An empty worker queue is not quiescence. The extractor's
-/// `run_hype_refresh_sweep` revisits already-encoded memories round-robin
-/// on its one-second cycle and regenerates a memory's question vectors
-/// whenever its neighbourhood changed — tombstoning the old points and
-/// inserting new ones, inside a cycle that leaves no queue depth behind.
-/// The semantic lane scores a memory as `max(direct cosine, best HyPE
-/// cosine)`, so a regenerated question moves a memory's score and its lane
-/// membership: three read-only runs over one "static" LoCoMo corpus drifted
-/// monotonically, 0.6281 → 0.6482 → 0.6734, with 74 cases of the same
-/// memory and question reporting a different cosine.
-///
-/// brain's own metric documentation records the contract this restores —
-/// HyPE writes were folded into `items_written_total` *so that* this
-/// barrier, which then watched that counter plateau, would also wait for
-/// HyPE. Switching the barrier to queue depth silently dropped it.
-///
-/// Forty polls is 10 s at [`DRAIN_INTERVAL`], ten of the sweep's cycles. It
-/// is a bound, not a proof: a full round-robin pass is not observable from
-/// outside, so what would settle this exactly is a server-side counter of
-/// completed sweep passes (or a gauge for "the last full pass regenerated
-/// nothing"), which the server does not expose today.
-pub const DRAIN_HYPE_QUIET_POLLS: u32 = 40;
-
 /// The timing envelope of one wait.
 ///
 /// Separate from the constants so a test can exercise the give-up paths
@@ -129,9 +99,6 @@ pub struct DrainLimits {
     pub max_wait: Duration,
     /// How long counters must not move for the no-gauge fallback to accept.
     pub plateau_window: Duration,
-    /// Consecutive polls without a HyPE write required before settling —
-    /// see [`DRAIN_HYPE_QUIET_POLLS`].
-    pub hype_quiet_polls: u32,
 }
 
 impl DrainLimits {
@@ -142,7 +109,6 @@ impl DrainLimits {
         min_wait: DRAIN_MIN_WAIT,
         max_wait: DRAIN_MAX_WAIT,
         plateau_window: DRAIN_PLATEAU_WINDOW,
-        hype_quiet_polls: DRAIN_HYPE_QUIET_POLLS,
     };
 }
 
@@ -170,24 +136,11 @@ impl Default for DrainLimits {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum DrainVerdict {
-    /// Proved: every background stage that every write in this run declared
-    /// outstanding at ENCODE reported a completion on SUBSCRIBE, matched by
-    /// the `memory_id` of the write that declared it, and no HyPE question
-    /// vector was written for [`DrainLimits::hype_quiet_polls`].
-    ///
-    /// This proves the declared work for THOSE writes finished. It does not
-    /// prove the server is idle, and it says nothing about work no write
-    /// declared — the HyPE refresh sweep in particular, which is bounded
-    /// here only by the same quiescence window every other settled verdict
-    /// uses ([`DRAIN_HYPE_QUIET_POLLS`]: a bound, not a proof).
-    ///
-    /// Reached without consulting the queue-depth gauge, so a server-wide
-    /// queue that still holds work no write in this run declared does not
-    /// refuse it.
+    /// Proved: each stage this run's writes declared at ENCODE reported a
+    /// completion on SUBSCRIBE, matched by memory ID.
     StagesCompleted,
     /// Proved: every write-path worker reported an empty queue for
-    /// [`DrainLimits::stable_polls`] consecutive polls, and no HyPE
-    /// question vector was written for [`DrainLimits::hype_quiet_polls`].
+    /// [`DrainLimits::stable_polls`] consecutive polls.
     QueuesEmpty,
     /// Inferred: the server published no queue-depth gauge (or stopped
     /// publishing one), and the progress counters did not move for
@@ -201,11 +154,6 @@ pub enum DrainVerdict {
     /// completion stream had ended before the declared stages could be
     /// reconciled.
     ///
-    /// This is the settlement the barrier used to claim. A quiet server with
-    /// an unreported declared stage is that work having been dropped rather
-    /// than done, so the run's reads were taken over a graph that was never
-    /// finished being built.
-    ///
     /// Replaces [`Self::QueuesEmpty`] or [`Self::CounterPlateau`] only. It
     /// never displaces a give-up, which names something the ledger cannot.
     StagesUnreported,
@@ -215,11 +163,8 @@ pub enum DrainVerdict {
     /// cap. The honest reading of a run that continues past this is that its
     /// reads raced extraction.
     QueuesNotEmpty,
-    /// Gave up: the queues were empty but the HyPE refresh sweep was still
-    /// regenerating question vectors at the cap. The corpus was not static,
-    /// so a read taken here and a read taken later are not measurements of
-    /// the same store — see [`DRAIN_HYPE_QUIET_POLLS`].
-    HypeStillRefreshing,
+    /// Gave up: the published queue-depth gauge omitted an expected worker.
+    ExpectedWorkerMissing,
     /// Gave up: no gauge was ever published and the counters were still
     /// moving at the cap — the pipeline was demonstrably still working.
     CountersStillMoving,
@@ -260,8 +205,7 @@ impl DrainVerdict {
     pub const fn as_str(self) -> &'static str {
         match self {
             Self::StagesCompleted => {
-                "every background stage this run's writes declared reported a completion, \
-                 and the HyPE refresh sweep wrote nothing for the quiescence window"
+                "every background stage this run's writes declared reported a completion"
             }
             Self::StagesUnreported => {
                 "the server went quiet while a background stage this run's writes declared \
@@ -275,9 +219,8 @@ impl DrainVerdict {
             Self::QueuesEmpty => "every write-path queue was empty",
             Self::CounterPlateau => "the progress counters stopped moving (no queue-depth gauge)",
             Self::QueuesNotEmpty => "the write-path queues still held work",
-            Self::HypeStillRefreshing => {
-                "the queues were empty but the HyPE refresh sweep was still regenerating \
-                 question vectors, so the corpus was still changing under the read path"
+            Self::ExpectedWorkerMissing => {
+                "the queue-depth gauge was published without a write-path worker this barrier waits on"
             }
             Self::CountersStillMoving => "the progress counters were still moving",
             Self::GaugeLost => "the queue-depth gauge stopped being published mid-wait",
@@ -306,11 +249,6 @@ pub struct DrainOutcome {
     /// The workers that still had work queued at the final observation.
     /// Empty when the queues were empty or the gauge was unreadable.
     pub busy_workers: Vec<(&'static str, f64)>,
-    /// `brain_extractor_items_written_total{item_kind="hype"}` at the final
-    /// observation. Recorded because a corpus whose question vectors are
-    /// still being regenerated is not the same corpus a later read sees,
-    /// and this is the only external evidence of that.
-    pub hype_written: u64,
 }
 
 impl DrainOutcome {
@@ -321,7 +259,6 @@ impl DrainOutcome {
         waited_ms: u64,
         pending_at_end: Option<f64>,
         busy_workers: Vec<(&'static str, f64)>,
-        hype_written: u64,
     ) -> Self {
         Self {
             stats: DrainBarrierStats {
@@ -334,7 +271,6 @@ impl DrainOutcome {
             waited_ms,
             pending_at_end,
             busy_workers,
-            hype_written,
         }
     }
 
@@ -346,7 +282,6 @@ impl DrainOutcome {
             waited.as_millis() as u64,
             None,
             Vec::new(),
-            0,
         )
     }
 

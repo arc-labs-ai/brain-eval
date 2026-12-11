@@ -41,10 +41,9 @@
 use std::net::SocketAddr;
 use std::time::Duration;
 
-use brain_db_sdk::new_id;
-
 use crate::client::auth::KeyMinter;
 use crate::client::harness::HarnessError;
+use crate::client::new_id;
 
 mod report;
 mod verbs;

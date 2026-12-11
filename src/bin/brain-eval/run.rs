@@ -142,9 +142,6 @@ fn verify_run(
     {
         return Err("the write pipeline did not settle; see the report".into());
     }
-    if completion.incomplete_derivation != 0 {
-        return Err("write derivation did not complete; see the report".into());
-    }
     if let Some(blocker) = completion.repetition_evidence().and_then(|evidence| {
         evidence
             .blockers()
@@ -172,7 +169,6 @@ fn execution_failed(reason: &RepetitionBlockReason, mode: ExecutionMode) -> bool
             | RepetitionBlockReason::MissingTasks { .. }
             | RepetitionBlockReason::DuplicatedTasks { .. }
             | RepetitionBlockReason::FailedIngest { .. }
-            | RepetitionBlockReason::IncompleteDerivation { .. }
     )
 }
 

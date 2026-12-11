@@ -7,10 +7,11 @@
 
 use std::time::Duration;
 
-use brain_db_sdk::EncodeBuilder;
+use brain_db_sdk::{CallOptions, EncodeBuilder};
 
 use super::{finish_volume_scenario, ScenarioOutcome, VolumeScenarioError};
 use crate::client::harness::BrainEvalHarness;
+use crate::client::new_id;
 use crate::client::server::{DockerServerOpts, ServerError, ServerHandle};
 
 /// Memories written before a restart must survive it (WAL replay), with no
@@ -47,7 +48,7 @@ async fn run_restart_recovery(
 
     // One space id, reused across the restart so the second connection
     // queries the same shard slice the first wrote to.
-    let space_id = brain_db_sdk::new_id();
+    let space_id = new_id();
     let marker = format!(
         "recovery-marker-{}",
         crate::blackbox::marker::hex16(space_id)
@@ -62,7 +63,7 @@ async fn run_restart_recovery(
             let text = format!("{marker}: durable fact number {i}");
             let req = EncodeBuilder::new(text.as_str()).build();
             h.client()
-                .encode(&req)
+                .encode(&req, &CallOptions::default())
                 .await
                 .map_err(|e| format!("encode #{i}: {e}"))?;
         }
@@ -155,7 +156,7 @@ async fn run_graceful_drain(
         .await
         .map_err(|error| VolumeScenarioError::boot("first boot", error))?;
 
-    let space_id = brain_db_sdk::new_id();
+    let space_id = new_id();
     let marker = format!("drain-marker-{}", crate::blackbox::marker::hex16(space_id));
     let written = async {
         let h =
@@ -167,7 +168,10 @@ async fn run_graceful_drain(
             // Default Ack wait: WAL-durable, derivation may still be in flight —
             // exactly the state a graceful drain is supposed to settle.
             h.client()
-                .encode(&EncodeBuilder::new(text.as_str()).build())
+                .encode(
+                    &EncodeBuilder::new(text.as_str()).build(),
+                    &CallOptions::default(),
+                )
                 .await
                 .map_err(|e| format!("encode #{i}: {e}"))?;
         }

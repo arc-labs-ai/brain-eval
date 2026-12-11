@@ -32,7 +32,8 @@ pub use connect::CheckedService;
 pub use ingest::IngestOutcome;
 pub use recall::{answer_kind, AnswerKind, RecallOutcome};
 pub use stages::{
-    MemoryStageCompletion, MemoryWriteLifecycle, MemoryWriteStage, ENV_STAGE_SUBSCRIBE,
+    stage_replay_anchor, MemoryStageCompletion, MemoryWriteLifecycle, MemoryWriteStage,
+    ENV_STAGE_SUBSCRIBE,
 };
 
 /// Errors surfaced by the harness.
@@ -74,6 +75,17 @@ pub enum HarnessError {
     /// A delegated conversation must have a selector.
     #[error("conversation selector must be nonempty")]
     EmptyConversationSelector,
+    /// The conversation's delegated space could not be provisioned.
+    #[error("SPACE_CREATE failed for space '{space}' in namespace '{namespace}': {source}")]
+    SpaceCreate {
+        /// The delegated namespace.
+        namespace: String,
+        /// The delegated space selector.
+        space: String,
+        /// The SDK failure, including the structured Brain code on refusal.
+        #[source]
+        source: Box<BrainError>,
+    },
 }
 
 /// Resolved observation settings for delegated ingestion.

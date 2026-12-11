@@ -1,5 +1,5 @@
-//! Retrieval quality: the headline context recall, the deprecated substring
-//! diagnostic, and what the NDCG denominator is.
+//! Retrieval quality: headline context recall, scorer-labeled ranked recall,
+//! and the NDCG population.
 
 use std::fs::File;
 use std::io::Write;
@@ -23,13 +23,9 @@ pub fn retrieval_block(f: &mut File, report: &BenchmarkReport) -> std::io::Resul
             "  Context recall (headline) : n/a  (no LLM judge; run with --features live-llm)"
         )?,
     }
-    // Deprecated diagnostic: substring recall@k. Rewards lexical
-    // overlap (Kamalloo 2023 / NoLiMa); kept only to contrast.
+    // The scorer defines relevance for the ranked retrieval metrics.
     if let Some(r) = &m.retrieval {
-        writeln!(
-            f,
-            "  Substring recall@k (DEPRECATED diagnostic — Kamalloo 2023 / NoLiMa):"
-        )?;
+        writeln!(f, "  {}:", r.scoring.heading())?;
         writeln!(f, "    Recall@1  : {:.4}", r.recall_at_1)?;
         writeln!(
             f,

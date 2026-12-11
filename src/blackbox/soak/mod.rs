@@ -27,7 +27,7 @@ use std::net::SocketAddr;
 use std::time::Duration;
 
 use brain_db_sdk::wire::types::EncodeRequest;
-use brain_db_sdk::{EncodeBuilder, RecallBuilder};
+use brain_db_sdk::{CallOptions, EncodeBuilder, RecallBuilder};
 use tokio::time::Instant;
 
 use crate::blackbox::latency::{millis, percentile};
@@ -272,7 +272,7 @@ pub async fn run_soak(server: &ServerHandle, cfg: &SoakConfig) -> Result<SoakRep
             seq += 1;
             let enc = EncodeBuilder::new(text.as_str()).build();
             let t = Instant::now();
-            match harness.client().encode(&enc).await {
+            match harness.client().encode(&enc, &CallOptions::default()).await {
                 Ok(_) => {
                     encodes += 1;
                     window_ms.push(millis(t.elapsed()));
@@ -285,7 +285,7 @@ pub async fn run_soak(server: &ServerHandle, cfg: &SoakConfig) -> Result<SoakRep
                 .include_text(false)
                 .build();
             let t = Instant::now();
-            match harness.client().recall(&rec).await {
+            match harness.client().recall(&rec, &CallOptions::default()).await {
                 Ok(_) => {
                     recalls += 1;
                     window_ms.push(millis(t.elapsed()));
@@ -374,7 +374,12 @@ fn drift_encode(salt: &str, sample: usize, i: usize) -> EncodeRequest {
 async fn drift_probe(harness: &BrainEvalHarness, salt: &str, sample: usize, top_k: u32) -> f64 {
     for i in 0..PROBE {
         let enc = drift_encode(salt, sample, i);
-        if harness.client().encode(&enc).await.is_err() {
+        if harness
+            .client()
+            .encode(&enc, &CallOptions::default())
+            .await
+            .is_err()
+        {
             return 0.0;
         }
     }
@@ -385,8 +390,9 @@ async fn drift_probe(harness: &BrainEvalHarness, salt: &str, sample: usize, top_
             .max_results(top_k)
             .include_text(true)
             .build();
-        if let Ok(answer) = harness.client().recall(&req).await {
+        if let Ok(answer) = harness.client().recall(&req, &CallOptions::default()).await {
             if answer
+                .value
                 .memories
                 .first()
                 .is_some_and(|m| m.text.contains(&needle))

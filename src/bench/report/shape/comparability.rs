@@ -5,8 +5,10 @@ use serde::{Deserialize, Serialize};
 
 use crate::bench::config::{IngestWaitMode, RepeatScope};
 use crate::bench::score::metrics::SignalMetric;
+use crate::client::drain::{DrainBarrierStats, DrainVerdict};
 
 use super::meta::{default_signal_metric, BenchmarkMeta};
+use super::repetition::RepetitionBlockReason;
 
 /// The protocol and execution fields required to compare two runs.
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
@@ -58,7 +60,7 @@ impl Comparability {
             .full_instance_count
             .filter(|full| *full > 0)
             .map(|full| meta.instance_count as f64 / full as f64);
-        let verdict = verdict_from_meta(meta);
+        let verdict = verdict_for(meta, IngestSettlement::observe(meta, None));
         Self {
             dataset_id: meta.benchmark_id.clone(),
             instance_count: meta.instance_count,
@@ -81,11 +83,35 @@ impl Comparability {
     }
 }
 
-/// Refresh the protocol narrative from the finalized owner's metadata.
-pub fn finalize_repetitions(mut comparison: Comparability, meta: &BenchmarkMeta) -> Comparability {
-    comparison.repetitions = meta.repetitions;
-    comparison.verdict = verdict_from_meta(meta);
-    comparison
+/// Settlement evidence for the ingest performed by this run.
+#[derive(Clone, Copy)]
+pub enum IngestSettlement {
+    Settled,
+    Unsettled(Option<DrainVerdict>),
+    Unobserved,
+    NotIngested,
+}
+
+impl IngestSettlement {
+    pub fn observe(meta: &BenchmarkMeta, drain: Option<&DrainBarrierStats>) -> Self {
+        match drain {
+            Some(stats) if stats.flushed => Self::Settled,
+            Some(stats) if stats.verdict == Some(DrainVerdict::Unobserved) => Self::Unobserved,
+            Some(stats) => Self::Unsettled(stats.verdict),
+            None if meta.reused_corpus() => Self::NotIngested,
+            None => Self::Unobserved,
+        }
+    }
+
+    pub fn blocker(self) -> Option<RepetitionBlockReason> {
+        match self {
+            Self::Settled | Self::NotIngested => None,
+            Self::Unsettled(verdict) => Some(RepetitionBlockReason::UnsettledDrain { verdict }),
+            Self::Unobserved => Some(RepetitionBlockReason::UnsettledDrain {
+                verdict: Some(DrainVerdict::Unobserved),
+            }),
+        }
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -94,7 +120,6 @@ pub struct ComparabilityInputs<'a> {
     judge_heuristic_fallbacks: usize,
     retrieval_only: bool,
     build_profile: &'a str,
-    ingest_wait: IngestWaitMode,
     max_questions: Option<usize>,
     repeat_scope: RepeatScope,
     repetitions: usize,
@@ -102,15 +127,12 @@ pub struct ComparabilityInputs<'a> {
 }
 
 impl<'a> ComparabilityInputs<'a> {
-    /// The protocol conditions of a run, read off its metadata. Every
-    /// condition the comparability gate weighs is recorded there.
     pub fn from_meta(meta: &'a BenchmarkMeta) -> Self {
         Self {
             judge_type: &meta.judge_type,
             judge_heuristic_fallbacks: meta.judge_heuristic_fallbacks,
             retrieval_only: meta.retrieval_only,
             build_profile: &meta.build_profile,
-            ingest_wait: meta.ingest_wait,
             max_questions: meta.max_questions,
             repeat_scope: meta.repeat_scope,
             repetitions: meta.repetitions,
@@ -136,8 +158,6 @@ pub enum ProtocolBlockReason {
     QuestionCapped,
     /// The measured run used a non-release evaluator.
     DebugBuild,
-    /// Ingest did not wait for derived memories.
-    UnderivedIngest,
     /// Only read variance was repeated.
     ReadScope,
     /// Fewer than two full observations were recorded.
@@ -153,7 +173,6 @@ impl ProtocolBlockReason {
             Self::NonLlmJudge => "non-LLM judge",
             Self::QuestionCapped => "question-capped",
             Self::DebugBuild => "debug build",
-            Self::UnderivedIngest => "ack ingest",
             Self::ReadScope => "read-scope",
             Self::Unrepeated => "unrepeated",
         }
@@ -189,8 +208,6 @@ pub fn protocol_blockers(
             .is_some()
             .then_some(ProtocolBlockReason::QuestionCapped),
         (input.build_profile != "release").then_some(ProtocolBlockReason::DebugBuild),
-        (input.ingest_wait != IngestWaitMode::Derived)
-            .then_some(ProtocolBlockReason::UnderivedIngest),
         (input.repeat_scope != RepeatScope::Full).then_some(ProtocolBlockReason::ReadScope),
         (input.repeat_scope == RepeatScope::Full && input.repetitions < 2)
             .then_some(ProtocolBlockReason::Unrepeated),
@@ -199,29 +216,19 @@ pub fn protocol_blockers(
     .flatten()
 }
 
-pub fn is_cross_comparable(input: ComparabilityInputs<'_>) -> bool {
-    input.series_protocol_clear && protocol_blockers(input).next().is_none()
+pub fn is_cross_comparable(input: ComparabilityInputs<'_>, settlement: IngestSettlement) -> bool {
+    input.series_protocol_clear
+        && settlement.blocker().is_none()
+        && protocol_blockers(input).next().is_none()
 }
 
-fn verdict_from_meta(meta: &BenchmarkMeta) -> String {
+pub fn verdict_for(meta: &BenchmarkMeta, settlement: IngestSettlement) -> String {
     let inputs = ComparabilityInputs::from_meta(meta);
-    let mut verdict = comparability_verdict(is_cross_comparable(inputs), inputs);
+    let mut verdict = comparability_verdict(inputs, settlement);
     if meta.task_completeness.ingest_failed_conversations > 0 {
         verdict = format!(
             "{}; not publishable: {} conversation(s) failed ingest",
             verdict, meta.task_completeness.ingest_failed_conversations
-        );
-    }
-    if meta.task_completeness.incomplete_derivation > 0 {
-        verdict = format!(
-            "{}; not clean: {} fresh memor{} lack successful HyPE derivation",
-            verdict,
-            meta.task_completeness.incomplete_derivation,
-            if meta.task_completeness.incomplete_derivation == 1 {
-                "y"
-            } else {
-                "ies"
-            }
         );
     }
     if let Some(refusal) = meta
@@ -235,17 +242,20 @@ fn verdict_from_meta(meta: &BenchmarkMeta) -> String {
     verdict
 }
 
-fn comparability_verdict(comparable: bool, input: ComparabilityInputs<'_>) -> String {
-    if comparable {
-        return "cross-comparable: LLM judge, release build, derived ingest, uncapped benchmark, and full repeat scope".to_owned();
+fn comparability_verdict(input: ComparabilityInputs<'_>, settlement: IngestSettlement) -> String {
+    if is_cross_comparable(input, settlement) {
+        return "cross-comparable: LLM judge, release build, settled ingest where performed, uncapped benchmark, and full repeat scope".to_owned();
     }
 
-    if !input.series_protocol_clear && protocol_blockers(input).next().is_none() {
+    let mut reasons: Vec<_> = protocol_blockers(input)
+        .map(|reason| reason.description().to_owned())
+        .collect();
+    if let Some(blocker) = settlement.blocker() {
+        reasons.push(blocker.to_string());
+    }
+    if reasons.is_empty() {
         return "not cross-comparable: a contributing run fails the protocol".to_owned();
     }
-    let reasons: Vec<_> = protocol_blockers(input)
-        .map(ProtocolBlockReason::description)
-        .collect();
     format!(
         "canary: {}; not cross-comparable and must not be quoted against published numbers",
         reasons.join(", ")
@@ -256,7 +266,7 @@ fn comparability_verdict(comparable: bool, input: ComparabilityInputs<'_>) -> St
 mod comparability_tests {
     use super::{
         comparability_verdict, is_cross_comparable, BenchmarkMeta, Comparability,
-        ComparabilityInputs,
+        ComparabilityInputs, IngestSettlement,
     };
     use crate::bench::config::{IngestWaitMode, RepeatScope};
     use crate::bench::report::shape::BenchmarkReport;
@@ -268,7 +278,6 @@ mod comparability_tests {
             judge_heuristic_fallbacks: 0,
             retrieval_only: false,
             build_profile: "release",
-            ingest_wait: IngestWaitMode::Derived,
             max_questions: None,
             repeat_scope: RepeatScope::Full,
             repetitions: 3,
@@ -278,7 +287,7 @@ mod comparability_tests {
 
     #[test]
     fn comparable_baseline_passes() {
-        assert!(is_cross_comparable(comparable()));
+        assert!(is_cross_comparable(comparable(), IngestSettlement::Settled));
     }
 
     /// Full scope is a request, not evidence. One repetition under it bounds
@@ -287,12 +296,8 @@ mod comparability_tests {
     fn full_scope_with_one_repetition_is_a_canary() {
         let mut input = comparable();
         input.repetitions = 1;
-        assert!(!is_cross_comparable(input));
-        let verdict = comparability_verdict(false, {
-            let mut input = comparable();
-            input.repetitions = 1;
-            input
-        });
+        assert!(!is_cross_comparable(input, IngestSettlement::Settled));
+        let verdict = comparability_verdict(input, IngestSettlement::Settled);
         assert!(verdict.contains("unrepeated"), "{verdict}");
         assert!(!verdict.contains("read-scope"), "{verdict}");
     }
@@ -301,42 +306,35 @@ mod comparability_tests {
     fn heuristic_judge_is_a_canary() {
         let mut input = comparable();
         input.judge_type = "heuristic";
-        assert!(!is_cross_comparable(input));
+        assert!(!is_cross_comparable(input, IngestSettlement::Settled));
     }
 
     #[test]
     fn retrieval_only_is_a_canary() {
         let mut input = comparable();
         input.retrieval_only = true;
-        assert!(!is_cross_comparable(input));
+        assert!(!is_cross_comparable(input, IngestSettlement::Settled));
     }
 
     #[test]
     fn capped_questions_are_a_canary() {
         let mut input = comparable();
         input.max_questions = Some(10);
-        assert!(!is_cross_comparable(input));
+        assert!(!is_cross_comparable(input, IngestSettlement::Settled));
     }
 
     #[test]
     fn read_scope_is_a_canary() {
         let mut input = comparable();
         input.repeat_scope = RepeatScope::Read;
-        assert!(!is_cross_comparable(input));
+        assert!(!is_cross_comparable(input, IngestSettlement::Settled));
     }
 
     #[test]
     fn debug_build_is_a_canary() {
         let mut input = comparable();
         input.build_profile = "debug";
-        assert!(!is_cross_comparable(input));
-    }
-
-    #[test]
-    fn ack_ingest_is_a_canary() {
-        let mut input = comparable();
-        input.ingest_wait = IngestWaitMode::Ack;
-        assert!(!is_cross_comparable(input));
+        assert!(!is_cross_comparable(input, IngestSettlement::Settled));
     }
 
     /// The report-level gate has to read the metadata: the question cap is
@@ -345,7 +343,11 @@ mod comparability_tests {
     #[test]
     fn report_level_gate_sees_a_question_cap() {
         let meta = BenchmarkMeta::new("test", "Test", "", "llm:openai:model@v1", 1)
-            .repetition_fixture(RepeatScope::Full, 3);
+            .repetition_fixture(RepeatScope::Full, 3)
+            .with_ingest_wait(IngestWaitMode::Ack)
+            .expect("raw fixture wait")
+            .with_corpus_caveats(Vec::new())
+            .expect("raw fixture replay");
         let report = BenchmarkReport::build(
             meta.clone(),
             compute_full_metrics(&[], &[]),
@@ -383,7 +385,7 @@ mod comparability_tests {
         input.max_questions = Some(10);
         input.build_profile = "debug";
 
-        let verdict = comparability_verdict(false, input);
+        let verdict = comparability_verdict(input, IngestSettlement::Settled);
 
         assert_eq!(
             verdict,

@@ -1,8 +1,8 @@
 //! Phase 1 integration test for [`ServerHandle::start_docker`].
 //!
 //! Boots the production image (`brain:<tag>`) in a container, waits for
-//! its healthcheck, verifies that a write produces HyPE question vectors,
-//! recalls the write, then tears the container down.
+//! its healthcheck, writes a memory, waits for the write pipeline to settle,
+//! recalls the memory, then tears the container down.
 //!
 //! `#[ignore]`d: needs Docker, a `brain:<tag>` image, the `brain-models`
 //! volume, `BRAIN_EMBED_OPENAI_KEY`, and `BRAIN__LLM__API_KEY`. Run explicitly:
@@ -17,9 +17,10 @@
 
 use std::time::Duration;
 
-use brain_db_sdk::{new_id, wire::types::LlmCredentialGetRequest, Auth, BrainClient};
+use brain_db_sdk::{wire::types::LlmCredentialGetRequest, Auth, BrainClient, CallOptions};
 use brain_eval::client::drain::drain_write_path;
 use brain_eval::client::harness::BrainEvalHarness;
+use brain_eval::client::new_id;
 use brain_eval::client::server::{DockerServerOpts, ServerHandle};
 
 #[tokio::test]
@@ -53,9 +54,13 @@ async fn start_docker_boots_a_usable_server() {
         .await
         .expect("connect through the credential relay");
     let credential = relay
-        .get_llm_credential(&LlmCredentialGetRequest { act_as: None })
+        .get_llm_credential(
+            &LlmCredentialGetRequest { act_as: None },
+            &CallOptions::default(),
+        )
         .await
         .expect("read the eval namespace credential")
+        .value
         .credential
         .expect("the eval namespace must have a registered credential");
     let expected_model = std::env::var("BRAIN__LLM__MODEL")
@@ -67,7 +72,7 @@ async fn start_docker_boots_a_usable_server() {
 
     // Drive a real round-trip through the harness against the booted server.
     // Mint a data-plane key through the booted server's admin plane.
-    let space_id = brain_db_sdk::new_id();
+    let space_id = new_id();
     let harness =
         BrainEvalHarness::connect_minted(&server.key_minter(), server.endpoint(), space_id)
             .await
@@ -77,7 +82,7 @@ async fn start_docker_boots_a_usable_server() {
         brain_db_sdk::EncodeBuilder::new("the sky over Lisbon turned amber at dusk").build();
     harness
         .client()
-        .encode(&request)
+        .encode(&request, &CallOptions::default())
         .await
         .expect("encode against booted server");
 
@@ -85,11 +90,6 @@ async fn start_docker_boots_a_usable_server() {
     drain
         .require_settled()
         .expect("write pipeline should settle before recall");
-    // This fresh container has one write, so its HyPE vectors belong to it.
-    assert!(
-        drain.hype_written > 0,
-        "expected the namespace provider to generate at least one indexed HyPE question"
-    );
 
     let recall = harness
         .recall("amber dusk over Lisbon", 5)

@@ -3,8 +3,6 @@
 //!
 //! A completion event names the `memory_id` whose stage finished, so this
 //! stream can only ever answer "did the stages THIS write declared finish?".
-//! Work no write declared — the HyPE refresh sweep in particular — publishes
-//! no completion event and never appears here.
 //!
 //! [`MemoryWriteLifecycle::lsn`] is not that key. The event's own `lsn` is
 //! the WAL position of the stage notification record, stamped when the event
@@ -14,16 +12,21 @@
 //! encode's `memory_id`. A join on `lsn` therefore matches nothing, on every
 //! run.
 
+use std::collections::HashMap;
 use std::num::NonZeroU64;
 use std::time::{Duration, Instant};
 
 use brain_db_sdk::transport::BrainStream;
 use brain_db_sdk::wire::types::{
-    EncodeTraceStageStatus, EventType, StageKind, StageOutcome, SubscriptionEvent, WireMemoryId,
+    permissions, ActAs, EncodeTraceStageStatus, EventType, StageKind, StageOutcome,
+    SubscribeRequest, SubscriptionEvent, SubscriptionFilter, WireMemoryId, WireUuid,
 };
+use brain_db_sdk::{BrainError, CallOptions};
 use sha2::{Digest, Sha256};
 
-use super::wall_clock_nanos;
+use crate::client::drain::DeclaredStageLedger;
+
+use super::{wall_clock_nanos, BrainEvalHarness};
 
 /// Client-visible lifecycle for one encode, including the server's ordered stage timeline.
 #[derive(Debug, Clone)]
@@ -147,15 +150,17 @@ impl MemoryWriteLifecycle {
 
     /// Count declared stages whose completion has not been observed.
     pub fn unobserved_pending_stage_count(&self) -> usize {
-        self.pending_stages
-            .iter()
-            .filter(|stage| {
-                !self
-                    .observed_completions
-                    .iter()
-                    .any(|completion| completion.stage_kind == **stage)
-            })
-            .count()
+        self.unobserved_pending_stages().count()
+    }
+
+    /// Declared stage kinds that still lack matching completion events.
+    pub fn unobserved_pending_stages(&self) -> impl Iterator<Item = StageKind> + '_ {
+        self.pending_stages.iter().copied().filter(|stage| {
+            !self
+                .observed_completions
+                .iter()
+                .any(|completion| completion.stage_kind == *stage)
+        })
     }
 }
 
@@ -179,6 +184,164 @@ pub fn stage_replay_anchor(lifecycles: &[MemoryWriteLifecycle]) -> Option<NonZer
         .filter(|lifecycle| lifecycle.has_unobserved_pending_stage())
         .filter_map(|lifecycle| NonZeroU64::new(lifecycle.lsn))
         .min()
+}
+
+/// Build each stage-completion subscription with the conversation's space,
+/// RECALL act-as identity, and optional replay position.
+pub fn stage_subscription_request(
+    space_id: WireUuid,
+    act_as: Option<ActAs>,
+    from_lsn: Option<u64>,
+) -> SubscribeRequest {
+    SubscribeRequest {
+        filter: SubscriptionFilter {
+            session_filter: None,
+            kinds: None,
+            similar_to: None,
+            spaces: Some(vec![space_id]),
+            memory_ids: None,
+        },
+        include_history: false,
+        from_lsn,
+        max_inflight: 1024,
+        act_as,
+    }
+}
+
+/// Maximum silence between events during a barrier replay, including gaps between batches.
+pub const STAGE_REPLAY_IDLE_WAIT: Duration = Duration::from_secs(5);
+
+pub enum StageReplay {
+    /// The replay reached idle or observed all outstanding stages.
+    Complete,
+    /// The replay could not finish within the deadline or lost its subscription.
+    Interrupted,
+}
+
+impl StageReplay {
+    /// Only a complete replay with no unreported stages clears incomplete observation.
+    pub fn reconcile(
+        self,
+        lifecycles: &[MemoryWriteLifecycle],
+        observation_incomplete: bool,
+    ) -> DeclaredStageLedger {
+        let mut ledger = DeclaredStageLedger::from_lifecycles(lifecycles, false);
+        if matches!(self, Self::Interrupted) || (ledger.unreported > 0 && observation_incomplete) {
+            ledger.mark_observation_incomplete();
+        }
+        ledger
+    }
+}
+
+impl BrainEvalHarness {
+    /// Reconcile declared stages through one replay on the held connection.
+    pub async fn replay_stage_completions(
+        &self,
+        lifecycles: &mut [MemoryWriteLifecycle],
+        deadline: tokio::time::Instant,
+    ) -> StageReplay {
+        let idle_wait = STAGE_REPLAY_IDLE_WAIT;
+        let Some(anchor) = stage_replay_anchor(lifecycles) else {
+            return if pending_in_flight(lifecycles) == 0 {
+                StageReplay::Complete
+            } else {
+                StageReplay::Interrupted
+            };
+        };
+        let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+        if remaining.is_zero() {
+            return StageReplay::Interrupted;
+        }
+        let read_deadline = deadline - (remaining / 2).min(idle_wait);
+        let request = stage_subscription_request(
+            self.identity.space_id(),
+            self.identity.act_as(permissions::RECALL),
+            Some(anchor.get()),
+        );
+        let options = CallOptions::default();
+        let subscription = match tokio::time::timeout_at(
+            read_deadline,
+            self.client.subscribe(&request, &options),
+        )
+        .await
+        {
+            Ok(Ok(answer)) => answer.value,
+            Ok(Err(error)) => {
+                tracing::warn!(%error, from_lsn = anchor.get(), "stage completion replay unavailable");
+                return StageReplay::Interrupted;
+            }
+            Err(_) => {
+                tracing::debug!(
+                    from_lsn = anchor.get(),
+                    "stage completion replay subscription timed out"
+                );
+                return StageReplay::Interrupted;
+            }
+        };
+        let mut subscription = subscription;
+        let replay = collect_stage_replay(lifecycles, idle_wait, read_deadline, async || {
+            subscription.next().await
+        })
+        .await;
+        match tokio::time::timeout_at(deadline, subscription.unsubscribe(&options)).await {
+            Ok(Ok(_)) => replay,
+            Ok(Err(error)) => {
+                tracing::warn!(%error, "stage completion replay unsubscribe failed");
+                StageReplay::Interrupted
+            }
+            Err(_) => {
+                tracing::warn!("stage completion replay unsubscribe timed out");
+                StageReplay::Interrupted
+            }
+        }
+    }
+}
+
+async fn collect_stage_replay(
+    lifecycles: &mut [MemoryWriteLifecycle],
+    idle_wait: Duration,
+    deadline: tokio::time::Instant,
+    mut next_event: impl AsyncFnMut() -> Option<Result<SubscriptionEvent, BrainError>>,
+) -> StageReplay {
+    let mut outstanding: HashMap<_, _> = lifecycles
+        .iter()
+        .enumerate()
+        .filter(|(_, write)| write.lsn != 0 && write.has_unobserved_pending_stage())
+        .map(|(index, write)| (write.memory_id, index))
+        .collect();
+    while !outstanding.is_empty() {
+        let now = tokio::time::Instant::now();
+        if now >= deadline {
+            return StageReplay::Interrupted;
+        }
+        match tokio::time::timeout_at(deadline.min(now + idle_wait), next_event()).await {
+            Ok(Some(Ok(event))) => {
+                if event.event_type != EventType::StageCompleted {
+                    continue;
+                }
+                if let Some(&index) = outstanding.get(&event.memory_id) {
+                    let write = &mut lifecycles[index];
+                    record_stage_event(std::slice::from_mut(write), &event);
+                    if !write.has_unobserved_pending_stage() {
+                        outstanding.remove(&event.memory_id);
+                    }
+                }
+            }
+            Ok(Some(Err(error))) => {
+                tracing::warn!(%error, "stage completion replay stream dropped");
+                return StageReplay::Interrupted;
+            }
+            Ok(None) => {
+                tracing::warn!(
+                    "stage completion replay stream closed with declared stages outstanding"
+                );
+                return StageReplay::Interrupted;
+            }
+            Err(_) if tokio::time::Instant::now() < deadline => return StageReplay::Complete,
+            Err(_) => return StageReplay::Interrupted,
+        }
+    }
+    StageReplay::Complete
 }
 
 pub async fn drain_stage_events(
@@ -280,7 +443,7 @@ pub async fn drain_stage_events_until_settled(
                 *subscription = None;
             }
             Err(_) => {
-                tracing::warn!(
+                tracing::debug!(
                     completions = progress.observed,
                     writes_outstanding = pending_in_flight(lifecycles),
                     waited_secs = COMPLETION_WAIT.as_secs(),
@@ -427,6 +590,97 @@ mod tests {
         }
     }
 
+    async fn replay_at_barrier(
+        writes: &mut [MemoryWriteLifecycle],
+        completion: Option<SubscriptionEvent>,
+    ) -> (
+        crate::client::drain::DrainOutcome,
+        crate::client::drain::DeclaredStageLedger,
+        usize,
+    ) {
+        use crate::client::drain::{
+            drain_verdict_tests::{fast, idle_body, stub_metrics},
+            drain_write_path_with_stage_source, DeclaredStageLedger,
+        };
+        use std::time::Duration;
+
+        let idle = Duration::from_millis(1);
+        let incomplete = tokio::time::timeout(idle, std::future::pending::<SubscriptionEvent>())
+            .await
+            .is_err();
+        assert!(
+            incomplete,
+            "the session wait expired before the completion arrived"
+        );
+
+        let addr = stub_metrics(vec![idle_body()]).await;
+        let mut result = DeclaredStageLedger::from_lifecycles(writes, incomplete);
+        let mut replay_reads = 0;
+        let mut completion = completion;
+        let outcome = drain_write_path_with_stage_source(
+            addr,
+            "test-conversation",
+            fast(),
+            async |at_gate, remaining| {
+                if at_gate {
+                    assert_eq!(stage_replay_anchor(writes).map(|lsn| lsn.get()), Some(42));
+                    let deadline = tokio::time::Instant::now() + remaining;
+                    let replay = super::collect_stage_replay(writes, idle, deadline, async || {
+                        replay_reads += 1;
+                        if let Some(event) = completion.take() {
+                            Some(Ok(event))
+                        } else {
+                            std::future::pending().await
+                        }
+                    })
+                    .await;
+                    result = replay.reconcile(writes, result.observation_incomplete);
+                }
+                Some(result)
+            },
+        )
+        .await;
+        (outcome, result, replay_reads)
+    }
+
+    #[tokio::test]
+    async fn late_stage_completion_after_session_wait_is_counted() {
+        use crate::client::drain::DrainVerdict;
+
+        for held_count in [1, 128] {
+            let mut writes = vec![lifecycle(1, 42, vec![StageKind::Extractor])];
+            writes.extend((2..=held_count).map(|id| lifecycle(id, 1, Vec::new())));
+            let (outcome, ledger, reads) = replay_at_barrier(
+                &mut writes,
+                Some(stage_completed(1, 43, StageKind::Extractor)),
+            )
+            .await;
+            assert_eq!(outcome.verdict, DrainVerdict::StagesCompleted);
+            assert_eq!(ledger.unreported, 0);
+            assert!(!ledger.observation_incomplete);
+            assert_eq!(writes[0].unobserved_pending_stage_count(), 0);
+            assert_eq!(writes[0].observed_completions.len(), 1);
+            assert_eq!(reads, 1);
+        }
+    }
+
+    #[tokio::test]
+    async fn never_completed_stage_kinds_are_named() {
+        use crate::client::drain::DrainVerdict;
+
+        let mut writes = [lifecycle(1, 42, vec![StageKind::Extractor])];
+        let (outcome, ledger, reads) = replay_at_barrier(&mut writes, None).await;
+        assert_eq!(outcome.verdict, DrainVerdict::StagesUnreported);
+        assert_eq!(ledger.unreported_by_kind(), (0, 0, 1, 0));
+        assert_eq!(ledger.unreported, 1);
+        assert!(ledger.observation_incomplete);
+        assert_eq!(
+            writes[0].unobserved_pending_stages().collect::<Vec<_>>(),
+            [StageKind::Extractor]
+        );
+        assert_eq!(reads, 1);
+    }
+
     /// An event names the memory whose stage finished. A completion for any
     /// other memory — including work no write in this set declared — is not
     /// evidence about these writes and must not be counted as such.
@@ -480,7 +734,7 @@ mod tests {
     fn replay_anchors_to_the_oldest_unresolved_encode_and_counts_each_stage_once() {
         let mut lifecycles = [
             lifecycle(0xc3, 40, vec![StageKind::Extractor]),
-            lifecycle(0xb2, 12, vec![StageKind::Extractor, StageKind::Hype]),
+            lifecycle(0xb2, 12, vec![StageKind::Extractor, StageKind::AutoEdge]),
             lifecycle(0xa1, 2, vec![StageKind::Extractor]),
             lifecycle(0xb2, 0, Vec::new()),
         ];
@@ -499,7 +753,7 @@ mod tests {
         assert!(lifecycles[1].has_unobserved_pending_stage());
         assert!(record_stage_event(
             &mut lifecycles,
-            &stage_completed(0xb2, 28, StageKind::Hype)
+            &stage_completed(0xb2, 28, StageKind::AutoEdge)
         ));
         assert_eq!(lifecycles[1].observed_completions.len(), 2);
         assert_eq!(
