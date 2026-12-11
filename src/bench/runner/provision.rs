@@ -20,9 +20,38 @@ use crate::client::auth::KeyMinter;
 use crate::client::harness::{BrainEvalHarness, HarnessError};
 use crate::client::{CredentialError, NamespaceLlmCredential};
 use brain_db_sdk::wire::types::{
-    ErrorCodeWire, LlmCredentialGetRequest, LlmCredentialVerifyRequest, VerifyOutcome,
+    permissions, ErrorCodeWire, LlmCredentialGetRequest, LlmCredentialVerifyRequest,
+    SpaceCreateRequest, VerifyOutcome,
 };
-use brain_db_sdk::BrainError;
+use brain_db_sdk::{BrainError, CallOptions};
+
+/// Provision the harness's delegated conversation space before it can ingest.
+pub async fn create_delegated_space(harness: &BrainEvalHarness) -> Result<(), HarnessError> {
+    let Some(act_as) = harness.act_as(permissions::ENCODE) else {
+        return Ok(());
+    };
+    let request = SpaceCreateRequest {
+        metadata: None,
+        act_as: Some(act_as),
+    };
+    let result = harness
+        .client()
+        .create_space(&request, &CallOptions::default())
+        .await;
+    match result {
+        Ok(_) => Ok(()),
+        Err(source) => {
+            let act_as = request
+                .act_as
+                .expect("delegated space create has a selector");
+            Err(HarnessError::SpaceCreate {
+                namespace: act_as.namespace,
+                space: act_as.space,
+                source: Box::new(source),
+            })
+        }
+    }
+}
 
 /// Get the cached data-plane token for `space_id`, minting (and caching) a
 /// fresh one on first use. Caching keeps a reconnect of the same space on the
@@ -93,10 +122,14 @@ pub async fn ensure_namespace_credential(
 ) -> Result<(), EvalError> {
     let existing = harness
         .client()
-        .get_llm_credential(&LlmCredentialGetRequest { act_as: None })
+        .get_llm_credential(
+            &LlmCredentialGetRequest { act_as: None },
+            &CallOptions::default(),
+        )
         .await
         .map_err(HarnessError::from)
-        .map_err(EvalError::Harness)?;
+        .map_err(EvalError::Harness)?
+        .value;
 
     if let Some(credential) = existing.credential {
         info!(
@@ -107,10 +140,13 @@ pub async fn ensure_namespace_credential(
         );
     } else {
         let credential = required_namespace_credential(namespace)?;
-        let request = credential.to_request(brain_db_sdk::new_id());
-        let put = harness.client().put_llm_credential(&request).await;
+        let request = credential.to_request();
+        let put = harness
+            .client()
+            .put_llm_credential(&request, &CallOptions::default())
+            .await;
         let response = match put.map_err(HarnessError::from) {
-            Ok(response) => response,
+            Ok(response) => response.value,
             Err(error) if is_loopback_registration_refusal(&error) => {
                 return Err(EvalError::NotAResult(loopback_registration_refusal_message(
                     namespace,
@@ -132,13 +168,14 @@ pub async fn ensure_namespace_credential(
 
     let verified = harness
         .client()
-        .verify_llm_credential(&LlmCredentialVerifyRequest {
-            request_id: brain_db_sdk::new_id(),
-            act_as: None,
-        })
+        .verify_llm_credential(
+            &LlmCredentialVerifyRequest { act_as: None },
+            &CallOptions::default(),
+        )
         .await
         .map_err(HarnessError::from)
-        .map_err(EvalError::Harness)?;
+        .map_err(EvalError::Harness)?
+        .value;
     match verified.outcome {
         VerifyOutcome::Ok => Ok(()),
         VerifyOutcome::Unreachable => {
@@ -199,7 +236,7 @@ pub fn is_missing_llm_credential(error: &HarnessError) -> bool {
 /// different from an ordinary conversation ingest failure.
 pub fn missing_llm_credential_message(namespace: &str) -> String {
     format!(
-        "namespace '{namespace}' has no LLM credential; Brain refuses every write until one is registered because extraction and HyPE are mandatory. Set BRAIN__LLM__API_KEY and send LLM_CREDENTIAL_PUT to brain-server over TLS, mTLS, or loopback; the Docker harness registers it through an in-container loopback relay. External servers require a registered credential for each namespace."
+        "namespace '{namespace}' has no LLM credential; Brain refuses every write until one is registered because extraction is mandatory. Set BRAIN__LLM__API_KEY and send LLM_CREDENTIAL_PUT to brain-server over TLS, mTLS, or loopback; the Docker harness registers it through an in-container loopback relay. External servers require a registered credential for each namespace."
     )
 }
 
@@ -543,7 +580,7 @@ mod ingest_failure_tests {
         let message = missing_llm_credential_message("eval-test");
         assert!(message.starts_with("namespace 'eval-test'"));
         assert!(message.contains("Brain refuses every write"));
-        assert!(message.contains("extraction and HyPE are mandatory"));
+        assert!(message.contains("extraction is mandatory"));
         assert!(message.contains("LLM_CREDENTIAL_PUT"));
         assert!(message.contains("loopback"));
         assert!(message.contains("TLS, mTLS, or loopback"));

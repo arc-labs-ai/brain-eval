@@ -10,14 +10,13 @@ use std::time::{Duration, Instant};
 use brain_db_sdk::wire::{types::WaitMode, Opcode};
 use brain_eval::bench::core::outcome::QuestionResult;
 use brain_eval::bench::report::run_report::QuestionRecord;
-use brain_eval::bench::report::shape::ProtocolBlockReason;
 use serde_json::Value;
 use uuid::Uuid;
 
 #[path = "run_contract/peer.rs"]
 mod peer;
 
-use peer::{Event, MintPeer, Peer, Scenario, Q1_ORACLE_CUE, Q1_ORACLE_MEMORY};
+use peer::{Event, MetricsPeer, MintPeer, Peer, Scenario, Q1_ORACLE_CUE, Q1_ORACLE_MEMORY};
 
 const ADMIN_TOKEN: &str = "private-admin-token-fixture";
 const TOKEN: &str = "private-data-token-fixture";
@@ -532,7 +531,7 @@ fn report_files(sandbox: &Sandbox, reports: &str) -> Vec<PathBuf> {
 
 #[test]
 fn online_refusals_stop_at_the_relevant_boundary() {
-    use Opcode::{Auth, EncodeReq, GetCapabilitiesReq, Hello, SchemaGetReq};
+    use Opcode::{Auth, EncodeReq, GetCapabilitiesReq, Hello, SchemaGetReq, SpaceCreateReq};
 
     let cases: [(_, _, &[_], &[_], _); 5] = [
         (
@@ -567,7 +566,15 @@ fn online_refusals_stop_at_the_relevant_boundary() {
             Scenario::CredentialMissing,
             true,
             &["--max-questions", "1"],
-            &[Hello, Auth, GetCapabilitiesReq, Hello, Auth, EncodeReq],
+            &[
+                Hello,
+                Auth,
+                GetCapabilitiesReq,
+                Hello,
+                Auth,
+                SpaceCreateReq,
+                EncodeReq,
+            ],
             "Ask the Brain operator to provision the namespace LLM credential",
         ),
     ];
@@ -713,6 +720,68 @@ fn benchmark_events(events: &[Event]) -> Vec<&Event> {
         .collect()
 }
 
+fn fresh_benchmark_events(events: &[Event]) -> Vec<&Event> {
+    let mut created = std::collections::BTreeSet::new();
+    benchmark_events(events)
+        .into_iter()
+        .filter(|event| match event.opcode() {
+            Opcode::SpaceCreateReq => {
+                assert!(created.insert(event.identity().space.as_str()));
+                false
+            }
+            Opcode::EncodeReq => {
+                assert!(created.contains(event.identity().space.as_str()));
+                true
+            }
+            _ => true,
+        })
+        .collect()
+}
+
+#[test]
+fn conversation_space_is_created_before_first_encode() {
+    for scenario in [Scenario::Normal, Scenario::SpaceAlreadyExists] {
+        let sandbox = Sandbox::new();
+        write_online_dataset(&sandbox);
+        let (output, events) = online_run(&sandbox, scenario, "reports", &["--max-questions", "1"]);
+        assert_success(&output);
+        let ops = benchmark_events(&events);
+        assert_eq!(
+            ops.iter().map(|event| event.opcode()).collect::<Vec<_>>(),
+            [Opcode::SpaceCreateReq, Opcode::EncodeReq, Opcode::RecallReq]
+        );
+        assert_eq!(ops[0].identity(), ops[1].identity());
+        assert!(ops[1].accepted_write());
+    }
+}
+
+#[test]
+fn space_create_refusal_fails_the_conversation() {
+    let sandbox = Sandbox::new();
+    write_online_dataset(&sandbox);
+    let (output, events) = online_run(
+        &sandbox,
+        Scenario::SpaceCreateDenied,
+        "reports",
+        &["--persist-spaces", "spaces.json"],
+    );
+    assert_eq!(output.status.code(), Some(1));
+    let ops = benchmark_events(&events);
+    let [create] = ops.as_slice() else {
+        panic!("expected only SPACE_CREATE after preflight: {ops:?}");
+    };
+    assert_eq!(create.opcode(), Opcode::SpaceCreateReq);
+    let selector = &create.identity().space;
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        stderr.contains(&format!(
+            "SPACE_CREATE failed for space '{selector}' in namespace 'acme': server error [PermissionDenied / Authorization]"
+        )),
+        "{stderr}"
+    );
+    assert!(!sandbox.0.join("spaces.json").exists());
+}
+
 fn assert_selector_pair(events: &[&Event], selectors: [&str; 2]) {
     let mut actual: Vec<_> = events
         .iter()
@@ -753,7 +822,7 @@ fn online_ingest_and_external_replay_reuse_conversation_selectors() {
     });
     assert_ne!(selectors[0], selectors[1]);
 
-    let data_ops = benchmark_events(&events);
+    let data_ops = fresh_benchmark_events(&events);
     assert_eq!(
         data_ops
             .iter()
@@ -789,8 +858,8 @@ fn online_ingest_and_external_replay_reuse_conversation_selectors() {
             String::from_utf8_lossy(&output.stderr)
         );
         let (summary, detailed) = assert_online_report(&sandbox, reports);
-        assert_eq!(summary["meta"]["ingest_wait"], "derived");
-        assert_eq!(detailed["run"]["ingest_wait"], "derived");
+        assert_eq!(summary["meta"]["ingest_wait"], "ack");
+        assert_eq!(detailed["run"]["ingest_wait"], "ack");
         let reads = benchmark_events(&events);
         assert_eq!(
             reads.len(),
@@ -1391,26 +1460,43 @@ fn remove_question_timing(read: &mut Value) {
 
 const QUIET_METRICS: &str = concat!(
     "brain_worker_pending_work{worker=\"extractor\"} 0\n",
+    "brain_worker_pending_work{worker=\"auto_edge\"} 0\n",
+    "brain_worker_pending_work{worker=\"temporal_edge\"} 0\n",
+    "brain_worker_pending_work{worker=\"causal_edge\"} 0\n",
+    "brain_worker_pending_work{worker=\"space_link\"} 0\n",
     "brain_extractor_items_written_total{item_kind=\"entity\"} 11\n",
     "brain_statement_embed_rows_embedded_total 0\n",
 );
+const PENDING_METRICS: &str = concat!(
+    "brain_worker_pending_work{worker=\"extractor\"} 3\n",
+    "brain_worker_pending_work{worker=\"auto_edge\"} 0\n",
+    "brain_worker_pending_work{worker=\"temporal_edge\"} 0\n",
+    "brain_worker_pending_work{worker=\"causal_edge\"} 0\n",
+    "brain_worker_pending_work{worker=\"space_link\"} 0\n",
+);
+const MISSING_WORKER_METRICS: &str = "brain_worker_pending_work{worker=\"extractor\"} 0\n";
 const EXTRACTION_ONLY_METRICS: &str =
     "brain_extractor_tier_runs_total{tier=\"llm\",status=\"ran\"} 7\n";
 
-fn run_with_metrics(
-    sandbox: &Sandbox,
-    wait: WaitMode,
-    body: &'static str,
-    exit_code: i32,
-) -> (Value, Value) {
-    write_online_dataset(sandbox);
-    let peer = Peer::start(Scenario::WriteEvidence(wait));
+fn run_with_metrics(sandbox: &Sandbox, body: &'static str, exit_code: i32) -> (Value, Value) {
+    let peer = Peer::start(Scenario::WriteEvidence(WaitMode::Ack));
     let metrics = peer.metrics(body);
+    let (summary, detailed, _) = run_with_metrics_peer(sandbox, peer, metrics, exit_code);
+    (summary, detailed)
+}
+
+fn run_with_metrics_peer(
+    sandbox: &Sandbox,
+    peer: Peer,
+    metrics: MetricsPeer,
+    exit_code: i32,
+) -> (Value, Value, usize) {
+    write_online_dataset(sandbox);
     let (output, events) = online_run_with_peer(
         sandbox,
         peer,
         "reports",
-        wait == WaitMode::Derived,
+        false,
         &[
             "--metrics-url",
             &metrics.url(),
@@ -1418,14 +1504,16 @@ fn run_with_metrics(
             "spaces.json",
         ],
     );
-    metrics.finish();
-    assert_eq!(
-        output.status.code(),
-        Some(exit_code),
-        "fresh run: {}",
-        String::from_utf8_lossy(&output.stderr)
-    );
-    let ops = benchmark_events(&events);
+    let scrapes = metrics.finish();
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert_eq!(output.status.code(), Some(exit_code), "fresh run: {stderr}");
+    if exit_code != 0 {
+        assert!(
+            stderr.contains("the write pipeline did not settle; see the report"),
+            "{stderr}"
+        );
+    }
+    let ops = fresh_benchmark_events(&events);
     assert_eq!(
         ops.iter().map(|event| event.opcode()).collect::<Vec<_>>(),
         [
@@ -1437,7 +1525,7 @@ fn run_with_metrics(
     );
     assert!(ops[..2]
         .iter()
-        .all(|event| event.accepted_write() && event.wait() == Some(wait)));
+        .all(|event| event.accepted_write() && event.wait() == Some(WaitMode::Ack)));
 
     let (summary, detailed) = assert_online_report(sandbox, "reports");
     let manifest = read_json(&sandbox.0.join("spaces.json"));
@@ -1451,7 +1539,7 @@ fn run_with_metrics(
     assert_selector_pair(&ops[2..], selectors);
     assert_eq!(summary["drain"], detailed["write"]["drain"]);
     assert_eq!(summary["drain"], manifest["ingest_drain"]);
-    (summary, detailed)
+    (summary, detailed, scrapes)
 }
 
 fn assert_unsettled_drain(drain: &Value, verdict: &str) {
@@ -1463,27 +1551,12 @@ fn assert_unsettled_drain(drain: &Value, verdict: &str) {
 
 #[test]
 fn online_ack_repetition_carries_corpus_wait_identity() {
-    for (scenario, wait, wait_id, exit_code, verdict) in [
-        (
-            Scenario::AckWithoutPending,
-            WaitMode::Ack,
-            "ack",
-            0,
-            "unobserved",
-        ),
+    for (scenario, exit_code, verdict) in [
+        (Scenario::AckWithoutPending, 0, "unobserved"),
         (
             Scenario::WriteEvidence(WaitMode::Ack),
-            WaitMode::Ack,
-            "ack",
             1,
             "declared_stages_unconfirmed_at_read",
-        ),
-        (
-            Scenario::WriteEvidence(WaitMode::Derived),
-            WaitMode::Derived,
-            "derived",
-            0,
-            "unobserved",
         ),
     ] {
         let sandbox = Sandbox::new();
@@ -1492,15 +1565,11 @@ fn online_ack_repetition_carries_corpus_wait_identity() {
             &sandbox,
             Peer::start(scenario),
             "reports",
-            wait == WaitMode::Derived,
+            false,
             &["--persist-spaces", "spaces.json", "--repetitions", "2"],
         );
         let stderr = String::from_utf8_lossy(&output.stderr);
-        assert_eq!(
-            output.status.code(),
-            Some(exit_code),
-            "{wait_id}/{verdict}: {stderr}"
-        );
+        assert_eq!(output.status.code(), Some(exit_code), "{verdict}: {stderr}");
         if exit_code != 0 {
             assert!(
                 stderr.contains("the write pipeline did not settle; see the report"),
@@ -1512,16 +1581,9 @@ fn online_ack_repetition_carries_corpus_wait_identity() {
         let manifest = read_json(&sandbox.0.join("spaces.json"));
         assert_eq!(summary["stability"]["scope"], "read");
         assert_eq!(summary["stability"]["repetitions"], 2);
-        assert_eq!(summary["meta"]["ingest_wait"], wait_id);
-        assert_eq!(detailed["run"]["ingest_wait"], wait_id);
-        assert_eq!(summary["comparability"]["ingest_wait"], wait_id);
-        assert_eq!(
-            summary["comparability"]["verdict"]
-                .as_str()
-                .expect("comparison verdict")
-                .contains(ProtocolBlockReason::UnderivedIngest.description()),
-            wait == WaitMode::Ack,
-        );
+        assert_eq!(summary["meta"]["ingest_wait"], "ack");
+        assert_eq!(detailed["run"]["ingest_wait"], "ack");
+        assert_eq!(summary["comparability"]["ingest_wait"], "ack");
         assert_unsettled_drain(&summary["drain"], verdict);
         assert_eq!(summary["drain"], detailed["write"]["drain"]);
         assert_eq!(summary["drain"], manifest["ingest_drain"]);
@@ -1532,7 +1594,7 @@ fn online_ack_repetition_carries_corpus_wait_identity() {
                 .expect("persisted selector")
         });
         assert_ne!(selectors[0], selectors[1]);
-        let ops = benchmark_events(&events);
+        let ops = fresh_benchmark_events(&events);
         assert_eq!(
             ops.iter().map(|event| event.opcode()).collect::<Vec<_>>(),
             [
@@ -1546,7 +1608,7 @@ fn online_ack_repetition_carries_corpus_wait_identity() {
         );
         assert!(ops[..2]
             .iter()
-            .all(|event| event.accepted_write() && event.wait() == Some(wait)));
+            .all(|event| event.accepted_write() && event.wait() == Some(WaitMode::Ack)));
         for pass in ops.as_chunks::<2>().0 {
             assert_selector_pair(pass, selectors);
         }
@@ -1554,24 +1616,55 @@ fn online_ack_repetition_carries_corpus_wait_identity() {
 }
 
 #[test]
-fn online_ack_late_metrics_cannot_attest_reads() {
+fn online_derived_write_trace_is_refused_before_connecting() {
     let sandbox = Sandbox::new();
-    let (summary, detailed) = run_with_metrics(&sandbox, WaitMode::Ack, QUIET_METRICS, 1);
-    assert_eq!(summary["meta"]["ingest_wait"], "ack");
-    assert_eq!(detailed["run"]["ingest_wait"], "ack");
-    assert_eq!(summary["comparability"]["ingest_wait"], "ack");
-    assert!(summary["comparability"]["verdict"]
-        .as_str()
-        .expect("comparison verdict")
-        .contains(ProtocolBlockReason::UnderivedIngest.description()));
-    assert_eq!(
-        summary["meta"]["task_completeness"]["meets_publication_bar"],
-        true
+    write_online_dataset(&sandbox);
+    let (output, events) = online_run_with_peer(
+        &sandbox,
+        Peer::start(Scenario::Normal),
+        "reports",
+        true,
+        &[],
     );
-    assert_eq!(
-        detailed["run"]["task_completeness"]["meets_publication_bar"],
-        true
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert_eq!(output.status.code(), Some(2), "{stderr}");
+    assert!(stderr.contains("write_trace"), "{stderr}");
+    assert!(
+        stderr.contains("Derived ENCODE is unavailable on exact space storage"),
+        "{stderr}"
     );
+    assert!(events.is_empty(), "refused run sent Brain protocol events");
+}
+
+#[test]
+fn reads_start_only_after_the_drain_barrier() {
+    const PENDING_SCRAPES: usize = 3;
+    let peer = Peer::start(Scenario::AckWithoutPending);
+    let metrics = peer.metrics_sequence(PENDING_METRICS, PENDING_SCRAPES, QUIET_METRICS);
+    let (summary, _, scrapes) = run_with_metrics_peer(&Sandbox::new(), peer, metrics, 0);
+    assert!(scrapes > PENDING_SCRAPES);
+    assert_eq!(summary["drain"]["verdict"], "queues_empty");
+    assert_eq!(summary["drain"]["flushed"], true);
+}
+
+#[test]
+fn harness_closes_after_the_barrier() {
+    const PENDING_SCRAPES: usize = 3;
+    let peer = Peer::start(Scenario::AckWithoutPending);
+    let ingest_byes = peer.ingest_byes();
+    let metrics = peer.metrics_sequence(PENDING_METRICS, PENDING_SCRAPES, QUIET_METRICS);
+    let (_, _, scrapes) = run_with_metrics_peer(&Sandbox::new(), peer, metrics, 0);
+    assert!(scrapes > PENDING_SCRAPES);
+    assert_eq!(ingest_byes.scrapes_at_bye(), [Some(scrapes); 2]);
+}
+
+#[test]
+fn unsettled_drain_is_recorded_before_reads() {
+    let peer = Peer::start(Scenario::AckWithoutPending);
+    let metrics = peer.metrics(MISSING_WORKER_METRICS);
+    let sandbox = Sandbox::new();
+    let (summary, _, _) = run_with_metrics_peer(&sandbox, peer, metrics, 1);
+    assert_unsettled_drain(&summary["drain"], "expected_worker_missing");
     let text_path = report_files(&sandbox, "reports")
         .into_iter()
         .find(|path| path.extension().and_then(|extension| extension.to_str()) == Some("txt"))
@@ -1580,33 +1673,33 @@ fn online_ack_late_metrics_cannot_attest_reads() {
     assert!(text
         .lines()
         .any(|line| line.starts_with("PUBLICATION  : does not meet the publication bar; ")));
-    assert_unsettled_drain(&summary["drain"], "declared_stages_unconfirmed_at_read");
+}
+
+#[test]
+fn online_ack_quiet_metrics_records_observed_settlement() {
+    let sandbox = Sandbox::new();
+    let (summary, detailed) = run_with_metrics(&sandbox, QUIET_METRICS, 0);
+    assert_eq!(summary["meta"]["ingest_wait"], "ack");
+    assert_eq!(detailed["run"]["ingest_wait"], "ack");
+    assert_eq!(summary["comparability"]["ingest_wait"], "ack");
+    assert_eq!(
+        summary["meta"]["task_completeness"]["meets_publication_bar"],
+        true
+    );
+    assert_eq!(
+        detailed["run"]["task_completeness"]["meets_publication_bar"],
+        true
+    );
+    assert_eq!(summary["drain"]["verdict"], "queues_empty");
+    assert_eq!(summary["drain"]["flushed"], true);
     assert_eq!(summary["extraction"]["entities"], 11);
     assert_eq!(summary["extraction"], detailed["write"]["extraction"]);
-
-    let (summary, detailed) =
-        run_with_metrics(&Sandbox::new(), WaitMode::Derived, QUIET_METRICS, 0);
-    assert_eq!(summary["meta"]["ingest_wait"], "derived");
-    assert_eq!(detailed["run"]["ingest_wait"], "derived");
-    assert_eq!(summary["comparability"]["ingest_wait"], "derived");
-    assert!(!summary["comparability"]["verdict"]
-        .as_str()
-        .expect("comparison verdict")
-        .contains(ProtocolBlockReason::UnderivedIngest.description()));
-    assert_eq!(summary["drain"]["flushed"], true);
-    assert_eq!(summary["drain"]["extractor_items_written"], 11);
-    assert_eq!(summary["drain"]["statement_rows_embedded"], 0);
 }
 
 #[test]
 fn online_extraction_only_metrics_preserve_observations() {
-    let (summary, detailed) = run_with_metrics(
-        &Sandbox::new(),
-        WaitMode::Derived,
-        EXTRACTION_ONLY_METRICS,
-        0,
-    );
-    assert_unsettled_drain(&summary["drain"], "unobserved");
+    let (summary, detailed) = run_with_metrics(&Sandbox::new(), EXTRACTION_ONLY_METRICS, 1);
+    assert_unsettled_drain(&summary["drain"], "declared_stages_unconfirmed_at_read");
     assert_eq!(summary["extraction"]["tier_ran_llm"], 7);
     assert_eq!(summary["extraction"], detailed["write"]["extraction"]);
 }

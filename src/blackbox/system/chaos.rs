@@ -25,10 +25,11 @@ use std::net::SocketAddr;
 use std::time::Duration;
 
 use brain_db_sdk::wire::types::EncodeRequest;
-use brain_db_sdk::{new_id, Auth, BrainClient, ClientConfig};
+use brain_db_sdk::{Auth, BrainClient, CallOptions, ClientConfig};
 use tracing::Instrument;
 
 use super::{finish_volume_scenario, ScenarioOutcome, VolumeScenarioError};
+use crate::client::new_id;
 use crate::client::server::{DockerServerOpts, ServerHandle};
 
 const NAME: &str = "kill_during_write";
@@ -200,8 +201,8 @@ async fn write_until_dead(
     while acked.len() < MAX_BATCH {
         let cue = format!("{marker}-{i}");
         let req = encode_req(&format!("{cue}: chaos durable fact"));
-        match client.encode(&req).await {
-            Ok(r) => acked.push((r.memory_id, cue)),
+        match client.encode(&req, &CallOptions::default()).await {
+            Ok(r) => acked.push((r.value.memory_id, cue)),
             Err(_) => break, // connection dropped by the SIGKILL
         }
         i += 1;
@@ -235,12 +236,10 @@ fn client_config(token: &str) -> ClientConfig {
     ClientConfig::new(Auth::Token(token.as_bytes().to_vec()))
 }
 
-/// An ENCODE with a fresh request id (every call writes a real row).
 fn encode_req(text: &str) -> EncodeRequest {
     EncodeRequest {
         text: text.to_string(),
         session_id: 0,
-        request_id: new_id(),
         txn_id: None,
         occurred_at_unix_nanos: None,
         act_as: None,

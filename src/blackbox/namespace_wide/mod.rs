@@ -22,11 +22,11 @@
 use std::net::SocketAddr;
 use std::time::{Duration, Instant};
 
-use brain_db_sdk::new_id;
 use brain_db_sdk::wire::types::RecallScopeWire;
 
 use crate::blackbox::marker::hex16;
 use crate::client::harness::{BrainEvalHarness, HarnessError};
+use crate::client::new_id;
 use crate::client::turn::TurnRecord;
 
 /// One facet of the persona — a space holding a cluster of related facts.

@@ -456,32 +456,22 @@ pub fn publication_bar_refusal(report: &BenchmarkReport) -> Option<String> {
             return Some(format!("does not meet the publication bar; {settlement}"));
         }
     }
-    let cause = if task.failed > 0
+    let task_cause = if task.failed > 0
         || task.missing > 0
         || task.duplicated > 0
         || task.ingest_failed_conversations > 0
     {
-        "every task must succeed"
-    } else if task.incomplete_derivation > 0
-        || task.incomplete_derivation_failed > 0
-        || task.incomplete_derivation_unobserved > 0
-    {
-        "HyPE derivation was incomplete"
-    } else if let Some(drain) = report.drain.as_ref().filter(|drain| !drain.flushed) {
-        match drain.verdict {
-            Some(
-                DrainVerdict::StagesUnreported
-                | DrainVerdict::QueuesNotEmpty
-                | DrainVerdict::HypeStillRefreshing
-                | DrainVerdict::CountersStillMoving,
-            ) => "the write path was never proven settled, so every figure is a floor",
-            Some(DrainVerdict::Unobserved | DrainVerdict::NeverScraped) | None => UNATTESTED,
-            Some(verdict) => verdict.as_str(),
-        }
+        Some("every task must succeed")
     } else if report.stability.is_none() && !task.meets_publication_bar {
-        "task completeness was not proven; every task must succeed"
+        Some("task completeness was not proven; every task must succeed")
     } else {
-        "publication evidence was incomplete"
+        None
+    };
+    let cause = match (task_cause, report.ingest_settlement_blocker()) {
+        (Some(task_cause), Some(blocker)) => format!("{task_cause}; {blocker}"),
+        (Some(task_cause), None) => task_cause.to_owned(),
+        (None, Some(blocker)) => blocker.to_string(),
+        (None, None) => "publication evidence was incomplete".to_owned(),
     };
     Some(format!("does not meet the publication bar; {cause}"))
 }
@@ -608,7 +598,13 @@ mod tests {
             Vec::new(),
             Vec::new(),
         )
-        .expect("raw fixture assembly");
+        .expect("raw fixture assembly")
+        .with_drain(Some(DrainBarrierStats {
+            flushed: true,
+            verdict: Some(DrainVerdict::QueuesEmpty),
+            ..DrainBarrierStats::default()
+        }))
+        .expect("raw fixture drain");
         assert_eq!(Blocker::of(&report), vec![Blocker::Protocol]);
     }
 
@@ -833,7 +829,7 @@ mod tests {
     }
 
     /// An archived report from before the verdict existed admits the gap
-    /// rather than picking one of the six causes.
+    /// rather than guessing a cause.
     #[test]
     fn a_verdict_less_drain_says_so_instead_of_guessing() {
         let caveat = drain_caveat(&DrainBarrierStats::default());
@@ -847,7 +843,6 @@ mod tests {
     fn every_unsettled_verdict_names_itself() {
         for verdict in [
             DrainVerdict::QueuesNotEmpty,
-            DrainVerdict::HypeStillRefreshing,
             DrainVerdict::CountersStillMoving,
             DrainVerdict::GaugeLost,
             DrainVerdict::NeverScraped,
@@ -962,7 +957,11 @@ mod shared_judgement_tests {
     }
 
     fn comparable() -> BenchmarkReport {
-        comparable_with_drain(None)
+        comparable_with_drain(Some(DrainBarrierStats {
+            flushed: true,
+            verdict: Some(DrainVerdict::QueuesEmpty),
+            ..DrainBarrierStats::default()
+        }))
     }
 
     /// A partial-credit run, which is the branch both renderers assemble out
@@ -1041,7 +1040,7 @@ mod shared_judgement_tests {
     #[test]
     fn real_repeated_report_names_later_execution_failures_in_text_and_html() {
         use crate::bench::report::shape::{
-            DerivationObservations, IngestObservations, RepetitionBlockReason, TaskCompleteness,
+            IngestObservations, RepetitionBlockReason, TaskCompleteness,
         };
 
         let clean = BenchmarkReport::measured_repetition_fixture();
@@ -1056,7 +1055,6 @@ mod shared_judgement_tests {
                 &["q1".to_owned()],
                 &results,
                 IngestObservations::new(1, Some(cause.to_owned())),
-                DerivationObservations::default(),
             ))
             .expect("raw task observations");
         let failed = BenchmarkReport::build(
@@ -1251,13 +1249,37 @@ mod shared_judgement_tests {
     }
 
     #[test]
+    fn unproven_tasks_and_missing_drain_name_both_halves() {
+        let report = canary();
+        let (text, html) = render_both(&report, "unproven-tasks-and-missing-drain");
+        assert_publication_refusal(
+            &text,
+            &html,
+            "task completeness was not proven; every task must succeed; \
+             write path not settled: write-path settlement was unobserved",
+        );
+    }
+
+    #[test]
+    fn ingesting_run_without_drain_is_not_publishable() {
+        let report = BenchmarkReport::measured_repetition_fixture()
+            .with_drain(None)
+            .expect("raw fixture drain");
+        assert!(report.meta.task_completeness.meets_publication_bar);
+        assert!(!report.meets_publication_bar());
+        assert!(!report.is_cross_comparable());
+        let cause = "write path not settled: write-path settlement was unobserved";
+        assert!(report.comparability.verdict.contains(cause));
+        let (text, html) = render_both(&report, "missing-drain");
+        assert_publication_refusal(&text, &html, cause);
+    }
+
+    #[test]
     fn both_reporters_state_the_same_drain_caveat() {
-        let floor = "the write path was never proven settled, so every figure is a floor";
-        let unattested = "write-path settlement was unattested";
-        for (label, report, cause) in [
-            ("unsettled", unsettled_drain(), floor),
-            ("unscraped", never_scraped(), unattested),
-            ("unobserved", unobserved(), unattested),
+        for (label, report, verdict) in [
+            ("unsettled", unsettled_drain(), DrainVerdict::QueuesNotEmpty),
+            ("unscraped", never_scraped(), DrainVerdict::NeverScraped),
+            ("unobserved", unobserved(), DrainVerdict::Unobserved),
         ] {
             assert!(report.meta.task_completeness.meets_publication_bar);
             assert!(!report.meets_publication_bar());
@@ -1266,8 +1288,10 @@ mod shared_judgement_tests {
             let (text, html) = render_both(&report, label);
             assert!(text.contains(&caveat), "{label}: {text}");
             assert!(html.contains(&esc(&caveat)), "{label}: {html}");
-            assert_publication_refusal(&text, &html, cause);
-            if cause == unattested {
+            let cause = format!("write path not settled: {}", verdict.as_str());
+            assert!(report.comparability.verdict.contains(&cause));
+            assert_publication_refusal(&text, &html, &cause);
+            if verdict != DrainVerdict::QueuesNotEmpty {
                 assert!(!text.contains("is a floor"), "{label}: {text}");
                 assert!(!html.contains("is a floor"), "{label}: {html}");
             }
@@ -1284,7 +1308,10 @@ mod shared_judgement_tests {
         assert_publication_refusal(
             &text,
             &html,
-            DrainVerdict::DeclaredStagesUnconfirmedAtRead.as_str(),
+            &format!(
+                "write path not settled: {}",
+                DrainVerdict::DeclaredStagesUnconfirmedAtRead.as_str()
+            ),
         );
         for artifact in [&text, &html] {
             assert!(artifact.contains(cause));

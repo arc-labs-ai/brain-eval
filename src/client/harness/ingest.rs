@@ -3,10 +3,9 @@
 use std::time::{Duration, Instant};
 
 use brain_db_sdk::wire::types::{
-    permissions, EncodeRequest, EncodeTrace, SubscribeRequest, SubscriptionFilter, WaitMode,
-    WireMemoryId,
+    permissions, EncodeRequest, EncodeTrace, SubscribeRequest, WaitMode, WireMemoryId,
 };
-use brain_db_sdk::EncodeBuilder;
+use brain_db_sdk::{CallOptions, EncodeBuilder};
 use tracing::info;
 
 use crate::client::drain::DeclaredStageLedger;
@@ -14,11 +13,13 @@ use crate::client::turn::TurnRecord;
 
 use super::stages::{
     drain_stage_events, drain_stage_events_until_settled, lifecycle_from_response,
-    pending_in_flight, stage_replay_anchor, MemoryWriteLifecycle,
+    pending_in_flight, stage_replay_anchor, stage_subscription_request, MemoryWriteLifecycle,
 };
 use super::{
     elapsed_ms, wall_clock_nanos, BrainEvalHarness, HarnessError, HarnessIdentity, HarnessOptions,
 };
+
+const ENCODE_WAIT: WaitMode = WaitMode::Ack;
 
 impl BrainEvalHarness {
     /// Ingest a session's turns. Each nonempty user turn becomes one ENCODE;
@@ -32,14 +33,14 @@ impl BrainEvalHarness {
     /// count the server's `was_deduplicated` verdict for write-quality
     /// reporting.
     pub async fn ingest(&self, turns: &[TurnRecord]) -> Result<IngestOutcome, HarnessError> {
-        self.ingest_with_wait(turns, WaitMode::Derived).await
+        self.ingest_with_wait(turns, ENCODE_WAIT).await
     }
 
-    /// Ingest a session with an explicit ENCODE completion policy.
+    /// Ingest a session using Ack ENCODEs.
     pub async fn ingest_with_wait(
         &self,
         turns: &[TurnRecord],
-        wait: WaitMode,
+        _configured: WaitMode,
     ) -> Result<IngestOutcome, HarnessError> {
         let start = Instant::now();
         let mut stored_ids: Vec<WireMemoryId> = Vec::new();
@@ -49,13 +50,17 @@ impl BrainEvalHarness {
         let mut completion_incomplete = false;
         let delegated = matches!(&self.identity, HarnessIdentity::Delegated(..));
         let options = self.identity.ingest_options(|| {
-            HarnessOptions::from_legacy_environment(|name| std::env::var(name).ok())
+            HarnessOptions::direct_ingest_options(|name| std::env::var(name).ok())
         });
-        let wait = self.identity.effective_encode_wait(wait);
+        let wait = ENCODE_WAIT;
         let mut subscription =
             if let Some(request) = options.stage_subscription_request(&self.identity, None) {
-                match self.client.subscribe(&request).await {
-                    Ok(subscription) => Some(subscription),
+                match self
+                    .client
+                    .subscribe(&request, &CallOptions::default())
+                    .await
+                {
+                    Ok(answer) => Some(answer.value),
                     Err(error) if delegated => return Err(error.into()),
                     Err(error) => {
                         completion_incomplete = true;
@@ -75,7 +80,7 @@ impl BrainEvalHarness {
         for turn in eligible_turns {
             attempted += 1;
             let issued_at_unix_nanos = wall_clock_nanos();
-            let request = encode_request(turn, &self.identity, wait);
+            let request = encode_request(turn, &self.identity);
             if attempted == 1 || attempted.is_multiple_of(PROGRESS_EVERY) {
                 log_ingest_progress(
                     attempted,
@@ -86,7 +91,11 @@ impl BrainEvalHarness {
                     wait,
                 );
             }
-            let resp = self.client.encode(&request).await?;
+            let resp = self
+                .client
+                .encode(&request, &CallOptions::default())
+                .await?
+                .value;
             let returned_at_unix_nanos = wall_clock_nanos();
             memory_lifecycles.push(lifecycle_from_response(
                 resp.memory_id,
@@ -150,8 +159,12 @@ impl BrainEvalHarness {
                 else {
                     break;
                 };
-                match self.client.subscribe(&request).await {
-                    Ok(replay) => subscription = Some(replay),
+                match self
+                    .client
+                    .subscribe(&request, &CallOptions::default())
+                    .await
+                {
+                    Ok(answer) => subscription = Some(answer.value),
                     Err(error) if delegated => return Err(error.into()),
                     Err(error) => {
                         tracing::warn!(%error, "stage completion replay unavailable");
@@ -180,7 +193,7 @@ impl BrainEvalHarness {
             }
         }
         if let Some(subscription) = subscription {
-            if let Err(error) = subscription.unsubscribe().await {
+            if let Err(error) = subscription.unsubscribe(&CallOptions::default()).await {
                 if delegated {
                     return Err(error.into());
                 }
@@ -206,24 +219,17 @@ impl BrainEvalHarness {
     }
 }
 
-impl HarnessIdentity {
-    fn effective_encode_wait(&self, configured: WaitMode) -> WaitMode {
-        match self {
-            Self::Direct(_) => configured,
-            Self::Delegated(_, options) => options.delegated_encode_wait(configured),
-        }
-    }
-}
-
 impl HarnessOptions {
-    /// Delegated ENCODE uses Ack when write trace capture is disabled.
+    fn direct_ingest_options(mut read: impl FnMut(&str) -> Option<String>) -> Self {
+        Self::from_legacy_environment(|name| {
+            read(name).or_else(|| (name == "BRAIN_EVAL_WRITE_TRACE").then(|| "false".to_owned()))
+        })
+    }
+
+    /// ENCODE on exact spaces uses Ack.
     #[must_use]
-    pub fn delegated_encode_wait(self, configured: WaitMode) -> WaitMode {
-        if !self.write_trace {
-            WaitMode::Ack
-        } else {
-            configured
-        }
+    pub fn delegated_encode_wait(self, _configured: WaitMode) -> WaitMode {
+        ENCODE_WAIT
     }
 
     fn captured_trace(self, trace: Option<&EncodeTrace>) -> Option<&EncodeTrace> {
@@ -235,28 +241,22 @@ impl HarnessOptions {
         identity: &HarnessIdentity,
         from_lsn: Option<u64>,
     ) -> Option<SubscribeRequest> {
-        self.stage_subscribe.then(|| SubscribeRequest {
-            filter: SubscriptionFilter {
-                session_filter: None,
-                kinds: None,
-                similar_to: None,
-                spaces: Some(vec![identity.space_id()]),
-                memory_ids: None,
-            },
-            include_history: false,
-            from_lsn,
-            max_inflight: 1024,
-            act_as: identity.act_as(permissions::RECALL),
+        self.stage_subscribe.then(|| {
+            stage_subscription_request(
+                identity.space_id(),
+                identity.act_as(permissions::RECALL),
+                from_lsn,
+            )
         })
     }
 }
 
-fn encode_request(turn: &TurnRecord, identity: &HarnessIdentity, wait: WaitMode) -> EncodeRequest {
+fn encode_request(turn: &TurnRecord, identity: &HarnessIdentity) -> EncodeRequest {
     let mut builder = EncodeBuilder::new(turn.content.as_str());
     if let Some(timestamp) = turn.occurred_at_unix_nanos {
         builder = builder.occurred_at(timestamp);
     }
-    let mut request = builder.wait(wait).build();
+    let mut request = builder.wait(ENCODE_WAIT).build();
     request.act_as = identity.act_as(permissions::ENCODE);
     request
 }
@@ -297,17 +297,10 @@ impl IngestOutcome {
         if !self.stage_events_subscribed {
             return None;
         }
-        let mut ledger = DeclaredStageLedger::default();
-        for lifecycle in &self.memory_lifecycles {
-            ledger.record_write(
-                lifecycle.pending_stages.len(),
-                lifecycle.unobserved_pending_stage_count(),
-            );
-        }
-        if self.completion_incomplete {
-            ledger.mark_observation_incomplete();
-        }
-        Some(ledger)
+        Some(DeclaredStageLedger::from_lifecycles(
+            &self.memory_lifecycles,
+            self.completion_incomplete,
+        ))
     }
 }
 
@@ -389,16 +382,9 @@ mod observation_tests {
             let options =
                 identity.ingest_options(|| panic!("delegated ingest read legacy settings"));
             assert_eq!(options.captured_trace(Some(&trace)).is_some(), write_trace);
-            let wait = identity.effective_encode_wait(WaitMode::Derived);
-            let encode = encode_request(&user_turn(), &identity, wait);
-            if write_trace {
-                assert_eq!(encode.wait, WaitMode::Derived);
-                assert_eq!(serde_json::to_value(&encode).unwrap()["wait"], 1);
-            } else {
-                assert_eq!(encode.wait, WaitMode::Ack);
-                assert!(serde_json::to_value(&encode).unwrap().get("wait").is_none());
-            }
-            assert_eq!(identity.effective_encode_wait(WaitMode::Ack), WaitMode::Ack);
+            let encode = encode_request(&user_turn(), &identity);
+            assert_eq!(encode.wait, WaitMode::Ack);
+            assert!(serde_json::to_value(&encode).unwrap().get("wait").is_none());
             assert_eq!(encode.occurred_at_unix_nanos, Some(42));
             let act_as = encode.act_as.unwrap();
             assert_eq!(act_as.namespace, "eval");
@@ -420,11 +406,19 @@ mod observation_tests {
     }
 
     #[test]
+    fn default_ingest_sends_ack_encodes() {
+        let identity = HarnessIdentity::Direct([0; 16]);
+        let encode = encode_request(&user_turn(), &identity);
+        assert_eq!(encode.wait, WaitMode::Ack);
+        assert!(encode.act_as.is_none());
+        assert!(serde_json::to_value(&encode).unwrap().get("wait").is_none());
+    }
+
+    #[test]
     fn direct_ingest_uses_legacy_defaults_and_overrides() {
         let identity = HarnessIdentity::Direct([0; 16]);
-        let defaults =
-            identity.ingest_options(|| HarnessOptions::from_legacy_environment(|_| None));
-        assert!(defaults.write_trace);
+        let defaults = identity.ingest_options(|| HarnessOptions::direct_ingest_options(|_| None));
+        assert!(!defaults.write_trace);
         let request = defaults
             .stage_subscription_request(&identity, None)
             .unwrap();
@@ -434,17 +428,11 @@ mod observation_tests {
         for disabled in ["0", " FALSE ", "No", "off"] {
             for disabled_key in ["BRAIN_EVAL_WRITE_TRACE", ENV_STAGE_SUBSCRIBE] {
                 let options = identity.ingest_options(|| {
-                    HarnessOptions::from_legacy_environment(|name| {
+                    HarnessOptions::direct_ingest_options(|name| {
                         (name == disabled_key).then(|| disabled.to_owned())
                     })
                 });
-                assert_eq!(options.write_trace, disabled_key == ENV_STAGE_SUBSCRIBE);
-                for configured in [WaitMode::Ack, WaitMode::Derived] {
-                    let wait = identity.effective_encode_wait(configured);
-                    let encode = encode_request(&user_turn(), &identity, wait);
-                    assert_eq!(encode.wait, configured);
-                    assert!(encode.act_as.is_none());
-                }
+                assert!(!options.write_trace);
                 assert_eq!(
                     options
                         .stage_subscription_request(&identity, None)
@@ -507,8 +495,8 @@ mod declared_stage_ledger_tests {
                 lifecycle(1, &[StageKind::Extractor], &[StageKind::Extractor]),
                 lifecycle(
                     2,
-                    &[StageKind::Extractor, StageKind::Hype],
-                    &[StageKind::Extractor, StageKind::Hype],
+                    &[StageKind::Extractor, StageKind::AutoEdge],
+                    &[StageKind::Extractor, StageKind::AutoEdge],
                 ),
             ],
             true,
@@ -529,7 +517,7 @@ mod declared_stage_ledger_tests {
         let out = outcome(
             vec![lifecycle(
                 1,
-                &[StageKind::Extractor, StageKind::Hype],
+                &[StageKind::Extractor, StageKind::AutoEdge],
                 &[StageKind::Extractor],
             )],
             true,

@@ -51,38 +51,38 @@ fn write_methodology<W: Write>(report: &RunReport, out: &mut W) -> io::Result<()
         format_args!("{} ({})", run.benchmark_name, run.benchmark_id),
     )?;
     field(out, "Dataset source URL", &run.benchmark_url)?;
-    field(out, "Instances selected", &run.instance_count.to_string())?;
+    field(out, "Instances selected", run.instance_count.to_string())?;
     field(
         out,
         "Full dataset instances",
-        &optional(run.full_instance_count),
+        optional(run.full_instance_count),
     )?;
-    field(out, "Run mode", &format!("{:?}", run.mode))?;
+    field(out, "Run mode", format!("{:?}", run.mode))?;
     field(out, "Judge type", &run.judge_type)?;
     field(out, "Judge model", &run.judge_model)?;
-    field(out, "Retrieval only", &run.retrieval_only.to_string())?;
+    field(out, "Retrieval only", run.retrieval_only.to_string())?;
     field(out, "Judge prompt version", &run.judge_prompt_version)?;
     field(out, "Judge prompt SHA-256", &run.judge_prompt_sha256)?;
     field(
         out,
         "Judge temperature",
-        &format_judge_temperature(run.judge_temperature),
+        format_judge_temperature(run.judge_temperature),
     )?;
     field(
         out,
         "Heuristic judge fallbacks",
-        &run.judge_heuristic_fallbacks.to_string(),
+        run.judge_heuristic_fallbacks.to_string(),
     )?;
     field(out, "Brain server version", &run.server_version)?;
     field(out, "brain-eval version", &run.brain_eval_version)?;
     field(out, "Build profile", &run.build_profile)?;
-    field(out, "Concurrency", &run.concurrency.to_string())?;
+    field(out, "Concurrency", run.concurrency.to_string())?;
     field(
         out,
         "Top-k / max results",
-        &format!("{} / {}", run.top_k, run.max_results),
+        format!("{} / {}", run.top_k, run.max_results),
     )?;
-    field(out, "Question cap", &optional(run.max_questions))?;
+    field(out, "Question cap", optional(run.max_questions))?;
     match &run.question_types {
         Some(values) => field_with(out, "Question types", |escaped| {
             write_list(escaped, values, "Empty recorded filter", |out, value| {
@@ -91,44 +91,40 @@ fn write_methodology<W: Write>(report: &RunReport, out: &mut W) -> io::Result<()
         })?,
         None => field(out, "Question types", "All (no filter recorded)")?,
     }
-    field(out, "Repetitions", &run.repetitions.to_string())?;
-    field(out, "Repeat scope", &format!("{:?}", run.repeat_scope))?;
-    field(out, "Ingest wait policy", &format!("{:?}", run.ingest_wait))?;
+    field(out, "Repetitions", run.repetitions.to_string())?;
+    field(out, "Repeat scope", format!("{:?}", run.repeat_scope))?;
+    field(out, "Ingest wait policy", format!("{:?}", run.ingest_wait))?;
     field(
         out,
         "Run started (Unix ns)",
-        &run.run_started_unix_nanos.to_string(),
+        run.run_started_unix_nanos.to_string(),
     )?;
     field(
         out,
         "Run finished (Unix ns)",
-        &run.run_finished_unix_nanos.to_string(),
+        run.run_finished_unix_nanos.to_string(),
     )?;
     field(out, "Repository commit", &run.pipeline_code.git_commit)?;
-    field(
-        out,
-        "Repository dirty",
-        &run.pipeline_code.dirty.to_string(),
-    )?;
+    field(out, "Repository dirty", run.pipeline_code.dirty.to_string())?;
     field(
         out,
         "Input budget",
-        &format!("{} tokens", run.context_budget.input_tokens),
+        format!("{} tokens", run.context_budget.input_tokens),
     )?;
     field(
         out,
         "Requests trimmed to budget",
-        &run.context_budget.requests_trimmed.to_string(),
+        run.context_budget.requests_trimmed.to_string(),
     )?;
     field(
         out,
         "Candidates dropped to budget",
-        &run.context_budget.candidates_dropped.to_string(),
+        run.context_budget.candidates_dropped.to_string(),
     )?;
     field(
         out,
         "Context trimming applied",
-        &run.context_budget.trimming_applied.to_string(),
+        run.context_budget.trimming_applied.to_string(),
     )?;
     for (label, counts) in [
         (
@@ -152,7 +148,7 @@ fn write_methodology<W: Write>(report: &RunReport, out: &mut W) -> io::Result<()
     field(
         out,
         "Task failures / missing / duplicates",
-        &format!(
+        format!(
             "{} / {} / {}",
             run.task_completeness.failed,
             run.task_completeness.missing,
@@ -161,24 +157,13 @@ fn write_methodology<W: Write>(report: &RunReport, out: &mut W) -> io::Result<()
     )?;
     field(
         out,
-        "Incomplete derivations",
-        &format!(
-            "{} total · {} failed · {} timed out · {} unobserved",
-            run.task_completeness.incomplete_derivation,
-            run.task_completeness.incomplete_derivation_failed,
-            run.task_completeness.incomplete_derivation_timed_out,
-            run.task_completeness.incomplete_derivation_unobserved
-        ),
-    )?;
-    field(
-        out,
         "Meets publication bar",
-        &run.task_completeness.meets_publication_bar.to_string(),
+        run.task_completeness.meets_publication_bar.to_string(),
     )?;
     field(
         out,
         "Top-k violations / contract errors",
-        &format!(
+        format!(
             "{} / {}",
             run.contract_errors.top_k_violations, run.contract_errors.total_errors
         ),
@@ -186,7 +171,7 @@ fn write_methodology<W: Write>(report: &RunReport, out: &mut W) -> io::Result<()
     field(
         out,
         "Dataset bundles",
-        &run.dataset_bundles.len().to_string(),
+        run.dataset_bundles.len().to_string(),
     )?;
     for (index, bundle) in run.dataset_bundles.iter().enumerate() {
         field(
@@ -265,12 +250,12 @@ fn write_question<W: Write>(
             .as_deref()
             .unwrap_or("Unavailable (not recorded)"),
     )?;
-    field(out, "Answer kind", &format!("{:?}", result.answer_kind))?;
+    field(out, "Answer kind", format!("{:?}", result.answer_kind))?;
     field(out, "Judge reasoning", &result.judge_reasoning)?;
     field(
         out,
         "Context supported",
-        &optional(result.context_supported.as_ref()),
+        optional(result.context_supported.as_ref()),
     )?;
     field(
         out,
@@ -291,18 +276,18 @@ fn write_question<W: Write>(
         format!("{write_latency} / {read_latency}"),
     )?;
     field(out, "Server write / read tokens", "Unmeasured")?;
-    field(out, "Synthesis tokens", &observed(result.synth_tokens))?;
+    field(out, "Synthesis tokens", observed(result.synth_tokens))?;
     field(
         out,
         "Failure attribution",
-        &record
+        record
             .fail_stage
             .map_or_else(|| "None recorded".to_owned(), |stage| format!("{stage:?}")),
     )?;
     field(
         out,
         "Ingest / retrieval failed",
-        &format!("{} / {}", result.ingestion_failed, result.retrieval_failed),
+        format!("{} / {}", result.ingestion_failed, result.retrieval_failed),
     )?;
     out.write_all(b"</dl><h4>Retrieved memories</h4>")?;
     if result.retrieval_failed {
@@ -332,14 +317,10 @@ fn write_question<W: Write>(
             )?;
             field(out, "Memory id", &memory.memory_id)?;
             field(out, "Memory text", &memory.text)?;
-            field(
-                out,
-                "Similarity score",
-                &memory.similarity_score.to_string(),
-            )?;
-            field(out, "Fused score", &memory.fused_score.to_string())?;
-            field(out, "Rerank score", &optional(memory.rerank_score.as_ref()))?;
-            field(out, "Confidence", &memory.confidence.to_string())?;
+            field(out, "Similarity score", memory.similarity_score.to_string())?;
+            field(out, "Fused score", memory.fused_score.to_string())?;
+            field(out, "Rerank score", optional(memory.rerank_score.as_ref()))?;
+            field(out, "Confidence", memory.confidence.to_string())?;
             field_with(out, "Contributing retrievers", |escaped| {
                 write_list(
                     escaped,
@@ -476,7 +457,7 @@ fn write_drain<W: Write>(
     out: &mut W,
 ) -> io::Result<()> {
     out.write_all(b"<div><h4>Drain observation</h4><dl class=\"audit-fields\">")?;
-    field(out, "Pipeline settled", &drain.flushed.to_string())?;
+    field(out, "Pipeline settled", drain.flushed.to_string())?;
     field(
         out,
         "Drain verdict",
@@ -487,12 +468,12 @@ fn write_drain<W: Write>(
     field(
         out,
         "Extractor items written",
-        &observed(drain.extractor_items_written),
+        observed(drain.extractor_items_written),
     )?;
     field(
         out,
         "Statement rows embedded",
-        &observed(drain.statement_rows_embedded),
+        observed(drain.statement_rows_embedded),
     )?;
     out.write_all(b"</dl></div>")
 }
@@ -578,11 +559,7 @@ fn write_conversation<W: Write>(
             conversation.stored,
         ),
     )?;
-    field(
-        out,
-        "Ingest failed",
-        &conversation.ingest_failed.to_string(),
-    )?;
+    field(out, "Ingest failed", conversation.ingest_failed.to_string())?;
     let capture = ConversationGraphCapture::from_record(conversation);
     field(out, "Conversation graph export", capture.label())?;
     if let Some(error) = &conversation.extraction_capture_error {
@@ -600,7 +577,7 @@ fn write_conversation<W: Write>(
     field(
         out,
         "Pending / unobserved pending stages",
-        &format!(
+        format!(
             "{} / {}",
             conversation.pending_stage_count, conversation.unobserved_pending_stage_count
         ),
@@ -688,22 +665,22 @@ fn write_lifecycle<W: Write>(lifecycle: &MemoryLifecycle, out: &mut W) -> io::Re
     field(
         out,
         "Issued (Unix ns)",
-        &lifecycle.issued_at_unix_nanos.to_string(),
+        lifecycle.issued_at_unix_nanos.to_string(),
     )?;
     field(
         out,
         "Returned (Unix ns)",
-        &lifecycle.returned_at_unix_nanos.to_string(),
+        lifecycle.returned_at_unix_nanos.to_string(),
     )?;
     field(
         out,
         "Fully written (Unix ns)",
-        &optional(lifecycle.fully_written_at_unix_nanos),
+        optional(lifecycle.fully_written_at_unix_nanos),
     )?;
     field(
         out,
         "Total latency (us)",
-        &optional(lifecycle.total_latency_us),
+        optional(lifecycle.total_latency_us),
     )?;
     for (label, synchronous) in [
         ("Synchronous latency (us)", true),
@@ -727,9 +704,9 @@ fn write_lifecycle<W: Write>(lifecycle: &MemoryLifecycle, out: &mut W) -> io::Re
     field(
         out,
         "Observed completions",
-        &lifecycle.observed_completions.len().to_string(),
+        lifecycle.observed_completions.len().to_string(),
     )?;
-    field(out, "Stage records", &lifecycle.stages.len().to_string())?;
+    field(out, "Stage records", lifecycle.stages.len().to_string())?;
     out.write_all(b"</dl>")?;
     if lifecycle.observed_completions.is_empty() {
         out.write_all(b"<p>No stage completion events were observed.</p>")?;
@@ -886,21 +863,17 @@ fn write_percentile_coverage(report: &RunReport) -> String {
 
 fn write_summary_evidence<W: Write>(report: &RunReport, out: &mut W) -> io::Result<()> {
     out.write_all(b"<section class=\"audit-section\" id=\"audit-metrics\"><h3>Metrics</h3><dl class=\"audit-fields\">")?;
-    field(out, "Accuracy", &optional(report.metrics.accuracy.as_ref()))?;
-    field(
-        out,
-        "Questions",
-        &report.metrics.total_questions.to_string(),
-    )?;
+    field(out, "Accuracy", optional(report.metrics.accuracy.as_ref()))?;
+    field(out, "Questions", report.metrics.total_questions.to_string())?;
     field(
         out,
         "Graded questions",
-        &report.metrics.graded_questions.to_string(),
+        report.metrics.graded_questions.to_string(),
     )?;
     field(
         out,
         "Correct / partial / incorrect",
-        &format!(
+        format!(
             "{} / {} / {}",
             report.metrics.correct, report.metrics.partial, report.metrics.incorrect
         ),
@@ -908,12 +881,12 @@ fn write_summary_evidence<W: Write>(report: &RunReport, out: &mut W) -> io::Resu
     field(
         out,
         "Retrieval errors",
-        &report.metrics.retrieval_errors.to_string(),
+        report.metrics.retrieval_errors.to_string(),
     )?;
     field(
         out,
         "Ingestion errors",
-        &report.metrics.ingestion_errors.to_string(),
+        report.metrics.ingestion_errors.to_string(),
     )?;
     field(
         out,
@@ -931,7 +904,7 @@ fn write_summary_evidence<W: Write>(report: &RunReport, out: &mut W) -> io::Resu
     field(
         out,
         "Read latency p50 / p95 (ms)",
-        &format!(
+        format!(
             "{} / {}",
             optional(report.metrics.latency.read_p50_ms),
             optional(report.metrics.latency.read_p95_ms)
@@ -956,13 +929,13 @@ fn write_summary_evidence<W: Write>(report: &RunReport, out: &mut W) -> io::Resu
         field(
             out,
             "Retrieval recall@1 / @5 / @10",
-            &format!(
+            format!(
                 "{:.4} / {:.4} / {:.4}",
                 retrieval.recall_at_1, retrieval.recall_at_5, retrieval.recall_at_10
             ),
         )?;
-        field(out, "Retrieval MRR", &format!("{:.4}", retrieval.mrr))?;
-        field(out, "Retrieval queries", &retrieval.query_count.to_string())?;
+        field(out, "Retrieval MRR", format!("{:.4}", retrieval.mrr))?;
+        field(out, "Retrieval queries", retrieval.query_count.to_string())?;
     } else {
         field(
             out,
@@ -974,7 +947,7 @@ fn write_summary_evidence<W: Write>(report: &RunReport, out: &mut W) -> io::Resu
         field(
             out,
             "Answer-supporting context recall",
-            &format!(
+            format!(
                 "{:.4} ({}/{} judged; {} questions in population)",
                 context.supported_rate, context.n_supported, context.n_judged, context.n_questions
             ),
@@ -1400,7 +1373,7 @@ mod tests {
         value["read"]["per_question"][0]["retrieved"][0]["contributing_retrievers"] =
             json!([long, "second & retriever"]);
         value["write"]["conversations"][0]["memory_lifecycles"][0]["pending_stages"] =
-            json!([2, 3]);
+            json!([2, 1]);
         value["write"]["extraction"]["dropped_by_reason"] =
             json!({(long): 0, "missing <count>": null, "observed & positive": 2});
 
@@ -1426,7 +1399,7 @@ mod tests {
             "Contributing retrievers</dt><dd>{escaped}, second &amp; retriever</dd>"
         )));
         let writes = typed_entry(&html, "audit-write");
-        assert!(writes.contains("Pending stages</dt><dd>Extractor, Hype</dd>"));
+        assert!(writes.contains("Pending stages</dt><dd>Extractor, TemporalEdge</dd>"));
         assert!(writes.contains(&format!(
             "apply-pass drop reasons: {escaped} 0, missing &lt;count&gt; unobserved, observed &amp; positive 2 (a subset of the dropped total;"
         )));

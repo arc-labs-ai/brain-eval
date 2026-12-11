@@ -379,27 +379,6 @@ fn run_integrity(h: &mut String, report: &BenchmarkReport) {
             meta.judge_heuristic_fallbacks
         );
     }
-    if meta.task_completeness.incomplete_derivation > 0 {
-        let _ = write!(
-            h,
-            "<div class=\"warn\">⚠ {} fresh memor{} lack successful HyPE derivation — this run is not clean.</div>",
-            meta.task_completeness.incomplete_derivation,
-            if meta.task_completeness.incomplete_derivation == 1 { "y" } else { "ies" }
-        );
-        let _ = write!(
-            h,
-            "<div class=\"note\">HyPE detail: failed {}, never observed {}; timeouts are reported separately.</div>",
-            meta.task_completeness.incomplete_derivation_failed,
-            meta.task_completeness.incomplete_derivation_unobserved
-        );
-    }
-    if meta.task_completeness.incomplete_derivation_timed_out > 0 {
-        let _ = write!(
-            h,
-            "<div class=\"note\">HyPE waiter timeouts recorded: {}; derivation completeness is not reduced.</div>",
-            meta.task_completeness.incomplete_derivation_timed_out
-        );
-    }
 
     if let Some(extraction) = report.extraction.as_ref() {
         if let Some(caveat) = extraction.caveat() {
@@ -913,19 +892,21 @@ fn render_prefix(report: &BenchmarkReport) -> String {
         "<section class=\"panel\"><h2>Retrieval quality</h2><p class=\"note\">Signal metric: <b>{}</b></p>",
         esc(meta.signal_metric.label())
     );
+    // The table heading identifies the relevance rule used by the scorer.
     if let Some(r) = &m.retrieval {
-        h.push_str("<div class=\"tbl-wrap\"><table class=\"kv\"><thead><tr>\
-            <th>substring recall@k <span class=\"dep\">(deprecated diagnostic — Kamalloo 2023 / NoLiMa)</span></th>\
-            <th>value</th></tr></thead><tbody>");
+        h.push_str("<div class=\"tbl-wrap\"><table class=\"kv\"><thead><tr><th>");
+        h.push_str(&esc(r.scoring.title()));
+        if let Some(note) = r.scoring.deprecation_note() {
+            let _ = write!(h, " <span class=\"dep\">{}</span>", esc(note));
+        }
+        h.push_str("</th><th>value</th></tr></thead><tbody>");
         for (label, v) in [
             ("recall@1", Some(r.recall_at_1)),
             ("recall@5", Some(r.recall_at_5)),
             ("recall@10", Some(r.recall_at_10)),
             ("ndcg@5", r.ndcg_at_5),
             ("ndcg@10", r.ndcg_at_10),
-            // MRR is the one row here that is NOT a deprecated lexical
-            // diagnostic: it reads rank position, so it keeps separating runs
-            // after recall@10 saturates at 1.0 on a small corpus.
+            // MRR measures the rank of the first relevant hit.
             ("mrr", Some(r.mrr)),
         ] {
             let cell = v.map_or_else(|| "n/a".to_owned(), pct_bar);
@@ -939,7 +920,7 @@ fn render_prefix(report: &BenchmarkReport) -> String {
         );
         h.push_str("</div>");
     } else {
-        h.push_str("<p class=\"note\">no substring-recall diagnostic recorded.</p>");
+        h.push_str("<p class=\"note\">no retrieval recall recorded.</p>");
     }
     h.push_str("</section>");
 
@@ -1412,6 +1393,7 @@ mod stability_presentation_tests {
     use crate::bench::report::stability::UNGATED_FIGURES;
     use crate::bench::score::metrics::{compute_full_metrics, CapabilityCoverage};
     use crate::bench::score::stats::{metric_stability, ConfidenceInterval, StabilityReport};
+    use crate::client::drain::DrainVerdict;
 
     /// One tagged dimension, so the per-dimension table has a row for a
     /// spread to sit beneath.
@@ -1465,7 +1447,57 @@ mod stability_presentation_tests {
     /// clear — so it reaches the branch that invites the comparison, which is
     /// the only branch that has to bound it.
     pub fn repeated_report() -> BenchmarkReport {
-        repeated_report_with_observations(None, None)
+        repeated_report_with_observations(Some(settled_drain()), None)
+    }
+
+    #[test]
+    fn locomo_report_labels_evidence_recall() {
+        use crate::bench::report::format::{text::TextReporter, Reporter};
+        use crate::bench::score::retrieval::{RetrievalScoring, RetrievalStats};
+
+        let mut report = repeated_report();
+        let path = std::env::temp_dir().join(format!(
+            "brain-eval-locomo-recall-label-{}.txt",
+            std::process::id()
+        ));
+        for scoring in [
+            RetrievalScoring::EvidenceTurns,
+            RetrievalScoring::AnswerSubstring,
+        ] {
+            report.metrics.retrieval = Some(RetrievalStats {
+                scoring,
+                ..RetrievalStats::default()
+            });
+            TextReporter
+                .write(&report, &path)
+                .expect("write text report");
+            let text = std::fs::read_to_string(&path).expect("read text report");
+            std::fs::remove_file(&path).expect("remove text report");
+            let html = render(&report);
+
+            let evidence_scoring = scoring == RetrievalScoring::EvidenceTurns;
+            assert_eq!(
+                text.contains("Evidence-turn recall@k (annotated evidence turns found in top K)"),
+                evidence_scoring
+            );
+            assert_eq!(
+                html.contains("<th>Evidence-turn recall@k</th>"),
+                evidence_scoring
+            );
+            for output in [text, html] {
+                let output = output.to_ascii_lowercase();
+                assert_eq!(output.contains("substring recall@k"), !evidence_scoring);
+                assert_eq!(output.contains("deprecated diagnostic"), !evidence_scoring);
+            }
+        }
+    }
+
+    pub fn settled_drain() -> DrainBarrierStats {
+        DrainBarrierStats {
+            flushed: true,
+            verdict: Some(DrainVerdict::QueuesEmpty),
+            ..DrainBarrierStats::default()
+        }
     }
 
     /// Finalize synthetic statistics after recording raw write-path observations.
@@ -1787,7 +1819,9 @@ mod stability_presentation_tests {
             note: String::new(),
         }];
         let report = BenchmarkReport::build(meta, metrics, competitors, Vec::new(), Vec::new())
-            .expect("raw unstabilized competitor fixture");
+            .expect("raw unstabilized competitor fixture")
+            .with_drain(Some(settled_drain()))
+            .expect("raw fixture drain");
         assert!(report.stability.is_none());
         let html = render(&report);
         assert!(html.contains("Competitor comparison"), "{html}");
@@ -1827,7 +1861,9 @@ mod stability_presentation_tests {
 mod honesty_tests {
 
     use super::render;
-    use super::stability_presentation_tests::{repeated_report, repeated_report_with_observations};
+    use super::stability_presentation_tests::{
+        repeated_report, repeated_report_with_observations, settled_drain,
+    };
     use crate::bench::capability::Capability;
     use crate::bench::config::EvalArm;
     use crate::bench::report::run_report::{DrainBarrierStats, ExtractionHealth};
@@ -1995,12 +2031,15 @@ brain_extractor_items_written_total{item_kind="relation"} 0
         let report = repeated_report_with_observations(observed_write_path, None);
         let html = render(&report);
         assert!(html.contains("does not meet the publication bar"), "{html}");
-        assert!(
-            html.contains("the write path was never proven settled, so every figure is a floor"),
-            "{html}"
+        let cause = format!(
+            "write path not settled: {}",
+            DrainVerdict::QueuesNotEmpty.as_str()
         );
+        assert!(html.contains(&cause), "{html}");
 
-        let incomplete = canary_report();
+        let incomplete = canary_report()
+            .with_drain(Some(settled_drain()))
+            .expect("raw fixture drain");
         let html = render(&incomplete);
         assert!(html.contains("every task must succeed"), "{html}");
     }

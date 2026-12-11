@@ -27,8 +27,8 @@
 //! eval points the reranker at `bge-reranker-base` in the mounted volume,
 //! where the reranker weights are required.
 //!
-//! Write-time HyPE is mandatory. Brain holds no LLM provider key of its
-//! own. Each namespace registers its LLM credential. The `[llm]` section
+//! Brain holds no LLM provider key of its own. Each namespace registers
+//! its LLM credential. The `[llm]` section
 //! defines `model` and `credentials`. Brain refuses to boot when a
 //! `BRAIN__` variable names an unknown config field.
 
@@ -45,7 +45,7 @@ use crate::client::auth::{
     ENV_NAMESPACE,
 };
 use crate::client::harness::{BrainEvalHarness, HarnessError};
-use crate::client::{CredentialError, CredentialRegistrar, NamespaceLlmCredential};
+use crate::client::{new_id, CredentialError, CredentialRegistrar, NamespaceLlmCredential};
 
 mod byok;
 mod docker;
@@ -462,8 +462,7 @@ impl ServerHandle {
 
     /// Connect to a fresh space in this server's default namespace.
     pub async fn connect(&self) -> Result<BrainEvalHarness, HarnessError> {
-        BrainEvalHarness::connect_minted(&self.key_minter(), self.endpoint, brain_db_sdk::new_id())
-            .await
+        BrainEvalHarness::connect_minted(&self.key_minter(), self.endpoint, new_id()).await
     }
 
     /// Configure and connect to a scenario-owned namespace on this server.

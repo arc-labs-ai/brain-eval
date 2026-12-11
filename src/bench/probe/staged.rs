@@ -17,7 +17,7 @@
 //!   a miss at R2–R4 (retrieval), an abstention at R8 (shaping), or an
 //!   answer that surfaced the wrong memory.
 //!
-//! Deep per-stage internals (S4 HyPE counts, S8 resolver tier, R6 rerank)
+//! Deep per-stage internals (S8 resolver tier, R6 rerank)
 //! remain in the server's `brain_debug::stage` journal; this runner is a
 //! pure wire client and reports the wire-observable stages.
 
@@ -27,7 +27,7 @@ use std::time::Duration;
 use std::collections::HashSet;
 
 use brain_db_sdk::wire::types::QueryTraceRequest;
-use brain_db_sdk::{EncodeBuilder, RecallBuilder};
+use brain_db_sdk::{CallOptions, EncodeBuilder, RecallBuilder};
 
 use crate::bench::core::benchmark::Benchmark;
 use crate::bench::core::instance::EvalInstance;
@@ -36,6 +36,7 @@ use crate::bench::synthesize::synthesize_answer;
 use crate::bench::Judge;
 use crate::client::auth::KeyMinter;
 use crate::client::harness::BrainEvalHarness;
+use crate::client::new_id;
 
 use super::{answer_kind_name, query_request, ProbeError};
 
@@ -140,7 +141,7 @@ pub async fn run_prepared_staged(
         // Reuse the given space id (reads-only against a prior ingest) or a
         // fresh one (normal write+read). Data is scoped per (namespace,
         // space), so the reuse id must match the run that wrote the data.
-        let space_id = reuse_space.unwrap_or_else(brain_db_sdk::new_id);
+        let space_id = reuse_space.unwrap_or_else(new_id);
         // Print the space id so a write-then-keep run surfaces the id needed
         // for a later reads-only reuse (BRAIN_EVAL_REUSE_SPACE=<id>).
         println!(
@@ -185,8 +186,12 @@ pub async fn run_prepared_staged(
             for text in &turn_texts {
                 let resp = harness
                     .client()
-                    .encode(&EncodeBuilder::new(text.as_str()).build())
-                    .await?;
+                    .encode(
+                        &EncodeBuilder::new(text.as_str()).build(),
+                        &CallOptions::default(),
+                    )
+                    .await?
+                    .value;
                 if resp.lsn > 0 && resp.memory_id != 0 && !resp.was_deduplicated {
                     durable += 1;
                 }
@@ -334,11 +339,15 @@ async fn focus_read(
     // R7: the server's own per-stage trace (routing → retrievers → fusion →
     // filter chain), delivered over the wire — no server debug logs needed.
     let tr = client
-        .query_trace(&QueryTraceRequest {
-            query: query_request(&inst.question),
-            act_as: None,
-        })
-        .await?;
+        .query_trace(
+            &QueryTraceRequest {
+                query: query_request(&inst.question),
+                act_as: None,
+            },
+            &CallOptions::default(),
+        )
+        .await?
+        .value;
     println!("  ── server per-stage trace ──");
     for line in tr.trace_text.lines() {
         println!("    {line}");
@@ -377,8 +386,10 @@ async fn focus_read(
                 .include_graph(true)
                 .include_text(true)
                 .build(),
+            &CallOptions::default(),
         )
-        .await?;
+        .await?
+        .value;
     println!();
     println!("  ── extracted graph on recalled memories ──");
     for m in enriched.memories.iter().take(6) {
@@ -546,8 +557,10 @@ async fn drain_and_count(
                     .include_graph(true)
                     .max_results(5)
                     .build(),
+                &CallOptions::default(),
             )
-            .await?;
+            .await?
+            .value;
         let has_facts = ans.memories.iter().any(|m| {
             m.graph
                 .as_ref()
@@ -570,8 +583,10 @@ async fn drain_and_count(
                     .include_graph(true)
                     .max_results(3)
                     .build(),
+                &CallOptions::default(),
             )
-            .await?;
+            .await?
+            .value;
         for m in &ans.memories {
             let Some(g) = &m.graph else { continue };
             for e in &g.entities {

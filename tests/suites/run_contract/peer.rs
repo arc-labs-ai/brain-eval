@@ -1,3 +1,4 @@
+use std::collections::BTreeMap;
 use std::io::{self, BufRead, BufReader, Read, Write};
 use std::net::{SocketAddr, TcpListener, TcpStream};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
@@ -7,14 +8,16 @@ use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
 use brain_db_sdk::wire::cbor::{from_cbor_bytes, from_cbor_prefix, to_cbor_bytes};
+use brain_db_sdk::wire::envelope::ReceiptOutcome;
 use brain_db_sdk::wire::frame::{FLAG_EOS, HEADER_SIZE, OFF_PAYLOAD_LEN};
 use brain_db_sdk::wire::types::{
     permissions, ActAs, AuthCredentials, AuthOkPayload, AuthPayload, EncodeRequest, EncodeResponse,
     EncodeTraceStageStatus, ErrorCategoryWire, ErrorCodeWire, ErrorResponse,
     LlmCredentialVerifyResponse, MemoryKindWire, MemoryResult, RecallRequest, RecallResponseFrame,
-    SchemaGetRequest, StageKind, VerifyOutcome, WaitMode,
+    SchemaGetRequest, SpaceCreateResponse, StageKind, VerifyOutcome, WaitMode,
 };
 use brain_db_sdk::wire::{Frame, Opcode};
+use brain_db_sdk::{CallOptions, Receipt, ResponseEnvelope, ServerRequestId};
 use serde::Deserialize;
 
 use super::TOKEN;
@@ -34,6 +37,8 @@ pub enum Scenario {
     DelegationDenied,
     SchemaMissing,
     CredentialMissing,
+    SpaceCreateDenied,
+    SpaceAlreadyExists,
     Normal,
     Direct,
     WriteEvidence(WaitMode),
@@ -68,7 +73,34 @@ impl Event {
 
 pub struct Peer {
     worker: Worker<Vec<Event>>,
-    recalls: Arc<AtomicUsize>,
+    observations: Arc<Observations>,
+}
+
+#[derive(Default)]
+struct Observations {
+    recalls: AtomicUsize,
+    scrapes: AtomicUsize,
+    ingest_byes: IngestByes,
+}
+
+#[derive(Clone, Default)]
+pub struct IngestByes(Arc<Mutex<Vec<Option<usize>>>>);
+
+impl IngestByes {
+    fn record_encode(&self) -> usize {
+        let mut byes = self.0.lock().expect("recording ingest connections");
+        let index = byes.len();
+        byes.push(None);
+        index
+    }
+
+    fn record_bye(&self, index: usize, scrapes: usize) {
+        self.0.lock().expect("recording ingest BYE")[index] = Some(scrapes);
+    }
+
+    pub fn scrapes_at_bye(&self) -> Vec<Option<usize>> {
+        self.0.lock().expect("reading ingest BYEs").clone()
+    }
 }
 
 pub struct RecallGate {
@@ -101,6 +133,7 @@ enum RecallTiming {
         entered: SyncSender<()>,
         release: Mutex<Option<Receiver<()>>>,
     },
+    #[cfg(target_os = "macos")]
     Delay(Duration),
 }
 
@@ -108,6 +141,7 @@ impl RecallTiming {
     fn before_reply(&self, payload: &[u8]) -> bool {
         match self {
             Self::Immediate => {}
+            #[cfg(target_os = "macos")]
             Self::Delay(delay) => thread::sleep(*delay),
             Self::Gate {
                 cue,
@@ -148,17 +182,21 @@ impl Peer {
         (peer, RecallGate { entered, release })
     }
 
+    #[cfg(target_os = "macos")]
     pub fn start_with_recall_delay(delay: Duration) -> Self {
         Self::start_with_timing(Scenario::Normal, RecallTiming::Delay(delay))
     }
 
     fn start_with_timing(scenario: Scenario, timing: RecallTiming) -> Self {
-        let recalls = Arc::new(AtomicUsize::new(0));
-        let observed = Arc::clone(&recalls);
+        let observations = Arc::new(Observations::default());
+        let observed = Arc::clone(&observations);
         let worker = Worker::start(move |listener, stop| {
             record(listener, stop, scenario, &observed, &timing)
         });
-        Self { worker, recalls }
+        Self {
+            worker,
+            observations,
+        }
     }
 
     pub fn endpoint(&self) -> SocketAddr {
@@ -169,17 +207,34 @@ impl Peer {
         self.worker.finish()
     }
 
+    pub fn ingest_byes(&self) -> IngestByes {
+        self.observations.ingest_byes.clone()
+    }
+
     pub fn metrics(&self, body: &'static str) -> MetricsPeer {
-        let recalls = Arc::clone(&self.recalls);
+        self.metrics_sequence(body, 0, body)
+    }
+
+    pub fn metrics_sequence(
+        &self,
+        pending: &'static str,
+        pending_scrapes: usize,
+        quiet: &'static str,
+    ) -> MetricsPeer {
+        let observations = Arc::clone(&self.observations);
         MetricsPeer(Worker::start(move |listener, stop| {
-            let mut scrapes = 0;
             let deadline = Instant::now() + Duration::from_secs(25);
             while let Some(mut stream) = accept_until(&listener, stop, deadline) {
-                scrapes += 1;
+                let scrapes = observations.scrapes.fetch_add(1, Ordering::AcqRel) + 1;
                 assert!(scrapes <= MAX_SCRAPES, "too many fixture scrapes");
-                serve_metrics(&mut stream, &recalls, body);
+                let body = if scrapes <= pending_scrapes {
+                    pending
+                } else {
+                    quiet
+                };
+                serve_metrics(&mut stream, &observations.recalls, body);
             }
-            scrapes
+            observations.scrapes.load(Ordering::Acquire)
         }))
     }
 }
@@ -246,8 +301,10 @@ impl MetricsPeer {
         format!("http://{}/custom-metrics", self.0.endpoint)
     }
 
-    pub fn finish(self) {
-        assert!(self.0.finish() > 0, "missing configured metrics scrape");
+    pub fn finish(self) -> usize {
+        let scrapes = self.0.finish();
+        assert!(scrapes > 0, "missing configured metrics scrape");
+        scrapes
     }
 }
 
@@ -327,8 +384,8 @@ fn serve_metrics(stream: &mut TcpStream, recalls: &AtomicUsize, body: &str) {
     assert!(request.starts_with(b"GET /custom-metrics HTTP/1.1\r\n"));
     assert_eq!(
         recalls.load(Ordering::Acquire),
-        2,
-        "metrics must follow both recalls"
+        0,
+        "metrics barrier must precede every recall"
     );
     stream
         .set_write_timeout(Some(IO_TIMEOUT))
@@ -345,7 +402,7 @@ fn record(
     listener: TcpListener,
     stop: &AtomicBool,
     scenario: Scenario,
-    recalls: &AtomicUsize,
+    observations: &Observations,
     timing: &RecallTiming,
 ) -> Vec<Event> {
     let events = Mutex::new(Vec::new());
@@ -356,7 +413,7 @@ fn record(
             connections += 1;
             assert!(connections <= MAX_CONNECTIONS, "too many peer connections");
             let events = &events;
-            scope.spawn(move || serve(stream, events, scenario, recalls, timing));
+            scope.spawn(move || serve(stream, events, scenario, observations, timing));
         }
     });
     events.into_inner().expect("recording peer events")
@@ -366,7 +423,7 @@ fn serve(
     mut stream: TcpStream,
     events: &Mutex<Vec<Event>>,
     scenario: Scenario,
-    recalls: &AtomicUsize,
+    observations: &Observations,
     timing: &RecallTiming,
 ) {
     let mut deadline = Instant::now() + IO_TIMEOUT;
@@ -376,12 +433,14 @@ fn serve(
         .expect("bound peer writes");
     let mut expected_handshake = Some(Opcode::Hello);
     let mut refused = false;
-    const ALLOWED: [Opcode; 9] = [
+    let mut ingest_connection = None;
+    const ALLOWED: [Opcode; 10] = [
         Opcode::Hello,
         Opcode::Auth,
         Opcode::Bye,
         Opcode::GetCapabilitiesReq,
         Opcode::SchemaGetReq,
+        Opcode::SpaceCreateReq,
         Opcode::EncodeReq,
         Opcode::RecallReq,
         Opcode::LlmCredentialGetReq,
@@ -405,16 +464,29 @@ fn serve(
         }
         assert!(!refused || opcode == Opcode::Bye, "request after refusal");
 
+        if opcode == Opcode::EncodeReq && ingest_connection.is_none() {
+            ingest_connection = Some(observations.ingest_byes.record_encode());
+            deadline = Instant::now() + Duration::from_secs(25);
+        }
+
+        let carries_envelope = !matches!(opcode, Opcode::Hello | Opcode::Auth | Opcode::Bye);
+        let payload = frame.payload.as_slice();
+        let body = if carries_envelope {
+            let (_, consumed) =
+                from_cbor_prefix::<CallOptions>(payload).expect("decode fixture request envelope");
+            &payload[consumed..]
+        } else {
+            payload
+        };
         let identity = match opcode {
             _ if matches!(scenario, Scenario::Direct) => None,
-            Opcode::GetCapabilitiesReq => Some(delegation(
-                &frame,
-                permissions::ENCODE | permissions::RECALL,
-            )),
-            Opcode::SchemaGetReq | Opcode::RecallReq => {
-                Some(delegation(&frame, permissions::RECALL))
+            Opcode::GetCapabilitiesReq => {
+                Some(delegation(body, permissions::ENCODE | permissions::RECALL))
             }
-            Opcode::EncodeReq => Some(delegation(&frame, permissions::ENCODE)),
+            Opcode::SchemaGetReq | Opcode::RecallReq => Some(delegation(body, permissions::RECALL)),
+            Opcode::SpaceCreateReq | Opcode::EncodeReq => {
+                Some(delegation(body, permissions::ENCODE))
+            }
             _ => None,
         };
         let expected_wait = match scenario {
@@ -425,7 +497,7 @@ fn serve(
         let wait = match (opcode, expected_wait) {
             (Opcode::EncodeReq, Some(expected)) => {
                 let (request, _): (EncodeRequest, _) =
-                    from_cbor_prefix(&frame.payload).expect("decode fixture ENCODE wait");
+                    from_cbor_prefix(body).expect("decode fixture ENCODE wait");
                 assert_eq!(request.wait, expected, "fixture ENCODE wait");
                 Some(request.wait)
             }
@@ -443,7 +515,7 @@ fn serve(
             }
             Opcode::Auth => {
                 expected_handshake = None;
-                let auth: AuthPayload = decode(&frame.payload);
+                let auth: AuthPayload = decode(body);
                 assert!(
                     matches!(auth.credentials, AuthCredentials::Token(token) if token.as_slice() == TOKEN.as_bytes()),
                     "peer expected the synthetic data token"
@@ -469,7 +541,7 @@ fn serve(
                 .to_vec(),
             ),
             Opcode::SchemaGetReq if matches!(scenario, Scenario::SchemaMissing) => {
-                let request: SchemaGetRequest = decode(&frame.payload);
+                let request: SchemaGetRequest = decode(body);
                 assert_eq!(request.namespace, "acme");
                 assert_eq!(request.version, 0, "request the active schema");
                 refusal(ErrorCodeWire::MemoryNotFound, ErrorCategoryWire::NotFound)
@@ -493,12 +565,35 @@ fn serve(
                     to_cbor_bytes(&response),
                 )
             }
+            Opcode::SpaceCreateReq if matches!(scenario, Scenario::SpaceCreateDenied) => refusal(
+                ErrorCodeWire::PermissionDenied,
+                ErrorCategoryWire::Authorization,
+            ),
+            Opcode::SpaceCreateReq => (
+                Opcode::SpaceCreateResp,
+                FLAG_EOS,
+                to_cbor_bytes(&SpaceCreateResponse {
+                    space: identity
+                        .as_ref()
+                        .expect("delegated SPACE_CREATE")
+                        .space
+                        .clone(),
+                    created: !matches!(scenario, Scenario::SpaceAlreadyExists),
+                    created_at_unix_nanos: 1,
+                    last_active_unix_nanos: 1,
+                    memory_count: 0,
+                    session_count: 0,
+                }),
+            ),
             Opcode::EncodeReq if matches!(scenario, Scenario::CredentialMissing) => refusal(
                 ErrorCodeWire::LlmCredentialMissing,
                 ErrorCategoryWire::Conflict,
             ),
             Opcode::EncodeReq
-                if matches!(scenario, Scenario::Normal | Scenario::Direct) || wait.is_some() =>
+                if matches!(
+                    scenario,
+                    Scenario::Normal | Scenario::Direct | Scenario::SpaceAlreadyExists
+                ) || wait.is_some() =>
             {
                 let mut response: EncodeResponse = decode(include_bytes!(
                     "../../../../brain-sdk/conformance/corpus/resp_encode.bin"
@@ -527,8 +622,10 @@ fn serve(
                 (Opcode::EncodeResp, FLAG_EOS, to_cbor_bytes(&response))
             }
             Opcode::RecallReq
-                if matches!(scenario, Scenario::Normal | Scenario::Direct)
-                    || expected_wait.is_some() =>
+                if matches!(
+                    scenario,
+                    Scenario::Normal | Scenario::Direct | Scenario::SpaceAlreadyExists
+                ) || expected_wait.is_some() =>
             {
                 let empty = &include_bytes!(
                     "../../../../brain-sdk/conformance/corpus/frame_recall_eos.bin"
@@ -537,7 +634,7 @@ fn serve(
                     (scenario, timing),
                     (Scenario::Direct, RecallTiming::Gate { .. })
                 ) {
-                    let request: RecallRequest = decode(&frame.payload);
+                    let request: RecallRequest = decode(body);
                     if request.cue_text == Q1_ORACLE_CUE {
                         q1_oracle_reply(empty)
                     } else {
@@ -548,7 +645,14 @@ fn serve(
                 };
                 (Opcode::RecallResp, FLAG_EOS, payload)
             }
-            Opcode::Bye => return,
+            Opcode::Bye => {
+                if let Some(index) = ingest_connection {
+                    observations
+                        .ingest_byes
+                        .record_bye(index, observations.scrapes.load(Ordering::Acquire));
+                }
+                return;
+            }
             _ => panic!("unexpected {opcode:?} for recording peer scenario"),
         };
         refused |= reply.0 == Opcode::Error;
@@ -559,15 +663,21 @@ fn serve(
             wait,
         });
         if opcode == Opcode::RecallReq {
-            if !timing.before_reply(&frame.payload) {
+            if !timing.before_reply(body) {
                 return;
             }
             if !matches!(timing, RecallTiming::Immediate) {
                 deadline = Instant::now() + IO_TIMEOUT;
             }
-            recalls.fetch_add(1, Ordering::Release);
+            observations.recalls.fetch_add(1, Ordering::Release);
         }
-        let reply = Frame::new(reply.0.as_u16(), reply.1, frame.stream_id, reply.2);
+        let (reply_opcode, flags, body) = reply;
+        let payload = if carries_envelope {
+            enveloped_reply(opcode, reply_opcode, body)
+        } else {
+            body
+        };
+        let reply = Frame::new(reply_opcode.as_u16(), flags, frame.stream_id, payload);
         stream
             .write_all(&reply.encode().expect("encode fixture frame"))
             .expect("send fixture response");
@@ -611,9 +721,9 @@ struct DelegatedRequest {
     act_as: ActAs,
 }
 
-fn delegation(frame: &Frame, grant: u32) -> ActAs {
-    let (request, _): (DelegatedRequest, _) =
-        from_cbor_prefix(&frame.payload).expect("decode delegated fixture request");
+fn delegation(body: &[u8], grant: u32) -> ActAs {
+    let request: DelegatedRequest =
+        from_cbor_bytes(body).expect("decode delegated fixture request");
     assert_eq!(request.act_as.namespace, "acme");
     assert_eq!(request.act_as.grant, grant);
     assert!(
@@ -621,6 +731,46 @@ fn delegation(frame: &Frame, grant: u32) -> ActAs {
         "missing delegated selector"
     );
     request.act_as
+}
+
+fn enveloped_reply(opcode: Opcode, reply_opcode: Opcode, body: Vec<u8>) -> Vec<u8> {
+    let id = ServerRequestId(uuid::Uuid::now_v7().as_u128());
+    let outcome = if reply_opcode == Opcode::Error {
+        let error: ErrorResponse = decode(&body);
+        ReceiptOutcome::Refused {
+            code: error.code as u16,
+        }
+    } else {
+        ReceiptOutcome::Ok
+    };
+    let mut payload = to_cbor_bytes(&ResponseEnvelope {
+        server_request_id: id,
+        receipt: Receipt {
+            op: opcode.as_u16(),
+            namespace: None,
+            space: None,
+            server_request_id: id,
+            replayed: false,
+            stages_us: BTreeMap::new(),
+            total_us: 0,
+            memories_read: None,
+            memories_written: None,
+            rows_scanned: None,
+            bytes_read: None,
+            bytes_written: None,
+            provider_calls: None,
+            embed_tokens: None,
+            cache_hits: None,
+            cache_misses: None,
+            provider_usage: Vec::new(),
+            schema_version: None,
+            schema_decl: None,
+            outcome,
+        },
+        trace_id: None,
+    });
+    payload.extend(body);
+    payload
 }
 
 fn refusal(code: ErrorCodeWire, category: ErrorCategoryWire) -> (Opcode, u8, Vec<u8>) {

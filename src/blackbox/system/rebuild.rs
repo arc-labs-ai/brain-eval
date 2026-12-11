@@ -9,10 +9,10 @@
 //! index rebuilds with a `201` + a sane report, across every shard, and that
 //! recall still answers afterward — the rebuild is non-destructive.
 //!
-//! Targets exercised: `memory_hnsw`, `entity_hnsw`, `hype_hnsw`,
+//! Targets exercised: `memory_hnsw`, `entity_hnsw`,
 //! `statement_question_hnsw`, and the `rebuild-ann` alias.
 
-use brain_db_sdk::EncodeBuilder;
+use brain_db_sdk::{CallOptions, EncodeBuilder};
 
 use super::support::snippet;
 use super::ScenarioOutcome;
@@ -25,12 +25,7 @@ const NAME: &str = "index_rebuild";
 
 /// The derived-index targets `POST /v1/rebuild?index=` accepts (excluding
 /// `all`, which the per-target loop already covers).
-const INDEX_TARGETS: &[&str] = &[
-    "memory_hnsw",
-    "entity_hnsw",
-    "hype_hnsw",
-    "statement_question_hnsw",
-];
+const INDEX_TARGETS: &[&str] = &["memory_hnsw", "entity_hnsw", "statement_question_hnsw"];
 
 #[derive(Debug, thiserror::Error)]
 enum RebuildScenarioError {
@@ -64,7 +59,7 @@ async fn run(server: &ServerHandle) -> Result<ScenarioOutcome, RebuildScenarioEr
     let h = server.connect().await?;
     let marker = format!("rebuild-marker-{}", hex16(h.space_id()));
 
-    // A handful of memories carrying proper nouns so entity/statement/HyPE
+    // A handful of memories carrying proper nouns so entity and statement
     // indexes have something to rebuild, not just the memory HNSW.
     let seeds = [
         format!("{marker}: Marie Curie discovered polonium in Paris."),
@@ -77,7 +72,10 @@ async fn run(server: &ServerHandle) -> Result<ScenarioOutcome, RebuildScenarioEr
         // which would make the pre-rebuild baseline flaky (and misattribute a
         // race as a rebuild failure).
         h.client()
-            .encode(&EncodeBuilder::new(s.as_str()).wait_derived().build())
+            .encode(
+                &EncodeBuilder::new(s.as_str()).wait_derived().build(),
+                &CallOptions::default(),
+            )
             .await?;
     }
 

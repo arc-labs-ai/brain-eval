@@ -22,23 +22,16 @@
 //!
 //! # What identity still cannot promise
 //!
-//! A verified fingerprint says the right bytes were ingested. It does not
-//! say the store stopped changing afterwards, and two mechanisms make it
-//! move on its own:
-//!
-//! - The extractor's HyPE refresh sweep regenerates a memory's question
-//!   vectors when its neighbourhood changes, which moves the memory's
-//!   semantic score. That is what the ingesting run's drain verdict is
-//!   doing in this file — see [`SpaceManifest::ingest_drain`] and
-//!   `client::drain::DRAIN_HYPE_QUIET_POLLS`.
-//! - Reads are not side-effect-free: every returned hit is recorded in the
-//!   access buffer, which the access-boost worker drains on a 10 s cycle
-//!   and applies as a salience multiplier. It was inert in the LoCoMo runs
-//!   in `reports/` (nothing was below the salience floor), but with a
-//!   nonzero floor the Nth read-only run over a manifest depends on the
-//!   N−1th. Repeat reads off one manifest are therefore not independent
-//!   samples by construction; they are only as independent as that floor
-//!   makes them.
+//! A verified fingerprint identifies the ingested inputs. The store can
+//! continue to change after ingestion because reads have side effects.
+//! Every returned hit is recorded in the
+//! access buffer, which the access-boost worker drains on a 10 s cycle
+//! and applies as a salience multiplier. It was inert in the LoCoMo runs
+//! in `reports/` (nothing was below the salience floor), but with a
+//! nonzero floor the Nth read-only run over a manifest depends on the
+//! N−1th. Repeat reads off one manifest are therefore not independent
+//! samples by construction; they are only as independent as that floor
+//! makes them.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::io;

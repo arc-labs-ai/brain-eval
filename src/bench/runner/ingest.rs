@@ -149,6 +149,27 @@ impl ConvWrite {
         self.declared_stages.take()
     }
 
+    /// Replay into the lifecycle evidence used by the report and rebuild its ledger.
+    pub async fn record_stage_replay(
+        &mut self,
+        harness: &BrainEvalHarness,
+        previous: DeclaredStageLedger,
+        deadline: tokio::time::Instant,
+    ) -> DeclaredStageLedger {
+        if previous.unreported == 0 {
+            return previous;
+        }
+        let replay = harness
+            .replay_stage_completions(&mut self.memory_lifecycles, deadline)
+            .await;
+        let ledger = replay.reconcile(
+            &self.memory_lifecycles,
+            self.completion_observation_incomplete,
+        );
+        self.completion_observation_incomplete = ledger.observation_incomplete;
+        ledger
+    }
+
     /// A read-only reconnect performed no write.
     ///
     /// Its ledger is empty rather than absent: a conversation that wrote

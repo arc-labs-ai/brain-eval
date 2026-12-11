@@ -186,13 +186,8 @@ pub fn print_metrics(m: &brain_eval::bench::score::metrics::EvalMetrics) {
     } else {
         println!("ctx-recall: n/a    (no LLM judge configured — run with --features live-llm)");
     }
-    // Substring recall@k is a DEPRECATED diagnostic kept only to contrast
-    // with ctx-recall; it rewards lexical overlap, not retrieval.
     if let Some(r) = &m.retrieval {
-        println!(
-            "recall@k  : @1 {:.4}   @5 {:.4}   @10 {:.4}   (DEPRECATED substring diagnostic)",
-            r.recall_at_1, r.recall_at_5, r.recall_at_10
-        );
+        println!("{}", recall_line(r));
         // MRR is rank-based rather than lexical, so it stays informative
         // where the recall@k line above has already saturated.
         println!("mrr       : {:.4}", r.mrr);
@@ -212,6 +207,17 @@ pub fn print_metrics(m: &brain_eval::bench::score::metrics::EvalMetrics) {
             .read_p95_ms
             .map_or_else(|| "unavailable".to_owned(), |v| format!("{v} ms")),
     );
+}
+
+/// Summary line for recall@k, labelled with the relevance rule that scored it.
+fn recall_line(r: &brain_eval::bench::score::RetrievalStats) -> String {
+    format!(
+        "recall@k  : @1 {:.4}   @5 {:.4}   @10 {:.4}   ({})",
+        r.recall_at_1,
+        r.recall_at_5,
+        r.recall_at_10,
+        r.scoring.heading()
+    )
 }
 
 pub fn print_usage() {
@@ -349,6 +355,28 @@ mod tests {
             ..first.clone()
         };
         assert_eq!(ingest_estimate_population(&[first, second]), (1, Some(2)));
+    }
+
+    #[test]
+    fn recall_line_is_labelled_by_its_scoring() {
+        use brain_eval::bench::score::retrieval::RetrievalScoring;
+        use brain_eval::bench::score::RetrievalStats;
+
+        for scoring in [
+            RetrievalScoring::AnswerSubstring,
+            RetrievalScoring::EvidenceTurns,
+        ] {
+            let line = recall_line(&RetrievalStats {
+                scoring,
+                ..RetrievalStats::default()
+            });
+            assert!(line.contains(scoring.heading()), "{line}");
+        }
+        let evidence = recall_line(&RetrievalStats {
+            scoring: RetrievalScoring::EvidenceTurns,
+            ..RetrievalStats::default()
+        });
+        assert!(!evidence.contains("DEPRECATED"), "{evidence}");
     }
 
     #[test]

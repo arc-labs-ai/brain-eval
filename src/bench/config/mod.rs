@@ -288,7 +288,6 @@ impl DelegatedRunConfig {
     }
 
     /// Apply resolved retrieval and execution options.
-    #[must_use]
     pub fn with_execution(
         mut self,
         top_k: u32,
@@ -950,7 +949,7 @@ mod tests {
         assert_eq!(read.read_only_spaces.as_deref(), Some(manifest));
         assert!(read.persist_spaces.is_none());
         assert_eq!(read.ingest_wait, super::IngestWaitMode::Ack);
-        assert_eq!(config.ingest_wait, super::IngestWaitMode::Derived);
+        assert_eq!(config.ingest_wait, super::IngestWaitMode::Ack);
         assert_eq!(replay.read_only_spaces.as_deref(), Some(manifest));
         assert!(replay.persist_spaces.is_none());
         assert_eq!(replay.ingest_wait, config.ingest_wait);

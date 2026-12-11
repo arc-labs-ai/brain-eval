@@ -23,6 +23,7 @@
 
 use brain_eval::blackbox::scale::{run_scale, ScaleConfig, Targets};
 use brain_eval::client::harness::BrainEvalHarness;
+use brain_eval::client::new_id;
 use brain_eval::client::server::{DockerServerOpts, ServerHandle};
 use std::time::Duration;
 
@@ -48,13 +49,10 @@ async fn server() -> ServerHandle {
 #[ignore = "live test with BRAIN_EVAL_ENDPOINT or Docker fallback (see module docs)"]
 async fn scale_smoke_produces_a_well_formed_report() {
     let server = server().await;
-    let harness = BrainEvalHarness::connect_minted(
-        &server.key_minter(),
-        server.endpoint(),
-        brain_db_sdk::new_id(),
-    )
-    .await
-    .expect("connect to booted server");
+    let harness =
+        BrainEvalHarness::connect_minted(&server.key_minter(), server.endpoint(), new_id())
+            .await
+            .expect("connect to booted server");
 
     let cfg = ScaleConfig {
         ingest_n: 200,

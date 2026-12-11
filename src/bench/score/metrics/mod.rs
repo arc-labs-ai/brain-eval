@@ -16,7 +16,7 @@ use crate::bench::core::instance::QuestionType;
 use crate::bench::core::outcome::{JudgeResult, QuestionResult};
 use crate::bench::score::context_recall::{compute_context_recall, ContextRecallStats};
 use crate::bench::score::latency::{compute_latency_stats, LatencyStats};
-use crate::bench::score::retrieval::{compute_retrieval_stats, RetrievalStats};
+use crate::bench::score::retrieval::{compute_retrieval_stats, EvidenceTurns, RetrievalStats};
 
 mod accuracy;
 mod answer_shape;
@@ -112,11 +112,13 @@ pub struct EvalMetrics {
     /// on a heuristic-only run (the support judge needs the LLM). This
     /// replaces substring recall@k as the retrieval headline.
     pub context_recall: Option<ContextRecallStats>,
-    /// Substring recall@k (DEPRECATED diagnostic — see Kamalloo 2023 /
-    /// NoLiMa). Rewards lexical overlap between the gold answer string and
-    /// a retrieved memory, so it scores 0 on correct-but-paraphrased
-    /// retrieval. Kept only as a diagnostic against the headline
-    /// `context_recall`; do not read it as "did we retrieve the answer".
+    /// Recall@k, NDCG@k and MRR, scored by the rule named in
+    /// `RetrievalStats::scoring`. LoCoMo uses evidence-turn scoring: a
+    /// retrieved memory is relevant when it matches an annotated evidence
+    /// turn. Other benchmarks use answer-substring scoring (a deprecated
+    /// diagnostic — Kamalloo 2023 / NoLiMa): a memory is relevant when it
+    /// contains the gold answer string, so correct-but-paraphrased retrieval
+    /// scores 0; read it against the headline `context_recall`.
     /// `None` when no question returned any memories (all abstentions).
     pub retrieval: Option<RetrievalStats>,
     /// Accuracy and precision split by the router's answer shape
@@ -142,6 +144,26 @@ pub struct EvalMetrics {
 pub fn compute_full_metrics(
     results: &[QuestionResult],
     conversation_writes: &[ConversationWriteCounts],
+) -> EvalMetrics {
+    compute_metrics_with_retrieval(results, conversation_writes, compute_retrieval_stats)
+}
+
+/// Compute benchmark metrics with LoCoMo evidence relevance.
+#[must_use]
+pub fn compute_evidence_metrics(
+    results: &[QuestionResult],
+    conversation_writes: &[ConversationWriteCounts],
+    evidence: &EvidenceTurns,
+) -> EvalMetrics {
+    compute_metrics_with_retrieval(results, conversation_writes, |results| {
+        evidence.score(results)
+    })
+}
+
+fn compute_metrics_with_retrieval(
+    results: &[QuestionResult],
+    conversation_writes: &[ConversationWriteCounts],
+    retrieval: impl Fn(&[QuestionResult]) -> Option<RetrievalStats>,
 ) -> EvalMetrics {
     let total_questions = results.len();
     // ACCURACY IS SCORED OVER GRADED QUESTIONS ONLY.
@@ -191,7 +213,7 @@ pub fn compute_full_metrics(
         .collect();
     let types: Vec<QuestionType> = results.iter().map(|r| r.question_type).collect();
     let per_dimension = aggregate_dimensions(&judge_results, &types);
-    let per_capability = aggregate_capabilities(results);
+    let per_capability = aggregate_capabilities(results, &retrieval);
 
     let ingestion_errors = results.iter().filter(|r| r.ingestion_failed).count();
     let retrieval_errors = results.iter().filter(|r| r.retrieval_failed).count();
@@ -208,7 +230,7 @@ pub fn compute_full_metrics(
         latency: compute_latency_stats(results, conversation_writes),
         tokens: compute_token_stats(results),
         context_recall: compute_context_recall(results),
-        retrieval: compute_retrieval_stats(results),
+        retrieval: retrieval(results),
         answer_shape: compute_answer_shape(results),
         ingestion_errors,
         retrieval_errors,

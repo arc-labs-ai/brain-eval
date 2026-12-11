@@ -5,24 +5,76 @@
 //!   for any caller that wants the underlying primitives.
 //! - [`compute_retrieval_stats`] — aggregate over the full run.
 //!
-//! Relevance is approximated by case-insensitive substring match
-//! against the ground truth. A learned-relevance / position-based
-//! mode is a follow-up.
+//! LoCoMo relevance uses annotated evidence turns. Other benchmarks use a
+//! case-insensitive match against the reference answer.
+
+use std::collections::{BTreeMap, BTreeSet};
 
 use serde::{Deserialize, Serialize};
 
 use crate::bench::core::outcome::QuestionResult;
+use crate::bench::lanes::LanesConversation;
+
+/// Relevance rule used to compute the retrieval metrics.
+#[derive(Serialize, Deserialize, Debug, Clone, Copy, Default, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum RetrievalScoring {
+    /// Relevant memories contain the reference answer.
+    #[default]
+    AnswerSubstring,
+    /// Relevant memories match annotated evidence turns.
+    EvidenceTurns,
+}
+
+impl RetrievalScoring {
+    /// Full heading for the text report.
+    #[must_use]
+    pub fn heading(self) -> &'static str {
+        match self {
+            Self::AnswerSubstring => {
+                "Substring recall@k (DEPRECATED diagnostic — Kamalloo 2023 / NoLiMa)"
+            }
+            Self::EvidenceTurns => {
+                "Evidence-turn recall@k (annotated evidence turns found in top K)"
+            }
+        }
+    }
+
+    /// Recall table title for the HTML report.
+    #[must_use]
+    pub fn title(self) -> &'static str {
+        match self {
+            Self::AnswerSubstring => "substring recall@k",
+            Self::EvidenceTurns => "Evidence-turn recall@k",
+        }
+    }
+
+    /// Deprecation note shown beside the HTML title for substring scoring.
+    #[must_use]
+    pub fn deprecation_note(self) -> Option<&'static str> {
+        match self {
+            Self::AnswerSubstring => Some("(deprecated diagnostic — Kamalloo 2023 / NoLiMa)"),
+            Self::EvidenceTurns => None,
+        }
+    }
+}
 
 /// Retrieval-quality metrics at K=1, 5, and 10.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct RetrievalStats {
-    /// Recall@1: fraction of questions whose rank-1 hit is relevant.
-    /// The strictest signal — "did the single best result answer the
-    /// question?" — and the headline number for the smoke corpus.
+    /// Relevance rule used for these metrics.
+    pub scoring: RetrievalScoring,
+    /// Recall@1: mean fraction of resolved evidence turns found at rank 1
+    /// for evidence scoring. Answer-based scoring measures the fraction of
+    /// questions with a relevant rank-1 hit.
     pub recall_at_1: f64,
-    /// Recall@5: fraction of relevant memories in the top-5 results.
+    /// Recall@5: mean fraction of resolved evidence turns found in the top
+    /// five for evidence scoring. Answer-based scoring measures the fraction
+    /// of questions with a relevant hit in the top five.
     pub recall_at_5: f64,
-    /// Recall@10.
+    /// Recall@10: mean fraction of resolved evidence turns found in the top
+    /// ten for evidence scoring. Answer-based scoring measures the fraction
+    /// of questions with a relevant hit in the top ten.
     pub recall_at_10: f64,
     /// NDCG@5, absent when no query has a relevant item.
     pub ndcg_at_5: Option<f64>,
@@ -53,6 +105,127 @@ pub struct RetrievalStats {
     pub mrr: f64,
 }
 
+/// LoCoMo evidence indexed by question, using the text of each annotated turn.
+pub struct EvidenceTurns(BTreeMap<String, BTreeSet<String>>);
+
+impl EvidenceTurns {
+    /// Retain evidence for the selected questions in the benchmark section.
+    pub fn for_questions<'a>(
+        conversations: Vec<LanesConversation>,
+        selected_ids: impl IntoIterator<Item = &'a str>,
+    ) -> Self {
+        let selected_ids: BTreeSet<_> = selected_ids.into_iter().collect();
+        Self(
+            conversations
+                .into_iter()
+                .flat_map(|conversation| {
+                    let turns = conversation.turns;
+                    let selected_ids = &selected_ids;
+                    conversation
+                        .questions
+                        .into_iter()
+                        .filter(move |question| {
+                            selected_ids.contains(question.question_id.as_str())
+                        })
+                        .map(move |question| {
+                            let evidence = question
+                                .evidence
+                                .iter()
+                                .filter_map(|id| turns.get(id).cloned())
+                                .collect();
+                            (question.question_id, evidence)
+                        })
+                })
+                .collect(),
+        )
+    }
+
+    /// Score the ranked memories against the annotated turns for each question.
+    #[must_use]
+    #[allow(clippy::cast_precision_loss)]
+    pub fn score(&self, results: &[QuestionResult]) -> Option<RetrievalStats> {
+        let mut stats = RetrievalStats {
+            scoring: RetrievalScoring::EvidenceTurns,
+            ..RetrievalStats::default()
+        };
+        let mut ndcg_5 = 0.0;
+        let mut ndcg_10 = 0.0;
+        for result in results {
+            if result.retrieval_failed
+                || result.ingestion_failed
+                || result.retrieved_memory_contents.is_empty()
+            {
+                continue;
+            }
+            let Some(evidence) = self
+                .0
+                .get(&result.question_id)
+                .filter(|turns| !turns.is_empty())
+            else {
+                continue;
+            };
+            stats.query_count += 1;
+            let mut seen = BTreeSet::new();
+            let mut first_rank = None;
+            let mut hits_1 = 0;
+            let mut hits_5 = 0;
+            let mut hits_10 = 0;
+            let mut dcg_5 = 0.0;
+            let mut dcg_10 = 0.0;
+            for (index, text) in result.retrieved_memory_contents.iter().enumerate() {
+                if evidence.contains(text) && seen.insert(text) {
+                    let rank = index + 1;
+                    first_rank.get_or_insert(rank);
+                    if rank == 1 {
+                        hits_1 += 1;
+                    }
+                    if rank <= 5 {
+                        hits_5 += 1;
+                        dcg_5 += rank_discount(rank);
+                    }
+                    if rank <= 10 {
+                        hits_10 += 1;
+                        dcg_10 += rank_discount(rank);
+                    }
+                }
+            }
+            let evidence_count = evidence.len() as f64;
+            stats.recall_at_1 += f64::from(hits_1) / evidence_count;
+            stats.recall_at_5 += f64::from(hits_5) / evidence_count;
+            stats.recall_at_10 += f64::from(hits_10) / evidence_count;
+            if let Some(rank) = first_rank {
+                stats.mrr += 1.0 / rank as f64;
+            }
+            ndcg_5 += dcg_5 / ideal_discount(evidence.len(), 5);
+            ndcg_10 += dcg_10 / ideal_discount(evidence.len(), 10);
+        }
+        if stats.query_count == 0 {
+            return None;
+        }
+        let count = stats.query_count as f64;
+        if stats.recall_at_10 > 0.0 {
+            stats.ndcg_at_5 = Some(ndcg_5 / count);
+            stats.ndcg_at_10 = Some(ndcg_10 / count);
+        }
+        stats.ndcg_at_5_count = stats.query_count;
+        stats.ndcg_at_10_count = stats.query_count;
+        stats.recall_at_1 /= count;
+        stats.recall_at_5 /= count;
+        stats.recall_at_10 /= count;
+        stats.mrr /= count;
+        Some(stats)
+    }
+}
+
+#[allow(clippy::cast_precision_loss)]
+fn rank_discount(rank: usize) -> f64 {
+    1.0 / (rank as f64 + 1.0).log2()
+}
+
+fn ideal_discount(relevant_count: usize, k: usize) -> f64 {
+    (1..=k.min(relevant_count)).map(rank_discount).sum()
+}
+
 /// Aggregate retrieval stats over the run. Returns `None` when no question
 /// belongs to the scoreable retrieval population.
 #[must_use]
@@ -72,6 +245,7 @@ pub fn compute_retrieval_stats(results: &[QuestionResult]) -> Option<RetrievalSt
         ndcg_at_10 = None;
     }
     Some(RetrievalStats {
+        scoring: RetrievalScoring::AnswerSubstring,
         recall_at_1: mean_recall_at_k(results, 1),
         recall_at_5: mean_recall_at_k(results, 5),
         recall_at_10,
@@ -252,11 +426,7 @@ pub fn ndcg_at_k(retrieved: &[String], relevant: &[String], k: usize) -> Option<
             rel / (i as f64 + 2.0).log2()
         })
         .sum();
-    let ideal_k = k.min(relevant.len());
-    #[allow(clippy::cast_precision_loss)]
-    let idcg: f64 = (0..ideal_k)
-        .map(|i| 1.0_f64 / (i as f64 + 2.0).log2())
-        .sum();
+    let idcg = ideal_discount(relevant.len(), k);
     if idcg == 0.0 {
         None
     } else {
@@ -301,6 +471,207 @@ mod tests {
             write_deduplicated: 0,
             dataset_category: None,
         }
+    }
+
+    #[test]
+    fn ingest_and_evidence_render_turns_identically() {
+        use crate::bench::core::benchmark::Benchmark;
+        use crate::bench::datasets::locomo::LocomoBenchmark;
+        use crate::bench::lanes::gold::load_conversations;
+        use std::fs;
+
+        let root = std::env::temp_dir().join(format!(
+            "brain-eval-locomo-turn-rendering-{}",
+            std::process::id()
+        ));
+        let dataset_dir = root.join("locomo");
+        fs::create_dir_all(&dataset_dir).expect("create fixture directory");
+        let path = dataset_dir.join("locomo10.json");
+        fs::write(
+            &path,
+            r#"[{
+                "sample_id": "test-conversation",
+                "conversation": {
+                    "session_1_date_time": "1:00 pm on 7 May, 2023",
+                    "session_1": [
+                        {"dia_id": "D1:1", "speaker": "Alice", "text": "Hello"},
+                        {"dia_id": "D1:2", "speaker": "Bob", "text": "Let's meet at the café."}
+                    ],
+                    "session_2_date_time": "2:00 pm on 8 May, 2023",
+                    "session_2": [
+                        {"dia_id": "D2:1", "speaker": "Alice", "text": "I reserved a table."}
+                    ]
+                },
+                "qa": [{
+                    "question": "What did they arrange?",
+                    "answer": "Lunch together",
+                    "category": 1,
+                    "evidence": ["D1:2", "D2:1"]
+                }]
+            }]"#,
+        )
+        .expect("write LoCoMo fixture");
+        let instances = LocomoBenchmark.load(&root);
+        let conversations = load_conversations(&path);
+        fs::remove_file(&path).expect("remove LoCoMo fixture");
+        fs::remove_dir(dataset_dir).expect("remove fixture dataset directory");
+        fs::remove_dir(root).expect("remove fixture root");
+
+        let instances = instances.expect("load ingest instances");
+        let [instance] = instances.as_slice() else {
+            panic!("expected one ingest instance");
+        };
+        let evidence = EvidenceTurns::for_questions(
+            conversations.expect("load evidence conversations"),
+            [instance.question_id.as_str()],
+        );
+        let ranked = [
+            instance.sessions[0].turns[1].content.clone(),
+            instance.sessions[1].turns[0].content.clone(),
+        ];
+        assert_eq!(
+            evidence.0[&instance.question_id],
+            BTreeSet::from(ranked.clone())
+        );
+
+        let mut result = question("", &instance.answer);
+        result.question_id.clone_from(&instance.question_id);
+        result.memories_retrieved = ranked.len();
+        result.retrieved_memory_contents = ranked.into();
+        let stats = evidence.score(&[result]).expect("score ranked evidence");
+        assert_eq!(stats.scoring, RetrievalScoring::EvidenceTurns);
+        assert!((stats.recall_at_10 - 1.0).abs() < f64::EPSILON);
+    }
+
+    #[test]
+    fn ack_ingest_evidence_at_rank_one_counts_without_the_literal_answer() {
+        use crate::bench::datasets::locomo::turn_content;
+        use crate::bench::lanes::{parse_evidence_refs, GoldQuestion};
+        use crate::bench::score::metrics::compute_evidence_metrics;
+
+        let turn = turn_content(
+            Some("1:56 pm on 8 May, 2023"),
+            "Caroline",
+            "I went to a LGBTQ support group yesterday.",
+        );
+        let mut result = question(&turn, "7 May 2023");
+        result.write_attempted = 1;
+        result.write_stored = 1;
+
+        let refs = parse_evidence_refs(&["D1:3".into()]);
+        let evidence = EvidenceTurns::for_questions(
+            vec![LanesConversation {
+                sample_id: "conv-26".into(),
+                turns: BTreeMap::from([(refs[0], turn)]),
+                questions: vec![GoldQuestion {
+                    question_id: result.question_id.clone(),
+                    question: result.question.clone(),
+                    category: Some(2),
+                    evidence: refs,
+                }],
+            }],
+            [result.question_id.as_str()],
+        );
+
+        let metrics = compute_evidence_metrics(&[result], &[], &evidence);
+        let headline = metrics.retrieval.expect("ranked evidence");
+        let capability = metrics
+            .per_capability
+            .iter()
+            .find_map(|row| row.retrieval.as_ref())
+            .expect("ranked capability evidence");
+        for stats in [&headline, capability] {
+            assert!((stats.recall_at_1 - 1.0).abs() < f64::EPSILON);
+            assert!((stats.recall_at_5 - 1.0).abs() < f64::EPSILON);
+            assert!((stats.recall_at_10 - 1.0).abs() < f64::EPSILON);
+            assert!((stats.mrr - 1.0).abs() < f64::EPSILON);
+            assert_eq!(stats.ndcg_at_5, Some(1.0));
+            assert_eq!(stats.ndcg_at_10, Some(1.0));
+        }
+    }
+
+    #[test]
+    fn ack_ingest_conv_26_scores_fraction_of_annotated_turns() {
+        use crate::bench::lanes::{DiaId, GoldQuestion};
+
+        let turns: BTreeMap<_, _> = (1..=14)
+            .map(|turn| {
+                let id = DiaId { session: 1, turn };
+                (id, format!("Caroline: Conversation turn {id}"))
+            })
+            .collect();
+        let cases = [
+            (
+                "conv-26-0000",
+                "7 May 2023",
+                &[3][..],
+                [3, 1, 2, 4, 5, 6, 7, 8, 10, 13],
+                [1.0, 1.0, 1.0, 1.0],
+            ),
+            (
+                "conv-26-0001",
+                "Sunrise at the lake",
+                &[12][..],
+                [1, 14, 2, 3, 4, 5, 6, 7, 8, 10],
+                [0.0, 0.0, 0.0, 0.0],
+            ),
+            (
+                "conv-26-0002",
+                "A literal answer absent from the ranked turns",
+                &[9, 11][..],
+                [1, 2, 3, 11, 4, 5, 6, 7, 8, 10],
+                [0.0, 0.5, 0.5, 0.25],
+            ),
+        ];
+        let mut results = Vec::new();
+        let mut questions = Vec::new();
+        for (id, answer, annotated, ranked, _) in cases {
+            let mut result = question("", answer);
+            result.question_id = id.into();
+            result.write_attempted = 419;
+            result.write_stored = 419;
+            result.memories_retrieved = ranked.len();
+            result.retrieved_memory_contents = ranked
+                .map(|turn| turns[&DiaId { session: 1, turn }].clone())
+                .into();
+            questions.push(GoldQuestion {
+                question_id: id.into(),
+                question: result.question.clone(),
+                category: None,
+                evidence: annotated
+                    .iter()
+                    .map(|&turn| DiaId { session: 1, turn })
+                    .collect(),
+            });
+            results.push(result);
+        }
+        let evidence = EvidenceTurns::for_questions(
+            vec![LanesConversation {
+                sample_id: "conv-26".into(),
+                turns,
+                questions,
+            }],
+            results.iter().map(|result| result.question_id.as_str()),
+        );
+        let assert_scores = |stats: RetrievalStats, expected: [f64; 4]| {
+            let actual = [
+                stats.recall_at_1,
+                stats.recall_at_5,
+                stats.recall_at_10,
+                stats.mrr,
+            ];
+            for (actual, expected) in actual.into_iter().zip(expected) {
+                assert!((actual - expected).abs() < f64::EPSILON);
+            }
+        };
+        for (result, (_, _, _, _, expected)) in results.iter().zip(cases) {
+            let stats = evidence.score(std::slice::from_ref(result)).unwrap();
+            assert_scores(stats, expected);
+        }
+        let stats = evidence.score(&results).unwrap();
+        assert_eq!(stats.query_count, 3);
+        assert_scores(stats, [1.0 / 3.0, 0.5, 0.5, 5.0 / 12.0]);
+        assert_scores(compute_retrieval_stats(&results).unwrap(), [0.0; 4]);
     }
 
     #[test]

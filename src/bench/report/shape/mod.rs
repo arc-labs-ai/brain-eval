@@ -23,15 +23,14 @@ pub use arms::{measured_at_or_below_floor, ArmReport, CapabilityBracket, Capabil
 pub use assembly::{AssemblyRefusal, AssemblyRefusalReason};
 pub use comparability::{Comparability, ProtocolBlockReason};
 pub use completeness::{
-    task_completeness, top_k_violation, ContractEvidence, DerivationCountError,
-    DerivationObservations, IngestObservations, TaskCompleteness,
+    task_completeness, top_k_violation, ContractEvidence, IngestObservations, TaskCompleteness,
 };
 pub use meta::{BenchmarkMeta, ContextBudget, DatasetBundle, QuestionCounts};
 pub use repetition::{
     BenchmarkSeries, RepeatedReportError, RepetitionBlockReason, RepetitionEvidence, RunBlocker,
 };
 
-use comparability::{is_cross_comparable, ComparabilityInputs};
+use comparability::{is_cross_comparable, ComparabilityInputs, IngestSettlement};
 
 /// Full report — metadata + metrics + competitor table + per-question
 /// results.
@@ -181,6 +180,7 @@ impl BenchmarkReport {
             false,
         )?;
         self.drain = drain;
+        self.refresh_comparability();
         Ok(self)
     }
 
@@ -227,7 +227,7 @@ impl BenchmarkReport {
         )?;
         self = raw;
         self.meta = meta::record_task_completeness(self.meta, completeness);
-        self.comparability = comparability::finalize_repetitions(self.comparability, &self.meta);
+        self.refresh_comparability();
         Ok(self)
     }
 
@@ -273,7 +273,7 @@ impl BenchmarkReport {
     ///     config::RepeatScope,
     ///     core::{instance::QuestionType, outcome::{AnswerKind, QuestionResult, Verdict}},
     ///     report::{AssemblyRefusalReason, BenchmarkMeta, BenchmarkReport},
-    ///     report::shape::{TaskCompleteness, IngestObservations, DerivationObservations},
+    ///     report::shape::{TaskCompleteness, IngestObservations},
     ///     score::metrics::compute_full_metrics,
     /// };
     /// # fn raw(failed_ingest: bool) -> BenchmarkReport {
@@ -289,18 +289,19 @@ impl BenchmarkReport {
     /// #     write_stored: 0, write_deduplicated: 0,
     /// # };
     /// # let results = vec![question];
-    /// # let meta = BenchmarkMeta {
-    /// #     build_profile: "release".into(),
-    /// #     ..BenchmarkMeta::new("fixture", "Fixture", "", "llm:fixture", 1)
-    /// # }.with_repeat_scope(RepeatScope::Full).expect("raw protocol")
+    /// # let mut meta = BenchmarkMeta::new("fixture", "Fixture", "", "llm:fixture", 1);
+    /// # meta.build_profile = "release".into();
+    /// # let meta = meta.with_repeat_scope(RepeatScope::Full).expect("raw protocol")
     /// # .with_server_version(Some("fixture-build".into())).expect("known fixture handshake")
     /// # .with_task_completeness(TaskCompleteness::from_observations(
     /// #     &["q1".into()], &results,
     /// #     IngestObservations::new(usize::from(failed_ingest), failed_ingest.then(|| "middle failed".into())),
-    /// #     DerivationObservations::default(),
     /// # )).expect("raw task observations");
     /// # BenchmarkReport::build(meta, compute_full_metrics(&results, &[]), Vec::new(), results, Vec::new())
     /// #     .expect("raw report")
+    /// #     .with_drain(Some(brain_eval::client::drain::DrainBarrierStats {
+    /// #         flushed: true, ..Default::default()
+    /// #     })).expect("fixture drain")
     /// # }
     /// let clean = BenchmarkReport::from_repetitions(
     ///     vec![raw(false), raw(false), raw(false)], 0.0, RepeatScope::Full,
@@ -367,7 +368,8 @@ impl BenchmarkReport {
         stability: StabilityReport,
     ) -> Self {
         self.meta = meta::finalize_repetitions(self.meta, evidence);
-        self.comparability = comparability::finalize_repetitions(self.comparability, &self.meta);
+        self.comparability.repetitions = self.meta.repetitions;
+        self.refresh_comparability();
         self.stability = Some(stability);
         self
     }
@@ -405,14 +407,21 @@ impl BenchmarkReport {
     /// The decision form of [`Comparability::verdict`], which states the same
     /// conditions as prose for a reader. A renderer deciding whether to warn
     /// reads this; what it prints is the verdict.
-    ///
-    /// Answered from [`Self::meta`] rather than from [`Self::comparability`]:
-    /// two of the conditions — the question cap and the count of answers that
-    /// fell back to the heuristic judge — are recorded only on the metadata,
-    /// so the comparability block cannot reach the same verdict it carries.
     #[must_use]
     pub fn is_cross_comparable(&self) -> bool {
-        is_cross_comparable(ComparabilityInputs::from_meta(&self.meta))
+        is_cross_comparable(
+            ComparabilityInputs::from_meta(&self.meta),
+            self.ingest_settlement(),
+        )
+    }
+
+    fn ingest_settlement(&self) -> IngestSettlement {
+        IngestSettlement::observe(&self.meta, self.drain.as_ref())
+    }
+
+    fn refresh_comparability(&mut self) {
+        self.comparability.verdict =
+            comparability::verdict_for(&self.meta, self.ingest_settlement());
     }
 
     /// Whether this run may be published and set beside another.
@@ -420,21 +429,11 @@ impl BenchmarkReport {
     /// Raw-run [`TaskCompleteness::meets_publication_bar`] records task and
     /// ingest completion. A finalized repeated report records every contributing
     /// run's evidence there; missing series evidence cannot prove publication.
-    /// An unsettled drain also refuses a raw run. A barrier that found the
-    /// write-path queues non-empty for its whole cap is evidence about the
-    /// reads even though it ran after them — queue depth only falls once
-    /// writing stops, so the queues were non-empty while the questions were
-    /// being answered, and every accuracy figure is a floor. A floor is not
-    /// comparable with a measurement.
-    ///
-    /// Both July 2026 ingest runs were in that state and cleared the old
-    /// bar, while the read-only runs taken off that corpus carry no drain at
-    /// all — which is why the unsettled ingest left no trace in the figures
-    /// people quoted.
+    /// Runs that ingest require observed write-path settlement.
     #[must_use]
     pub fn meets_publication_bar(&self) -> bool {
         self.meta.task_completeness.meets_publication_bar
-            && self.drain_settled()
+            && self.ingest_settlement_blocker().is_none()
             && (self.stability.is_none()
                 || self
                     .meta
@@ -443,15 +442,10 @@ impl BenchmarkReport {
                     .is_some_and(RepetitionEvidence::permits_publication))
     }
 
-    /// `false` only when a drain verdict exists and says the write path was
-    /// not settled.
-    ///
-    /// A run that did no ingest carries `None` and is not charged for a write
-    /// it never made; what bounds such a run is the corpus manifest's own
-    /// caveats ([`BenchmarkMeta::corpus_caveats`]), not this flag.
+    /// The settlement reason that prevents publication or comparison.
     #[must_use]
-    pub fn drain_settled(&self) -> bool {
-        self.drain.as_ref().is_none_or(|drain| drain.flushed)
+    pub fn ingest_settlement_blocker(&self) -> Option<RepetitionBlockReason> {
+        self.ingest_settlement().blocker()
     }
 }
 
@@ -477,7 +471,7 @@ pub struct CompetitorRow {
 
 #[cfg(test)]
 mod repetition_finalize_tests {
-    use super::{BenchmarkMeta, BenchmarkReport};
+    use super::{repetition, BenchmarkMeta, BenchmarkReport};
     use crate::bench::config::RepeatScope;
     use crate::bench::score::metrics::compute_full_metrics;
     use crate::bench::score::stats::StabilityReport;
@@ -517,6 +511,8 @@ mod repetition_finalize_tests {
                 Vec::new(),
             )
             .expect("raw fixture assembly")
+            .with_drain(Some(repetition::settled_drain_fixture()))
+            .expect("raw fixture drain")
         };
         let initial = base();
         assert!(initial.comparability.verdict.contains("unrepeated"));
@@ -549,14 +545,13 @@ mod repetition_finalize_tests {
 #[cfg(test)]
 mod publication_finalize_tests {
     use super::{
-        task_completeness, BenchmarkMeta, BenchmarkReport, DerivationObservations,
-        IngestObservations, TaskCompleteness,
+        task_completeness, BenchmarkMeta, BenchmarkReport, IngestObservations, TaskCompleteness,
     };
     use crate::bench::score::metrics::compute_full_metrics;
 
-    fn base() -> BenchmarkReport {
+    fn base(meta: BenchmarkMeta) -> BenchmarkReport {
         BenchmarkReport::build(
-            BenchmarkMeta::new("test", "Test", "", "heuristic", 0),
+            meta,
             compute_full_metrics(&[], &[]),
             Vec::new(),
             Vec::new(),
@@ -566,8 +561,25 @@ mod publication_finalize_tests {
     }
 
     #[test]
-    fn finalized_publication_refuses_ingest_and_derivation_failures() {
-        let clean = base()
+    fn reused_corpus_run_publishes_without_drain() {
+        let meta = BenchmarkMeta::new("test", "Test", "", "heuristic", 0)
+            .with_corpus_caveats(Vec::new())
+            .expect("raw fixture replay");
+        let report = base(meta)
+            .with_task_completeness(task_completeness(&[], &[]))
+            .expect("raw fixture assembly");
+        assert!(report.drain.is_none());
+        assert!(report.meets_publication_bar());
+    }
+
+    #[test]
+    fn finalized_publication_refuses_ingest_failures() {
+        let fixture = || {
+            base(BenchmarkMeta::new("test", "Test", "", "heuristic", 0))
+                .with_drain(Some(super::repetition::settled_drain_fixture()))
+                .expect("raw fixture drain")
+        };
+        let clean = fixture()
             .with_task_completeness(task_completeness(&[], &[]))
             .expect("raw fixture assembly");
         assert!(clean.meets_publication_bar());
@@ -575,9 +587,8 @@ mod publication_finalize_tests {
             &[],
             &[],
             IngestObservations::new(1, Some("original ingest cause".to_owned())),
-            DerivationObservations::default(),
         );
-        let report = base()
+        let report = fixture()
             .with_task_completeness(ingest)
             .expect("raw fixture assembly");
         assert!(!report.meets_publication_bar());
@@ -590,27 +601,6 @@ mod publication_finalize_tests {
             Some("original ingest cause")
         );
         assert!(report.comparability.verdict.contains("failed ingest"));
-        let derivation = TaskCompleteness::from_observations(
-            &[],
-            &[],
-            IngestObservations::default(),
-            DerivationObservations::new(0, 0, 1).expect("representable derivation counts"),
-        );
-        let report = base()
-            .with_task_completeness(derivation)
-            .expect("raw fixture assembly");
-        assert!(!report.meets_publication_bar());
-        assert_eq!(
-            report
-                .meta
-                .task_completeness
-                .incomplete_derivation_unobserved,
-            1
-        );
-        assert!(report
-            .comparability
-            .verdict
-            .contains("lack successful HyPE derivation"));
     }
 }
 
@@ -634,9 +624,126 @@ mod repeated_series_tests {
                 &[],
                 &[],
                 IngestObservations::new(1, Some("fixture ingest refused".to_owned())),
-                DerivationObservations::default(),
             ))
             .expect("raw fixture assembly")
+    }
+
+    fn ack_run() -> BenchmarkReport {
+        let raw = clean();
+        BenchmarkReport::build(
+            raw.meta
+                .with_ingest_wait(crate::bench::config::IngestWaitMode::Ack)
+                .expect("raw fixture wait")
+                .with_repetition_count(2)
+                .expect("raw fixture count"),
+            raw.metrics,
+            raw.competitors,
+            raw.per_question,
+            raw.arms,
+        )
+        .expect("raw fixture assembly")
+    }
+
+    #[test]
+    fn ack_ingest_with_settled_drain_is_comparable() {
+        let settled = || {
+            let raw = ack_run();
+            assert!(!raw.is_cross_comparable());
+            assert!(raw
+                .comparability
+                .verdict
+                .contains(DrainVerdict::Unobserved.as_str()));
+            let raw = raw
+                .with_drain(Some(repetition::settled_drain_fixture()))
+                .expect("raw fixture drain");
+            assert!(raw.is_cross_comparable());
+            assert!(raw.comparability.verdict.starts_with("cross-comparable"));
+            raw
+        };
+
+        let report = finalized(vec![settled(), settled()]);
+        assert!(report.is_cross_comparable());
+        assert!(report.comparability.verdict.starts_with("cross-comparable"));
+        assert!(report.meets_publication_bar());
+    }
+
+    #[test]
+    fn unsettled_or_unobserved_drain_is_not_comparable() {
+        for (drain, verdict) in [
+            (None, DrainVerdict::Unobserved),
+            (
+                Some(DrainBarrierStats {
+                    verdict: Some(DrainVerdict::Unobserved),
+                    ..DrainBarrierStats::default()
+                }),
+                DrainVerdict::Unobserved,
+            ),
+            (
+                Some(DrainBarrierStats {
+                    verdict: Some(DrainVerdict::QueuesNotEmpty),
+                    ..DrainBarrierStats::default()
+                }),
+                DrainVerdict::QueuesNotEmpty,
+            ),
+        ] {
+            let settled = ack_run()
+                .with_drain(Some(repetition::settled_drain_fixture()))
+                .expect("raw fixture drain");
+            let blocked = settled
+                .clone()
+                .with_drain(drain)
+                .expect("raw fixture drain");
+            assert!(!blocked.is_cross_comparable());
+            assert!(blocked.comparability.verdict.contains(verdict.as_str()));
+
+            let report = finalized(vec![settled, blocked]);
+            assert!(!report.is_cross_comparable());
+            assert!(!report.meets_publication_bar());
+            assert!(report
+                .comparability
+                .verdict
+                .contains("run 2: write path not settled"));
+            assert!(report.comparability.verdict.contains(verdict.as_str()));
+        }
+    }
+
+    #[test]
+    fn read_only_run_is_not_charged_for_ingest() {
+        let replay = || {
+            let raw = ack_run();
+            BenchmarkReport::build(
+                raw.meta
+                    .with_repeat_scope(RepeatScope::Read)
+                    .expect("raw fixture scope")
+                    .with_corpus_caveats(Vec::new())
+                    .expect("raw fixture replay"),
+                raw.metrics,
+                raw.competitors,
+                raw.per_question,
+                raw.arms,
+            )
+            .expect("raw fixture assembly")
+            .with_drain(None)
+            .expect("raw fixture drain")
+        };
+
+        let report =
+            BenchmarkReport::from_repetitions(vec![replay(), replay()], 0.0, RepeatScope::Read)
+                .expect("compatible replay");
+        assert!(!report.is_cross_comparable());
+        assert!(report.comparability.verdict.contains("read-scope"));
+        assert!(!report.comparability.verdict.contains("write path"));
+        assert!(report
+            .meta
+            .task_completeness
+            .repetition_evidence()
+            .unwrap()
+            .blockers()
+            .iter()
+            .all(|blocker| !matches!(
+                blocker.reason(),
+                RepetitionBlockReason::UnsettledDrain { .. }
+            )));
     }
 
     #[test]
@@ -709,26 +816,7 @@ mod repeated_series_tests {
     }
 
     #[test]
-    fn later_derivation_and_all_unsettled_drain_reasons_refuse() {
-        for derivation in [
-            DerivationObservations::new(1, 0, 0).expect("representable derivation counts"),
-            DerivationObservations::new(0, 0, 1).expect("representable derivation counts"),
-        ] {
-            let failed = clean()
-                .with_task_completeness(TaskCompleteness::from_observations(
-                    &[],
-                    &[],
-                    IngestObservations::default(),
-                    derivation,
-                ))
-                .expect("raw fixture assembly");
-            let report = finalized(vec![clean(), clean(), failed]);
-            assert!(!report.meta.task_completeness.meets_publication_bar);
-            assert!(report
-                .comparability
-                .verdict
-                .contains("run 3: incomplete HyPE derivation"));
-        }
+    fn all_unsettled_drain_reasons_refuse() {
         for verdict in [
             Some(DrainVerdict::QueuesNotEmpty),
             Some(DrainVerdict::NeverScraped),
@@ -756,26 +844,6 @@ mod repeated_series_tests {
     }
 
     #[test]
-    fn pure_live_timeout_is_not_counted_twice_as_incomplete() {
-        let raw = clean();
-        let expected = raw
-            .per_question
-            .iter()
-            .map(|result| result.question_id.clone())
-            .collect::<Vec<_>>();
-        let completeness = TaskCompleteness::from_observations(
-            &expected,
-            &raw.per_question,
-            IngestObservations::default(),
-            DerivationObservations::new(0, 1, 0).expect("representable derivation counts"),
-        );
-        let timeout = raw
-            .with_task_completeness(completeness)
-            .expect("raw fixture assembly");
-        assert!(finalized(vec![clean(), timeout, clean()]).meets_publication_bar());
-    }
-
-    #[test]
     fn later_protocol_observation_missing_signal_and_unknown_tasks_fail_closed() {
         let raw = clean();
         let fallback = BenchmarkReport::build(
@@ -786,6 +854,7 @@ mod repeated_series_tests {
             raw.arms,
         )
         .expect("raw fixture assembly");
+        let fallback = fallback.with_drain(raw.drain).expect("raw fixture drain");
         let protocol = finalized(vec![clean(), fallback]);
         assert!(!protocol.is_cross_comparable());
         assert!(!protocol.meta.task_completeness.meets_publication_bar);

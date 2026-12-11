@@ -471,8 +471,7 @@ mod tests {
             .unwrap();
         writeln!(
             child.stdin.take().unwrap(),
-            "{}",
-            r#"{"id":"q1","question_type":"single_hop","question":"Which planet?","system_answer":"Mars","reference_answer":"Mars","gold":"correct"}"#
+            r#"{{"id":"q1","question_type":"single_hop","question":"Which planet?","system_answer":"Mars","reference_answer":"Mars","gold":"correct"}}"#
         )
         .unwrap();
         let output = child.wait_with_output().unwrap();

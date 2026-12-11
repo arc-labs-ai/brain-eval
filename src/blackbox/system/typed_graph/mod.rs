@@ -19,8 +19,8 @@
 //! (`Person = EntityTypeId(1)`) and predicates (`brain:works_at`) directly —
 //! only the schema scenario uploads a fresh user namespace.
 
-use brain_db_sdk::new_id;
 use brain_db_sdk::wire::types::EntityCreateRequest;
+use brain_db_sdk::CallOptions;
 
 use super::ScenarioOutcome;
 use crate::client::harness::{BrainEvalHarness, HarnessError};
@@ -66,16 +66,19 @@ const PERSON_TYPE_ID: u32 = 1;
 /// suffix, so the entity is this run's and no earlier run resolves to it.
 async fn make_person(h: &BrainEvalHarness, canonical: &str) -> Result<[u8; 16], HarnessError> {
     Ok(h.client()
-        .create_entity(&EntityCreateRequest {
-            session_id: 0,
-            entity_type_id: PERSON_TYPE_ID,
-            canonical_name: canonical.to_string(),
-            aliases: Vec::new(),
-            attributes_blob: Vec::new(),
-            request_id: new_id(),
-            act_as: None,
-        })
+        .create_entity(
+            &EntityCreateRequest {
+                session_id: 0,
+                entity_type_id: PERSON_TYPE_ID,
+                canonical_name: canonical.to_string(),
+                aliases: Vec::new(),
+                attributes_blob: Vec::new(),
+                act_as: None,
+            },
+            &CallOptions::default(),
+        )
         .await?
+        .value
         .entity_id)
 }
 

@@ -74,41 +74,15 @@ pub fn comparability_block(f: &mut File, report: &BenchmarkReport) -> std::io::R
     )?;
     writeln!(
         f,
-        "tasks       : failed {} missing {} duplicated {} ingest_failed_conversations {} incomplete_derivation {} (failed {} unobserved {}; timed_out {}) publication_bar={}",
+        "tasks       : failed {} missing {} duplicated {} ingest_failed_conversations {} publication_bar={}",
         report.meta.task_completeness.failed,
         report.meta.task_completeness.missing,
         report.meta.task_completeness.duplicated,
         report.meta.task_completeness.ingest_failed_conversations,
-        report.meta.task_completeness.incomplete_derivation,
-        report.meta.task_completeness.incomplete_derivation_failed,
-        report.meta.task_completeness.incomplete_derivation_unobserved,
-        report.meta.task_completeness.incomplete_derivation_timed_out,
         report.meets_publication_bar()
     )?;
     if let Some(message) = publication_bar_refusal(report) {
         writeln!(f, "PUBLICATION  : {message}")?;
-    }
-    if report.meta.task_completeness.incomplete_derivation > 0 {
-        writeln!(f, "INCOMPLETE   : {} fresh memor{} lack successful HyPE derivation (failed {} never observed {}); this run is not clean",
-            report.meta.task_completeness.incomplete_derivation,
-            if report.meta.task_completeness.incomplete_derivation == 1 { "y" } else { "ies" },
-            report.meta.task_completeness.incomplete_derivation_failed,
-            report.meta.task_completeness.incomplete_derivation_unobserved)?;
-    }
-    if report
-        .meta
-        .task_completeness
-        .incomplete_derivation_timed_out
-        > 0
-    {
-        writeln!(
-            f,
-            "HYPE TIMEOUTS: {} waiter timeout(s) recorded; derivation completeness is not reduced",
-            report
-                .meta
-                .task_completeness
-                .incomplete_derivation_timed_out
-        )?;
     }
     // The two write-path caveats, beside the figures they bound rather
     // than in the run-report sidecar. Both print only when there is

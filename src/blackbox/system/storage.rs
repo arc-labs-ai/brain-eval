@@ -21,11 +21,12 @@
 
 use std::net::SocketAddr;
 
-use brain_db_sdk::EncodeBuilder;
+use brain_db_sdk::{CallOptions, EncodeBuilder};
 
 use super::{finish_volume_scenario, ScenarioOutcome, VolumeScenarioError};
 use crate::client::harness::BrainEvalHarness;
 use crate::client::metrics::PrometheusMetrics;
+use crate::client::new_id;
 use crate::client::server::{DockerServerOpts, ServerHandle};
 
 const NAME: &str = "storage_footprint";
@@ -75,17 +76,13 @@ async fn measure(
         .map_err(|e| format!("baseline scrape: {e}"))?;
     let meta_before = baseline.sum("brain_metadata_size_bytes").unwrap_or(0.0);
 
-    let h = BrainEvalHarness::connect_minted(
-        &server.key_minter(),
-        server.endpoint(),
-        brain_db_sdk::new_id(),
-    )
-    .await
-    .map_err(|e| format!("connect: {e}"))?;
+    let h = BrainEvalHarness::connect_minted(&server.key_minter(), server.endpoint(), new_id())
+        .await
+        .map_err(|e| format!("connect: {e}"))?;
     for i in 0..n {
         let text = format!("footprint item {i}: a durable memory carrying ordinary prose");
         let req = EncodeBuilder::new(text.as_str()).build();
-        if let Err(e) = h.client().encode(&req).await {
+        if let Err(e) = h.client().encode(&req, &CallOptions::default()).await {
             let detail = format!("encode #{i}: {e}");
             return match h.close().await {
                 Ok(()) => Err(detail),

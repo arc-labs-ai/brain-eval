@@ -65,16 +65,11 @@ pub struct BenchmarkMeta {
     /// Brain itself cost.
     #[serde(default)]
     pub judge_token_total: Option<u64>,
-    /// What the corpus this run read was built by, when the run did not build
-    /// it — `SpaceManifest::reuse_caveats`, carried here so a read-only run
-    /// states the caveats of an ingest it never performed.
-    ///
-    /// Empty on a run that did its own ingest (its own `drain` and
-    /// `extraction` bound it instead) and on one with no manifest. The runner
-    /// fills it; until it does, a read-only report simply says nothing here,
-    /// which is the same gap, not a claim.
+    /// Caveats inherited from the corpus used by a read-only run.
     #[serde(default)]
     pub corpus_caveats: Vec<String>,
+    #[serde(default)]
+    reused_corpus: bool,
     /// Run start time, as Unix nanos. Reports format this for humans.
     pub run_started_unix_nanos: u128,
     /// How many instances were loaded.
@@ -104,7 +99,6 @@ pub struct BenchmarkMeta {
     #[serde(default = "default_meta_concurrency")]
     pub concurrency: usize,
     /// ENCODE completion policy used by benchmark ingest.
-    #[serde(default = "default_ingest_wait")]
     pub ingest_wait: IngestWaitMode,
     /// Scope used for repeated stability observations.
     #[serde(default)]
@@ -212,10 +206,6 @@ fn default_meta_concurrency() -> usize {
     1
 }
 
-fn default_ingest_wait() -> IngestWaitMode {
-    IngestWaitMode::Derived
-}
-
 fn default_meta_repetitions() -> usize {
     1
 }
@@ -291,6 +281,7 @@ impl BenchmarkMeta {
             judge_heuristic_fallbacks: 0,
             judge_token_total: None,
             corpus_caveats: Vec::new(),
+            reused_corpus: false,
             run_started_unix_nanos,
             instance_count,
             max_questions: None,
@@ -434,7 +425,7 @@ impl BenchmarkMeta {
         Ok(self)
     }
 
-    /// Retain the evidence caveats of a corpus ingested by another run.
+    /// Record that this run reused a corpus, including any inherited caveats.
     pub fn with_corpus_caveats(
         mut self,
         caveats: Vec<String>,
@@ -444,8 +435,14 @@ impl BenchmarkMeta {
             |meta| meta.task_completeness.repetition_evidence().is_some(),
             false,
         )?;
+        self.reused_corpus = true;
         self.corpus_caveats = caveats;
         Ok(self)
+    }
+
+    /// Whether this run read a corpus ingested by another run.
+    pub fn reused_corpus(&self) -> bool {
+        self.reused_corpus
     }
 
     /// Record grading spend, retaining unknown versus measured-zero semantics.

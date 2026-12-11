@@ -53,6 +53,7 @@ toml_fields!(
     metrics_url,
     require_namespace_schema,
     write_trace,
+    ingest_wait,
     stage_subscribe,
     dataset,
     datasets_dir,
@@ -659,7 +660,23 @@ fn resolve_with(
         .map(parse_metrics_url)
         .transpose()?;
     let require_namespace_schema = inputs.field("require_namespace_schema")?.unwrap_or(false);
-    let write_trace = inputs.field("write_trace")?.unwrap_or(true);
+    // Exact-space ENCODE accepts only Ack (brain-db/crates/brain-server/src/shard/space_operations/encode.rs:290).
+    const DERIVED_ENCODE_REFUSAL: &str = "Derived ENCODE is unavailable on exact space storage";
+    let write_trace = inputs.field("write_trace")?.unwrap_or(false);
+    if write_trace {
+        return Err(invalid("write_trace", DERIVED_ENCODE_REFUSAL));
+    }
+    if let Some(wait) = inputs.text("ingest_wait")? {
+        if wait.trim().eq_ignore_ascii_case("derived") {
+            return Err(invalid(
+                "ingest_wait (BRAIN_EVAL_INGEST_WAIT)",
+                DERIVED_ENCODE_REFUSAL,
+            ));
+        }
+        if !wait.trim().eq_ignore_ascii_case("ack") {
+            return Err(invalid("ingest_wait", "requires ack"));
+        }
+    }
     let stage_subscribe = inputs.field("stage_subscribe")?.unwrap_or(true);
 
     let dataset = inputs
@@ -1086,33 +1103,57 @@ stability_tolerance = 0.25
     fn resolves_harness_options_by_precedence_and_projects_booleans() {
         let toml = "write_trace = false\nstage_subscribe = false";
         let env = [
-            ("BRAIN_EVAL_WRITE_TRACE", "true"),
+            ("BRAIN_EVAL_WRITE_TRACE", "false"),
             ("BRAIN_EVAL_STAGE_SUBSCRIBE", "true"),
+            ("BRAIN_EVAL_INGEST_WAIT", "ack"),
         ];
-        for (cli, fields, env, expected) in [
-            (&[][..], "", &[][..], (true, true)),
-            (&[][..], toml, &[][..], (false, false)),
-            (&[][..], toml, &env[..], (true, true)),
-            (&["--write-trace=false"][..], toml, &env[..], (false, true)),
-            (
-                &["--stage-subscribe=false"][..],
-                toml,
-                &env[..],
-                (true, false),
-            ),
-            (
-                &["--write-trace", "--stage-subscribe"][..],
-                toml,
-                &[][..],
-                (true, true),
-            ),
+        for (cli, fields, env, stage_subscribe) in [
+            (&[][..], "", &[][..], true),
+            (&[][..], toml, &[][..], false),
+            (&[][..], toml, &env[..], true),
+            (&["--stage-subscribe=false"][..], toml, &env[..], false),
         ] {
             let plan = resolve_case(cli, fields, env).unwrap();
-            assert_eq!((plan.write_trace(), plan.stage_subscribe()), expected);
+            assert!(!plan.write_trace());
+            assert_eq!(plan.stage_subscribe(), stage_subscribe);
             let safe = plan.safe_projection();
-            assert_eq!(safe["write_trace"].as_bool(), Some(expected.0));
-            assert_eq!(safe["stage_subscribe"].as_bool(), Some(expected.1));
+            assert_eq!(safe["write_trace"].as_bool(), Some(false));
+            assert_eq!(safe["stage_subscribe"].as_bool(), Some(stage_subscribe));
         }
+    }
+
+    #[test]
+    fn derived_write_config_is_refused() {
+        for (fields, env, setting) in [
+            ("write_trace = true", &[][..], "write_trace"),
+            ("", &[("BRAIN_EVAL_WRITE_TRACE", "true")][..], "write_trace"),
+            ("ingest_wait = 'derived'", &[][..], "ingest_wait"),
+            (
+                "",
+                &[("BRAIN_EVAL_INGEST_WAIT", "derived")][..],
+                "BRAIN_EVAL_INGEST_WAIT",
+            ),
+        ] {
+            let error = resolve_case(&["--validate-config"], fields, env)
+                .err()
+                .unwrap();
+            assert!(error.contains(setting), "{error}");
+            assert!(error.contains("Derived ENCODE is unavailable on exact space storage"));
+        }
+
+        let error = resolve_case(&["--validate-config", "--write-trace"], "", &[])
+            .err()
+            .unwrap();
+        assert!(error.contains("write_trace"));
+        assert!(error.contains("Derived ENCODE is unavailable on exact space storage"));
+    }
+
+    #[test]
+    fn rejects_unknown_ingest_wait() {
+        let error = resolve_case(&["--validate-config"], "ingest_wait = 'unknown'", &[])
+            .err()
+            .unwrap();
+        assert_eq!(error, "ingest_wait requires ack");
     }
 
     #[test]
