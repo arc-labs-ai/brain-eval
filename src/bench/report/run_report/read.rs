@@ -221,7 +221,7 @@ mod tests {
     }
 
     #[test]
-    fn unknown_retriever_survives_wire_projection_and_json() {
+    fn statement_and_unknown_retrievers_survive_wire_projection_and_json() {
         use brain_db_sdk::wire::types::{MemoryKindWire, MemoryResult, RetrieverNameWire};
 
         let wire = MemoryResult {
@@ -240,6 +240,7 @@ mod tests {
             contributing_retrievers: vec![
                 RetrieverNameWire::from_raw(254),
                 RetrieverNameWire::Semantic,
+                RetrieverNameWire::Statement,
             ],
             fused_score: 0.5,
             rerank_score: None,
@@ -257,11 +258,14 @@ mod tests {
         let json = serde_json::to_value(&projected).unwrap();
         assert_eq!(
             json["contributing_retrievers"],
-            serde_json::json!(["unknown", "semantic"])
+            serde_json::json!(["unknown", "semantic", "statement"])
         );
         assert_eq!(json["memory_id"], "42");
         assert!(json["rerank_score"].is_null());
         let restored: RetrievedMemory = serde_json::from_value(json).unwrap();
-        assert_eq!(restored.contributing_retrievers, ["unknown", "semantic"]);
+        assert_eq!(
+            restored.contributing_retrievers,
+            ["unknown", "semantic", "statement"]
+        );
     }
 }

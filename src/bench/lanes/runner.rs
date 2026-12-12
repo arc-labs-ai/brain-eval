@@ -5,7 +5,7 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use brain_db_sdk::wire::types::{
     MemoryListDirWire, MemoryListRequest, MemoryListSortWire, MemoryListTimeAxisWire,
-    RecallCandidateKind, RecallTraceRetrieverStatus, RetrieverNameWire, WireUuid,
+    RecallCandidateKind, RecallTrace, RecallTraceRetrieverStatus, RetrieverNameWire, WireUuid,
 };
 use brain_db_sdk::CallOptions;
 use brain_db_sdk::RecallBuilder;
@@ -18,7 +18,7 @@ use crate::client::harness::{BrainEvalHarness, HarnessError};
 
 /// Which ranked list a figure was scored over.
 ///
-/// The three lanes are each retriever's own pre-fusion candidate order.
+/// The retriever lanes are each retriever's own pre-fusion candidate order.
 /// `Fused` is the rank-fusion output; `Returned` is the list RECALL hands
 /// the caller after the filter chain, the answer-shape router and the
 /// `top_k` cap. Scoring both is what separates a ranking change from a
@@ -31,6 +31,8 @@ pub enum ScoredList {
     Lexical,
     /// The graph retriever's candidate order.
     Graph,
+    /// The statement retriever's candidate order.
+    Statement,
     /// The rank-fusion candidate order.
     Fused,
     /// The final list returned by RECALL.
@@ -44,16 +46,28 @@ impl ScoredList {
             Self::Semantic => "semantic",
             Self::Lexical => "lexical",
             Self::Graph => "graph",
+            Self::Statement => "statement",
             Self::Fused => "fused",
             Self::Returned => "returned",
         }
     }
 
+    fn for_retriever(name: RetrieverNameWire) -> Option<Self> {
+        match name {
+            RetrieverNameWire::Semantic => Some(Self::Semantic),
+            RetrieverNameWire::Lexical => Some(Self::Lexical),
+            RetrieverNameWire::Graph => Some(Self::Graph),
+            RetrieverNameWire::Statement => Some(Self::Statement),
+            RetrieverNameWire::Unknown => None,
+        }
+    }
+
     /// Every list whose metrics are reported.
-    pub const ALL: [Self; 5] = [
+    pub const ALL: [Self; 6] = [
         Self::Semantic,
         Self::Lexical,
         Self::Graph,
+        Self::Statement,
         Self::Fused,
         Self::Returned,
     ];
@@ -87,7 +101,7 @@ pub struct FusedCandidate {
     /// The candidate memory id.
     pub memory_id: u128,
     /// Raw score per contributing lane, keyed by lane id
-    /// (`"semantic"` / `"lexical"` / `"graph"`).
+    /// (`"semantic"`, `"lexical"`, `"graph"`, or `"statement"`).
     pub lane_scores: BTreeMap<String, f32>,
 }
 
@@ -302,102 +316,16 @@ pub async fn run_lanes(
                     question.question_id
                 ));
             };
-            let mut lists: BTreeMap<ScoredList, Vec<u128>> = BTreeMap::new();
-            let mut lanes = BTreeMap::new();
-            let mut lane_candidates: BTreeMap<String, Vec<LaneCandidate>> = BTreeMap::new();
-            for entry in &trace.retrievers {
-                let Some(list) = (match entry.name {
-                    RetrieverNameWire::Semantic => Some(ScoredList::Semantic),
-                    RetrieverNameWire::Lexical => Some(ScoredList::Lexical),
-                    RetrieverNameWire::Graph => Some(ScoredList::Graph),
-                    RetrieverNameWire::Statement | RetrieverNameWire::Unknown => None,
-                }) else {
-                    continue;
-                };
-                let mut counts = [0_usize; 4];
-                let ranked = entry
-                    .candidates
-                    .iter()
-                    .filter_map(|candidate| {
-                        let index = match candidate.kind {
-                            RecallCandidateKind::Memory => 0,
-                            RecallCandidateKind::Statement => 1,
-                            RecallCandidateKind::Entity => 2,
-                            RecallCandidateKind::Relation => 3,
-                            RecallCandidateKind::Unknown => return None,
-                        };
-                        counts[index] += 1;
-                        (candidate.kind == RecallCandidateKind::Memory).then_some(candidate.item_id)
-                    })
-                    .collect::<Vec<_>>();
-                lists.insert(list, ranked);
-                lanes.insert(
-                    list.id().to_owned(),
-                    LaneTrace {
-                        status: status_name(entry.status).to_owned(),
-                        status_detail: entry.status_detail.clone(),
-                        candidate_count: entry.candidate_count,
-                        memory_candidates: counts[0],
-                        statement_candidates: counts[1],
-                        entity_candidates: counts[2],
-                        relation_candidates: counts[3],
-                        latency_ms: entry.latency_ms,
-                    },
-                );
-                lane_candidates.insert(
-                    list.id().to_owned(),
-                    entry
-                        .candidates
-                        .iter()
-                        .map(|c| LaneCandidate {
-                            item_id: c.item_id,
-                            kind: candidate_kind_name(c.kind).to_owned(),
-                            score: c.score,
-                        })
-                        .collect(),
-                );
-            }
-            let fused = trace.fusion.as_ref().map_or_else(Vec::new, |fusion| {
-                fusion.items.iter().map(|item| item.memory_id).collect()
-            });
-            let fused_candidates = trace.fusion.as_ref().map_or_else(Vec::new, |fusion| {
-                fusion
-                    .items
-                    .iter()
-                    .map(|item| FusedCandidate {
-                        memory_id: item.memory_id,
-                        lane_scores: item
-                            .lane_scores
-                            .iter()
-                            .filter_map(|(name, score)| {
-                                let key = match name {
-                                    RetrieverNameWire::Semantic => Some("semantic"),
-                                    RetrieverNameWire::Lexical => Some("lexical"),
-                                    RetrieverNameWire::Graph => Some("graph"),
-                                    RetrieverNameWire::Statement => Some("statement"),
-                                    RetrieverNameWire::Unknown => None,
-                                }?;
-                                Some((key.to_owned(), *score))
-                            })
-                            .collect(),
-                    })
-                    .collect()
-            });
-            lists.insert(ScoredList::Fused, fused);
-            lists.insert(ScoredList::Returned, returned.clone());
-            let mut metrics = BTreeMap::new();
-            for list in ScoredList::ALL {
-                let values = lists.get(&list).expect("all scored lists are inserted");
-                let value = lane_metrics(values, &gold.memory_ids, depth).ok_or_else(|| {
-                    format!("question {} has no gold memory ids", question.question_id)
-                })?;
-                metrics.insert(list.id().to_owned(), value);
-            }
+            let TraceLists {
+                lists,
+                lanes,
+                lane_candidates,
+                fused_candidates,
+            } = project_trace(trace, &returned);
+            let metrics = score_lists(&lists, &gold.memory_ids, depth).ok_or_else(|| {
+                format!("question {} has no gold memory ids", question.question_id)
+            })?;
             let gold_dropped_by = dropped_gold(trace, &gold.memory_ids);
-            let gold_in_some_lane = [ScoredList::Semantic, ScoredList::Lexical, ScoredList::Graph]
-                .iter()
-                .filter_map(|list| lists.get(list))
-                .any(|ids| ids.iter().any(|id| gold.memory_ids.contains(id)));
             observations.push(QuestionObservation {
                 question_id: question.question_id.clone(),
                 category: question.category,
@@ -407,7 +335,7 @@ pub async fn run_lanes(
                 lanes,
                 returned,
                 gold_dropped_by,
-                gold_in_some_lane,
+                gold_in_some_lane: gold_in_some_lane(&lists, &gold.memory_ids),
                 fused_candidates,
                 lane_candidates,
             });
@@ -422,6 +350,126 @@ pub async fn run_lanes(
     };
     let report = aggregate(config, conversation, &coverage, &observations);
     Ok((report, observations))
+}
+
+struct TraceLists {
+    lists: BTreeMap<ScoredList, Vec<u128>>,
+    lanes: BTreeMap<String, LaneTrace>,
+    lane_candidates: BTreeMap<String, Vec<LaneCandidate>>,
+    fused_candidates: Vec<FusedCandidate>,
+}
+
+fn project_trace(trace: &RecallTrace, returned: &[u128]) -> TraceLists {
+    let mut lists: BTreeMap<ScoredList, Vec<u128>> = BTreeMap::new();
+    let mut lanes = BTreeMap::new();
+    let mut lane_candidates: BTreeMap<String, Vec<LaneCandidate>> = BTreeMap::new();
+    for entry in &trace.retrievers {
+        let Some(list) = ScoredList::for_retriever(entry.name) else {
+            continue;
+        };
+        let mut counts = [0_usize; 4];
+        let ranked = entry
+            .candidates
+            .iter()
+            .filter_map(|candidate| {
+                let index = match candidate.kind {
+                    RecallCandidateKind::Memory => 0,
+                    RecallCandidateKind::Statement => 1,
+                    RecallCandidateKind::Entity => 2,
+                    RecallCandidateKind::Relation => 3,
+                    RecallCandidateKind::Unknown => return None,
+                };
+                counts[index] += 1;
+                (candidate.kind == RecallCandidateKind::Memory).then_some(candidate.item_id)
+            })
+            .collect::<Vec<_>>();
+        lists.insert(list, ranked);
+        lanes.insert(
+            list.id().to_owned(),
+            LaneTrace {
+                status: status_name(entry.status).to_owned(),
+                status_detail: entry.status_detail.clone(),
+                candidate_count: entry.candidate_count,
+                memory_candidates: counts[0],
+                statement_candidates: counts[1],
+                entity_candidates: counts[2],
+                relation_candidates: counts[3],
+                latency_ms: entry.latency_ms,
+            },
+        );
+        lane_candidates.insert(
+            list.id().to_owned(),
+            entry
+                .candidates
+                .iter()
+                .map(|c| LaneCandidate {
+                    item_id: c.item_id,
+                    kind: candidate_kind_name(c.kind).to_owned(),
+                    score: c.score,
+                })
+                .collect(),
+        );
+    }
+    let fused = trace.fusion.as_ref().map_or_else(Vec::new, |fusion| {
+        fusion.items.iter().map(|item| item.memory_id).collect()
+    });
+    let fused_candidates = trace.fusion.as_ref().map_or_else(Vec::new, |fusion| {
+        fusion
+            .items
+            .iter()
+            .map(|item| FusedCandidate {
+                memory_id: item.memory_id,
+                lane_scores: item
+                    .lane_scores
+                    .iter()
+                    .filter_map(|(name, score)| {
+                        let list = ScoredList::for_retriever(*name)?;
+                        Some((list.id().to_owned(), *score))
+                    })
+                    .collect(),
+            })
+            .collect()
+    });
+    lists.insert(ScoredList::Fused, fused);
+    lists.insert(ScoredList::Returned, returned.to_vec());
+    TraceLists {
+        lists,
+        lanes,
+        lane_candidates,
+        fused_candidates,
+    }
+}
+
+fn gold_in_some_lane(lists: &BTreeMap<ScoredList, Vec<u128>>, gold: &BTreeSet<u128>) -> bool {
+    [
+        ScoredList::Semantic,
+        ScoredList::Lexical,
+        ScoredList::Graph,
+        ScoredList::Statement,
+    ]
+    .iter()
+    .filter_map(|list| lists.get(list))
+    .any(|ids| ids.iter().any(|id| gold.contains(id)))
+}
+
+fn score_lists(
+    lists: &BTreeMap<ScoredList, Vec<u128>>,
+    gold: &BTreeSet<u128>,
+    depth: usize,
+) -> Option<BTreeMap<String, LaneMetrics>> {
+    let mut metrics = BTreeMap::new();
+    for list in ScoredList::ALL {
+        // An absent pre-fusion lane yields no figure. Fused and Returned are always scored.
+        let values = match lists.get(&list) {
+            Some(values) => values,
+            None if matches!(list, ScoredList::Fused | ScoredList::Returned) => {
+                unreachable!("trace projection always inserts fused and returned lists")
+            }
+            None => continue,
+        };
+        metrics.insert(list.id().to_owned(), lane_metrics(values, gold, depth)?);
+    }
+    Some(metrics)
 }
 
 fn status_name(status: RecallTraceRetrieverStatus) -> &'static str {
@@ -503,36 +551,15 @@ fn aggregate(
     coverage: &Coverage,
     observations: &[QuestionObservation],
 ) -> LanesReport {
-    let mut noise_floor = BTreeMap::new();
-    for list in ScoredList::ALL {
-        let mut metrics = BTreeMap::new();
-        for name in ["recall_at_1", "recall_at_5", "recall_at_10", "mrr"] {
-            let values = (0..config.repetitions)
-                .map(|repetition| {
-                    let rows = observations
-                        .iter()
-                        .filter(|observation| observation.repetition == repetition);
-                    let values = rows
-                        .filter_map(|observation| {
-                            observation
-                                .metrics
-                                .get(list.id())
-                                .map(|metric| metric_value(metric, name))
-                        })
-                        .collect::<Vec<_>>();
-                    if values.is_empty() {
-                        0.0
-                    } else {
-                        values.iter().sum::<f64>() / values.len() as f64
-                    }
-                })
-                .collect::<Vec<_>>();
-            if let Some(spread) = metric_spread(&values) {
-                metrics.insert(name.to_owned(), spread);
-            }
-        }
-        noise_floor.insert(list.id().to_owned(), metrics);
-    }
+    let noise_floor = ScoredList::ALL
+        .into_iter()
+        .map(|list| {
+            (
+                list.id().to_owned(),
+                list_noise_floor(list, config.repetitions, observations),
+            )
+        })
+        .collect();
     let mut by_category = BTreeMap::new();
     for list in ScoredList::ALL {
         let mut categories: BTreeMap<String, Vec<LaneMetrics>> = BTreeMap::new();
@@ -591,6 +618,41 @@ fn aggregate(
     }
 }
 
+#[allow(clippy::cast_precision_loss)]
+fn list_noise_floor(
+    list: ScoredList,
+    repetitions: usize,
+    observations: &[QuestionObservation],
+) -> BTreeMap<String, MetricSpread> {
+    let mut metrics = BTreeMap::new();
+    for name in ["recall_at_1", "recall_at_5", "recall_at_10", "mrr"] {
+        let values = (0..repetitions)
+            .filter_map(|repetition| {
+                let rows = observations
+                    .iter()
+                    .filter(|observation| observation.repetition == repetition);
+                let values = rows
+                    .filter_map(|observation| {
+                        observation
+                            .metrics
+                            .get(list.id())
+                            .map(|metric| metric_value(metric, name))
+                    })
+                    .collect::<Vec<_>>();
+                if values.is_empty() {
+                    None
+                } else {
+                    Some(values.iter().sum::<f64>() / values.len() as f64)
+                }
+            })
+            .collect::<Vec<_>>();
+        if let Some(spread) = metric_spread(&values) {
+            metrics.insert(name.to_owned(), spread);
+        }
+    }
+    metrics
+}
+
 fn metric_value(metric: &LaneMetrics, name: &str) -> f64 {
     match name {
         "recall_at_1" => metric.recall_at_1,
@@ -615,23 +677,231 @@ fn mean_metrics(values: &[LaneMetrics]) -> LaneMetrics {
 
 #[cfg(test)]
 mod tests {
-    use super::ScoredList;
-    use std::collections::BTreeSet;
+    use super::*;
+    use brain_db_sdk::wire::types::{
+        RecallTraceAssembly, RecallTraceCandidate, RecallTraceEmbed, RecallTraceFilterChain,
+        RecallTraceFusion, RecallTraceFusionItem, RecallTraceResolution,
+        RecallTraceResolutionOutcome, RecallTraceRetriever,
+    };
+
+    fn trace_fixture(retrievers: Vec<RecallTraceRetriever>) -> RecallTrace {
+        RecallTrace {
+            retrievers,
+            space_reads: vec![],
+            filter_chain: RecallTraceFilterChain {
+                before: 0,
+                after_type: 0,
+                after_temporal: 0,
+                after_confidence: 0,
+                after_tombstone: 0,
+                after_supersession: 0,
+                after_as_of: 0,
+                after_limit: 0,
+                dropped_by_type: vec![],
+                dropped_by_temporal: vec![],
+                dropped_by_confidence: vec![],
+                dropped_by_tombstone: vec![],
+                dropped_by_supersession: vec![],
+                dropped_by_as_of: vec![],
+                dropped_by_limit: vec![],
+            },
+            rerank: None,
+            total_latency_ms: 0.0,
+            fusion: None,
+            assembly: RecallTraceAssembly {
+                graph_only_demoted: vec![],
+                statement_sourced: vec![],
+                projector_dropped: vec![],
+                order_into_resolution: vec![],
+            },
+            resolution: RecallTraceResolution {
+                outcome: RecallTraceResolutionOutcome::NotDeclared,
+                gaps: vec![],
+            },
+            embed: RecallTraceEmbed {
+                cue_latency_ms: 0.0,
+                query_latency_ms: 0.0,
+                query_reused_cue: false,
+                query_hedge_fired: false,
+                query_hedge_won: false,
+            },
+        }
+    }
+
+    fn statement_trace() -> RecallTrace {
+        let mut trace = trace_fixture(vec![RecallTraceRetriever {
+            name: RetrieverNameWire::Statement,
+            status: RecallTraceRetrieverStatus::Success,
+            status_detail: String::new(),
+            latency_ms: 1.0,
+            candidate_count: 1,
+            candidates: vec![RecallTraceCandidate {
+                item_id: 42,
+                kind: RecallCandidateKind::Memory,
+                text: "evidence memory".into(),
+                score: 0.75,
+            }],
+        }]);
+        trace.retrievers.extend(empty_retrievers());
+        trace.fusion = Some(RecallTraceFusion {
+            items: vec![RecallTraceFusionItem {
+                memory_id: 42,
+                rrf_score: 0.015625,
+                lane_scores: vec![
+                    (RetrieverNameWire::Statement, 0.75),
+                    (RetrieverNameWire::Unknown, 0.25),
+                ],
+            }],
+        });
+
+        trace
+    }
 
     #[test]
-    fn every_scored_list_has_a_distinct_id() {
+    fn run_report_projects_statement_lane_and_fusion_score() {
+        let trace = statement_trace();
+        let projected = project_trace(&trace, &[42]);
+
+        assert_eq!(projected.lists.get(&ScoredList::Statement), Some(&vec![42]));
+        assert!(projected.lists[&ScoredList::Graph].is_empty());
+        let metrics =
+            score_lists(&projected.lists, &BTreeSet::from([42]), 10).expect("fixture has gold");
+        assert_eq!(metrics["statement"].recall_at_1, 1.0);
+        for lane in ["semantic", "lexical", "graph"] {
+            assert_eq!(metrics[lane].recall_at_1, 0.0);
+        }
+        assert_eq!(projected.lanes["statement"].memory_candidates, 1);
+        assert!(!projected.lanes.contains_key("unknown"));
+        let candidates = &projected.lane_candidates["statement"];
+        assert_eq!(candidates.len(), 1);
+        assert_eq!((candidates[0].item_id, candidates[0].score), (42, 0.75));
+        assert!(projected.lane_candidates["graph"].is_empty());
+        assert_eq!(projected.fused_candidates.len(), 1);
+        let fused = &projected.fused_candidates[0];
+        assert_eq!(fused.memory_id, 42);
+        assert_eq!(
+            fused.lane_scores,
+            BTreeMap::from([("statement".into(), 0.75)])
+        );
+    }
+
+    fn empty_retrievers() -> Vec<RecallTraceRetriever> {
+        [
+            RetrieverNameWire::Semantic,
+            RetrieverNameWire::Lexical,
+            RetrieverNameWire::Graph,
+            RetrieverNameWire::Unknown,
+        ]
+        .into_iter()
+        .map(|name| RecallTraceRetriever {
+            name,
+            status: RecallTraceRetrieverStatus::Success,
+            status_detail: String::new(),
+            latency_ms: 0.0,
+            candidate_count: 0,
+            candidates: vec![],
+        })
+        .collect()
+    }
+
+    #[test]
+    fn run_report_omits_untraced_statement_lane() {
+        let trace = trace_fixture(empty_retrievers());
+        let projected = project_trace(&trace, &[]);
+        let metrics =
+            score_lists(&projected.lists, &BTreeSet::from([42]), 10).expect("fixture has gold");
+
+        assert!(!projected.lists.contains_key(&ScoredList::Statement));
+        assert!(!projected.lanes.contains_key("statement"));
+        assert!(!projected.lane_candidates.contains_key("statement"));
+        assert!(!metrics.contains_key("statement"));
+        assert_eq!(metrics.len(), 5);
+    }
+
+    #[test]
+    fn run_report_omits_untraced_graph_lane() {
+        let mut trace = statement_trace();
+        trace
+            .retrievers
+            .retain(|lane| lane.name != RetrieverNameWire::Graph);
+        let projected = project_trace(&trace, &[42]);
+        let metrics =
+            score_lists(&projected.lists, &BTreeSet::from([42]), 10).expect("fixture has gold");
+
+        assert!(
+            !metrics.contains_key("graph"),
+            "absent graph lane has no metric"
+        );
+        for lane in ["semantic", "lexical", "statement", "fused", "returned"] {
+            assert!(metrics.contains_key(lane), "missing {lane} metric");
+        }
+    }
+
+    #[test]
+    fn run_report_noise_floor_uses_only_measured_repetitions() {
+        let mut observations = [QuestionObservation {
+            question_id: "sample-0001".into(),
+            category: None,
+            repetition: 0,
+            gold_memory_ids: vec![42],
+            metrics: BTreeMap::new(),
+            lanes: BTreeMap::new(),
+            returned: vec![],
+            gold_dropped_by: BTreeMap::new(),
+            gold_in_some_lane: false,
+            fused_candidates: vec![],
+            lane_candidates: BTreeMap::new(),
+        }];
+        assert!(
+            list_noise_floor(ScoredList::Statement, 2, &observations).is_empty(),
+            "unmeasured statement lane has no noise floor"
+        );
+
+        let metric = lane_metrics(&[7, 42], &BTreeSet::from([42]), 10).expect("fixture has gold");
+        observations[0].metrics.insert("statement".into(), metric);
+        let noise_floor = list_noise_floor(ScoredList::Statement, 2, &observations);
+        assert_eq!(noise_floor["mrr"].mean, metric.mrr);
+    }
+
+    #[test]
+    fn run_report_gold_in_some_lane_counts_statement_before_fusion() {
+        let mut trace = statement_trace();
+        let gold = BTreeSet::from([42]);
+        trace.fusion = None;
+        let projected = project_trace(&trace, &[]);
+        assert!(
+            gold_in_some_lane(&projected.lists, &gold),
+            "statement lane surfaced gold"
+        );
+
+        let mut trace = statement_trace();
+        trace
+            .retrievers
+            .retain(|lane| lane.name != RetrieverNameWire::Statement);
+        let projected = project_trace(&trace, &[42]);
+        assert_eq!(projected.lists[&ScoredList::Fused], vec![42]);
+        assert_eq!(projected.lists[&ScoredList::Returned], vec![42]);
+        assert!(
+            !gold_in_some_lane(&projected.lists, &gold),
+            "gold appears only after fusion"
+        );
+    }
+
+    #[test]
+    fn run_report_scored_lists_have_distinct_ids() {
         let ids = ScoredList::ALL
             .iter()
             .map(|list| list.id())
             .collect::<BTreeSet<_>>();
-        assert_eq!(ids.len(), 5);
+        assert_eq!(ids.len(), ScoredList::ALL.len());
     }
 
     #[test]
-    fn scored_list_ids_are_stable() {
+    fn run_report_scored_list_ids_are_stable() {
         assert_eq!(ScoredList::Semantic.id(), "semantic");
         assert_eq!(ScoredList::Lexical.id(), "lexical");
         assert_eq!(ScoredList::Graph.id(), "graph");
+        assert_eq!(ScoredList::Statement.id(), "statement");
         assert_eq!(ScoredList::Fused.id(), "fused");
         assert_eq!(ScoredList::Returned.id(), "returned");
     }
