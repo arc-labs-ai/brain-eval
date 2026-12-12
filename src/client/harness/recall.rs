@@ -3,6 +3,7 @@
 use std::time::Instant;
 
 use brain_db_sdk::wire::types::{permissions, AnswerShapeWire, MemoryResult, RecallScopeWire};
+use brain_db_sdk::CallOptions;
 use brain_db_sdk::RecallBuilder;
 
 use serde::{Deserialize, Serialize};
@@ -41,7 +42,11 @@ impl BrainEvalHarness {
             .scope(scope)
             .build();
         request.act_as = self.act_as(permissions::RECALL);
-        let answer = self.client.recall(&request).await?;
+        let answer = self
+            .client
+            .recall(&request, &CallOptions::default())
+            .await?
+            .value;
         let latency_ms = elapsed_ms(start);
         Ok(RecallOutcome {
             shape: answer.shape,

@@ -23,6 +23,7 @@ use brain_db_sdk::wire::types::{
     ErrorCodeWire, LlmCredentialGetRequest, LlmCredentialVerifyRequest, VerifyOutcome,
 };
 use brain_db_sdk::BrainError;
+use brain_db_sdk::CallOptions;
 
 /// Get the cached data-plane token for `space_id`, minting (and caching) a
 /// fresh one on first use. Caching keeps a reconnect of the same space on the
@@ -93,10 +94,14 @@ pub async fn ensure_namespace_credential(
 ) -> Result<(), EvalError> {
     let existing = harness
         .client()
-        .get_llm_credential(&LlmCredentialGetRequest { act_as: None })
+        .get_llm_credential(
+            &LlmCredentialGetRequest { act_as: None },
+            &CallOptions::default(),
+        )
         .await
         .map_err(HarnessError::from)
-        .map_err(EvalError::Harness)?;
+        .map_err(EvalError::Harness)?
+        .value;
 
     if let Some(credential) = existing.credential {
         info!(
@@ -107,10 +112,13 @@ pub async fn ensure_namespace_credential(
         );
     } else {
         let credential = required_namespace_credential(namespace)?;
-        let request = credential.to_request(brain_db_sdk::new_id());
-        let put = harness.client().put_llm_credential(&request).await;
+        let request = credential.to_request();
+        let put = harness
+            .client()
+            .put_llm_credential(&request, &CallOptions::default())
+            .await;
         let response = match put.map_err(HarnessError::from) {
-            Ok(response) => response,
+            Ok(response) => response.value,
             Err(error) if is_loopback_registration_refusal(&error) => {
                 return Err(EvalError::NotAResult(loopback_registration_refusal_message(
                     namespace,
@@ -132,13 +140,14 @@ pub async fn ensure_namespace_credential(
 
     let verified = harness
         .client()
-        .verify_llm_credential(&LlmCredentialVerifyRequest {
-            request_id: brain_db_sdk::new_id(),
-            act_as: None,
-        })
+        .verify_llm_credential(
+            &LlmCredentialVerifyRequest { act_as: None },
+            &CallOptions::default(),
+        )
         .await
         .map_err(HarnessError::from)
-        .map_err(EvalError::Harness)?;
+        .map_err(EvalError::Harness)?
+        .value;
     match verified.outcome {
         VerifyOutcome::Ok => Ok(()),
         VerifyOutcome::Unreachable => {

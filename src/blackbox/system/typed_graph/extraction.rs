@@ -13,8 +13,8 @@
 
 use std::time::{Duration, Instant};
 
-use brain_db_sdk::new_id;
 use brain_db_sdk::wire::types::{EntityListRequest, EntityResolveRequest, ResolutionOutcomeWire};
+use brain_db_sdk::CallOptions;
 use brain_db_sdk::EncodeBuilder;
 
 use super::super::ScenarioOutcome;
@@ -51,8 +51,12 @@ async fn run(server: &ServerHandle) -> Result<ScenarioOutcome, HarnessError> {
     // Encode so the extractor stages enqueue.
     let enc = h
         .client()
-        .encode(&EncodeBuilder::new(text.as_str()).build())
-        .await?;
+        .encode(
+            &EncodeBuilder::new(text.as_str()).build(),
+            &CallOptions::default(),
+        )
+        .await?
+        .value;
 
     // If the server reports no extractor stage was queued, extraction is
     // disabled on this deployment — skip the assertion honestly.
@@ -78,15 +82,18 @@ async fn run(server: &ServerHandle) -> Result<ScenarioOutcome, HarnessError> {
         // Resolve by exact canonical name is the cheapest positive signal.
         let resolved = h
             .client()
-            .resolve_entity(&EntityResolveRequest {
-                candidate_name: full_name.clone(),
-                resolution_context: String::new(),
-                entity_type_hint: PERSON_TYPE_ID,
-                allow_create: false,
-                request_id: new_id(),
-                act_as: None,
-            })
-            .await?;
+            .resolve_entity(
+                &EntityResolveRequest {
+                    candidate_name: full_name.clone(),
+                    resolution_context: String::new(),
+                    entity_type_hint: PERSON_TYPE_ID,
+                    allow_create: false,
+                    act_as: None,
+                },
+                &CallOptions::default(),
+            )
+            .await?
+            .value;
         if resolved.outcome == ResolutionOutcomeWire::Resolved
             && resolved.resolved_entity != [0u8; 16]
         {
@@ -105,17 +112,21 @@ async fn run(server: &ServerHandle) -> Result<ScenarioOutcome, HarnessError> {
         // canonical form but the same leading token).
         let listed = h
             .client()
-            .list_entities(&EntityListRequest {
-                entity_type_id: PERSON_TYPE_ID,
-                name_prefix: leading_token(&full_name),
-                mention_count_min: 0,
-                include_tombstoned: false,
-                include_merged: false,
-                limit: 1000,
-                cursor: Vec::new(),
-                act_as: None,
-            })
-            .await?;
+            .list_entities(
+                &EntityListRequest {
+                    entity_type_id: PERSON_TYPE_ID,
+                    name_prefix: leading_token(&full_name),
+                    mention_count_min: 0,
+                    include_tombstoned: false,
+                    include_merged: false,
+                    limit: 1000,
+                    cursor: Vec::new(),
+                    act_as: None,
+                },
+                &CallOptions::default(),
+            )
+            .await?
+            .value;
         if listed.iter().any(|it| {
             it.entity
                 .canonical_name

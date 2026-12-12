@@ -4,7 +4,8 @@
 use brain_db_sdk::wire::types::{
     ObservationInput, PlanBudget, PlanRequest, PlanState, ReasonRequest,
 };
-use brain_db_sdk::{new_id, EncodeBuilder};
+use brain_db_sdk::CallOptions;
+use brain_db_sdk::EncodeBuilder;
 
 use super::support::any_text_contains;
 use super::ScenarioOutcome;
@@ -31,7 +32,10 @@ async fn run_isolation(server: &ServerHandle) -> Result<ScenarioOutcome, Harness
     let secret = format!("{marker}: the vault code is alpha-tango-niner");
     space_a
         .client()
-        .encode(&EncodeBuilder::new(secret.as_str()).wait_derived().build())
+        .encode(
+            &EncodeBuilder::new(secret.as_str()).wait_derived().build(),
+            &CallOptions::default(),
+        )
         .await?;
 
     let b_hits = space_b.recall(&marker, 10).await?;
@@ -86,8 +90,12 @@ async fn run_plan_reason_isolation(server: &ServerHandle) -> Result<ScenarioOutc
     let secret = format!("{marker}: the launch key rotates every friday");
     let victim = space_a
         .client()
-        .encode(&EncodeBuilder::new(secret.as_str()).wait_derived().build())
+        .encode(
+            &EncodeBuilder::new(secret.as_str()).wait_derived().build(),
+            &CallOptions::default(),
+        )
         .await?
+        .value
         .memory_id;
 
     // Sanity: A really can reach its own memory (the marker landed + derived).
@@ -104,22 +112,25 @@ async fn run_plan_reason_isolation(server: &ServerHandle) -> Result<ScenarioOutc
     // --- PLAN from space B, seeded on space A's memory id ---------------
     let plan_steps = space_b
         .client()
-        .plan(&PlanRequest {
-            start: PlanState::ByMemoryId(victim),
-            goal: PlanState::ByMemoryId(victim),
-            budget: PlanBudget {
-                max_steps: 8,
-                max_wall_time_ms: 5_000,
-                max_branches_explored: 64,
+        .plan(
+            &PlanRequest {
+                start: PlanState::ByMemoryId(victim),
+                goal: PlanState::ByMemoryId(victim),
+                budget: PlanBudget {
+                    max_steps: 8,
+                    max_wall_time_ms: 5_000,
+                    max_branches_explored: 64,
+                },
+                strategy_hint: None,
+                session_filter: None,
+                txn_id: None,
+                trace: false,
+                act_as: None,
             },
-            strategy_hint: None,
-            session_filter: None,
-            request_id: Some(new_id()),
-            txn_id: None,
-            trace: false,
-            act_as: None,
-        })
-        .await?;
+            &CallOptions::default(),
+        )
+        .await?
+        .value;
     if let Some(step) = plan_steps
         .iter()
         .find(|s| s.memory_id == victim || s.text.contains(&marker))
@@ -139,19 +150,22 @@ async fn run_plan_reason_isolation(server: &ServerHandle) -> Result<ScenarioOutc
     // --- REASON from space B, seeded on space A's memory id -------------
     let inferences = space_b
         .client()
-        .reason(&ReasonRequest {
-            observation: ObservationInput::ByMemoryId(victim),
-            depth: 2,
-            confidence_threshold: 0.0,
-            session_filter: None,
-            max_inferences: 8,
-            budget_wall_time_ms: 5_000,
-            request_id: Some(new_id()),
-            txn_id: None,
-            trace: false,
-            act_as: None,
-        })
-        .await?;
+        .reason(
+            &ReasonRequest {
+                observation: ObservationInput::ByMemoryId(victim),
+                depth: 2,
+                confidence_threshold: 0.0,
+                session_filter: None,
+                max_inferences: 8,
+                budget_wall_time_ms: 5_000,
+                txn_id: None,
+                trace: false,
+                act_as: None,
+            },
+            &CallOptions::default(),
+        )
+        .await?
+        .value;
     if let Some(inf) = inferences.iter().find(|inf| {
         inf.claim.contains(&marker)
             || inf.supporting_memories.contains(&victim)

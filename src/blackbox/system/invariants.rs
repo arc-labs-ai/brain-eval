@@ -4,9 +4,9 @@
 //! driven over the SDK against a live server. These are *correctness*
 //! gates — they must hold on any hardware.
 //!
-//! - **#5 Idempotency by RequestId.** A resent write with the same
-//!   `request_id` and the same params replays the original response (same
-//!   `MemoryId`, no duplicate). The same `request_id` with *different*
+//! - **#5 Idempotency by key.** A resent write with the same
+//!   `idempotency_key` and the same params replays the original response (same
+//!   `MemoryId`, no duplicate). The same `idempotency_key` with *different*
 //!   params is rejected `Conflict` (`IdempotencyConflict`).
 //!   (`spec/05_operations/02_write_pipeline.md` §, `spec/04…/07` §3.6.)
 //! - **#6 Tombstone before reclamation.** A soft FORGET tombstones the
@@ -43,11 +43,11 @@
 
 use std::time::{Duration, Instant};
 
-use brain_db_sdk::new_id;
 use brain_db_sdk::wire::types::{
     EdgeKindWire, EncodeRequest, ErrorCategoryWire, ForgetMode, ForgetRequest, LinkRequest,
 };
 use brain_db_sdk::BrainError;
+use brain_db_sdk::CallOptions;
 
 use super::ScenarioOutcome;
 use crate::blackbox::marker::short_hex;
@@ -66,19 +66,19 @@ const POLL_INTERVAL: Duration = Duration::from_millis(500);
 /// Run the core-invariant ("E5") scenarios against `server`.
 pub async fn run_invariant_scenarios(server: &ServerHandle) -> Vec<ScenarioOutcome> {
     vec![
-        idempotency_request_id(server).await,
+        idempotency_by_key(server).await,
         tombstone_visibility(server).await,
         slot_version_stale_id(server).await,
     ]
 }
 
 // ===========================================================================
-// #5 — idempotency by RequestId.
+// #5 — idempotency by key.
 // ===========================================================================
 
-const IDEMPOTENCY: &str = "inv_idempotency_request_id";
+const IDEMPOTENCY: &str = "inv_idempotency_by_key";
 
-async fn idempotency_request_id(server: &ServerHandle) -> ScenarioOutcome {
+async fn idempotency_by_key(server: &ServerHandle) -> ScenarioOutcome {
     match run_idempotency(server).await {
         Ok(o) => o,
         Err(e) => ScenarioOutcome::fail(IDEMPOTENCY, format!("sdk error: {e}")),
@@ -88,25 +88,31 @@ async fn idempotency_request_id(server: &ServerHandle) -> ScenarioOutcome {
 async fn run_idempotency(server: &ServerHandle) -> Result<ScenarioOutcome, HarnessError> {
     let h = server.connect().await?;
     let suffix = short_hex(h.space_id());
-    let rid = new_id();
+    let options = CallOptions::for_retry();
     let text = format!("Idempotent memory {suffix} alpha");
 
-    // Same request_id + same params → identical response (same MemoryId).
-    // dedup is OFF so the only thing that can collapse the second write is
-    // request_id idempotency, not content dedup.
-    let m1 = h.client().encode(&encode_req(&text, rid)).await?.memory_id;
-    let m2 = h.client().encode(&encode_req(&text, rid)).await?.memory_id;
+    // Disable content deduplication so only the idempotency key can replay a write.
+    let request = EncodeRequest {
+        allow_duplicates: true,
+        ..encode_req(&text)
+    };
+    let m1 = h.client().encode(&request, &options).await?.value.memory_id;
+    let m2 = h.client().encode(&request, &options).await?.value.memory_id;
     if m1 != m2 {
         h.close().await?;
         return Ok(ScenarioOutcome::fail(
             IDEMPOTENCY,
-            format!("replay of request_id returned a different MemoryId ({m1:#x} vs {m2:#x})"),
+            format!("replay of idempotency_key returned a different MemoryId ({m1:#x} vs {m2:#x})"),
         ));
     }
 
-    // Same request_id + different params → Conflict.
+    // Same idempotency_key + different params → Conflict.
     let other = format!("Idempotent memory {suffix} BETA-different-params");
-    let conflict = h.client().encode(&encode_req(&other, rid)).await;
+    let changed = EncodeRequest {
+        text: other,
+        ..request
+    };
+    let conflict = h.client().encode(&changed, &options).await;
     h.close().await?;
 
     match conflict {
@@ -116,26 +122,26 @@ async fn run_idempotency(server: &ServerHandle) -> Result<ScenarioOutcome, Harne
         }) => Ok(ScenarioOutcome::pass(
             IDEMPOTENCY,
             format!(
-                "invariant #5: same request_id + same params replayed MemoryId {m1:#x}; \
-                 same request_id + different params rejected Conflict"
+                "invariant #5: same idempotency_key + same params replayed MemoryId {m1:#x}; \
+                 same idempotency_key + different params rejected Conflict"
             ),
         )),
         Err(BrainError::Server { category, .. }) => Ok(ScenarioOutcome::fail(
             IDEMPOTENCY,
             format!(
-                "request_id reuse with different params returned {category:?}, expected Conflict"
+                "idempotency_key reuse with different params returned {category:?}, expected Conflict"
             ),
         )),
         Err(e) => Ok(ScenarioOutcome::fail(
             IDEMPOTENCY,
-            format!("request_id reuse with different params errored (not a Conflict): {e}"),
+            format!("idempotency_key reuse with different params errored (not a Conflict): {e}"),
         )),
         Ok(resp) => Ok(ScenarioOutcome::fail(
             IDEMPOTENCY,
             format!(
-                "request_id reuse with different params was ACCEPTED (MemoryId {:#x}); \
+                "idempotency_key reuse with different params was ACCEPTED (MemoryId {:#x}); \
                  expected Conflict",
-                resp.memory_id
+                resp.value.memory_id
             ),
         )),
     }
@@ -163,8 +169,9 @@ async fn run_tombstone(server: &ServerHandle) -> Result<ScenarioOutcome, Harness
     let soft_text = format!("The {soft_token} ledger records tide-gate maintenance windows.");
     let soft_id = h
         .client()
-        .encode(&encode_req(&soft_text, new_id()))
+        .encode(&encode_req(&soft_text), &CallOptions::default())
         .await?
+        .value
         .memory_id;
 
     if !poll_recall_present(&h, &soft_token, soft_id).await? {
@@ -177,8 +184,12 @@ async fn run_tombstone(server: &ServerHandle) -> Result<ScenarioOutcome, Harness
 
     let f1 = h
         .client()
-        .forget(&forget_req(soft_id, ForgetMode::Soft))
-        .await?;
+        .forget(
+            &forget_req(soft_id, ForgetMode::Soft),
+            &CallOptions::default(),
+        )
+        .await?
+        .value;
     if f1.was_already_forgotten {
         h.close().await?;
         return Ok(ScenarioOutcome::fail(
@@ -200,8 +211,12 @@ async fn run_tombstone(server: &ServerHandle) -> Result<ScenarioOutcome, Harness
     // reclaimed).
     let f2 = h
         .client()
-        .forget(&forget_req(soft_id, ForgetMode::Soft))
-        .await?;
+        .forget(
+            &forget_req(soft_id, ForgetMode::Soft),
+            &CallOptions::default(),
+        )
+        .await?
+        .value;
     if !f2.was_already_forgotten {
         h.close().await?;
         return Ok(ScenarioOutcome::fail(
@@ -216,8 +231,9 @@ async fn run_tombstone(server: &ServerHandle) -> Result<ScenarioOutcome, Harness
     let hard_text = format!("The {hard_token} manifest lists deep-vault rotation keys.");
     let hard_id = h
         .client()
-        .encode(&encode_req(&hard_text, new_id()))
+        .encode(&encode_req(&hard_text), &CallOptions::default())
         .await?
+        .value
         .memory_id;
 
     if !poll_recall_present(&h, &hard_token, hard_id).await? {
@@ -229,7 +245,10 @@ async fn run_tombstone(server: &ServerHandle) -> Result<ScenarioOutcome, Harness
     }
 
     h.client()
-        .forget(&forget_req(hard_id, ForgetMode::Hard))
+        .forget(
+            &forget_req(hard_id, ForgetMode::Hard),
+            &CallOptions::default(),
+        )
         .await?;
 
     if recall_contains(&h, &hard_token, hard_id).await? {
@@ -270,19 +289,21 @@ async fn run_slot_version(server: &ServerHandle) -> Result<ScenarioOutcome, Harn
     // included), so a version-bumped target is simply an absent key.
     let source = h
         .client()
-        .encode(&encode_req(
-            &format!("Slot version source {suffix}"),
-            new_id(),
-        ))
+        .encode(
+            &encode_req(&format!("Slot version source {suffix}")),
+            &CallOptions::default(),
+        )
         .await?
+        .value
         .memory_id;
     let target = h
         .client()
-        .encode(&encode_req(
-            &format!("Slot version target {suffix}"),
-            new_id(),
-        ))
+        .encode(
+            &encode_req(&format!("Slot version target {suffix}")),
+            &CallOptions::default(),
+        )
         .await?
+        .value
         .memory_id;
 
     // Same shard + slot as `target`, version bumped by one → a reference no
@@ -300,10 +321,16 @@ async fn run_slot_version(server: &ServerHandle) -> Result<ScenarioOutcome, Harn
     // Probe via LINK, whose target resolution errors NotFound on an absent
     // id. (FORGET is the wrong probe: a missing target is a deliberate
     // wire-level no-op there — `was_already_forgotten=true`, not NotFound.)
-    let stale_res = h.client().link(&link_req(source, stale)).await;
+    let stale_res = h
+        .client()
+        .link(&link_req(source, stale), &CallOptions::default())
+        .await;
     // Sanity: the real target id links fine — proves `source` is valid and
     // only the bumped version is what made `stale` resolve to nothing.
-    let real_res = h.client().link(&link_req(source, target)).await;
+    let real_res = h
+        .client()
+        .link(&link_req(source, target), &CallOptions::default())
+        .await;
     h.close().await?;
 
     match stale_res {
@@ -350,13 +377,11 @@ async fn run_slot_version(server: &ServerHandle) -> Result<ScenarioOutcome, Harn
 // Helpers.
 // ===========================================================================
 
-/// A hand-built ENCODE with a controlled `request_id` (the builder mints
-/// a fresh id every call, which idempotency testing can't use).
-fn encode_req(text: &str, request_id: [u8; 16]) -> EncodeRequest {
+/// Build an ACK write for the invariant probes.
+fn encode_req(text: &str) -> EncodeRequest {
     EncodeRequest {
         text: text.to_string(),
         session_id: 0,
-        request_id,
         txn_id: None,
         occurred_at_unix_nanos: None,
         act_as: None,
@@ -369,7 +394,6 @@ fn forget_req(memory_id: u128, mode: ForgetMode) -> ForgetRequest {
     ForgetRequest {
         memory_id,
         mode,
-        request_id: new_id(),
         txn_id: None,
         act_as: None,
     }
@@ -383,7 +407,6 @@ fn link_req(source: u128, target: u128) -> LinkRequest {
         target,
         kind: EdgeKindWire::SimilarTo,
         weight: 0.5,
-        request_id: new_id(),
         txn_id: None,
         act_as: None,
     }

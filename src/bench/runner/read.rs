@@ -14,6 +14,7 @@ use brain_db_sdk::wire::types::{
     permissions, AnswerShapeWire, MemoryListDirWire, MemoryListRequest, MemoryListSortWire,
     MemoryListTimeAxisWire,
 };
+use brain_db_sdk::CallOptions;
 
 #[allow(clippy::too_many_arguments)]
 pub async fn run_question(
@@ -354,8 +355,12 @@ pub async fn verify_memory_list(harness: &BrainEvalHarness, conv_key: &str, stor
             text_contains: String::new(),
             act_as: harness.act_as(permissions::RECALL),
         };
-        let frames = match harness.client().memory_list_frames(&request).await {
-            Ok(f) => f,
+        let frames = match harness
+            .client()
+            .memory_list_frames(&request, &CallOptions::default())
+            .await
+        {
+            Ok(f) => f.value,
             Err(e) => {
                 warn!(
                     conversation = %conv_key,

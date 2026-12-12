@@ -37,6 +37,8 @@ Dataset and output:
   --repeat-scope read|full       Repetition scope (default read)
   --stability-tolerance N        Nonnegative finite spread tolerance (default 0)
   --full-trace[=true|false]      Enable full trace capture (default false)
+  --question-error-limit N      Run serially and stop after N terminal question errors
+  --ingest-wait ack              ENCODE acknowledgement policy (default ack)
   --write-trace[=true|false]      Enable write tracing (default true)
   --stage-subscribe[=true|false]  Subscribe to stage events (default true)
 
@@ -78,6 +80,8 @@ const VALUE_OPTIONS: &[&str] = &[
     "offset",
     "max-questions",
     "top-k",
+    "ingest-wait",
+    "question-error-limit",
     "concurrency",
     "repetitions",
     "repeat-scope",

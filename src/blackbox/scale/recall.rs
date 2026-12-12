@@ -15,6 +15,7 @@
 //! it land", which is what catches the "correct doc in top-K but never #1"
 //! regression class that recall@K alone is blind to.
 
+use brain_db_sdk::CallOptions;
 use brain_db_sdk::{BrainClient, EncodeBuilder, RecallBuilder};
 
 use crate::client::clamp_top_k;
@@ -198,7 +199,7 @@ pub async fn run_recall_quality(
             nonce(salt, i)
         );
         let req = EncodeBuilder::new(text.as_str()).wait_derived().build();
-        client.encode(&req).await?;
+        client.encode(&req, &CallOptions::default()).await?;
     }
 
     let mut hit_at_1 = 0usize;
@@ -211,7 +212,11 @@ pub async fn run_recall_quality(
             .max_results(top_k)
             .include_text(true)
             .build();
-        let hits = client.recall(&req).await?.memories;
+        let hits = client
+            .recall(&req, &CallOptions::default())
+            .await?
+            .value
+            .memories;
         let rank = hits.iter().position(|m| m.text.contains(&needle));
         if let Some(r) = rank {
             hit_at_k += 1;

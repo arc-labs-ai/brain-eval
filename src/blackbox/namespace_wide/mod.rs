@@ -22,7 +22,6 @@
 use std::net::SocketAddr;
 use std::time::{Duration, Instant};
 
-use brain_db_sdk::new_id;
 use brain_db_sdk::wire::types::RecallScopeWire;
 
 use crate::blackbox::marker::hex16;
@@ -341,7 +340,7 @@ fn turns(facts: &[&str]) -> Vec<TurnRecord> {
 /// Returns what both scopes answered; the caller decides the exit code.
 pub async fn run_namespace_wide(endpoint: SocketAddr) -> Result<NamespaceWideReport, HarnessError> {
     // One fresh namespace so the run is isolated and repeatable.
-    let ns = format!("nswide_{}", &hex16(new_id())[..12]);
+    let ns = format!("nswide_{}", &hex16(*uuid::Uuid::new_v4().as_bytes())[..12]);
 
     // Connect one harness per facet (each its own space in the SAME namespace)
     // and ingest that facet's facts. The first facet's connection is the
@@ -350,7 +349,7 @@ pub async fn run_namespace_wide(endpoint: SocketAddr) -> Result<NamespaceWideRep
     let mut harnesses: Vec<BrainEvalHarness> = Vec::with_capacity(FACETS.len());
     let mut facets: Vec<FacetIngest> = Vec::with_capacity(FACETS.len());
     for facet in FACETS {
-        let space_id = new_id();
+        let space_id = *uuid::Uuid::new_v4().as_bytes();
         let h = BrainEvalHarness::connect_in_namespace(endpoint, space_id, ns.clone()).await?;
         let ing = h.ingest(&turns(facet.facts)).await?;
         facets.push(FacetIngest {

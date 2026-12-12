@@ -5,8 +5,10 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use brain_db_sdk::wire::types::{
-    permissions, ErrorCodeWire, GetCapabilitiesRequest, SchemaGetRequest, WaitMode, WireUuid,
+    permissions, ErrorCodeWire, GetCapabilitiesRequest, SchemaGetRequest, SpaceCreateRequest,
+    WireUuid,
 };
+use brain_db_sdk::CallOptions;
 use brain_db_sdk::{Auth, BrainClient, BrainError, ClientConfig};
 
 use crate::client::auth::{KeyMinter, Secret};
@@ -65,12 +67,6 @@ impl CheckedService {
         self
     }
 
-    /// Resolve the ENCODE wait used by delegated conversation connections.
-    #[must_use]
-    pub fn effective_encode_wait(&self, configured: WaitMode) -> WaitMode {
-        self.options.delegated_encode_wait(configured)
-    }
-
     /// The exact namespace used for both principal verification and delegation.
     #[must_use]
     pub fn namespace(&self) -> &str {
@@ -92,24 +88,27 @@ impl CheckedService {
 
     async fn preflight(&self, require_namespace_schema: bool) -> Result<(), HarnessError> {
         let client = self.connect_principal().await?;
-        let probe_selector = format!(
-            "eval-preflight:{}",
-            uuid::Uuid::from_bytes(brain_db_sdk::new_id()),
-        );
+        let probe_selector = format!("eval-preflight:{}", uuid::Uuid::new_v4(),);
         let probe = ConversationIdentity::new(&self.namespace, probe_selector)?;
         client
-            .capabilities(&GetCapabilitiesRequest {
-                act_as: Some(probe.act_as(permissions::ENCODE | permissions::RECALL)),
-            })
+            .capabilities(
+                &GetCapabilitiesRequest {
+                    act_as: Some(probe.act_as(permissions::ENCODE | permissions::RECALL)),
+                },
+                &CallOptions::default(),
+            )
             .await
             .map_err(HarnessError::DelegationProbe)?;
         if require_namespace_schema {
             client
-                .get_schema(&SchemaGetRequest {
-                    namespace: self.namespace.clone(),
-                    version: 0,
-                    act_as: Some(probe.act_as(permissions::RECALL)),
-                })
+                .get_schema(
+                    &SchemaGetRequest {
+                        namespace: self.namespace.clone(),
+                        version: 0,
+                        act_as: Some(probe.act_as(permissions::RECALL)),
+                    },
+                    &CallOptions::default(),
+                )
                 .await
                 .map_err(map_required_schema_error)?;
         }
@@ -157,12 +156,26 @@ async fn connect_data_plane(addr: SocketAddr, token: Vec<u8>) -> Result<BrainCli
 }
 
 impl BrainEvalHarness {
+    /// Provision the effective space. Repeating the operation preserves its existing contents.
+    pub async fn create_space(&self) -> Result<bool, HarnessError> {
+        let request = SpaceCreateRequest {
+            metadata: None,
+            act_as: self.act_as(permissions::ENCODE),
+        };
+        let response = self
+            .client
+            .create_space(&request, &CallOptions::default())
+            .await
+            .map_err(HarnessError::SpaceCreate)?;
+        Ok(response.value.created)
+    }
+
     /// Open a fresh connection with a fresh space id, minting its data-plane
     /// key against an external server's admin plane (resolved from the
     /// environment — see [`KeyMinter::from_external_env`]). Drives the
     /// HELLO → WELCOME → AUTH → AUTH_OK handshake before returning.
     pub async fn connect(addr: SocketAddr) -> Result<Self, HarnessError> {
-        let space_id = brain_db_sdk::new_id();
+        let space_id = *uuid::Uuid::new_v4().as_bytes();
         Self::connect_with_space(addr, space_id).await
     }
 
@@ -240,26 +253,6 @@ mod tests {
     use super::*;
 
     #[test]
-    fn checked_service_projects_delegated_encode_wait() {
-        let service = CheckedService {
-            addr: "127.0.0.1:1".parse().unwrap(),
-            namespace: "eval".into(),
-            space_id: [0; 16],
-            token: Arc::new(Secret::new("fixture-token")),
-            options: HarnessOptions::new(true, true),
-        };
-        for (write_trace, expected) in [(false, WaitMode::Ack), (true, WaitMode::Derived)] {
-            for stage_subscribe in [false, true] {
-                let service = service
-                    .clone()
-                    .with_harness_options(HarnessOptions::new(write_trace, stage_subscribe));
-                assert_eq!(service.effective_encode_wait(WaitMode::Derived), expected);
-                assert_eq!(service.effective_encode_wait(WaitMode::Ack), WaitMode::Ack);
-            }
-        }
-    }
-
-    #[test]
     fn required_schema_errors_follow_sdk_wire_codes() {
         let server_error = |code, category| {
             BrainError::from_server(ErrorResponse {
@@ -313,7 +306,7 @@ mod tests {
             .unwrap();
         let result = runtime.block_on(BrainEvalHarness::connect_in_namespace(
             "127.0.0.1:1".parse().unwrap(),
-            brain_db_sdk::new_id(),
+            *uuid::Uuid::new_v4().as_bytes(),
             "test_namespace",
         ));
         let Err(error @ HarnessError::Credential(CredentialError::MissingKey)) = result else {

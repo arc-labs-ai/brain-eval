@@ -20,9 +20,9 @@ pub enum ReporterKind {
 #[serde(rename_all = "snake_case")]
 pub enum IngestWaitMode {
     /// Wait for embedding and index insertion before acknowledging the write.
-    #[default]
     Derived,
     /// Return after the durable write acknowledgement, before derivation.
+    #[default]
     Ack,
 }
 
@@ -38,12 +38,13 @@ impl IngestWaitMode {
 }
 
 /// Parse `BRAIN_EVAL_INGEST_WAIT`; invalid or unset values preserve the
-/// correctness-first derived default.
+/// ACK default.
 #[must_use]
 pub fn parse_ingest_wait(value: Option<&str>) -> IngestWaitMode {
     match value.map(|v| v.trim().to_ascii_lowercase()).as_deref() {
         Some("ack") => IngestWaitMode::Ack,
-        _ => IngestWaitMode::Derived,
+        Some("derived") => IngestWaitMode::Derived,
+        _ => IngestWaitMode::Ack,
     }
 }
 
@@ -176,11 +177,11 @@ mod tests {
     }
 
     #[test]
-    fn ingest_wait_defaults_to_derived_and_accepts_ack() {
-        assert_eq!(parse_ingest_wait(None), IngestWaitMode::Derived);
+    fn ingest_wait_defaults_to_ack() {
+        assert_eq!(parse_ingest_wait(None), IngestWaitMode::Ack);
         assert_eq!(parse_ingest_wait(Some("derived")), IngestWaitMode::Derived);
         assert_eq!(parse_ingest_wait(Some(" ack ")), IngestWaitMode::Ack);
-        assert_eq!(parse_ingest_wait(Some("unknown")), IngestWaitMode::Derived);
+        assert_eq!(parse_ingest_wait(Some("unknown")), IngestWaitMode::Ack);
     }
 
     #[test]

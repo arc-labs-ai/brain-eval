@@ -459,7 +459,7 @@ pub async fn reclaim_latency_cmd(args: &[String]) -> ExitCode {
     let minter = KeyMinter::from_external_env(endpoint);
     let space = match options.mode() {
         ReclaimMode::Prepare { memories, spaces } => {
-            let space = uuid::Uuid::from_bytes(brain_db_sdk::new_id());
+            let space = uuid::Uuid::new_v4();
             if let Err(error) =
                 writeln!(io::stdout(), "recall space {space}").and_then(|()| io::stdout().flush())
             {

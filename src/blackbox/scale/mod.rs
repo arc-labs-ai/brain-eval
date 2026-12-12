@@ -22,6 +22,7 @@
 
 use std::time::Instant;
 
+use brain_db_sdk::CallOptions;
 use brain_db_sdk::{BrainClient, EncodeBuilder, RecallBuilder};
 
 use crate::blackbox::latency::{millis, percentile};
@@ -198,7 +199,7 @@ pub async fn run_scale(
     let mut ingested = 0usize;
     for i in 0..cfg.ingest_n {
         let req = EncodeBuilder::new(LoadGenerator::memory(i).as_str()).build();
-        client.encode(&req).await?;
+        client.encode(&req, &CallOptions::default()).await?;
         ingested += 1;
     }
 
@@ -212,7 +213,7 @@ pub async fn run_scale(
         );
         let req = EncodeBuilder::new(text.as_str()).build();
         let start = Instant::now();
-        client.encode(&req).await?;
+        client.encode(&req, &CallOptions::default()).await?;
         encode_ms.push(millis(start.elapsed()));
     }
 
@@ -224,7 +225,7 @@ pub async fn run_scale(
             .include_text(false)
             .build();
         let start = Instant::now();
-        client.recall(&req).await?;
+        client.recall(&req, &CallOptions::default()).await?;
         recall_ms.push(millis(start.elapsed()));
     }
 

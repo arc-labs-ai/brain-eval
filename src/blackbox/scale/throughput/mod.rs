@@ -41,8 +41,6 @@
 use std::net::SocketAddr;
 use std::time::Duration;
 
-use brain_db_sdk::new_id;
-
 use crate::client::auth::KeyMinter;
 use crate::client::harness::HarnessError;
 
@@ -99,7 +97,7 @@ pub async fn run_concurrent_throughput(
 ) -> Result<ConcurrentReport, HarnessError> {
     // All connections share one space (one shard slice), so they all present
     // the same minted token.
-    let space_id = new_id();
+    let space_id = *uuid::Uuid::new_v4().as_bytes();
     let token = minter.mint(space_id).await?;
     let mut results = Vec::with_capacity(cfg.verbs.len());
     for (i, verb) in cfg.verbs.iter().enumerate() {

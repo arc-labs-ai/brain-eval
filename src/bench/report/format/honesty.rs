@@ -466,7 +466,7 @@ pub fn publication_bar_refusal(report: &BenchmarkReport) -> Option<String> {
         || task.incomplete_derivation_failed > 0
         || task.incomplete_derivation_unobserved > 0
     {
-        "HyPE derivation was incomplete"
+        "extraction was incomplete"
     } else if let Some(drain) = report.drain.as_ref().filter(|drain| !drain.flushed) {
         match drain.verdict {
             Some(

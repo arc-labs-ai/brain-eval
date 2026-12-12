@@ -21,6 +21,7 @@
 
 use std::net::SocketAddr;
 
+use brain_db_sdk::CallOptions;
 use brain_db_sdk::EncodeBuilder;
 
 use super::{finish_volume_scenario, ScenarioOutcome, VolumeScenarioError};
@@ -78,14 +79,14 @@ async fn measure(
     let h = BrainEvalHarness::connect_minted(
         &server.key_minter(),
         server.endpoint(),
-        brain_db_sdk::new_id(),
+        *uuid::Uuid::new_v4().as_bytes(),
     )
     .await
     .map_err(|e| format!("connect: {e}"))?;
     for i in 0..n {
         let text = format!("footprint item {i}: a durable memory carrying ordinary prose");
         let req = EncodeBuilder::new(text.as_str()).build();
-        if let Err(e) = h.client().encode(&req).await {
+        if let Err(e) = h.client().encode(&req, &CallOptions::default()).await {
             let detail = format!("encode #{i}: {e}");
             return match h.close().await {
                 Ok(()) => Err(detail),

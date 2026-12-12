@@ -7,6 +7,7 @@ use brain_db_sdk::wire::types::{
     MemoryListDirWire, MemoryListRequest, MemoryListSortWire, MemoryListTimeAxisWire,
     RecallCandidateKind, RecallTraceRetrieverStatus, RetrieverNameWire, WireUuid,
 };
+use brain_db_sdk::CallOptions;
 use brain_db_sdk::RecallBuilder;
 
 use crate::bench::lanes::gold::{
@@ -217,7 +218,11 @@ pub async fn memories_by_text(
             text_contains: String::new(),
             act_as: None,
         };
-        let frames = harness.client().memory_list_frames(&request).await?;
+        let frames = harness
+            .client()
+            .memory_list_frames(&request, &CallOptions::default())
+            .await?
+            .value;
         for frame in &frames {
             for item in &frame.items {
                 let ids = result.entry(item.text.clone()).or_default();
@@ -283,9 +288,10 @@ pub async fn run_lanes(
                 .build();
             let frames = harness
                 .client()
-                .recall_frames(&request)
+                .recall_frames(&request, &CallOptions::default())
                 .await
-                .map_err(|e| e.to_string())?;
+                .map_err(|e| e.to_string())?
+                .value;
             let returned = frames
                 .iter()
                 .flat_map(|frame| frame.memories.iter().map(|memory| memory.memory_id))

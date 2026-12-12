@@ -11,10 +11,10 @@
 //! narrows the document) — mirroring the valid/invalid dual of the lifecycle
 //! scenario.
 
-use brain_db_sdk::new_id;
 use brain_db_sdk::wire::types::{
     schema_drop_target, SchemaDropRequest, SchemaGetRequest, SchemaScope, SchemaUploadRequest,
 };
+use brain_db_sdk::CallOptions;
 
 use super::super::ScenarioOutcome;
 use crate::blackbox::marker::hex16;
@@ -39,7 +39,7 @@ async fn run(server: &ServerHandle) -> Result<ScenarioOutcome, HarnessError> {
     // Unique namespace per run — SCHEMA_UPLOAD is additive + persistent, so
     // the key is minted into this namespace (a default `eval` key dropping in
     // `e2_…` is a PermissionDenied). Same discipline as `schema_lifecycle`.
-    let space_id = brain_db_sdk::new_id();
+    let space_id = *uuid::Uuid::new_v4().as_bytes();
     let ns = format!("e2_{}", &hex16(space_id)[..12]);
     let h = server.connect_in_namespace(space_id, ns.clone()).await?;
 
@@ -68,15 +68,18 @@ async fn run(server: &ServerHandle) -> Result<ScenarioOutcome, HarnessError> {
     // --- upload (real apply, not dry-run) ----------------------------
     let up = h
         .client()
-        .upload_schema(&SchemaUploadRequest {
-            scope: SchemaScope::Namespace,
-            schema_document: doc.clone(),
-            dry_run: false,
-            allow_breaking: false,
-            request_id: new_id(),
-            act_as: None,
-        })
-        .await?;
+        .upload_schema(
+            &SchemaUploadRequest {
+                scope: SchemaScope::Namespace,
+                schema_document: doc.clone(),
+                dry_run: false,
+                allow_breaking: false,
+                act_as: None,
+            },
+            &CallOptions::default(),
+        )
+        .await?
+        .value;
     if !up.validation_errors.is_empty() {
         h.close().await?;
         return Ok(ScenarioOutcome::fail(
@@ -93,16 +96,19 @@ async fn run(server: &ServerHandle) -> Result<ScenarioOutcome, HarnessError> {
     // --- drop the predicate (no live rows → no force needed) ---------
     let dropped = h
         .client()
-        .drop_schema(&SchemaDropRequest {
-            scope: SchemaScope::Namespace,
-            namespace: ns.clone(),
-            target_kind: schema_drop_target::PREDICATE,
-            target_name: PREDICATE_NAME.to_string(),
-            force: false,
-            request_id: new_id(),
-            act_as: None,
-        })
-        .await?;
+        .drop_schema(
+            &SchemaDropRequest {
+                scope: SchemaScope::Namespace,
+                namespace: ns.clone(),
+                target_kind: schema_drop_target::PREDICATE,
+                target_name: PREDICATE_NAME.to_string(),
+                force: false,
+                act_as: None,
+            },
+            &CallOptions::default(),
+        )
+        .await?
+        .value;
 
     if !dropped.validation_errors.is_empty() {
         h.close().await?;
@@ -150,12 +156,16 @@ async fn run(server: &ServerHandle) -> Result<ScenarioOutcome, HarnessError> {
     // --- get: active version reflects the narrow ---------------------
     let got = h
         .client()
-        .get_schema(&SchemaGetRequest {
-            namespace: ns.clone(),
-            version: 0,
-            act_as: None,
-        })
-        .await?;
+        .get_schema(
+            &SchemaGetRequest {
+                namespace: ns.clone(),
+                version: 0,
+                act_as: None,
+            },
+            &CallOptions::default(),
+        )
+        .await?
+        .value;
     if got.schema_version != dropped_version {
         h.close().await?;
         return Ok(ScenarioOutcome::fail(
@@ -170,16 +180,19 @@ async fn run(server: &ServerHandle) -> Result<ScenarioOutcome, HarnessError> {
     // --- re-drop the now-absent predicate: a no-op -------------------
     let redrop = h
         .client()
-        .drop_schema(&SchemaDropRequest {
-            scope: SchemaScope::Namespace,
-            namespace: ns.clone(),
-            target_kind: schema_drop_target::PREDICATE,
-            target_name: PREDICATE_NAME.to_string(),
-            force: false,
-            request_id: new_id(),
-            act_as: None,
-        })
-        .await?;
+        .drop_schema(
+            &SchemaDropRequest {
+                scope: SchemaScope::Namespace,
+                namespace: ns.clone(),
+                target_kind: schema_drop_target::PREDICATE,
+                target_name: PREDICATE_NAME.to_string(),
+                force: false,
+                act_as: None,
+            },
+            &CallOptions::default(),
+        )
+        .await?
+        .value;
 
     h.close().await?;
 

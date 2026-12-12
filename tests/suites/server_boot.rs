@@ -17,7 +17,7 @@
 
 use std::time::Duration;
 
-use brain_db_sdk::{new_id, wire::types::LlmCredentialGetRequest, Auth, BrainClient};
+use brain_db_sdk::{wire::types::LlmCredentialGetRequest, Auth, BrainClient, CallOptions};
 use brain_eval::client::drain::drain_write_path;
 use brain_eval::client::harness::BrainEvalHarness;
 use brain_eval::client::server::{DockerServerOpts, ServerHandle};
@@ -46,16 +46,20 @@ async fn start_docker_boots_a_usable_server() {
         .expect("docker server should publish the credential relay");
     let token = server
         .key_minter()
-        .mint(new_id())
+        .mint(*uuid::Uuid::new_v4().as_bytes())
         .await
         .expect("mint an eval namespace key");
     let relay = BrainClient::connect(relay_endpoint, Auth::Token(token.into_bytes()))
         .await
         .expect("connect through the credential relay");
     let credential = relay
-        .get_llm_credential(&LlmCredentialGetRequest { act_as: None })
+        .get_llm_credential(
+            &LlmCredentialGetRequest { act_as: None },
+            &CallOptions::default(),
+        )
         .await
         .expect("read the eval namespace credential")
+        .value
         .credential
         .expect("the eval namespace must have a registered credential");
     let expected_model = std::env::var("BRAIN__LLM__MODEL")
@@ -67,7 +71,7 @@ async fn start_docker_boots_a_usable_server() {
 
     // Drive a real round-trip through the harness against the booted server.
     // Mint a data-plane key through the booted server's admin plane.
-    let space_id = brain_db_sdk::new_id();
+    let space_id = *uuid::Uuid::new_v4().as_bytes();
     let harness =
         BrainEvalHarness::connect_minted(&server.key_minter(), server.endpoint(), space_id)
             .await
@@ -77,7 +81,7 @@ async fn start_docker_boots_a_usable_server() {
         brain_db_sdk::EncodeBuilder::new("the sky over Lisbon turned amber at dusk").build();
     harness
         .client()
-        .encode(&request)
+        .encode(&request, &CallOptions::default())
         .await
         .expect("encode against booted server");
 

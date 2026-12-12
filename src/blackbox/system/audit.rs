@@ -23,6 +23,7 @@
 
 use std::time::Duration;
 
+use brain_db_sdk::CallOptions;
 use brain_db_sdk::EncodeBuilder;
 
 use super::support::snippet;
@@ -75,7 +76,11 @@ async fn run(server: &ServerHandle) -> Result<ScenarioOutcome, AuditScenarioErro
     // Prose with unambiguous proper nouns so the always-on extractor pipeline
     // derives entities/statements and the resolver resolves each mention.
     let text = "Grace Hopper works at the United States Navy in Arlington.";
-    let enc = h.client().encode(&EncodeBuilder::new(text).build()).await?;
+    let enc = h
+        .client()
+        .encode(&EncodeBuilder::new(text).build(), &CallOptions::default())
+        .await?
+        .value;
     let memory_hex = format!("{:032x}", enc.memory_id);
 
     // Poll until the memory's extraction-audit rows appear (extraction is

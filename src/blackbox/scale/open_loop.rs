@@ -7,9 +7,9 @@ use std::time::Duration;
 
 use brain_db_sdk::retry::{with_retry, RetryPolicy};
 use brain_db_sdk::wire::types::ErrorCodeWire;
+use brain_db_sdk::CallOptions;
 use brain_db_sdk::{
-    new_id, Auth, BrainClient, BrainError, ClientConfig, EncodeBuilder, ForgetBuilder,
-    RecallBuilder,
+    Auth, BrainClient, BrainError, ClientConfig, EncodeBuilder, ForgetBuilder, RecallBuilder,
 };
 use futures::{future::try_join_all, stream::FuturesUnordered, StreamExt};
 use hdrhistogram::Histogram;
@@ -28,6 +28,7 @@ const PREPARE_RETRY: RetryPolicy = RetryPolicy {
     max_attempts: 60,
     base_delay: Duration::from_millis(100),
     max_delay: Duration::from_secs(10),
+    max_total_wait: Duration::from_secs(600),
 };
 const SECOND: Duration = Duration::from_secs(1);
 const RSS_METRIC: &str = "process_memory_resident_bytes";
@@ -968,7 +969,7 @@ pub async fn prepare_reclaim_corpus(
         let space = if index == 0 {
             recall_space
         } else {
-            Uuid::from_bytes(new_id())
+            Uuid::new_v4()
         };
         let client = connect(endpoint, minter, space).await?;
         let prepared = async {
@@ -977,14 +978,24 @@ pub async fn prepare_reclaim_corpus(
                 let request = EncodeBuilder::new(LoadGenerator::memory(i))
                     .wait_derived()
                     .build();
-                let response = with_retry(&PREPARE_RETRY, || client.encode(&request)).await?;
+                let response = with_retry(&PREPARE_RETRY, |options| {
+                    let client = &client;
+                    let request = &request;
+                    async move { client.encode(request, &options).await }
+                })
+                .await?;
                 if local_index % 2 == 1 {
-                    forgotten.push(response.memory_id);
+                    forgotten.push(response.value.memory_id);
                 }
             }
             for id in forgotten {
                 let request = ForgetBuilder::new(id).hard().build();
-                with_retry(&PREPARE_RETRY, || client.forget(&request)).await?;
+                with_retry(&PREPARE_RETRY, |options| {
+                    let client = &client;
+                    let request = &request;
+                    async move { client.forget(request, &options).await }
+                })
+                .await?;
             }
             Ok::<_, BrainError>(())
         }
@@ -1040,7 +1051,7 @@ pub async fn run_reclaim_latency(
         ));
     }
     let recall = connect(endpoint, minter, recall_space).await?;
-    let encode_space = (cfg.encode_rate > 0).then(|| Uuid::from_bytes(new_id()));
+    let encode_space = (cfg.encode_rate > 0).then(Uuid::new_v4);
     let encode = match encode_space {
         Some(space) => Some(connect(endpoint, minter, space).await?),
         None => None,
@@ -1060,8 +1071,13 @@ pub async fn run_reclaim_latency(
                         .max_results(10)
                         .include_text(false)
                         .build();
-                    issue_with_admission_retry(|| async { recall.recall(&req).await.map(|_| ()) })
-                        .await
+                    issue_with_admission_retry(|| async {
+                        recall
+                            .recall(&req, &CallOptions::default())
+                            .await
+                            .map(|_| ())
+                    })
+                    .await
                 }
                 (Verb::Encode, Some(client)) => {
                     let text = format!(
@@ -1070,8 +1086,13 @@ pub async fn run_reclaim_latency(
                         LoadGenerator::memory(issue.sequence as usize)
                     );
                     let req = EncodeBuilder::new(text).build();
-                    issue_with_admission_retry(|| async { client.encode(&req).await.map(|_| ()) })
-                        .await
+                    issue_with_admission_retry(|| async {
+                        client
+                            .encode(&req, &CallOptions::default())
+                            .await
+                            .map(|_| ())
+                    })
+                    .await
                 }
                 (Verb::Encode, None) => (false, Err("encode stream has no client".into())),
             }

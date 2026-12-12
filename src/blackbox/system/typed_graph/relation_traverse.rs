@@ -14,10 +14,10 @@
 //! `direction = 0` is Outgoing (`crates/brain-protocol/src/ops/relation.rs`:
 //! 0=Outgoing / 1=Incoming / 2=Both).
 
-use brain_db_sdk::new_id;
 use brain_db_sdk::wire::types::{
     EvidenceRefWire, RelationCreateRequest, RelationTraverseRequest, TraversalPathWire,
 };
+use brain_db_sdk::CallOptions;
 
 use super::super::ScenarioOutcome;
 use super::make_person;
@@ -64,7 +64,11 @@ async fn run(server: &ServerHandle) -> Result<ScenarioOutcome, HarnessError> {
     link(&h, c, d, now).await?;
 
     // --- depth reachable at max_depth = 3 --------------------------------
-    let deep = h.client().traverse_relations(&traverse_req(a, 3)).await?;
+    let deep = h
+        .client()
+        .traverse_relations(&traverse_req(a, 3), &CallOptions::default())
+        .await?
+        .value;
     if deep.is_empty() {
         h.close().await?;
         return Ok(ScenarioOutcome::fail(
@@ -89,7 +93,11 @@ async fn run(server: &ServerHandle) -> Result<ScenarioOutcome, HarnessError> {
     }
 
     // --- depth bounded at max_depth = 1 ----------------------------------
-    let shallow = h.client().traverse_relations(&traverse_req(a, 1)).await?;
+    let shallow = h
+        .client()
+        .traverse_relations(&traverse_req(a, 1), &CallOptions::default())
+        .await?
+        .value;
     let shallow_reached = max_step_depth(&shallow);
 
     h.close().await?;
@@ -119,7 +127,6 @@ fn traverse_req(start: [u8; 16], max_depth: u32) -> RelationTraverseRequest {
         max_nodes: 1000,
         time_at_unix_nanos: 0,
         include_superseded: false,
-        request_id: new_id(),
         act_as: None,
     }
 }
@@ -131,20 +138,22 @@ async fn link(
     now: u64,
 ) -> Result<(), HarnessError> {
     h.client()
-        .create_relation(&RelationCreateRequest {
-            session_id: 0,
-            relation_type: RELATION_TYPE.to_string(),
-            from_entity: from,
-            to_entity: to,
-            properties_blob: Vec::new(),
-            evidence: EvidenceRefWire::Inline(Vec::new()),
-            extractor_id: 0,
-            confidence: 0.9,
-            valid_from_unix_nanos: now,
-            valid_to_unix_nanos: 0,
-            request_id: new_id(),
-            act_as: None,
-        })
+        .create_relation(
+            &RelationCreateRequest {
+                session_id: 0,
+                relation_type: RELATION_TYPE.to_string(),
+                from_entity: from,
+                to_entity: to,
+                properties_blob: Vec::new(),
+                evidence: EvidenceRefWire::Inline(Vec::new()),
+                extractor_id: 0,
+                confidence: 0.9,
+                valid_from_unix_nanos: now,
+                valid_to_unix_nanos: 0,
+                act_as: None,
+            },
+            &CallOptions::default(),
+        )
         .await?;
     Ok(())
 }

@@ -44,7 +44,7 @@ jobs:
         uses: actions/checkout@v7
         with:
           repository: arc-labs-ai/brain-sdk
-          ref: 2e0633397261f8c3d12008baaba29f60bba8c6d2
+          ref: 4ec25602eb8636591a3e5c5c5311cd4f00c4bc0a
           path: brain-sdk
           token: ${{ secrets.BRAIN_REPO_TOKEN || github.token }}
 
@@ -145,7 +145,7 @@ jobs:
         uses: actions/checkout@v7
         with:
           repository: arc-labs-ai/brain-sdk
-          ref: 2e0633397261f8c3d12008baaba29f60bba8c6d2
+          ref: 4ec25602eb8636591a3e5c5c5311cd4f00c4bc0a
           path: brain-sdk
           token: ${{ secrets.BRAIN_REPO_TOKEN || github.token }}
 

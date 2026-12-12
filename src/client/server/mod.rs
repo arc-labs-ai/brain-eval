@@ -462,8 +462,12 @@ impl ServerHandle {
 
     /// Connect to a fresh space in this server's default namespace.
     pub async fn connect(&self) -> Result<BrainEvalHarness, HarnessError> {
-        BrainEvalHarness::connect_minted(&self.key_minter(), self.endpoint, brain_db_sdk::new_id())
-            .await
+        BrainEvalHarness::connect_minted(
+            &self.key_minter(),
+            self.endpoint,
+            *uuid::Uuid::new_v4().as_bytes(),
+        )
+        .await
     }
 
     /// Configure and connect to a scenario-owned namespace on this server.

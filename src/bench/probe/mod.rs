@@ -17,7 +17,7 @@
 //! at runtime by the `BRAIN_LOG` env var. Boot the server with
 //! `BRAIN_LOG=info,brain_debug=debug,brain_ops::write_trace=debug,brain_planner::executor=debug`
 //! and the two views line up: the probe prints the wire "got"; the server
-//! log carries the intermediate detail (embed dims, HyPE question count,
+//! log carries the intermediate detail (embed dims,
 //! per-tier extraction proposals, resolver verdict+tier, rerank reordering).
 //!
 //! The probe prints the `memory_id` so you can `grep` the journal:
@@ -36,6 +36,7 @@ use brain_db_sdk::wire::types::{
     GraphEnrichment, QueryRequest, QueryTraceRequest, RetrieverSelectionWire, StageKind,
     StageOutcome, WaitMode,
 };
+use brain_db_sdk::CallOptions;
 use brain_db_sdk::{BrainClient, RecallBuilder};
 
 use crate::bench::core::outcome::AnswerKind;
@@ -108,7 +109,8 @@ pub async fn run_probe(minter: &KeyMinter, endpoint: SocketAddr) -> Result<bool,
     println!();
 
     let harness =
-        BrainEvalHarness::connect_minted(minter, endpoint, brain_db_sdk::new_id()).await?;
+        BrainEvalHarness::connect_minted(minter, endpoint, *uuid::Uuid::new_v4().as_bytes())
+            .await?;
     let write_ok = probe_write(&harness).await?;
     let read_ok = probe_read(harness.client()).await?;
     harness.close().await?;
@@ -200,20 +202,6 @@ async fn probe_write(harness: &BrainEvalHarness) -> Result<bool, ProbeError> {
     let has_subject = contains_token(&entity_names, EXPECT_SUBJECT_TOKEN);
     let has_employer = contains_token(&entity_names, EXPECT_EMPLOYER);
 
-    // The two model-backed stages, each from its own completion event. Both
-    // need the namespace's provider key, and on `brain:latest` a namespace
-    // without one has the ENCODE itself refused — so reaching these rows at
-    // all means a credential was registered, and what they report is
-    // whether the stages then succeeded. The question count and the
-    // per-tier proposals stay server-side — grep the journal by the
-    // memory_id above for those.
-    let (hype_got, hype_ok) = stage_completion(life, StageKind::Hype);
-    rows.push(StageRow::check(
-        "S4 HyPE",
-        "the HyPE stage runs and reports Ok (see journal stage=S4_hype)",
-        hype_got,
-        hype_ok,
-    ));
     let (extractor_got, extractor_ok) = stage_completion(life, StageKind::Extractor);
     rows.push(StageRow::check(
         "S4b extractor",
@@ -253,19 +241,9 @@ async fn probe_write(harness: &BrainEvalHarness) -> Result<bool, ProbeError> {
 
     render_rows(&rows);
 
-    // Write success = the memory is durable, both model-backed stages
-    // reported `Ok`, AND the core fact (subject → employer link) actually
-    // landed in the graph. The stages are gated rather than noted: a run
-    // where they never ran produces an empty graph for a reason that has
-    // nothing to do with extraction quality, and a probe that passed them
-    // regardless reported a pipeline it had not exercised.
-    let write_ok = life.lsn > 0
-        && memory_id != 0
-        && hype_ok
-        && extractor_ok
-        && has_subject
-        && has_employer
-        && link;
+    // A successful write is durable, completed extraction, and applied the fact.
+    let write_ok =
+        life.lsn > 0 && memory_id != 0 && extractor_ok && has_subject && has_employer && link;
     Ok(write_ok)
 }
 
@@ -316,7 +294,7 @@ async fn poll_graph(client: &BrainClient, subject: &str) -> Result<GraphEnrichme
             .include_text(true)
             .max_results(10)
             .build();
-        let ans = client.recall(&req).await?;
+        let ans = client.recall(&req, &CallOptions::default()).await?.value;
 
         merged = empty_graph();
         for m in &ans.memories {
@@ -397,11 +375,15 @@ async fn probe_read(client: &BrainClient) -> Result<bool, ProbeError> {
     // for rerank ordering, the stage journal). Print the trace so the
     // operator sees the filter-chain survivor counts + per-retriever line.
     let trace = client
-        .query_trace(&QueryTraceRequest {
-            query: query_request(READ_QUESTION),
-            act_as: None,
-        })
-        .await?;
+        .query_trace(
+            &QueryTraceRequest {
+                query: query_request(READ_QUESTION),
+                act_as: None,
+            },
+            &CallOptions::default(),
+        )
+        .await?
+        .value;
     rows.push(StageRow::info(
         "R6 rerank",
         "cross-encoder reorders the head (if loaded)",
@@ -421,8 +403,10 @@ async fn probe_read(client: &BrainClient) -> Result<bool, ProbeError> {
                 .include_text(true)
                 .max_results(10)
                 .build(),
+            &CallOptions::default(),
         )
-        .await?;
+        .await?
+        .value;
     let found = read_surfaces(&rans, EXPECT_EMPLOYER);
     rows.push(StageRow::check(
         "R8 shape",
@@ -464,7 +448,6 @@ fn query_request(text: &str) -> QueryRequest {
         limit: 10,
         retrievers: RetrieverSelectionWire::Auto,
         fusion_config: None,
-        request_id: brain_db_sdk::new_id(),
     }
 }
 
@@ -619,61 +602,47 @@ mod stage_completion_tests {
     #[test]
     fn a_stage_that_reported_ok_passes() {
         let life = write(
-            &[StageKind::Extractor, StageKind::Hype],
-            &[
-                (StageKind::Extractor, StageOutcome::Ok),
-                (StageKind::Hype, StageOutcome::Ok),
-            ],
+            &[StageKind::Extractor],
+            &[(StageKind::Extractor, StageOutcome::Ok)],
         );
-        for stage in [StageKind::Extractor, StageKind::Hype] {
-            let (got, ok) = stage_completion(&life, stage);
-            assert!(ok, "{stage:?} reported Ok and did not pass: {got}");
-            assert!(got.contains("Ok"), "{got}");
-        }
+        let (got, ok) = stage_completion(&life, StageKind::Extractor);
+        assert!(ok, "{got}");
+        assert!(got.contains("Ok"), "{got}");
     }
 
-    /// An absent stage leaves nothing outstanding and nothing failed, which
-    /// is exactly how the row this replaced reported a pass for a HyPE stage
-    /// it had never observed. `brain:latest` refuses the ENCODE outright
-    /// when the namespace has no credential, so this shape belongs to a
-    /// build that admits the write and skips the stages — it is asserted
-    /// rather than observed, because the reading it produces is a false
-    /// pass.
+    /// An undeclared extraction stage fails the probe.
     #[test]
     fn a_stage_the_write_never_declared_fails_and_names_the_credential() {
         let life = write(
             &[StageKind::AutoEdge],
             &[(StageKind::AutoEdge, StageOutcome::Ok)],
         );
-        for stage in [StageKind::Extractor, StageKind::Hype] {
-            let (got, ok) = stage_completion(&life, stage);
-            assert!(!ok, "an undeclared {stage:?} passed: {got}");
-            assert!(got.contains("declared no"), "{got}");
-            assert!(got.contains("LLM credential"), "{got}");
-        }
+        let (got, ok) = stage_completion(&life, StageKind::Extractor);
+        assert!(!ok, "an undeclared extractor passed: {got}");
+        assert!(got.contains("declared no"), "{got}");
+        assert!(got.contains("LLM credential"), "{got}");
     }
 
     /// A stall and a failure are different diagnoses and must read
     /// differently.
     #[test]
     fn a_declared_stage_with_no_completion_is_distinct_from_one_that_failed() {
-        let stalled = write(&[StageKind::Hype], &[]);
-        let (got, ok) = stage_completion(&stalled, StageKind::Hype);
+        let stalled = write(&[StageKind::Extractor], &[]);
+        let (got, ok) = stage_completion(&stalled, StageKind::Extractor);
         assert!(!ok, "{got}");
         assert!(got.contains("no completion arrived"), "{got}");
 
         let failed = write(
-            &[StageKind::Hype],
-            &[(StageKind::Hype, StageOutcome::Failed)],
+            &[StageKind::Extractor],
+            &[(StageKind::Extractor, StageOutcome::Failed)],
         );
-        let (got, ok) = stage_completion(&failed, StageKind::Hype);
+        let (got, ok) = stage_completion(&failed, StageKind::Extractor);
         assert!(!ok, "{got}");
         assert!(got.contains("Failed"), "{got}");
     }
 
     /// `Empty` is the server saying the stage ran and produced nothing. It
-    /// is not success: a HyPE stage that generated no questions, or an
-    /// extractor that proposed nothing, is the failure this probe is for.
+    /// fails the probe when the extractor proposed nothing.
     #[test]
     fn an_empty_outcome_is_not_a_pass() {
         let life = write(

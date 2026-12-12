@@ -65,17 +65,17 @@ pub struct TaskCompleteness {
     /// Conversations whose ENCODE phase failed before any read could be judged.
     #[serde(default)]
     pub ingest_failed_conversations: usize,
-    /// Fresh memories whose HyPE derivation did not complete successfully.
+    /// Fresh memories whose extraction did not complete successfully.
     /// This is incomplete benchmark derivation, not a task execution failure.
     #[serde(default)]
     pub incomplete_derivation: usize,
-    /// Fresh memories with an explicitly failed HyPE derivation.
+    /// Fresh memories with an explicitly failed extraction.
     #[serde(default)]
     pub incomplete_derivation_failed: usize,
-    /// Fresh memories whose HyPE derivation timed out after remaining live.
+    /// Fresh memories whose extraction timed out after remaining live.
     #[serde(default)]
     pub incomplete_derivation_timed_out: usize,
-    /// Fresh memories whose HyPE completion was never observed.
+    /// Fresh memories whose extraction completion was never observed.
     #[serde(default)]
     pub incomplete_derivation_unobserved: usize,
     /// First ingest failure detail, when one was recorded.

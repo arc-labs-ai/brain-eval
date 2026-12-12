@@ -10,6 +10,7 @@
 //! must have strictly advanced, proving the read path is actually wired into
 //! the metrics.
 
+use brain_db_sdk::CallOptions;
 use brain_db_sdk::EncodeBuilder;
 
 use super::ScenarioOutcome;
@@ -68,7 +69,10 @@ async fn run(server: &ServerHandle) -> Result<ScenarioOutcome, HarnessError> {
         format!("{marker}: the summit is in Geneva this spring."),
     ] {
         h.client()
-            .encode(&EncodeBuilder::new(s.as_str()).build())
+            .encode(
+                &EncodeBuilder::new(s.as_str()).build(),
+                &CallOptions::default(),
+            )
             .await?;
     }
     let _ = h.recall(&marker, 10).await?;

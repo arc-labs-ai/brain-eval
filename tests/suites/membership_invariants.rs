@@ -55,7 +55,7 @@ async fn harness_on(server: &ServerHandle) -> BrainEvalHarness {
     BrainEvalHarness::connect_minted(
         &server.key_minter(),
         server.endpoint(),
-        brain_db_sdk::new_id(),
+        *uuid::Uuid::new_v4().as_bytes(),
     )
     .await
     .expect("connect to booted server")

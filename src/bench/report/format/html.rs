@@ -382,13 +382,13 @@ fn run_integrity(h: &mut String, report: &BenchmarkReport) {
     if meta.task_completeness.incomplete_derivation > 0 {
         let _ = write!(
             h,
-            "<div class=\"warn\">⚠ {} fresh memor{} lack successful HyPE derivation — this run is not clean.</div>",
+            "<div class=\"warn\">⚠ {} fresh memor{} lack successful extraction — this run is not clean.</div>",
             meta.task_completeness.incomplete_derivation,
             if meta.task_completeness.incomplete_derivation == 1 { "y" } else { "ies" }
         );
         let _ = write!(
             h,
-            "<div class=\"note\">HyPE detail: failed {}, never observed {}; timeouts are reported separately.</div>",
+            "<div class=\"note\">Extraction detail: failed {}, never observed {}; timeouts are reported separately.</div>",
             meta.task_completeness.incomplete_derivation_failed,
             meta.task_completeness.incomplete_derivation_unobserved
         );
@@ -396,7 +396,7 @@ fn run_integrity(h: &mut String, report: &BenchmarkReport) {
     if meta.task_completeness.incomplete_derivation_timed_out > 0 {
         let _ = write!(
             h,
-            "<div class=\"note\">HyPE waiter timeouts recorded: {}; derivation completeness is not reduced.</div>",
+            "<div class=\"note\">Extraction waiter timeouts recorded: {}; derivation completeness is not reduced.</div>",
             meta.task_completeness.incomplete_derivation_timed_out
         );
     }

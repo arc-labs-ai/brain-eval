@@ -7,14 +7,17 @@ use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
 use brain_db_sdk::wire::cbor::{from_cbor_bytes, from_cbor_prefix, to_cbor_bytes};
+use brain_db_sdk::wire::envelope::ReceiptOutcome;
 use brain_db_sdk::wire::frame::{FLAG_EOS, HEADER_SIZE, OFF_PAYLOAD_LEN};
 use brain_db_sdk::wire::types::{
     permissions, ActAs, AuthCredentials, AuthOkPayload, AuthPayload, EncodeRequest, EncodeResponse,
-    EncodeTraceStageStatus, ErrorCategoryWire, ErrorCodeWire, ErrorResponse,
-    LlmCredentialVerifyResponse, MemoryKindWire, MemoryResult, RecallRequest, RecallResponseFrame,
-    SchemaGetRequest, StageKind, VerifyOutcome, WaitMode,
+    ErrorCategoryWire, ErrorCodeWire, ErrorResponse, EventType, LlmCredentialVerifyResponse,
+    MemoryKindWire, MemoryResult, RecallRequest, RecallResponseFrame, SchemaGetRequest,
+    SpaceCreateResponse, StageKind, StageOutcome, SubscriptionEvent, UnsubscribeRequest,
+    UnsubscribeResponse, VerifyOutcome, WaitMode,
 };
 use brain_db_sdk::wire::{Frame, Opcode};
+use brain_db_sdk::{Receipt, RequestEnvelope, ResponseEnvelope, ServerRequestId};
 use serde::Deserialize;
 
 use super::TOKEN;
@@ -36,7 +39,8 @@ pub enum Scenario {
     CredentialMissing,
     Normal,
     Direct,
-    WriteEvidence(WaitMode),
+    PendingAck,
+    StageAck,
     AckWithoutPending,
 }
 
@@ -169,7 +173,7 @@ impl Peer {
         self.worker.finish()
     }
 
-    pub fn metrics(&self, body: &'static str) -> MetricsPeer {
+    pub fn metrics(&self, body: &'static str, expected_recalls: usize) -> MetricsPeer {
         let recalls = Arc::clone(&self.recalls);
         MetricsPeer(Worker::start(move |listener, stop| {
             let mut scrapes = 0;
@@ -177,7 +181,7 @@ impl Peer {
             while let Some(mut stream) = accept_until(&listener, stop, deadline) {
                 scrapes += 1;
                 assert!(scrapes <= MAX_SCRAPES, "too many fixture scrapes");
-                serve_metrics(&mut stream, &recalls, body);
+                serve_metrics(&mut stream, &recalls, expected_recalls, body);
             }
             scrapes
         }))
@@ -309,7 +313,12 @@ fn accept_until(listener: &TcpListener, stop: &AtomicBool, deadline: Instant) ->
     }
 }
 
-fn serve_metrics(stream: &mut TcpStream, recalls: &AtomicUsize, body: &str) {
+fn serve_metrics(
+    stream: &mut TcpStream,
+    recalls: &AtomicUsize,
+    expected_recalls: usize,
+    body: &str,
+) {
     stream
         .set_nonblocking(false)
         .expect("use timed metrics reads");
@@ -327,8 +336,8 @@ fn serve_metrics(stream: &mut TcpStream, recalls: &AtomicUsize, body: &str) {
     assert!(request.starts_with(b"GET /custom-metrics HTTP/1.1\r\n"));
     assert_eq!(
         recalls.load(Ordering::Acquire),
-        2,
-        "metrics must follow both recalls"
+        expected_recalls,
+        "recall count at metrics scrape"
     );
     stream
         .set_write_timeout(Some(IO_TIMEOUT))
@@ -376,12 +385,16 @@ fn serve(
         .expect("bound peer writes");
     let mut expected_handshake = Some(Opcode::Hello);
     let mut refused = false;
-    const ALLOWED: [Opcode; 9] = [
+    let mut subscription = None;
+    const ALLOWED: [Opcode; 12] = [
         Opcode::Hello,
         Opcode::Auth,
         Opcode::Bye,
         Opcode::GetCapabilitiesReq,
         Opcode::SchemaGetReq,
+        Opcode::SpaceCreateReq,
+        Opcode::SubscribeReq,
+        Opcode::UnsubscribeReq,
         Opcode::EncodeReq,
         Opcode::RecallReq,
         Opcode::LlmCredentialGetReq,
@@ -405,31 +418,37 @@ fn serve(
         }
         assert!(!refused || opcode == Opcode::Bye, "request after refusal");
 
+        let body = match opcode {
+            Opcode::Hello | Opcode::Auth | Opcode::Bye => frame.payload.as_slice(),
+            _ => {
+                let (_, consumed) = from_cbor_prefix::<RequestEnvelope>(&frame.payload)
+                    .expect("decode fixture request envelope");
+                &frame.payload[consumed..]
+            }
+        };
         let identity = match opcode {
             _ if matches!(scenario, Scenario::Direct) => None,
-            Opcode::GetCapabilitiesReq => Some(delegation(
-                &frame,
-                permissions::ENCODE | permissions::RECALL,
-            )),
-            Opcode::SchemaGetReq | Opcode::RecallReq => {
-                Some(delegation(&frame, permissions::RECALL))
+            Opcode::GetCapabilitiesReq => {
+                Some(delegation(body, permissions::ENCODE | permissions::RECALL))
             }
-            Opcode::EncodeReq => Some(delegation(&frame, permissions::ENCODE)),
-            _ => None,
-        };
-        let expected_wait = match scenario {
-            Scenario::WriteEvidence(wait) => Some(wait),
-            Scenario::AckWithoutPending => Some(WaitMode::Ack),
-            _ => None,
-        };
-        let wait = match (opcode, expected_wait) {
-            (Opcode::EncodeReq, Some(expected)) => {
-                let (request, _): (EncodeRequest, _) =
-                    from_cbor_prefix(&frame.payload).expect("decode fixture ENCODE wait");
-                assert_eq!(request.wait, expected, "fixture ENCODE wait");
-                Some(request.wait)
+            Opcode::SchemaGetReq | Opcode::RecallReq | Opcode::SubscribeReq => {
+                Some(delegation(body, permissions::RECALL))
+            }
+            Opcode::SpaceCreateReq | Opcode::EncodeReq => {
+                Some(delegation(body, permissions::ENCODE))
             }
             _ => None,
+        };
+        let wait = if opcode == Opcode::EncodeReq {
+            let request: EncodeRequest = decode(body);
+            assert_eq!(request.wait, WaitMode::Ack);
+            let observed = events.lock().expect("recording peer events");
+            assert!(observed.iter().any(|event| {
+                event.opcode == Opcode::SpaceCreateReq && event.identity == identity
+            }));
+            Some(request.wait)
+        } else {
+            None
         };
         let reply = match opcode {
             Opcode::Hello => {
@@ -443,7 +462,7 @@ fn serve(
             }
             Opcode::Auth => {
                 expected_handshake = None;
-                let auth: AuthPayload = decode(&frame.payload);
+                let auth: AuthPayload = decode(body);
                 assert!(
                     matches!(auth.credentials, AuthCredentials::Token(token) if token.as_slice() == TOKEN.as_bytes()),
                     "peer expected the synthetic data token"
@@ -469,7 +488,7 @@ fn serve(
                 .to_vec(),
             ),
             Opcode::SchemaGetReq if matches!(scenario, Scenario::SchemaMissing) => {
-                let request: SchemaGetRequest = decode(&frame.payload);
+                let request: SchemaGetRequest = decode(body);
                 assert_eq!(request.namespace, "acme");
                 assert_eq!(request.version, 0, "request the active schema");
                 refusal(ErrorCodeWire::MemoryNotFound, ErrorCategoryWire::NotFound)
@@ -493,6 +512,40 @@ fn serve(
                     to_cbor_bytes(&response),
                 )
             }
+            Opcode::SubscribeReq if matches!(scenario, Scenario::StageAck) => {
+                assert!(subscription.replace(frame.stream_id).is_none());
+                (Opcode::SubscribeEvent, 0, Vec::new())
+            }
+            Opcode::UnsubscribeReq if matches!(scenario, Scenario::StageAck) => {
+                let request: UnsubscribeRequest = decode(body);
+                assert_eq!(subscription.take(), Some(request.target_stream_id));
+                let response = UnsubscribeResponse {
+                    target_stream_id: request.target_stream_id,
+                    final_lsn: 2,
+                };
+                (Opcode::UnsubscribeResp, FLAG_EOS, to_cbor_bytes(&response))
+            }
+            Opcode::SpaceCreateReq => {
+                let created = !events
+                    .lock()
+                    .expect("recording peer events")
+                    .iter()
+                    .any(|event| {
+                        event.opcode == Opcode::SpaceCreateReq && event.identity == identity
+                    });
+                let space = identity
+                    .as_ref()
+                    .map_or("direct", |scope| scope.space.as_str());
+                let response = SpaceCreateResponse {
+                    space: space.to_owned(),
+                    created,
+                    created_at_unix_nanos: 1,
+                    last_active_unix_nanos: 1,
+                    memory_count: 0,
+                    session_count: 0,
+                };
+                (Opcode::SpaceCreateResp, FLAG_EOS, to_cbor_bytes(&response))
+            }
             Opcode::EncodeReq if matches!(scenario, Scenario::CredentialMissing) => refusal(
                 ErrorCodeWire::LlmCredentialMissing,
                 ErrorCategoryWire::Conflict,
@@ -504,31 +557,16 @@ fn serve(
                     "../../../../brain-sdk/conformance/corpus/resp_encode.bin"
                 ));
                 response.pending_stages.clear();
-                match wait {
-                    Some(WaitMode::Ack) => {
-                        if matches!(scenario, Scenario::WriteEvidence(_)) {
-                            response.pending_stages.push(StageKind::Extractor);
-                        }
-                        response.trace = None;
-                    }
-                    Some(WaitMode::Derived) => {
-                        let traced: EncodeResponse = decode(include_bytes!(
-                            "../../../../brain-sdk/conformance/corpus/resp_encode_trace.bin"
-                        ));
-                        let mut trace = traced.trace.expect("fixture derived trace");
-                        trace
-                            .stages
-                            .retain(|stage| stage.status == EncodeTraceStageStatus::Ok);
-                        response.trace = Some(trace);
-                    }
-                    None => {}
+                if matches!(scenario, Scenario::PendingAck | Scenario::StageAck) {
+                    response.pending_stages.push(StageKind::Extractor);
                 }
+                response.trace = None;
                 response.has_active_schema = false;
                 (Opcode::EncodeResp, FLAG_EOS, to_cbor_bytes(&response))
             }
             Opcode::RecallReq
                 if matches!(scenario, Scenario::Normal | Scenario::Direct)
-                    || expected_wait.is_some() =>
+                    || matches!(scenario, Scenario::AckWithoutPending | Scenario::PendingAck) =>
             {
                 let empty = &include_bytes!(
                     "../../../../brain-sdk/conformance/corpus/frame_recall_eos.bin"
@@ -537,7 +575,7 @@ fn serve(
                     (scenario, timing),
                     (Scenario::Direct, RecallTiming::Gate { .. })
                 ) {
-                    let request: RecallRequest = decode(&frame.payload);
+                    let request: RecallRequest = decode(body);
                     if request.cue_text == Q1_ORACLE_CUE {
                         q1_oracle_reply(empty)
                     } else {
@@ -559,7 +597,7 @@ fn serve(
             wait,
         });
         if opcode == Opcode::RecallReq {
-            if !timing.before_reply(&frame.payload) {
+            if !timing.before_reply(body) {
                 return;
             }
             if !matches!(timing, RecallTiming::Immediate) {
@@ -567,10 +605,58 @@ fn serve(
             }
             recalls.fetch_add(1, Ordering::Release);
         }
-        let reply = Frame::new(reply.0.as_u16(), reply.1, frame.stream_id, reply.2);
+        let (response_opcode, flags, body) = reply;
+        let payload = match opcode {
+            Opcode::Hello | Opcode::Auth => body,
+            _ => {
+                let outcome = if response_opcode == Opcode::Error {
+                    let error: ErrorResponse = decode(&body);
+                    ReceiptOutcome::Refused {
+                        code: error.code as u16,
+                    }
+                } else {
+                    ReceiptOutcome::Ok
+                };
+                let mut payload =
+                    to_cbor_bytes(&response_envelope(opcode, frame.stream_id, outcome));
+                payload.extend(body);
+                payload
+            }
+        };
+        let reply = Frame::new(response_opcode.as_u16(), flags, frame.stream_id, payload);
         stream
             .write_all(&reply.encode().expect("encode fixture frame"))
             .expect("send fixture response");
+        if response_opcode == Opcode::EncodeResp && matches!(scenario, Scenario::StageAck) {
+            thread::sleep(Duration::from_millis(50));
+            let (_, body) =
+                ResponseEnvelope::decode_prefix(&reply.payload).expect("fixture response envelope");
+            let ack: EncodeResponse = decode(body);
+            let event = SubscriptionEvent {
+                event_type: EventType::StageCompleted,
+                memory_id: ack.memory_id,
+                session_id: 0,
+                text: String::new(),
+                kind: MemoryKindWire::Episodic,
+                salience: 0.0,
+                timestamp_unix_nanos: 0,
+                lsn: ack.lsn + 1,
+                graph_payload: None,
+                edge_payload: None,
+                stage_kind: Some(StageKind::Extractor),
+                stage_outcome: Some(StageOutcome::Ok),
+                stage_payload: None,
+            };
+            let frame = Frame::new(
+                Opcode::SubscribeEvent.as_u16(),
+                0,
+                subscription.expect("subscribe before encode"),
+                to_cbor_bytes(&event),
+            );
+            stream
+                .write_all(&frame.encode().expect("encode stage completion"))
+                .expect("send stage completion");
+        }
     }
     panic!("peer connection exceeded its frame budget");
 }
@@ -611,9 +697,9 @@ struct DelegatedRequest {
     act_as: ActAs,
 }
 
-fn delegation(frame: &Frame, grant: u32) -> ActAs {
+fn delegation(body: &[u8], grant: u32) -> ActAs {
     let (request, _): (DelegatedRequest, _) =
-        from_cbor_prefix(&frame.payload).expect("decode delegated fixture request");
+        from_cbor_prefix(body).expect("decode delegated fixture request");
     assert_eq!(request.act_as.namespace, "acme");
     assert_eq!(request.act_as.grant, grant);
     assert!(
@@ -621,6 +707,36 @@ fn delegation(frame: &Frame, grant: u32) -> ActAs {
         "missing delegated selector"
     );
     request.act_as
+}
+
+fn response_envelope(opcode: Opcode, stream_id: u32, outcome: ReceiptOutcome) -> ResponseEnvelope {
+    let server_request_id = ServerRequestId(u128::from(stream_id));
+    ResponseEnvelope {
+        server_request_id,
+        trace_id: None,
+        receipt: Receipt {
+            op: opcode.as_u16(),
+            namespace: None,
+            space: None,
+            server_request_id,
+            replayed: false,
+            stages_us: Default::default(),
+            total_us: 0,
+            memories_read: None,
+            memories_written: None,
+            rows_scanned: None,
+            bytes_read: None,
+            bytes_written: None,
+            provider_calls: None,
+            embed_tokens: None,
+            cache_hits: None,
+            cache_misses: None,
+            provider_usage: Vec::new(),
+            schema_version: None,
+            schema_decl: None,
+            outcome,
+        },
+    }
 }
 
 fn refusal(code: ErrorCodeWire, category: ErrorCategoryWire) -> (Opcode, u8, Vec<u8>) {

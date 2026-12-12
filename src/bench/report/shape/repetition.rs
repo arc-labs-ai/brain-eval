@@ -223,7 +223,7 @@ pub enum RepetitionBlockReason {
         /// Original ingest failure detail, when recorded.
         cause: Option<String>,
     },
-    /// Fresh memories lack successful HyPE derivation.
+    /// Fresh memories lack successful extraction.
     IncompleteDerivation {
         /// Memories with an explicitly failed derivation.
         failed: usize,
@@ -274,7 +274,7 @@ impl std::fmt::Display for RepetitionBlockReason {
                 Ok(())
             }
             Self::IncompleteDerivation { failed, unobserved, timed_out } => write!(f,
-                "incomplete HyPE derivation: {failed} failed, {unobserved} unobserved ({timed_out} live timeouts recorded separately)"),
+                "incomplete extraction: {failed} failed, {unobserved} unobserved ({timed_out} live timeouts recorded separately)"),
             Self::UnknownCompleteness => f.write_str("task completeness not proven"),
             Self::UnsettledDrain { verdict } => write!(f, "write path not settled: {}",
                 verdict.map_or("verdict not recorded", DrainVerdict::as_str)),

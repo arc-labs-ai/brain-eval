@@ -5,10 +5,10 @@
 //! is visible both from the subject (`list_relations_from`) and to the
 //! object (`list_relations_to`).
 
-use brain_db_sdk::new_id;
 use brain_db_sdk::wire::types::{
     EvidenceRefWire, RelationCreateRequest, RelationListFromRequest, RelationListToRequest,
 };
+use brain_db_sdk::CallOptions;
 
 use super::super::ScenarioOutcome;
 use super::make_person;
@@ -40,21 +40,24 @@ async fn run(server: &ServerHandle) -> Result<ScenarioOutcome, HarnessError> {
     // --- create the relation -----------------------------------------
     let created = h
         .client()
-        .create_relation(&RelationCreateRequest {
-            session_id: 0,
-            relation_type: RELATION_TYPE.to_string(),
-            from_entity,
-            to_entity,
-            properties_blob: Vec::new(),
-            evidence: EvidenceRefWire::Inline(Vec::new()),
-            extractor_id: 0,
-            confidence: 0.9,
-            valid_from_unix_nanos: now,
-            valid_to_unix_nanos: 0,
-            request_id: new_id(),
-            act_as: None,
-        })
-        .await?;
+        .create_relation(
+            &RelationCreateRequest {
+                session_id: 0,
+                relation_type: RELATION_TYPE.to_string(),
+                from_entity,
+                to_entity,
+                properties_blob: Vec::new(),
+                evidence: EvidenceRefWire::Inline(Vec::new()),
+                extractor_id: 0,
+                confidence: 0.9,
+                valid_from_unix_nanos: now,
+                valid_to_unix_nanos: 0,
+                act_as: None,
+            },
+            &CallOptions::default(),
+        )
+        .await?
+        .value;
     let relation_id = created.relation_id;
     if relation_id == [0u8; 16] {
         h.close().await?;
@@ -67,18 +70,22 @@ async fn run(server: &ServerHandle) -> Result<ScenarioOutcome, HarnessError> {
     // --- list FROM the subject (must include the relation) -----------
     let from_list = h
         .client()
-        .list_relations_from(&RelationListFromRequest {
-            from_entity,
-            relation_type_filter: String::new(),
-            time_range_start_unix_nanos: 0,
-            time_range_end_unix_nanos: 0,
-            include_superseded: false,
-            include_tombstoned: false,
-            limit: 1000,
-            cursor: Vec::new(),
-            act_as: None,
-        })
-        .await?;
+        .list_relations_from(
+            &RelationListFromRequest {
+                from_entity,
+                relation_type_filter: String::new(),
+                time_range_start_unix_nanos: 0,
+                time_range_end_unix_nanos: 0,
+                include_superseded: false,
+                include_tombstoned: false,
+                limit: 1000,
+                cursor: Vec::new(),
+                act_as: None,
+            },
+            &CallOptions::default(),
+        )
+        .await?
+        .value;
     let in_from = from_list.iter().any(|r| {
         r.relation_id == relation_id || (r.from_entity == from_entity && r.to_entity == to_entity)
     });
@@ -86,18 +93,22 @@ async fn run(server: &ServerHandle) -> Result<ScenarioOutcome, HarnessError> {
     // --- list TO the object (must include the relation) --------------
     let to_list = h
         .client()
-        .list_relations_to(&RelationListToRequest {
-            to_entity,
-            relation_type_filter: String::new(),
-            time_range_start_unix_nanos: 0,
-            time_range_end_unix_nanos: 0,
-            include_superseded: false,
-            include_tombstoned: false,
-            limit: 1000,
-            cursor: Vec::new(),
-            act_as: None,
-        })
-        .await?;
+        .list_relations_to(
+            &RelationListToRequest {
+                to_entity,
+                relation_type_filter: String::new(),
+                time_range_start_unix_nanos: 0,
+                time_range_end_unix_nanos: 0,
+                include_superseded: false,
+                include_tombstoned: false,
+                limit: 1000,
+                cursor: Vec::new(),
+                act_as: None,
+            },
+            &CallOptions::default(),
+        )
+        .await?
+        .value;
     let in_to = to_list.iter().any(|r| {
         r.relation_id == relation_id || (r.from_entity == from_entity && r.to_entity == to_entity)
     });

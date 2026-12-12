@@ -214,7 +214,7 @@ fn verdict_from_meta(meta: &BenchmarkMeta) -> String {
     }
     if meta.task_completeness.incomplete_derivation > 0 {
         verdict = format!(
-            "{}; not clean: {} fresh memor{} lack successful HyPE derivation",
+            "{}; not clean: {} fresh memor{} lack successful extraction",
             verdict,
             meta.task_completeness.incomplete_derivation,
             if meta.task_completeness.incomplete_derivation == 1 {

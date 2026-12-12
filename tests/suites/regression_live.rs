@@ -86,7 +86,7 @@ async fn recall_quality_no_regression() {
         // Mint a data-plane key through the booted server's admin plane.
         let token = server
             .key_minter()
-            .mint(brain_db_sdk::new_id())
+            .mint(*uuid::Uuid::new_v4().as_bytes())
             .await
             .expect("mint data-plane key");
         let mut config = ClientConfig::new(Auth::Token(token.into_bytes()));

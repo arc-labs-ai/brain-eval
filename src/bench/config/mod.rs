@@ -140,9 +140,10 @@ pub struct RunConfig {
     ///
     /// `BRAIN_EVAL_CONCURRENCY`.
     pub concurrency: usize,
-    /// ENCODE completion policy. `derived` waits for indexing before reads;
-    /// `ack` is the throughput-oriented opt-out.
+    /// ENCODE acknowledgement policy for the run.
     pub ingest_wait: IngestWaitMode,
+    /// Terminal question errors allowed before stopping a run early.
+    pub question_error_limit: Option<std::num::NonZeroUsize>,
     /// Number of repetitions the stability gate observes.
     /// `BRAIN_EVAL_REPETITIONS`.
     ///
@@ -270,6 +271,20 @@ impl DelegatedRunConfig {
         Self(config)
     }
 
+    /// Apply the resolved ENCODE wait policy.
+    #[must_use]
+    pub fn with_ingest_wait(mut self, wait: IngestWaitMode) -> Self {
+        self.0.ingest_wait = wait;
+        self
+    }
+
+    /// Set the maximum terminal question errors before the run stops.
+    #[must_use]
+    pub fn with_question_error_limit(mut self, limit: Option<std::num::NonZeroUsize>) -> Self {
+        self.0.question_error_limit = limit;
+        self
+    }
+
     /// Apply the resolved dataset selection.
     #[must_use]
     pub fn with_selection(
@@ -288,7 +303,6 @@ impl DelegatedRunConfig {
     }
 
     /// Apply resolved retrieval and execution options.
-    #[must_use]
     pub fn with_execution(
         mut self,
         top_k: u32,
@@ -428,6 +442,7 @@ impl RunConfig {
             verify_memory_list: false,
             concurrency: DEFAULT_CONCURRENCY,
             ingest_wait: IngestWaitMode::default(),
+            question_error_limit: None,
             repetitions: DEFAULT_REPETITIONS,
             stability_tolerance: DEFAULT_STABILITY_TOLERANCE,
             repeat_scope: RepeatScope::default(),
@@ -681,6 +696,7 @@ impl RunConfig {
             verify_memory_list,
             concurrency,
             ingest_wait,
+            question_error_limit: None,
             repetitions,
             stability_tolerance,
             repeat_scope,
@@ -950,7 +966,7 @@ mod tests {
         assert_eq!(read.read_only_spaces.as_deref(), Some(manifest));
         assert!(read.persist_spaces.is_none());
         assert_eq!(read.ingest_wait, super::IngestWaitMode::Ack);
-        assert_eq!(config.ingest_wait, super::IngestWaitMode::Derived);
+        assert_eq!(config.ingest_wait, super::IngestWaitMode::Ack);
         assert_eq!(replay.read_only_spaces.as_deref(), Some(manifest));
         assert!(replay.persist_spaces.is_none());
         assert_eq!(replay.ingest_wait, config.ingest_wait);

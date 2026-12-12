@@ -11,7 +11,8 @@ use std::str::FromStr;
 use std::sync::Arc;
 
 use brain_eval::bench::config::{
-    DelegatedRunConfig, DelegatedRunSettings, DelegatedRunSettingsError, RepeatScope,
+    DelegatedRunConfig, DelegatedRunSettings, DelegatedRunSettingsError, IngestWaitMode,
+    RepeatScope,
 };
 use brain_eval::bench::core::{benchmark::Benchmark, instance::QuestionType};
 use brain_eval::bench::report::CompetitorBaselines;
@@ -53,6 +54,8 @@ toml_fields!(
     metrics_url,
     require_namespace_schema,
     write_trace,
+    ingest_wait,
+    question_error_limit,
     stage_subscribe,
     dataset,
     datasets_dir,
@@ -548,6 +551,8 @@ impl ResolvedRunPlan {
             "metrics_url": self.metrics_url.as_ref().map(Url::as_str),
             "require_namespace_schema": self.require_namespace_schema,
             "write_trace": self.write_trace(),
+            "ingest_wait": config.ingest_wait.id(),
+            "question_error_limit": config.question_error_limit,
             "stage_subscribe": self.stage_subscribe(),
             "dataset": self.dataset,
             "datasets_dir": config.datasets_dir_override(),
@@ -659,6 +664,10 @@ fn resolve_with(
         .map(parse_metrics_url)
         .transpose()?;
     let require_namespace_schema = inputs.field("require_namespace_schema")?.unwrap_or(false);
+    let ingest_wait = match inputs.text("ingest_wait")?.as_deref().map(str::trim) {
+        None | Some("ack") => IngestWaitMode::Ack,
+        Some(_) => return Err(invalid("ingest_wait", "requires ack for exact spaces")),
+    };
     let write_trace = inputs.field("write_trace")?.unwrap_or(true);
     let stage_subscribe = inputs.field("stage_subscribe")?.unwrap_or(true);
 
@@ -729,6 +738,8 @@ fn resolve_with(
     .map_err(settings_error)?;
     let retrieval_only = inputs.field("retrieval_only")?.unwrap_or(false);
     let runner_config = DelegatedRunConfig::new(endpoint, namespace, settings)
+        .with_ingest_wait(ingest_wait)
+        .with_question_error_limit(inputs.field("question_error_limit")?)
         .with_selection(
             only_conversation,
             question_ids,
@@ -1113,6 +1124,26 @@ stability_tolerance = 0.25
             assert_eq!(safe["write_trace"].as_bool(), Some(expected.0));
             assert_eq!(safe["stage_subscribe"].as_bool(), Some(expected.1));
         }
+    }
+
+    #[test]
+    fn delegated_ingest_wait_config_reaches_runner_with_write_trace_enabled() {
+        let plan = resolve_case(
+            &[],
+            "ingest_wait = 'derived'",
+            &[("BRAIN_EVAL_INGEST_WAIT", "ack")],
+        )
+        .unwrap();
+        assert!(plan.write_trace());
+        assert_eq!(
+            plan.runner_config().as_run_config().ingest_wait,
+            IngestWaitMode::Ack
+        );
+        assert_eq!(plan.safe_projection()["ingest_wait"], "ack");
+        let error = resolve_case(&[], "", &[("BRAIN_EVAL_INGEST_WAIT", "derived")])
+            .err()
+            .unwrap();
+        assert_eq!(error, "ingest_wait requires ack for exact spaces");
     }
 
     #[test]

@@ -89,7 +89,7 @@ pub fn comparability_block(f: &mut File, report: &BenchmarkReport) -> std::io::R
         writeln!(f, "PUBLICATION  : {message}")?;
     }
     if report.meta.task_completeness.incomplete_derivation > 0 {
-        writeln!(f, "INCOMPLETE   : {} fresh memor{} lack successful HyPE derivation (failed {} never observed {}); this run is not clean",
+        writeln!(f, "INCOMPLETE   : {} fresh memor{} lack successful extraction (failed {} never observed {}); this run is not clean",
             report.meta.task_completeness.incomplete_derivation,
             if report.meta.task_completeness.incomplete_derivation == 1 { "y" } else { "ies" },
             report.meta.task_completeness.incomplete_derivation_failed,

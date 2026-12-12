@@ -244,29 +244,23 @@ impl IncompleteDerivationCounts {
     }
 
     fn observe(&mut self, lifecycle: &MemoryLifecycle) {
-        let completion_timed_out = lifecycle.observed_completions.iter().any(|completion| {
-            completion.stage_kind == StageKind::Hype
-                && format!("{:?}", completion.outcome).eq_ignore_ascii_case("timeout")
-        });
         let failed = lifecycle.observed_completions.iter().any(|completion| {
-            completion.stage_kind == StageKind::Hype
-                && completion.outcome != StageOutcome::Ok
-                && !format!("{:?}", completion.outcome).eq_ignore_ascii_case("timeout")
+            completion.stage_kind == StageKind::Extractor
+                && completion.outcome == StageOutcome::Failed
         }) || lifecycle
             .stages
             .iter()
-            .any(|stage| stage.name.eq_ignore_ascii_case("hype") && stage.status == "failed");
+            .any(|stage| stage.name.eq_ignore_ascii_case("extractor") && stage.status == "failed");
         let timed_out = lifecycle
             .stages
             .iter()
-            .any(|stage| stage.name.eq_ignore_ascii_case("hype") && stage.status == "timeout")
-            || completion_timed_out;
+            .any(|stage| stage.name.eq_ignore_ascii_case("extractor") && stage.status == "timeout");
         let unobserved = lifecycle.pending_stages.iter().any(|stage| {
-            *stage == StageKind::Hype
+            *stage == StageKind::Extractor
                 && !lifecycle
                     .observed_completions
                     .iter()
-                    .any(|completion| completion.stage_kind == StageKind::Hype)
+                    .any(|completion| completion.stage_kind == StageKind::Extractor)
         });
         if failed {
             self.failed += 1;
@@ -301,7 +295,7 @@ mod incomplete_derivation_tests {
     use brain_db_sdk::wire::types::StageKind;
 
     #[test]
-    fn pending_unobserved_hype_is_incomplete_and_distinguished() {
+    fn pending_unobserved_extractor_is_incomplete_and_distinguished() {
         let conversations = [ConversationWrite {
             conversation_id: "conversation".to_owned(),
             space_id: "space".to_owned(),
@@ -319,7 +313,7 @@ mod incomplete_derivation_tests {
                 text_sha256: String::new(),
                 issued_at_unix_nanos: 0,
                 returned_at_unix_nanos: 0,
-                pending_stages: vec![StageKind::Hype],
+                pending_stages: vec![StageKind::Extractor],
                 observed_completions: Vec::new(),
                 fully_written_at_unix_nanos: None,
                 synchronous_latency_us: 0,
@@ -344,7 +338,7 @@ mod incomplete_derivation_tests {
     }
 
     #[test]
-    fn timeout_only_hype_is_reported_without_blocking_publication() {
+    fn timeout_only_extractor_is_reported_without_blocking_publication() {
         let conversations = [ConversationWrite {
             conversation_id: "conversation".to_owned(),
             space_id: "space".to_owned(),
@@ -370,7 +364,7 @@ mod incomplete_derivation_tests {
                 estimated_async_started_at_unix_nanos: 0,
                 total_latency_us: None,
                 stages: vec![super::MemoryLifecycleStage {
-                    name: "hype".to_owned(),
+                    name: "extractor".to_owned(),
                     status: "timeout".to_owned(),
                     latency_us: 0,
                 }],
@@ -394,7 +388,7 @@ mod incomplete_derivation_tests {
                 issued_at_unix_nanos: 0,
                 returned_at_unix_nanos: 0,
                 pending_stages: if pending {
-                    vec![StageKind::Hype]
+                    vec![StageKind::Extractor]
                 } else {
                     Vec::new()
                 },
@@ -406,7 +400,7 @@ mod incomplete_derivation_tests {
                 total_latency_us: None,
                 stages: status
                     .map(|status| super::MemoryLifecycleStage {
-                        name: "hype".into(),
+                        name: "extractor".into(),
                         status: status.into(),
                         latency_us: 0,
                     })

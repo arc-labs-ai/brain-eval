@@ -12,6 +12,7 @@
 //! Targets exercised: `memory_hnsw`, `entity_hnsw`, `hype_hnsw`,
 //! `statement_question_hnsw`, and the `rebuild-ann` alias.
 
+use brain_db_sdk::CallOptions;
 use brain_db_sdk::EncodeBuilder;
 
 use super::support::snippet;
@@ -77,7 +78,10 @@ async fn run(server: &ServerHandle) -> Result<ScenarioOutcome, RebuildScenarioEr
         // which would make the pre-rebuild baseline flaky (and misattribute a
         // race as a rebuild failure).
         h.client()
-            .encode(&EncodeBuilder::new(s.as_str()).wait_derived().build())
+            .encode(
+                &EncodeBuilder::new(s.as_str()).wait_derived().build(),
+                &CallOptions::default(),
+            )
             .await?;
     }
 

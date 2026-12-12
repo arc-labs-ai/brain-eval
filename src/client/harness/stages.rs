@@ -231,8 +231,30 @@ pub async fn drain_stage_events_until_settled(
     subscription: &mut Option<brain_db_sdk::Subscription<BrainStream>>,
     lifecycles: &mut [MemoryWriteLifecycle],
     incomplete: &mut bool,
+    deadline: tokio::time::Instant,
 ) {
-    const COMPLETION_WAIT: Duration = Duration::from_secs(30);
+    if let Some(receiver) = subscription.as_mut() {
+        if wait_for_declared_stages(
+            async || receiver.next().await,
+            lifecycles,
+            incomplete,
+            deadline,
+        )
+        .await
+        {
+            *subscription = None;
+        }
+    } else if pending_in_flight(lifecycles) > 0 {
+        *incomplete = true;
+    }
+}
+
+async fn wait_for_declared_stages(
+    mut next_event: impl AsyncFnMut() -> Option<brain_db_sdk::Result<SubscriptionEvent>>,
+    lifecycles: &mut [MemoryWriteLifecycle],
+    incomplete: &mut bool,
+    deadline: tokio::time::Instant,
+) -> bool {
     let mut progress = StageProgress::new();
     let outstanding_at_entry = pending_in_flight(lifecycles);
     if outstanding_at_entry > 0 {
@@ -242,15 +264,16 @@ pub async fn drain_stage_events_until_settled(
             "waiting for declared stage completions"
         );
     }
-    while pending_in_flight(lifecycles) > 0 && subscription.is_some() {
-        let next = {
-            let Some(subscription_ref) = subscription.as_mut() else {
-                break;
-            };
-            tokio::time::timeout(COMPLETION_WAIT, subscription_ref.next()).await
+    let timer = tokio::time::sleep_until(deadline);
+    tokio::pin!(timer);
+    while pending_in_flight(lifecycles) > 0 {
+        let next = tokio::select! {
+            biased;
+            () = &mut timer => None,
+            event = next_event() => Some(event),
         };
         match next {
-            Ok(Some(Ok(event))) => {
+            Some(Some(Ok(event))) => {
                 if event.event_type == EventType::StageCompleted
                     && record_stage_event(lifecycles, &event)
                     && progress.line_due()
@@ -264,12 +287,12 @@ pub async fn drain_stage_events_until_settled(
                     );
                 }
             }
-            Ok(Some(Err(error))) => {
+            Some(Some(Err(error))) => {
                 tracing::warn!(%error, "stage completion subscription dropped");
                 *incomplete = true;
-                *subscription = None;
+                return true;
             }
-            Ok(None) => {
+            Some(None) => {
                 tracing::warn!(
                     completions = progress.observed,
                     writes_outstanding = pending_in_flight(lifecycles),
@@ -277,14 +300,13 @@ pub async fn drain_stage_events_until_settled(
                     "stage completion stream closed with declared stages outstanding"
                 );
                 *incomplete = true;
-                *subscription = None;
+                return true;
             }
-            Err(_) => {
+            None => {
                 tracing::warn!(
                     completions = progress.observed,
                     writes_outstanding = pending_in_flight(lifecycles),
-                    waited_secs = COMPLETION_WAIT.as_secs(),
-                    "no stage completion arrived within the wait; declared stages outstanding"
+                    "stage completion deadline reached with declared stages outstanding"
                 );
                 *incomplete = true;
                 break;
@@ -301,6 +323,7 @@ pub async fn drain_stage_events_until_settled(
             "every declared stage reported a completion"
         );
     }
+    false
 }
 
 /// Completions between progress lines. Matches the encode loop's cadence,
@@ -386,6 +409,7 @@ mod tests {
     use brain_db_sdk::wire::types::{
         EventType, MemoryKindWire, StageKind, StageOutcome, SubscriptionEvent, WireMemoryId,
     };
+    use std::time::Duration;
 
     fn lifecycle(
         memory_id: WireMemoryId,
@@ -425,6 +449,67 @@ mod tests {
             stage_outcome: Some(StageOutcome::Ok),
             stage_payload: None,
         }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn ack_stage_wait_records_completion_before_returning() {
+        let mut writes = [lifecycle(1, 1, vec![StageKind::Extractor])];
+        let mut incomplete = false;
+        let mut events = [
+            Ok(stage_completed(2, 2, StageKind::Extractor)),
+            Ok(stage_completed(1, 3, StageKind::Extractor)),
+        ]
+        .into_iter();
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(1);
+        let disconnected = super::wait_for_declared_stages(
+            async || events.next(),
+            &mut writes,
+            &mut incomplete,
+            deadline,
+        )
+        .await;
+        assert!(!disconnected);
+        assert!(!incomplete);
+        assert_eq!(writes[0].unobserved_pending_stage_count(), 0);
+        assert_eq!(writes[0].observed_completions.len(), 1);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn ack_stage_wait_enforces_deadline_despite_unrelated_events() {
+        let mut writes = [lifecycle(1, 1, vec![StageKind::Extractor])];
+        let mut incomplete = false;
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(1);
+        let disconnected = super::wait_for_declared_stages(
+            async || {
+                tokio::time::sleep(Duration::from_millis(100)).await;
+                Some(Ok(stage_completed(2, 2, StageKind::Extractor)))
+            },
+            &mut writes,
+            &mut incomplete,
+            deadline,
+        )
+        .await;
+        assert_eq!(tokio::time::Instant::now(), deadline);
+        assert!(!disconnected);
+        assert!(incomplete);
+        assert!(writes[0].has_unobserved_pending_stage());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn ack_stage_wait_retains_pending_work_on_stream_failure() {
+        let mut writes = [lifecycle(1, 1, vec![StageKind::Extractor])];
+        let mut incomplete = false;
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(1);
+        let disconnected = super::wait_for_declared_stages(
+            async || Some(Err(brain_db_sdk::BrainError::Protocol("fixture".into()))),
+            &mut writes,
+            &mut incomplete,
+            deadline,
+        )
+        .await;
+        assert!(disconnected);
+        assert!(incomplete);
+        assert!(writes[0].has_unobserved_pending_stage());
     }
 
     /// An event names the memory whose stage finished. A completion for any
@@ -480,7 +565,7 @@ mod tests {
     fn replay_anchors_to_the_oldest_unresolved_encode_and_counts_each_stage_once() {
         let mut lifecycles = [
             lifecycle(0xc3, 40, vec![StageKind::Extractor]),
-            lifecycle(0xb2, 12, vec![StageKind::Extractor, StageKind::Hype]),
+            lifecycle(0xb2, 12, vec![StageKind::Extractor, StageKind::AutoEdge]),
             lifecycle(0xa1, 2, vec![StageKind::Extractor]),
             lifecycle(0xb2, 0, Vec::new()),
         ];
@@ -499,7 +584,7 @@ mod tests {
         assert!(lifecycles[1].has_unobserved_pending_stage());
         assert!(record_stage_event(
             &mut lifecycles,
-            &stage_completed(0xb2, 28, StageKind::Hype)
+            &stage_completed(0xb2, 28, StageKind::AutoEdge)
         ));
         assert_eq!(lifecycles[1].observed_completions.len(), 2);
         assert_eq!(

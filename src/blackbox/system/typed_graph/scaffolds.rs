@@ -41,12 +41,12 @@
 //!   cache/budget/queue metrics need a metrics scrape; the graph output is
 //!   observed for presence and schema-shape, not gated.
 
-use brain_db_sdk::new_id;
 use brain_db_sdk::wire::types::{
     EntityResolveRequest, EvidenceRefWire, SchemaScope, SchemaUploadRequest,
     StatementCreateRequest, StatementGetRequest, StatementKindWire, StatementListRequest,
     StatementObjectWire, StatementValueWire,
 };
+use brain_db_sdk::CallOptions;
 use brain_db_sdk::{EncodeBuilder, RecallBuilder};
 
 use super::super::ScenarioOutcome;
@@ -85,7 +85,7 @@ pub async fn schema_transition(server: &ServerHandle) -> ScenarioOutcome {
 }
 
 async fn run_schema_transition(server: &ServerHandle) -> Result<ScenarioOutcome, HarnessError> {
-    let space_id = new_id();
+    let space_id = *uuid::Uuid::new_v4().as_bytes();
     let ns = format!("e2t_{}", &hex16(space_id)[..12]);
     let h = server.connect_in_namespace(space_id, ns.clone()).await?;
 
@@ -107,15 +107,18 @@ async fn run_schema_transition(server: &ServerHandle) -> Result<ScenarioOutcome,
     );
     let anchor_up = h
         .client()
-        .upload_schema(&SchemaUploadRequest {
-            scope: SchemaScope::Namespace,
-            schema_document: anchor_doc,
-            dry_run: false,
-            allow_breaking: false,
-            request_id: new_id(),
-            act_as: None,
-        })
-        .await?;
+        .upload_schema(
+            &SchemaUploadRequest {
+                scope: SchemaScope::Namespace,
+                schema_document: anchor_doc,
+                dry_run: false,
+                allow_breaking: false,
+                act_as: None,
+            },
+            &CallOptions::default(),
+        )
+        .await?
+        .value;
     if !anchor_up.validation_errors.is_empty() {
         h.close().await?;
         return Ok(ScenarioOutcome::fail(
@@ -140,12 +143,14 @@ async fn run_schema_transition(server: &ServerHandle) -> Result<ScenarioOutcome,
         valid_to_unix_nanos: 0,
         event_at_unix_nanos: 0,
         schema_version: 0,
-        request_id: new_id(),
         act_as: None,
     };
 
     // Namespace is now strict but `temperament` is undeclared → must be rejected.
-    let before = h.client().create_statement(&make_req("calm")).await;
+    let before = h
+        .client()
+        .create_statement(&make_req("calm"), &CallOptions::default())
+        .await;
     let rejected_detail = match &before {
         Ok(_) => {
             h.close().await?;
@@ -172,15 +177,18 @@ async fn run_schema_transition(server: &ServerHandle) -> Result<ScenarioOutcome,
     );
     let up = h
         .client()
-        .upload_schema(&SchemaUploadRequest {
-            scope: SchemaScope::Namespace,
-            schema_document: doc,
-            dry_run: false,
-            allow_breaking: false,
-            request_id: new_id(),
-            act_as: None,
-        })
-        .await?;
+        .upload_schema(
+            &SchemaUploadRequest {
+                scope: SchemaScope::Namespace,
+                schema_document: doc,
+                dry_run: false,
+                allow_breaking: false,
+                act_as: None,
+            },
+            &CallOptions::default(),
+        )
+        .await?
+        .value;
     if !up.validation_errors.is_empty() {
         h.close().await?;
         return Ok(ScenarioOutcome::fail(
@@ -192,7 +200,10 @@ async fn run_schema_transition(server: &ServerHandle) -> Result<ScenarioOutcome,
         ));
     }
 
-    let after = h.client().create_statement(&make_req("calm")).await;
+    let after = h
+        .client()
+        .create_statement(&make_req("calm"), &CallOptions::default())
+        .await;
     h.close().await?;
     match after {
         Ok(_) => Ok(ScenarioOutcome::advisory(
@@ -225,7 +236,7 @@ pub async fn statement_contradiction(server: &ServerHandle) -> ScenarioOutcome {
 }
 
 async fn run_contradiction(server: &ServerHandle) -> Result<ScenarioOutcome, HarnessError> {
-    let space_id = new_id();
+    let space_id = *uuid::Uuid::new_v4().as_bytes();
     let ns = format!("e2c_{}", &hex16(space_id)[..12]);
     let h = server.connect_in_namespace(space_id, ns.clone()).await?;
 
@@ -240,15 +251,18 @@ async fn run_contradiction(server: &ServerHandle) -> Result<ScenarioOutcome, Har
     );
     let up = h
         .client()
-        .upload_schema(&SchemaUploadRequest {
-            scope: SchemaScope::Namespace,
-            schema_document: doc,
-            dry_run: false,
-            allow_breaking: false,
-            request_id: new_id(),
-            act_as: None,
-        })
-        .await?;
+        .upload_schema(
+            &SchemaUploadRequest {
+                scope: SchemaScope::Namespace,
+                schema_document: doc,
+                dry_run: false,
+                allow_breaking: false,
+                act_as: None,
+            },
+            &CallOptions::default(),
+        )
+        .await?
+        .value;
     if !up.validation_errors.is_empty() {
         h.close().await?;
         return Ok(ScenarioOutcome::fail(
@@ -273,38 +287,43 @@ async fn run_contradiction(server: &ServerHandle) -> Result<ScenarioOutcome, Har
         valid_to_unix_nanos: 0,
         event_at_unix_nanos: 0,
         schema_version: 0,
-        request_id: new_id(),
         act_as: None,
     };
 
     let a = h
         .client()
-        .create_statement(&mk("Paris", now))
+        .create_statement(&mk("Paris", now), &CallOptions::default())
         .await?
+        .value
         .statement_id;
     let b = h
         .client()
-        .create_statement(&mk("Tokyo", now + 1))
+        .create_statement(&mk("Tokyo", now + 1), &CallOptions::default())
         .await?
+        .value
         .statement_id;
 
     // Safe invariant: both contradictory facts are stored losslessly.
     let listed = h
         .client()
-        .list_statements(&StatementListRequest {
-            subject,
-            predicate: predicate.clone(),
-            kind: 0,
-            min_confidence: 0.0,
-            time_range_start_unix_nanos: 0,
-            time_range_end_unix_nanos: 0,
-            only_current: false,
-            include_tombstoned: true,
-            limit: 1000,
-            cursor: Vec::new(),
-            act_as: None,
-        })
-        .await?;
+        .list_statements(
+            &StatementListRequest {
+                subject,
+                predicate: predicate.clone(),
+                kind: 0,
+                min_confidence: 0.0,
+                time_range_start_unix_nanos: 0,
+                time_range_end_unix_nanos: 0,
+                only_current: false,
+                include_tombstoned: true,
+                limit: 1000,
+                cursor: Vec::new(),
+                act_as: None,
+            },
+            &CallOptions::default(),
+        )
+        .await?
+        .value;
     let has_a = listed.iter().any(|s| s.statement_id == a);
     let has_b = listed.iter().any(|s| s.statement_id == b);
     // Observe whether either was auto-superseded (a possible detection signal).
@@ -358,15 +377,18 @@ async fn run_fuzzy(server: &ServerHandle) -> Result<ScenarioOutcome, HarnessErro
     let typo = format!("Ada Lovelce {suffix}");
     let res = h
         .client()
-        .resolve_entity(&EntityResolveRequest {
-            candidate_name: typo.clone(),
-            resolution_context: String::new(),
-            entity_type_hint: PERSON_TYPE_ID,
-            allow_create: false,
-            request_id: new_id(),
-            act_as: None,
-        })
-        .await?; // safe invariant: the call returns a well-formed response
+        .resolve_entity(
+            &EntityResolveRequest {
+                candidate_name: typo.clone(),
+                resolution_context: String::new(),
+                entity_type_hint: PERSON_TYPE_ID,
+                allow_create: false,
+                act_as: None,
+            },
+            &CallOptions::default(),
+        )
+        .await?
+        .value; // safe invariant: the call returns a well-formed response
 
     h.close().await?;
 
@@ -404,33 +426,42 @@ async fn run_conf(server: &ServerHandle) -> Result<ScenarioOutcome, HarnessError
     const SENT: f32 = 0.9;
     let stmt_id = h
         .client()
-        .create_statement(&StatementCreateRequest {
-            session_id: 0,
-            kind: StatementKindWire::Preference,
-            subject,
-            predicate: "brain:behavior_tone".to_string(),
-            object: StatementObjectWire::Value(StatementValueWire::Text(format!("dry {suffix}"))),
-            confidence: SENT,
-            evidence: EvidenceRefWire::Inline(Vec::new()),
-            extractor_id: 0,
-            valid_from_unix_nanos: now,
-            valid_to_unix_nanos: 0,
-            event_at_unix_nanos: 0,
-            schema_version: 0,
-            request_id: new_id(),
-            act_as: None,
-        })
+        .create_statement(
+            &StatementCreateRequest {
+                session_id: 0,
+                kind: StatementKindWire::Preference,
+                subject,
+                predicate: "brain:behavior_tone".to_string(),
+                object: StatementObjectWire::Value(StatementValueWire::Text(format!(
+                    "dry {suffix}"
+                ))),
+                confidence: SENT,
+                evidence: EvidenceRefWire::Inline(Vec::new()),
+                extractor_id: 0,
+                valid_from_unix_nanos: now,
+                valid_to_unix_nanos: 0,
+                event_at_unix_nanos: 0,
+                schema_version: 0,
+                act_as: None,
+            },
+            &CallOptions::default(),
+        )
         .await?
+        .value
         .statement_id;
 
     let got = h
         .client()
-        .get_statement(&StatementGetRequest {
-            statement_id: stmt_id,
-            follow_supersession: false,
-            act_as: None,
-        })
-        .await?;
+        .get_statement(
+            &StatementGetRequest {
+                statement_id: stmt_id,
+                follow_supersession: false,
+                act_as: None,
+            },
+            &CallOptions::default(),
+        )
+        .await?
+        .value;
     let s = got.statement;
 
     h.close().await?;
@@ -476,7 +507,10 @@ async fn run_extract(server: &ServerHandle) -> Result<ScenarioOutcome, HarnessEr
 
     // wait_derived so async extraction has completed by the time we read back.
     h.client()
-        .encode(&EncodeBuilder::new(text.as_str()).wait_derived().build())
+        .encode(
+            &EncodeBuilder::new(text.as_str()).wait_derived().build(),
+            &CallOptions::default(),
+        )
         .await?;
 
     // Observe graph enrichment on the recalled memory.
@@ -488,8 +522,10 @@ async fn run_extract(server: &ServerHandle) -> Result<ScenarioOutcome, HarnessEr
                 .include_text(true)
                 .include_graph(true)
                 .build(),
+            &CallOptions::default(),
         )
-        .await?;
+        .await?
+        .value;
     let mem_count: usize = frames.iter().map(|f| f.memories.len()).sum();
     let graph_enriched = frames
         .iter()
@@ -544,7 +580,10 @@ async fn run_guard(server: &ServerHandle) -> Result<ScenarioOutcome, HarnessErro
     );
 
     h.client()
-        .encode(&EncodeBuilder::new(text.as_str()).wait_derived().build())
+        .encode(
+            &EncodeBuilder::new(text.as_str()).wait_derived().build(),
+            &CallOptions::default(),
+        )
         .await?;
 
     // Safe invariant: the pipeline survived and stays responsive to a follow-up

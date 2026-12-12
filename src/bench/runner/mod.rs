@@ -28,6 +28,7 @@ mod read;
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -620,7 +621,10 @@ impl EvalRunner {
                 "prepared dataset does not match the requested benchmark and selection".into(),
             ));
         }
-        let ingest_wait = self.resolve_ingest_wait();
+        let ingest_wait = self.config.ingest_wait;
+        if ingest_wait != IngestWaitMode::Ack && self.config.read_only_spaces.is_none() {
+            return Err(EvalError::Harness(HarnessError::UnsupportedIngestWait));
+        }
         if self.config.repetitions <= 1 {
             let (report, run_report) = self
                 .run_once(benchmark, dataset, ingest_wait, 1, self.config.repetitions)
@@ -726,23 +730,6 @@ impl EvalRunner {
         publish_reports(&self.config, report, run_report).await
     }
 
-    fn resolve_ingest_wait(&self) -> IngestWaitMode {
-        let RunAccess::Delegated { service, .. } = &self.access else {
-            return self.config.ingest_wait;
-        };
-        if self.config.read_only_spaces.is_some() {
-            return self.config.ingest_wait;
-        }
-        let configured_wait = match self.config.ingest_wait {
-            IngestWaitMode::Derived => WaitMode::Derived,
-            IngestWaitMode::Ack => WaitMode::Ack,
-        };
-        match service.effective_encode_wait(configured_wait) {
-            WaitMode::Derived => IngestWaitMode::Derived,
-            WaitMode::Ack => IngestWaitMode::Ack,
-        }
-    }
-
     async fn run_once(
         &self,
         benchmark: &dyn Benchmark,
@@ -754,11 +741,12 @@ impl EvalRunner {
         let scoring = self.scoring()?;
         let instances = dataset.instances();
         let groups = &dataset.selected.groups;
-        let concurrency = dataset.concurrency(self.config.concurrency);
-        let encode_wait = match ingest_wait {
-            IngestWaitMode::Derived => WaitMode::Derived,
-            IngestWaitMode::Ack => WaitMode::Ack,
+        let concurrency = if self.config.question_error_limit.is_some() {
+            1
+        } else {
+            dataset.concurrency(self.config.concurrency)
         };
+        let encode_wait = WaitMode::Ack;
 
         let meta = scoring.benchmark_meta(
             benchmark.id(),
@@ -945,7 +933,7 @@ impl EvalRunner {
         let mut planned = Vec::with_capacity(groups.len());
         match &self.access {
             RunAccess::Delegated { service, .. } => {
-                let corpus_id = uuid::Uuid::from_bytes(brain_db_sdk::new_id());
+                let corpus_id = uuid::Uuid::new_v4();
                 for (ordinal, (conv_key, idxs)) in groups.iter().enumerate() {
                     let selector = if let Some(manifest) = &read_only {
                         manifest
@@ -976,7 +964,7 @@ impl EvalRunner {
             }
             RunAccess::Direct => {
                 let minter = self.config.key_minter();
-                if let Err(e) = minter.mint(brain_db_sdk::new_id()).await {
+                if let Err(e) = minter.mint(*uuid::Uuid::new_v4().as_bytes()).await {
                     return Err(EvalError::Pipeline(format!(
                         "preflight: cannot mint data-plane keys via the admin plane — {e}. \
                          The docker-boot harness sets the admin secret automatically; for an \
@@ -988,7 +976,7 @@ impl EvalRunner {
                 for (conv_key, idxs) in groups {
                     let space = match &read_only {
                         Some(manifest) => manifest.space_for(conv_key),
-                        None => Some(brain_db_sdk::new_id()),
+                        None => Some(*uuid::Uuid::new_v4().as_bytes()),
                     };
                     let access = match space {
                         Some(space_id) => {
@@ -1055,6 +1043,19 @@ impl EvalRunner {
         }
 
         let progress_ref = &progress;
+        let question_errors = AtomicUsize::new(0);
+        let record_question_error = |record: &QuestionRecord| -> Result<(), EvalError> {
+            if let Some(limit) = self.config.question_error_limit {
+                if (record.result.ingestion_failed || record.result.retrieval_failed)
+                    && question_errors.fetch_add(1, Ordering::Relaxed) + 1 >= limit.get()
+                {
+                    return Err(EvalError::Pipeline(format!(
+                        "stopped after {limit} question errors; see the live progress and logs"
+                    )));
+                }
+            }
+            Ok(())
+        };
         let ingest_conversation = |Planned {
                                        conv_key,
                                        idxs,
@@ -1081,7 +1082,12 @@ impl EvalRunner {
                         )
                     }
                     Ok(harness) => {
-                        let cw = if is_read_only {
+                        let creation = if is_read_only {
+                            Ok(false)
+                        } else {
+                            harness.create_space().await
+                        };
+                        let cw = if is_read_only || creation.is_err() {
                             ConvWrite::skipped()
                         } else {
                             let ingest =
@@ -1104,7 +1110,13 @@ impl EvalRunner {
                             }
                             warn!(%error, "harness close failed");
                         }
-                        (Some(access), cw, None, server_version)
+                        match creation {
+                            Ok(_) => (Some(access), cw, None, server_version),
+                            Err(error) => {
+                                warn!(conversation = %conv_key, %error, "space creation failed");
+                                (None, cw, Some(error.to_string()), server_version)
+                            }
+                        }
                     }
                 },
             };
@@ -1117,7 +1129,9 @@ impl EvalRunner {
                         reason.to_owned(),
                         true,
                     ));
-                    records.push(progress_ref.finish(idx, record).await);
+                    let record = progress_ref.finish(idx, record).await;
+                    record_question_error(&record)?;
+                    records.push(record);
                 }
                 records
             } else {
@@ -1299,6 +1313,7 @@ impl EvalRunner {
                             );
                             progress_ref.advance(&[idx], ProgressState::Reading).await;
                             let record = progress_ref.finish(idx, failed_record(r)).await;
+                            record_question_error(&record)?;
                             out.skipped_records.push((idx, record));
                         }
                         return Ok(out);
@@ -1310,6 +1325,17 @@ impl EvalRunner {
                     verify_memory_list(&harness, conv_key, cw.stored()).await;
                 }
 
+                let stages_pending = cw
+                    .memory_lifecycles()
+                    .iter()
+                    .any(MemoryWriteLifecycle::has_unobserved_pending_stage);
+                let stage_failed = cw.memory_lifecycles().iter().any(|write| {
+                    write.observed_completions.iter().any(|stage| {
+                        write.pending_stages.contains(&stage.stage_kind)
+                            && stage.outcome == brain_db_sdk::wire::types::StageOutcome::Failed
+                    })
+                });
+
                 // ---- per-question retrieval + judging ----
                 // `--verify-memory-list` is a list-only diagnostic: it
                 // proves the tenant timeline is enumerable and skips the
@@ -1317,6 +1343,25 @@ impl EvalRunner {
                 if !self.config.verify_memory_list {
                     for &idx in idxs {
                         progress_ref.advance(&[idx], ProgressState::Reading).await;
+                        if cw.ingest_failed() || stages_pending || stage_failed {
+                            let reason = if cw.ingest_failed() {
+                                "conversation ingest failed"
+                            } else if stages_pending {
+                                "ingest ended with declared stages outstanding"
+                            } else {
+                                "a declared ingest stage failed"
+                            };
+                            let mut result =
+                                failed_question_result(&instances[idx], reason.into(), true);
+                            result.write_latency_ms = cw.latency_ms();
+                            result.write_attempted = cw.attempted();
+                            result.write_stored = cw.stored();
+                            result.write_deduplicated = cw.deduplicated();
+                            let record = progress_ref.finish(idx, failed_record(result)).await;
+                            record_question_error(&record)?;
+                            out.skipped_records.push((idx, record));
+                            continue;
+                        }
                         let mut control_evidence = None;
                         for &arm in &self.config.arms {
                             let run = read::run_question(
@@ -1340,6 +1385,7 @@ impl EvalRunner {
                             if arm == EvalArm::Measured {
                                 let (record, result) = run.into_record_and_result();
                                 let record = progress_ref.finish_arm(idx, record, arm).await;
+                                record_question_error(&record)?;
                                 out.measured.push(idx, record, result);
                             } else {
                                 let result = if Some(arm) == progress_arm {
@@ -1353,7 +1399,8 @@ impl EvalRunner {
                             }
                         }
                         if let Some((record, arm)) = control_evidence {
-                            progress_ref.finish_arm(idx, record, arm).await;
+                            let record = progress_ref.finish_arm(idx, record, arm).await;
+                            record_question_error(&record)?;
                         }
                     }
                 }
@@ -1367,7 +1414,7 @@ impl EvalRunner {
                         READ_PHASE_ORDER,
                         [ReadPhase::MeasuredRetrieval, ReadPhase::GraphCapture]
                     );
-                    let graph_capture = if full_trace {
+                    let graph_capture = if full_trace && !cw.ingest_failed() && !stages_pending && !stage_failed {
                         Some(capture_conversation_graph(&harness).await)
                     } else {
                         None

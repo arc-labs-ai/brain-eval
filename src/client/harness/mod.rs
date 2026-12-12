@@ -71,6 +71,12 @@ pub enum HarnessError {
     /// The startup deadline elapsed.
     #[error("Brain service preflight timed out")]
     PreflightTimeout(#[from] tokio::time::error::Elapsed),
+    /// Exact-space ingestion requires durable acknowledgements.
+    #[error("exact-space ingest requires ACK")]
+    UnsupportedIngestWait,
+    /// The effective space could not be provisioned.
+    #[error("conversation space creation failed: {0}")]
+    SpaceCreate(#[source] BrainError),
     /// A delegated conversation must have a selector.
     #[error("conversation selector must be nonempty")]
     EmptyConversationSelector,

@@ -51,7 +51,7 @@ async fn scale_smoke_produces_a_well_formed_report() {
     let harness = BrainEvalHarness::connect_minted(
         &server.key_minter(),
         server.endpoint(),
-        brain_db_sdk::new_id(),
+        *uuid::Uuid::new_v4().as_bytes(),
     )
     .await
     .expect("connect to booted server");

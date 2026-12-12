@@ -161,6 +161,7 @@ pub struct QuestionResult {
     /// Judge verdict.
     pub verdict: Verdict,
     /// Numeric score (0.0 / 0.5 / 1.0).
+    #[serde(deserialize_with = "deserialize_score")]
     pub score: f64,
     /// Total ingest latency for this conversation (amortised — every
     /// question in a conversation reports the same value).
@@ -217,6 +218,13 @@ pub struct QuestionResult {
     pub write_stored: u64,
     /// ENCODEs that hit the fingerprint dedupe path.
     pub write_deduplicated: u64,
+}
+
+// Report scores must be representable as finite f64 values.
+fn deserialize_score<'de, D: serde::Deserializer<'de>>(deserializer: D) -> Result<f64, D::Error> {
+    serde_json::Number::deserialize(deserializer)?
+        .as_f64()
+        .ok_or_else(|| serde::de::Error::custom("score must fit in a finite f64"))
 }
 
 #[cfg(test)]

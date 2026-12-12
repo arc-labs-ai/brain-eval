@@ -6,6 +6,7 @@ use brain_db_sdk::wire::types::{
     permissions, EncodeRequest, EncodeTrace, SubscribeRequest, SubscriptionFilter, WaitMode,
     WireMemoryId,
 };
+use brain_db_sdk::CallOptions;
 use brain_db_sdk::EncodeBuilder;
 use tracing::info;
 
@@ -32,7 +33,7 @@ impl BrainEvalHarness {
     /// count the server's `was_deduplicated` verdict for write-quality
     /// reporting.
     pub async fn ingest(&self, turns: &[TurnRecord]) -> Result<IngestOutcome, HarnessError> {
-        self.ingest_with_wait(turns, WaitMode::Derived).await
+        self.ingest_with_wait(turns, WaitMode::Ack).await
     }
 
     /// Ingest a session with an explicit ENCODE completion policy.
@@ -41,6 +42,9 @@ impl BrainEvalHarness {
         turns: &[TurnRecord],
         wait: WaitMode,
     ) -> Result<IngestOutcome, HarnessError> {
+        if wait != WaitMode::Ack {
+            return Err(HarnessError::UnsupportedIngestWait);
+        }
         let start = Instant::now();
         let mut stored_ids: Vec<WireMemoryId> = Vec::new();
         let mut memory_lifecycles = Vec::new();
@@ -51,11 +55,14 @@ impl BrainEvalHarness {
         let options = self.identity.ingest_options(|| {
             HarnessOptions::from_legacy_environment(|name| std::env::var(name).ok())
         });
-        let wait = self.identity.effective_encode_wait(wait);
         let mut subscription =
             if let Some(request) = options.stage_subscription_request(&self.identity, None) {
-                match self.client.subscribe(&request).await {
-                    Ok(subscription) => Some(subscription),
+                match self
+                    .client
+                    .subscribe(&request, &CallOptions::default())
+                    .await
+                {
+                    Ok(subscription) => Some(subscription.value),
                     Err(error) if delegated => return Err(error.into()),
                     Err(error) => {
                         completion_incomplete = true;
@@ -86,7 +93,11 @@ impl BrainEvalHarness {
                     wait,
                 );
             }
-            let resp = self.client.encode(&request).await?;
+            let resp = self
+                .client
+                .encode(&request, &CallOptions::default())
+                .await?
+                .value;
             let returned_at_unix_nanos = wall_clock_nanos();
             memory_lifecycles.push(lifecycle_from_response(
                 resp.memory_id,
@@ -130,14 +141,15 @@ impl BrainEvalHarness {
             );
         }
 
+        let deadline = tokio::time::Instant::now() + STAGE_SETTLE_WAIT;
         drain_stage_events_until_settled(
             &mut subscription,
             &mut memory_lifecycles,
             &mut completion_incomplete,
+            deadline,
         )
         .await;
         if stage_events_subscribed && subscription.is_none() {
-            let deadline = tokio::time::Instant::now() + STAGE_REPLAY_WAIT;
             for _ in 0..MAX_STAGE_REPLAYS {
                 let Some(anchor) = stage_replay_anchor(&memory_lifecycles) else {
                     break;
@@ -150,10 +162,18 @@ impl BrainEvalHarness {
                 else {
                     break;
                 };
-                match self.client.subscribe(&request).await {
-                    Ok(replay) => subscription = Some(replay),
-                    Err(error) if delegated => return Err(error.into()),
-                    Err(error) => {
+                let replay = tokio::time::timeout_at(
+                    deadline,
+                    self.client.subscribe(&request, &CallOptions::default()),
+                )
+                .await;
+                match replay {
+                    Err(_) => {
+                        tracing::warn!("stage completion replay deadline reached");
+                        break;
+                    }
+                    Ok(Ok(replay)) => subscription = Some(replay.value),
+                    Ok(Err(error)) => {
                         tracing::warn!(%error, "stage completion replay unavailable");
                         break;
                     }
@@ -162,14 +182,13 @@ impl BrainEvalHarness {
                     from_lsn = anchor.get(),
                     "replaying declared stage completions"
                 );
-                let drain = drain_stage_events_until_settled(
+                drain_stage_events_until_settled(
                     &mut subscription,
                     &mut memory_lifecycles,
                     &mut completion_incomplete,
-                );
-                if tokio::time::timeout_at(deadline, drain).await.is_err() {
-                    tracing::warn!("stage completion replay deadline reached");
-                }
+                    deadline,
+                )
+                .await;
                 if pending_in_flight(&memory_lifecycles) == 0 {
                     completion_incomplete = false;
                     break;
@@ -180,7 +199,7 @@ impl BrainEvalHarness {
             }
         }
         if let Some(subscription) = subscription {
-            if let Err(error) = subscription.unsubscribe().await {
+            if let Err(error) = subscription.unsubscribe(&CallOptions::default()).await {
                 if delegated {
                     return Err(error.into());
                 }
@@ -206,26 +225,7 @@ impl BrainEvalHarness {
     }
 }
 
-impl HarnessIdentity {
-    fn effective_encode_wait(&self, configured: WaitMode) -> WaitMode {
-        match self {
-            Self::Direct(_) => configured,
-            Self::Delegated(_, options) => options.delegated_encode_wait(configured),
-        }
-    }
-}
-
 impl HarnessOptions {
-    /// Delegated ENCODE uses Ack when write trace capture is disabled.
-    #[must_use]
-    pub fn delegated_encode_wait(self, configured: WaitMode) -> WaitMode {
-        if !self.write_trace {
-            WaitMode::Ack
-        } else {
-            configured
-        }
-    }
-
     fn captured_trace(self, trace: Option<&EncodeTrace>) -> Option<&EncodeTrace> {
         trace.filter(|_| self.write_trace)
     }
@@ -313,7 +313,7 @@ impl IngestOutcome {
 
 const PROGRESS_EVERY: u64 = 10;
 const MAX_STAGE_REPLAYS: usize = 3;
-const STAGE_REPLAY_WAIT: Duration = Duration::from_secs(30);
+const STAGE_SETTLE_WAIT: Duration = Duration::from_secs(300);
 
 fn log_ingest_progress(
     attempted: u64,
@@ -389,16 +389,9 @@ mod observation_tests {
             let options =
                 identity.ingest_options(|| panic!("delegated ingest read legacy settings"));
             assert_eq!(options.captured_trace(Some(&trace)).is_some(), write_trace);
-            let wait = identity.effective_encode_wait(WaitMode::Derived);
-            let encode = encode_request(&user_turn(), &identity, wait);
-            if write_trace {
-                assert_eq!(encode.wait, WaitMode::Derived);
-                assert_eq!(serde_json::to_value(&encode).unwrap()["wait"], 1);
-            } else {
-                assert_eq!(encode.wait, WaitMode::Ack);
-                assert!(serde_json::to_value(&encode).unwrap().get("wait").is_none());
-            }
-            assert_eq!(identity.effective_encode_wait(WaitMode::Ack), WaitMode::Ack);
+            let encode = encode_request(&user_turn(), &identity, WaitMode::Ack);
+            assert_eq!(encode.wait, WaitMode::Ack);
+            assert!(serde_json::to_value(&encode).unwrap().get("wait").is_none());
             assert_eq!(encode.occurred_at_unix_nanos, Some(42));
             let act_as = encode.act_as.unwrap();
             assert_eq!(act_as.namespace, "eval");
@@ -440,8 +433,7 @@ mod observation_tests {
                 });
                 assert_eq!(options.write_trace, disabled_key == ENV_STAGE_SUBSCRIBE);
                 for configured in [WaitMode::Ack, WaitMode::Derived] {
-                    let wait = identity.effective_encode_wait(configured);
-                    let encode = encode_request(&user_turn(), &identity, wait);
+                    let encode = encode_request(&user_turn(), &identity, configured);
                     assert_eq!(encode.wait, configured);
                     assert!(encode.act_as.is_none());
                 }
@@ -507,8 +499,8 @@ mod declared_stage_ledger_tests {
                 lifecycle(1, &[StageKind::Extractor], &[StageKind::Extractor]),
                 lifecycle(
                     2,
-                    &[StageKind::Extractor, StageKind::Hype],
-                    &[StageKind::Extractor, StageKind::Hype],
+                    &[StageKind::Extractor, StageKind::AutoEdge],
+                    &[StageKind::Extractor, StageKind::AutoEdge],
                 ),
             ],
             true,
@@ -529,7 +521,7 @@ mod declared_stage_ledger_tests {
         let out = outcome(
             vec![lifecycle(
                 1,
-                &[StageKind::Extractor, StageKind::Hype],
+                &[StageKind::Extractor, StageKind::AutoEdge],
                 &[StageKind::Extractor],
             )],
             true,
@@ -557,6 +549,7 @@ mod declared_stage_ledger_tests {
             &mut None,
             &mut out.memory_lifecycles,
             &mut out.completion_incomplete,
+            tokio::time::Instant::now(),
         )
         .await;
         assert!(out.completion_incomplete);

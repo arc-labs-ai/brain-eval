@@ -25,7 +25,8 @@ use std::net::SocketAddr;
 use std::time::Duration;
 
 use brain_db_sdk::wire::types::EncodeRequest;
-use brain_db_sdk::{new_id, Auth, BrainClient, ClientConfig};
+use brain_db_sdk::CallOptions;
+use brain_db_sdk::{Auth, BrainClient, ClientConfig};
 use tracing::Instrument;
 
 use super::{finish_volume_scenario, ScenarioOutcome, VolumeScenarioError};
@@ -59,7 +60,7 @@ pub async fn kill_during_write(opts: DockerServerOpts) -> ScenarioOutcome {
 
 async fn run(opts: DockerServerOpts) -> Result<ScenarioOutcome, VolumeScenarioError> {
     // One space id for the whole run → one shard slice on the volume.
-    let space_id = new_id();
+    let space_id = *uuid::Uuid::new_v4().as_bytes();
     let marker = format!("chaos-{}", crate::blackbox::marker::hex16(space_id));
     let mut acked: Vec<(u128, String)> = Vec::new();
     let mut next_index = 0usize;
@@ -200,8 +201,8 @@ async fn write_until_dead(
     while acked.len() < MAX_BATCH {
         let cue = format!("{marker}-{i}");
         let req = encode_req(&format!("{cue}: chaos durable fact"));
-        match client.encode(&req).await {
-            Ok(r) => acked.push((r.memory_id, cue)),
+        match client.encode(&req, &CallOptions::default()).await {
+            Ok(r) => acked.push((r.value.memory_id, cue)),
             Err(_) => break, // connection dropped by the SIGKILL
         }
         i += 1;
@@ -240,7 +241,6 @@ fn encode_req(text: &str) -> EncodeRequest {
     EncodeRequest {
         text: text.to_string(),
         session_id: 0,
-        request_id: new_id(),
         txn_id: None,
         occurred_at_unix_nanos: None,
         act_as: None,

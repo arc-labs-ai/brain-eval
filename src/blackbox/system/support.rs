@@ -7,6 +7,7 @@ use std::time::Duration;
 
 use brain_db_sdk::wire::types::{MemoryResult, RecallRequest};
 use brain_db_sdk::BrainClient;
+use brain_db_sdk::CallOptions;
 
 use crate::client::harness::HarnessError;
 
@@ -29,13 +30,21 @@ pub async fn poll_recall_until(
     request: &RecallRequest,
     matches: impl Fn(&[MemoryResult]) -> bool,
 ) -> Result<Vec<MemoryResult>, HarnessError> {
-    let mut hits = client.recall(request).await?.memories;
+    let mut hits = client
+        .recall(request, &CallOptions::default())
+        .await?
+        .value
+        .memories;
     for _ in 0..9 {
         if matches(&hits) {
             return Ok(hits);
         }
         tokio::time::sleep(Duration::from_millis(200)).await;
-        hits = client.recall(request).await?.memories;
+        hits = client
+            .recall(request, &CallOptions::default())
+            .await?
+            .value
+            .memories;
     }
     Ok(hits)
 }
@@ -86,9 +95,10 @@ pub async fn durable_active_memory_ids(
             act_as: None,
         };
         let frames = client
-            .memory_list_frames(&req)
+            .memory_list_frames(&req, &CallOptions::default())
             .await
-            .map_err(|e| e.to_string())?;
+            .map_err(|e| e.to_string())?
+            .value;
         let (mut last_cursor, mut done) = (Vec::new(), true);
         for frame in &frames {
             for item in &frame.items {

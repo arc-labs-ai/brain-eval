@@ -610,7 +610,7 @@ mod publication_finalize_tests {
         assert!(report
             .comparability
             .verdict
-            .contains("lack successful HyPE derivation"));
+            .contains("lack successful extraction"));
     }
 }
 
@@ -727,7 +727,7 @@ mod repeated_series_tests {
             assert!(report
                 .comparability
                 .verdict
-                .contains("run 3: incomplete HyPE derivation"));
+                .contains("run 3: incomplete extraction"));
         }
         for verdict in [
             Some(DrainVerdict::QueuesNotEmpty),
