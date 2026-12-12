@@ -664,6 +664,7 @@ fn serve(
 fn q1_oracle_reply(empty: &[u8]) -> Vec<u8> {
     let mut response: RecallResponseFrame = decode(empty);
     response.memories.push(MemoryResult {
+        matched_statements: Vec::new(),
         memory_id: 1,
         text: Q1_ORACLE_MEMORY.to_owned(),
         similarity_score: 0.875,

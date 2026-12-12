@@ -310,7 +310,7 @@ pub async fn run_lanes(
                     RetrieverNameWire::Semantic => Some(ScoredList::Semantic),
                     RetrieverNameWire::Lexical => Some(ScoredList::Lexical),
                     RetrieverNameWire::Graph => Some(ScoredList::Graph),
-                    RetrieverNameWire::Unknown => None,
+                    RetrieverNameWire::Statement | RetrieverNameWire::Unknown => None,
                 }) else {
                     continue;
                 };
@@ -374,6 +374,7 @@ pub async fn run_lanes(
                                     RetrieverNameWire::Semantic => Some("semantic"),
                                     RetrieverNameWire::Lexical => Some("lexical"),
                                     RetrieverNameWire::Graph => Some("graph"),
+                                    RetrieverNameWire::Statement => Some("statement"),
                                     RetrieverNameWire::Unknown => None,
                                 }?;
                                 Some((key.to_owned(), *score))

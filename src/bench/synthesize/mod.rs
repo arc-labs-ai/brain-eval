@@ -186,6 +186,7 @@ mod tests {
     /// [`super::prompt`]'s tests, which render that text into the prompt.
     pub fn mem(text: &str) -> MemoryResult {
         MemoryResult {
+            matched_statements: Vec::new(),
             memory_id: 0,
             text: text.to_owned(),
             similarity_score: 0.0,

@@ -128,6 +128,7 @@ fn retriever_name(r: RetrieverNameWire) -> &'static str {
         RetrieverNameWire::Semantic => "semantic",
         RetrieverNameWire::Lexical => "lexical",
         RetrieverNameWire::Graph => "graph",
+        RetrieverNameWire::Statement => "statement",
         RetrieverNameWire::Unknown => "unknown",
     }
 }
@@ -224,6 +225,7 @@ mod tests {
         use brain_db_sdk::wire::types::{MemoryKindWire, MemoryResult, RetrieverNameWire};
 
         let wire = MemoryResult {
+            matched_statements: Vec::new(),
             memory_id: 42,
             text: "retained memory".into(),
             similarity_score: 0.5,

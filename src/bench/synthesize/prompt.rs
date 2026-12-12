@@ -9,6 +9,8 @@
 //! questions changed their synthesized answer between two such runs. The
 //! recorded version and hash are what tell those runs apart afterwards.
 
+use std::fmt::Write as _;
+
 use brain_db_sdk::wire::types::MemoryResult;
 
 /// Bumped whenever the synthesis prompt's wording changes. Reports carry it
@@ -24,9 +26,50 @@ fn memory_block(results: &[MemoryResult], cap: usize) -> String {
     let n = results.len().min(cap.max(1));
     let mut out = String::new();
     for (i, m) in results.iter().take(n).enumerate() {
-        out.push_str(&format!("{}. {}\n", i + 1, m.text));
+        writeln!(out, "{}. {}", i + 1, m.text).expect("writing to String");
+        for statement in &m.matched_statements {
+            out.push_str("   ");
+            if let Some(event_at) = statement.event_at_unix_nanos {
+                write!(out, "[{}] ", event_date(event_at)).expect("writing to String");
+            }
+            writeln!(out, "{}", statement.text).expect("writing to String");
+        }
     }
     out
+}
+
+fn event_date(unix_nanos: u64) -> String {
+    let mut day = unix_nanos / 86_400_000_000_000;
+    let mut year = 1970;
+    loop {
+        let leap = year % 4 == 0 && (year % 100 != 0 || year % 400 == 0);
+        let year_days = 365 + u64::from(leap);
+        if day < year_days {
+            let months = [
+                31,
+                28 + u64::from(leap),
+                31,
+                30,
+                31,
+                30,
+                31,
+                31,
+                30,
+                31,
+                30,
+                31,
+            ];
+            for (month, days) in (1..=12).zip(months) {
+                if day < days {
+                    return format!("{year}-{month:02}-{:02}", day + 1);
+                }
+                day -= days;
+            }
+            unreachable!("day is within its year");
+        }
+        day -= year_days;
+        year += 1;
+    }
 }
 
 /// Hex sha256 over [`SYNTHESIS_PROMPT_TEMPLATE`]. The report records it so a
