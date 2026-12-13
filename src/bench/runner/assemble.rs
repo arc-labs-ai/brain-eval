@@ -119,9 +119,11 @@ mod report_write_tests {
             ReadReport {
                 per_question: vec![QuestionRecord {
                     result: report.per_question[0].clone(),
+                    reader_context_tokens: 0,
                     retrieved: Vec::new(),
                     fail_stage: None,
                     recall_trace: None,
+                    write_settlement: None,
                     plan_trace: Some(PlanTrace {
                         trace_text: "fixture query trace".to_owned(),
                         total_latency_ms: 1.0,
@@ -197,14 +199,17 @@ pub fn memory_lifecycle_report(
                 },
             )
             .collect(),
-        fully_written_at_unix_nanos: (!lifecycle.has_unobserved_pending_stage()).then(|| {
+        journal: lifecycle.journal.clone(),
+        fully_written_at_unix_nanos: if lifecycle.lsn == 0 {
+            Some(lifecycle.returned_at_unix_nanos)
+        } else {
             lifecycle
-                .observed_completions
-                .iter()
-                .map(|c| c.observed_at_unix_nanos)
-                .max()
-                .unwrap_or(lifecycle.returned_at_unix_nanos)
-        }),
+                .terminal()
+                .filter(|entry| {
+                    entry.event.state == brain_db_sdk::wire::types::LifecycleState::Settled
+                })
+                .map(|entry| entry.observed_at_unix_nanos)
+        },
         total_latency_us: lifecycle.total_latency_us,
         synchronous_latency_us,
         async_latency_us,
@@ -244,7 +249,20 @@ impl IncompleteDerivationCounts {
         self.unobserved
     }
 
-    fn observe(&mut self, lifecycle: &MemoryLifecycle) {
+    fn observe(&mut self, lifecycle: &MemoryLifecycle, observation_incomplete: bool) {
+        use brain_db_sdk::wire::types::LifecycleState;
+        let terminal = lifecycle.journal.iter().rev().find(|entry| {
+            matches!(
+                entry.event.state,
+                LifecycleState::Settled | LifecycleState::Failed { .. }
+            )
+        });
+        if let Some(entry) = terminal {
+            if matches!(entry.event.state, LifecycleState::Failed { .. }) {
+                self.failed += 1;
+            }
+            return;
+        }
         let failed = lifecycle.observed_completions.iter().any(|completion| {
             completion.stage_kind == StageKind::Extractor
                 && completion.outcome == StageOutcome::Failed
@@ -267,7 +285,7 @@ impl IncompleteDerivationCounts {
             self.failed += 1;
         } else if timed_out {
             self.timed_out += 1;
-        } else if unobserved {
+        } else if unobserved || observation_incomplete {
             self.unobserved += 1;
         }
     }
@@ -277,15 +295,22 @@ pub fn incomplete_derivation_counts(
     conversations: &[ConversationWrite],
 ) -> IncompleteDerivationCounts {
     let mut counts = IncompleteDerivationCounts::default();
-    for lifecycle in conversations.iter().flat_map(|conversation| {
-        conversation.memory_lifecycles.iter().filter(|lifecycle| {
-            conversation
-                .stored_memory_ids
-                .iter()
-                .any(|id| id == &lifecycle.memory_id)
-        })
-    }) {
-        counts.observe(lifecycle);
+    for conversation in conversations {
+        let refusals_before = counts.failed + counts.unobserved;
+        for lifecycle in &conversation.memory_lifecycles {
+            if lifecycle.lsn != 0
+                && conversation
+                    .stored_memory_ids
+                    .contains(&lifecycle.memory_id)
+            {
+                counts.observe(lifecycle, conversation.completion_observation_incomplete);
+            }
+        }
+        if conversation.completion_observation_incomplete
+            && counts.failed + counts.unobserved == refusals_before
+        {
+            counts.unobserved += 1;
+        }
     }
     counts
 }
@@ -316,6 +341,7 @@ mod incomplete_derivation_tests {
                 returned_at_unix_nanos: 0,
                 pending_stages: vec![StageKind::Extractor],
                 observed_completions: Vec::new(),
+                journal: Vec::new(),
                 fully_written_at_unix_nanos: None,
                 synchronous_latency_us: 0,
                 async_latency_us: 0,
@@ -359,6 +385,7 @@ mod incomplete_derivation_tests {
                 returned_at_unix_nanos: 0,
                 pending_stages: Vec::new(),
                 observed_completions: Vec::new(),
+                journal: Vec::new(),
                 fully_written_at_unix_nanos: None,
                 synchronous_latency_us: 0,
                 async_latency_us: 0,
@@ -394,6 +421,7 @@ mod incomplete_derivation_tests {
                     Vec::new()
                 },
                 observed_completions: Vec::new(),
+                journal: Vec::new(),
                 fully_written_at_unix_nanos: None,
                 synchronous_latency_us: 0,
                 async_latency_us: 0,
@@ -410,17 +438,17 @@ mod incomplete_derivation_tests {
             }
         }
         let mut counts = super::IncompleteDerivationCounts::default();
-        counts.observe(&lifecycle(None, true));
+        counts.observe(&lifecycle(None, true), false);
         assert_eq!(
             (counts.failed(), counts.timed_out(), counts.unobserved(),),
             (0, 0, 1)
         );
-        counts.observe(&lifecycle(Some("timeout"), true));
+        counts.observe(&lifecycle(Some("timeout"), true), false);
         assert_eq!(
             (counts.failed(), counts.timed_out(), counts.unobserved(),),
             (0, 1, 1)
         );
-        counts.observe(&lifecycle(Some("failed"), true));
+        counts.observe(&lifecycle(Some("failed"), true), false);
         assert_eq!(
             (counts.failed(), counts.timed_out(), counts.unobserved(),),
             (1, 1, 1)

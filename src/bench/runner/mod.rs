@@ -74,11 +74,9 @@ use crate::bench::space_manifest::{
 use crate::bench::synthesize::{synthesize_answer, SynthOutput};
 use crate::client::drain::{
     drain_write_path_declared, merge_declared_stages, observe_write_path_with_scrapes,
-    DeclaredStageLedger, DrainBarrierStats,
+    DeclaredStageLedger, DRAIN_MAX_WAIT,
 };
-use crate::client::harness::{
-    BrainEvalHarness, CheckedService, HarnessError, MemoryWriteLifecycle, RecallOutcome,
-};
+use crate::client::harness::{BrainEvalHarness, CheckedService, HarnessError, RecallOutcome};
 use crate::client::metrics::PrometheusMetrics;
 use brain_db_sdk::wire::types::WaitMode;
 
@@ -198,6 +196,7 @@ impl SynthSlot {
             // rather than zero, so the report cannot read a heuristic run as
             // a metered run that happened to cost nothing.
             tokens: None,
+            reader_context_tokens: 0,
         }
     }
 }
@@ -804,8 +803,7 @@ impl EvalRunner {
         let mut question_records: Vec<QuestionRecord> = Vec::with_capacity(instances.len());
         // What this run's writes declared outstanding at ENCODE and how much
         // of it the completion stream reported, accumulated over every
-        // conversation. This is the only evidence keyed to the memories this
-        // run wrote; the drain barrier's other inputs are server-wide.
+        // conversation for the write-path diagnostic.
         let mut declared_stages = Some(DeclaredStageLedger::default());
 
         // What phase 1 (connect + ingest) hands to phase 2 (read back and
@@ -1168,14 +1166,6 @@ impl EvalRunner {
             ingest_outcomes.push(outcome?);
         }
 
-        let read_time_drain = if delegated && !is_read_only && encode_wait == WaitMode::Ack {
-            ingest_outcomes
-                .iter()
-                .find_map(|outcome| ack_completion_gap(outcome.cw.memory_lifecycles()))
-        } else {
-            None
-        };
-
         // Merge in group order so a failure's questions land where the
         // benchmark put them, not where the scheduler finished them.
         ingest_outcomes.sort_by(|a, b| a.conv_key.cmp(&b.conv_key));
@@ -1235,34 +1225,6 @@ impl EvalRunner {
                         question_records.push(record);
                     }
                 }
-            }
-        }
-
-        let mut delegated_extraction = None;
-        let drain = match &self.access {
-            RunAccess::Delegated { metrics_url, .. } if !is_read_only && ingested_any => Some(
-                observe_write_path_with_scrapes(
-                    metrics_url.as_ref(),
-                    "all-conversations",
-                    declared_stages.as_ref(),
-                    |sample| {
-                        ExtractionHealth::record_observation(&mut delegated_extraction, sample)
-                    },
-                )
-                .await,
-            ),
-            RunAccess::Direct if ingested_any => match drain_metrics_addr {
-                Some(addr) => Some(
-                    drain_write_path_declared(addr, "all-conversations", declared_stages.as_ref())
-                        .await,
-                ),
-                None => None,
-            },
-            _ => None,
-        };
-        if !self.config.verify_memory_list {
-            if let Some(outcome) = &drain {
-                outcome.require_settled()?;
             }
         }
 
@@ -1351,34 +1313,38 @@ impl EvalRunner {
                     verify_memory_list(&harness, conv_key, cw.stored()).await;
                 }
 
-                let stages_pending = cw
-                    .memory_lifecycles()
-                    .iter()
-                    .any(MemoryWriteLifecycle::has_unobserved_pending_stage);
-                let stage_failed = cw.memory_lifecycles().iter().any(|write| {
-                    write.observed_completions.iter().any(|stage| {
-                        write.pending_stages.contains(&stage.stage_kind)
-                            && stage.outcome == brain_db_sdk::wire::types::StageOutcome::Failed
-                    })
-                });
-
                 // ---- per-question retrieval + judging ----
                 // `--verify-memory-list` is a list-only diagnostic: it
                 // proves the tenant timeline is enumerable and skips the
                 // (LLM-judged, paid) per-question pass entirely.
                 if !self.config.verify_memory_list {
+                    let write_settlement = if !cw.ingest_failed() {
+                        let target = cw
+                            .memory_lifecycles()
+                            .iter()
+                            .map(|write| write.lsn)
+                            .filter(|&lsn| lsn != 0)
+                            .max();
+                        let status = harness
+                            .wait_for_question_context(target, DRAIN_MAX_WAIT)
+                            .await
+                            .map_err(|source| EvalError::Settlement {
+                                conversation: conv_key.to_owned(),
+                                source,
+                            })?;
+                        (status.failed_writes != 0).then_some(status)
+                    } else {
+                        None
+                    };
+
                     for &idx in idxs {
                         progress_ref.advance(&[idx], ProgressState::Reading).await;
-                        if cw.ingest_failed() || stages_pending || stage_failed {
-                            let reason = if cw.ingest_failed() {
-                                "conversation ingest failed"
-                            } else if stages_pending {
-                                "ingest ended with declared stages outstanding"
-                            } else {
-                                "a declared ingest stage failed"
-                            };
-                            let mut result =
-                                failed_question_result(&instances[idx], reason.into(), true);
+                        if cw.ingest_failed() {
+                            let mut result = failed_question_result(
+                                &instances[idx],
+                                "conversation ingest failed".into(),
+                                true,
+                            );
                             result.write_latency_ms = cw.latency_ms();
                             result.write_attempted = cw.attempted();
                             result.write_stored = cw.stored();
@@ -1409,13 +1375,15 @@ impl EvalRunner {
                             // report a fraction of what the run actually spent.
                             out.grading.push(run.judge_tokens());
                             if arm == EvalArm::Measured {
-                                let (record, result) = run.into_record_and_result();
+                                let (mut record, result) = run.into_record_and_result();
+                                record.write_settlement = write_settlement.clone();
                                 let record = progress_ref.finish_arm(idx, record, arm).await;
                                 record_question_error(&record)?;
                                 out.measured.push(idx, record, result);
                             } else {
                                 let result = if Some(arm) == progress_arm {
-                                    let (record, result) = run.into_record_and_result();
+                                    let (mut record, result) = run.into_record_and_result();
+                                record.write_settlement = write_settlement.clone();
                                     control_evidence = Some((record, arm));
                                     result
                                 } else {
@@ -1440,7 +1408,12 @@ impl EvalRunner {
                         READ_PHASE_ORDER,
                         [ReadPhase::MeasuredRetrieval, ReadPhase::GraphCapture]
                     );
-                    let graph_capture = if full_trace && !cw.ingest_failed() && !stages_pending && !stage_failed {
+                    let graph_capture = if full_trace
+                        && !cw.ingest_failed()
+                        && (!self.config.verify_memory_list
+                            || (!cw.completion_observation_incomplete()
+                                && cw.memory_lifecycles().iter().all(|write| write.is_settled())))
+                    {
                         Some(capture_conversation_graph(&harness).await)
                     } else {
                         None
@@ -1667,6 +1640,28 @@ impl EvalRunner {
         .map_err(|error| EvalError::Pipeline(format!("raw report assembly refused: {error}")))?;
 
         // ---- assemble the exhaustive run report ----
+        let mut delegated_extraction = None;
+        let drain = match &self.access {
+            RunAccess::Delegated { metrics_url, .. } if !is_read_only && ingested_any => Some(
+                observe_write_path_with_scrapes(
+                    metrics_url.as_ref(),
+                    "all-conversations",
+                    declared_stages.as_ref(),
+                    |sample| {
+                        ExtractionHealth::record_observation(&mut delegated_extraction, sample)
+                    },
+                )
+                .await,
+            ),
+            RunAccess::Direct if ingested_any => match drain_metrics_addr {
+                Some(addr) => Some(
+                    drain_write_path_declared(addr, "all-conversations", declared_stages.as_ref())
+                        .await,
+                ),
+                None => None,
+            },
+            _ => None,
+        };
         // Extraction health is a run-level snapshot of cumulative server-wide
         // counters. Delegated runs retain the latest scrape with extraction evidence.
         let extraction = if delegated {
@@ -1710,7 +1705,7 @@ impl EvalRunner {
             summary: report.metrics.write_quality.clone(),
             conversations: conversation_writes,
             extraction,
-            drain: drain.map(|outcome| outcome.stats).or(read_time_drain),
+            drain: drain.map(|outcome| outcome.stats),
             stage_latency,
         };
         report = attach_write_evidence(report, &write, persist.as_mut())?;
@@ -1720,6 +1715,7 @@ impl EvalRunner {
             ReadReport {
                 per_question: question_records,
                 failure_attribution,
+                ..ReadReport::default()
             },
             report.metrics.clone(),
             competitors,
@@ -1740,13 +1736,6 @@ impl EvalRunner {
 
         Ok((report, run_report))
     }
-}
-
-fn ack_completion_gap(lifecycles: &[MemoryWriteLifecycle]) -> Option<DrainBarrierStats> {
-    lifecycles
-        .iter()
-        .any(MemoryWriteLifecycle::has_unobserved_pending_stage)
-        .then(DrainBarrierStats::declared_stages_unconfirmed_at_read)
 }
 
 fn attach_write_evidence(
@@ -1770,46 +1759,7 @@ mod write_evidence_tests {
     use super::*;
     use crate::bench::config::RepeatScope;
     use crate::bench::report::shape::RepetitionBlockReason;
-    use crate::client::drain::DrainVerdict;
-    use crate::client::harness::MemoryStageCompletion;
-    use brain_db_sdk::wire::types::{StageKind, StageOutcome};
-
-    #[test]
-    fn ack_gap_requires_an_unconfirmed_declaration() {
-        let mut lifecycle = MemoryWriteLifecycle {
-            memory_id: 1,
-            lsn: 7,
-            text_sha256: String::new(),
-            issued_at_unix_nanos: 0,
-            returned_at_unix_nanos: 0,
-            pending_stages: Vec::new(),
-            total_latency_us: None,
-            stages: Vec::new(),
-            observed_completions: Vec::new(),
-        };
-        assert!(ack_completion_gap(&[]).is_none());
-        assert!(ack_completion_gap(std::slice::from_ref(&lifecycle)).is_none());
-
-        lifecycle.pending_stages.push(StageKind::Extractor);
-        let read_time = ack_completion_gap(std::slice::from_ref(&lifecycle))
-            .expect("unconfirmed Extractor declaration");
-        let detailed = assemble::memory_lifecycle_report(&lifecycle);
-        assert_eq!(detailed.pending_stages, [StageKind::Extractor]);
-        assert!(detailed.observed_completions.is_empty());
-        assert!(detailed.fully_written_at_unix_nanos.is_none());
-
-        lifecycle.observed_completions.push(MemoryStageCompletion {
-            stage_kind: StageKind::Extractor,
-            outcome: StageOutcome::Ok,
-            observed_at_unix_nanos: 1,
-        });
-        assert!(ack_completion_gap(&[lifecycle]).is_none());
-        assert_eq!(
-            read_time.verdict,
-            Some(DrainVerdict::DeclaredStagesUnconfirmedAtRead)
-        );
-        assert!(!read_time.flushed);
-    }
+    use crate::client::drain::{DrainBarrierStats, DrainVerdict};
 
     #[test]
     fn summary_detailed_report_and_manifest_share_unobserved_drain_stats() {

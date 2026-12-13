@@ -54,11 +54,15 @@ fn deterministic_single_hop(n: usize) -> Vec<EvalInstance> {
                     session_id: format!("sess-{i}"),
                     turns: vec![
                         TurnRecord {
+                            speaker: None,
+                            session_id: 0,
                             role: "user".into(),
                             content: statement.to_string(),
                             occurred_at_unix_nanos: None,
                         },
                         TurnRecord {
+                            speaker: None,
+                            session_id: 0,
                             role: "assistant".into(),
                             content: "Got it.".to_string(),
                             occurred_at_unix_nanos: None,

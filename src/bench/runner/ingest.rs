@@ -228,9 +228,11 @@ pub fn failed_question_result(
 pub fn failed_record(r: QuestionResult) -> QuestionRecord {
     QuestionRecord {
         result: r,
+        reader_context_tokens: 0,
         retrieved: Vec::new(),
         fail_stage: None,
         recall_trace: None,
+        write_settlement: None,
         plan_trace: None,
     }
 }
@@ -257,6 +259,7 @@ mod tests {
                 total_latency_us: None,
                 stages: Vec::new(),
                 observed_completions: Vec::new(),
+                journal: Vec::new(),
             }],
             completion_observation_incomplete: true,
             declared_stages,

@@ -144,6 +144,7 @@ async fn encode_retry_storm_is_idempotent_by_idempotency_key() {
     let text = "The retry-protection ledger uses a violet seal for account 73.";
     let options = CallOptions::for_retry();
     let request = EncodeRequest {
+        speaker: None,
         text: text.to_string(),
         session_id: 0,
         txn_id: None,

@@ -22,11 +22,28 @@ use brain_db_sdk::wire::types::MemoryResult;
 pub const SYNTHESIS_PROMPT_VERSION: &str = "v1";
 
 /// Format the top-`cap` memory snippets as a numbered block for a prompt.
-fn memory_block(results: &[MemoryResult], cap: usize) -> String {
+pub fn memory_block(results: &[MemoryResult], cap: usize) -> String {
     let n = results.len().min(cap.max(1));
     let mut out = String::new();
     for (i, m) in results.iter().take(n).enumerate() {
-        writeln!(out, "{}. {}", i + 1, m.text).expect("writing to String");
+        write!(out, "{}.", i + 1).expect("writing to String");
+        if let Some(speaker) = &m.speaker {
+            write!(out, " {speaker}").expect("writing to String");
+        }
+        out.push('\n');
+        for turn in &m.exchange {
+            out.push_str("   ");
+            if let Some(event_at) = turn.occurred_at_unix_nanos {
+                write!(out, "[{}] ", event_date(event_at)).expect("writing to String");
+            }
+            if turn.matched {
+                out.push_str("[matched] ");
+            }
+            if let Some(speaker) = &turn.speaker {
+                write!(out, "{speaker}: ").expect("writing to String");
+            }
+            writeln!(out, "{}", turn.text).expect("writing to String");
+        }
         for statement in &m.matched_statements {
             out.push_str("   ");
             if let Some(event_at) = statement.event_at_unix_nanos {
@@ -144,9 +161,14 @@ pub const SYNTHESIS_PROMPT_TEMPLATE: &str =
 /// memory snippets.
 #[must_use]
 pub fn synthesis_prompt(question: &str, memories: &[MemoryResult], episodic_cap: usize) -> String {
+    render_reader_prompt(question, &memory_block(memories, episodic_cap))
+}
+
+/// Render the prompt from its question and retrieved context.
+pub fn render_reader_prompt(question: &str, context: &str) -> String {
     SYNTHESIS_PROMPT_TEMPLATE
         .replace("{question}", question)
-        .replace("{memories}", &memory_block(memories, episodic_cap))
+        .replace("{memories}", context)
 }
 
 #[cfg(test)]
@@ -154,6 +176,16 @@ mod tests {
     use super::*;
     use crate::bench::datasets::ContentDigest;
     use crate::bench::synthesize::tests::mem;
+
+    #[test]
+    fn memory_block_renders_hit_and_exchange_speakers() {
+        let mut hit = mem("utterance");
+        hit.speaker = Some("Ada".into());
+        hit.exchange[0].speaker = Some("Ada".into());
+        let context = super::memory_block(&[hit], 1);
+        assert!(context.starts_with("1. Ada\n"), "{context}");
+        assert!(context.contains("[matched] Ada: utterance"), "{context}");
+    }
 
     #[test]
     fn sha256_is_stable_and_hex() {
@@ -208,16 +240,35 @@ mod tests {
         assert!(!rendered.contains("{question}"));
         assert!(!rendered.contains("{memories}"));
         assert!(rendered.contains("Question: where?"));
-        assert!(rendered.contains("1. Berlin is the capital"));
+        assert!(rendered.contains("1.\n   [matched] Berlin is the capital"));
         assert!(rendered.ends_with("Answer:"));
+    }
+
+    #[test]
+    fn recall_context_preserves_exchange_order_and_marks_the_match() {
+        let mut memory = mem("matched turn");
+        memory.exchange.insert(
+            0,
+            brain_db_sdk::wire::types::ExchangeMember {
+                memory_id: 2,
+                text: "preceding turn".to_owned(),
+                occurred_at_unix_nanos: Some(86_400_000_000_000),
+                created_at_unix_nanos: 1,
+                speaker: Some("Ana".to_owned()),
+                matched: false,
+            },
+        );
+        let rendered = synthesis_prompt("q", &[memory], 1);
+        let exchange = "1.\n   [1970-01-02] Ana: preceding turn\n   [matched] matched turn\n";
+        assert!(rendered.contains(exchange));
     }
 
     #[test]
     fn the_memory_block_is_capped() {
         let memories = [mem("one"), mem("two"), mem("three")];
         let rendered = synthesis_prompt("q", &memories, 2);
-        assert!(rendered.contains("1. one"));
-        assert!(rendered.contains("2. two"));
-        assert!(!rendered.contains("3. three"));
+        assert!(rendered.contains("1.\n   [matched] one"));
+        assert!(rendered.contains("2.\n   [matched] two"));
+        assert!(!rendered.contains("three"));
     }
 }

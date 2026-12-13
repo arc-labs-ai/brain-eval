@@ -29,7 +29,7 @@ default = []
 # registers it for each namespace through a loopback relay, without putting
 # it in container environment or launch arguments. The runner falls back to the
 # heuristic judge when the feature is off or no key is set.
-live-llm = []
+live-llm = ["dep:tiktoken-rs"]
 
 # ----------------------------------------------------------------------------
 # SDK dependency
@@ -50,6 +50,7 @@ tokio = { version = "1", features = ["rt-multi-thread", "net", "io-util", "macro
 serde = { version = "1", features = ["derive", "rc"] }
 serde_json = "1"
 toml = "0.8"
+tiktoken-rs = { version = "=0.12.1", optional = true }
 hdrhistogram = { version = "7.6.0", default-features = false }
 uuid = { version = "1.7", features = ["v7", "serde"] }
 thiserror = "1"

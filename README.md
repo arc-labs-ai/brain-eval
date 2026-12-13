@@ -508,24 +508,19 @@ proxy_key_env = "EVAL_PROXY_KEY"
 Run the same validation and execution commands. See [Judges](#judges) for
 per-provider overrides. These settings configure Eval's calls only.
 
-Set `metrics_url` to the complete read-only Brain metrics URL for an ingest
-run. Eval waits before issuing benchmark questions. The barrier checks declared
-write-stage completions when observed and polls the extractor backlog,
-scheduler work, in-flight LLM calls, derivation preparation, and space write
-lanes. Space write-lane activity includes admitted statement-vector writes.
-A declared stage needs its completion event. An unavailable metrics endpoint
-or an unsettled barrier stops the run before
-benchmark questions. Read-only replay has no ingest barrier.
-[Eval barrier](src/client/drain/mod.rs#L300).
-[Brain metrics](../brain-db/crates/brain-server/src/metrics/format.rs#L712).
-[Statement vector writes](../brain-db/crates/brain-server/src/shard/space_operations/writes.rs#L269).
+Before issuing the first question for a conversation, Eval waits for Brain's
+`SPACE_STATUS` settlement frontier in that conversation's exact namespace and
+space. For a fresh ingest, the target is the greatest successful write LSN.
+For read-only replay, Eval captures the accepted watermark from the first
+status response. A refusal, terminal write failure through the target, or
+deadline ends the run before questions for that conversation.
+[Runner](src/bench/runner/mod.rs). [SDK wait](../brain-sdk/rust/src/client.rs#L2371).
 
-The gauges are shared across spaces and can include unrelated traffic. A quiet
-sample cannot establish that a particular space has published all statement
-lexical entries and vectors. The statement-vector task runs outside the
-scheduler worker roster, and vectors still waiting in the durable queue
-have not entered the measured write lane.
-[Statement vector task](../brain-db/crates/brain-server/src/shard/mod.rs#L6723).
+Set `metrics_url` to Brain's read-only metrics URL to include write-path and
+extraction diagnostics in the report. The standalone drain observes shared
+worker activity and recorded stage completions. Its gauges can include
+unrelated traffic and omit work still in the durable statement-vector queue.
+[Drain](src/client/drain/mod.rs).
 [Durable queue](../brain-db/crates/brain-server/src/shard/space_operations/derivation.rs#L977).
 
 ### Run LoCoMo or LongMemEval-S
@@ -695,8 +690,9 @@ BRAIN_EVAL_ENDPOINT=127.0.0.1:9090 \
 
 - `metrics.accuracy` is `mean(score)` over the **graded** questions, where a `Verdict::Correct` scores 1.0, a `Verdict::Partial` 0.5 and a `Verdict::Incorrect` 0.0. It is therefore not the `correct / graded` fraction unless no answer took half credit, and the same value means two different things depending on which case produced it. The text report says which: a `scoring regime` line sits directly under the accuracy figure and reads either `binary — no partial credits …` or `PARTIAL CREDIT — …`, and in the partial case it names how many points the partials carry, their share of the figure, and the binary re-score (`a partial counts wrong`) that a binary-scored leaderboard would read. When partials contributed and the benchmark has published baselines, a `WARNING: not apples-to-apples` line is printed above the **Competitor comparison** rows, pointing at the binary re-score instead of the headline. See [Comparability limit](#comparability-limit).
 - `meta.judge_type` records which judge actually scored the run (see [Judges](#judges)). On the default heuristic judge, numbers are cross-comparable for `single-session-user` and `single-session-preference` questions but **directional only** for `multi-session`, `temporal-reasoning`, `knowledge-update`, `abstention`. Use the LLM judge before quoting numbers against [Wu et al.'s published Table 4](https://arxiv.org/abs/2410.10813) or the competitor baselines.
-- Review the report’s `drain` and `extraction` evidence before interpreting the figures. `Unobserved` means write-path settlement was unattested. [Report caveats](src/bench/report/format/honesty.rs#L701).
+- Review the report’s `drain` and `extraction` evidence before interpreting the figures. `Unobserved` means drain diagnostics were unavailable. [Report caveats](src/bench/report/format/honesty.rs#L701).
 - `metrics.tokens.*` render as `unavailable` in text and serialize as `null`. Brain's wire protocol carries no token counts on `EncodeResponse`, `EncodeTrace`, `RecallResponseFrame`, or `RecallTrace`, so this is a protocol limitation, not a measurement of zero. Do not report `0 tokens` as a finding.
+- The reader receives each recalled exchange in session order with the matched turn marked. The `*.run.json` sidecar reports `reader_context_tokens` per question and the sum and mean under `read`. The counts use the fixed `o200k_base` tokenizer on the memory block. Questions that skip the reader contribute zero to the mean.
 - Reports for benchmarks with dataset-native category tags include a **Per-category accuracy** section. LoCoMo uses categories `1`–`5`: multi-hop, temporal, open-domain, single-hop, and adversarial / unanswerable — the 1/4 pairing reads backwards and is settled against the released file's evidence counts, not against the numbering, in [Dataset layout](#dataset-layout). The table reports each category's question count, graded count, and accuracy; untagged benchmarks do not get this section. Its figures are descriptive slices, not permission to quote a category-subset score: the published LoCoMo protocol uses a five-category denominator including adversarial category 5, and a well-known published figure inflated its score by roughly 25 points by dropping category 5 while still counting correct abstentions.
 - `metrics.write_quality.*` reflects the substrate's fingerprint dedupe behaviour (driven by `EncodeBuilder::deduplicate(true)` in the harness).
 
@@ -776,9 +772,9 @@ brain-eval/
 │   │   │                            connect, ingest, recall, stage observation
 │   │   ├── auth/                  — KeyMinter: mints data-plane keys via the admin plane (auth is mandatory)
 │   │   ├── admin/                 — AdminClient: the operator admin routes the SDK does not surface
-│   │   ├── metrics/               — Prometheus /metrics scraper (extraction-drain barrier)
-│   │   ├── drain/                 — DrainBarrierStats: was the write path
-│   │   │                            settled before the first read?
+│   │   ├── metrics/               — Prometheus /metrics scraper (write-path diagnostics)
+│   │   ├── drain/                 — DrainBarrierStats: shared write-path
+│   │   │                            and stage-completion diagnostics
 │   │   └── server/                — ServerHandle: docker-boot or attach-to-external brain-server
 │   │
 │   ├── bench/                     — surface (A): per-question dataset benchmarking
@@ -927,11 +923,11 @@ points.
 | `BRAIN_EVAL_ADMIN_SECRET` | _(unset)_ | Admin bearer secret — **required** to mint data-plane keys against an **external** server; must equal the server's own `BRAIN__ADMIN__TOKEN` (the docker-boot harness sets this itself). See [Authentication](#authentication-mandatory). |
 | `BRAIN_EVAL_ADMIN_PORT` | `9092` | Admin listener port on the endpoint host. |
 | `BRAIN_EVAL_NAMESPACE` | `eval` | Tenant namespace minted keys bind to. |
-| `BRAIN_EVAL_DRAIN_ADMIN_PORT` | `9091` | Brain metrics listener port used by the direct-auth settle step. |
+| `BRAIN_EVAL_DRAIN_ADMIN_PORT` | `9091` | Brain metrics listener port used by direct-auth drain diagnostics. |
 | `BRAIN_EVAL_INGEST_WAIT` | `ack` | Wait setting for direct diagnostic entry points. The delegated `run` command always uses durable ACK. |
 | `BRAIN_EVAL_FULL_TRACE` | _(unset = off)_ | A truthy value records the structured measured RECALL trace and a paginated GRAPH_FETCH export for each conversation in `*.run.json`. |
 | `BRAIN_EVAL_WRITE_TRACE` | _(unset = on)_ | Default ON. Retains each encode's client issue/return timestamps, text hash, server trace timeline, and total latency in `*.run.json`; stage distributions include median, p95, failures, and timeouts. Set falsey to avoid this trace payload. |
-| `BRAIN_EVAL_STAGE_SUBSCRIBE` | _(unset = on)_ | Default ON. Opens a SUBSCRIBE stream during ingest to observe `StageCompleted` events and record fully-written timestamps. If disabled or unavailable, ingest continues and the report marks completion observation incomplete. |
+| `BRAIN_EVAL_STAGE_SUBSCRIBE` | _(unset = on)_ | Opens an exact-space SUBSCRIBE stream during ingest. The report records lifecycle transitions by ENCODE LSN and checks terminal outcomes against SPACE_STATUS. Lagged streams resume from the journal cursor. |
 | `BRAIN_EVAL_RESTART_RECOVERY` | _(unset)_ | `1` enables restart-recovery for the smoke `brain-eval acceptance` configuration. `--full` already includes it. The Docker gates use `brain:latest`, the `brain-models` volume, `BRAIN_EMBED_OPENAI_KEY`, and `BRAIN__LLM__API_KEY`. |
 | `BRAIN_EVAL_SOAK_SECS` | `5` | Soak run duration for `brain-eval soak`. |
 | `BRAIN_EVAL_JUDGE_MODEL` | _(unset)_ | Judge model override. Live calls accept GPT-6 IDs for OpenAI and Claude IDs for Anthropic. Falls back to `BRAIN__LLM__MODEL`, then `gpt-6.2-sol`. See [Judges](#judges). |

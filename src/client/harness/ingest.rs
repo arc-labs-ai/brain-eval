@@ -14,8 +14,8 @@ use crate::client::drain::DeclaredStageLedger;
 use crate::client::turn::TurnRecord;
 
 use super::stages::{
-    drain_stage_events, drain_stage_events_until_settled, lifecycle_from_response,
-    pending_in_flight, stage_replay_anchor, MemoryWriteLifecycle,
+    drain_stage_events, lifecycle_from_response, pending_in_flight, JournalDrain,
+    MemoryWriteLifecycle,
 };
 use super::{
     elapsed_ms, wall_clock_nanos, BrainEvalHarness, HarnessError, HarnessIdentity, HarnessOptions,
@@ -55,25 +55,24 @@ impl BrainEvalHarness {
         let options = self.identity.ingest_options(|| {
             HarnessOptions::from_legacy_environment(|name| std::env::var(name).ok())
         });
-        let mut subscription =
-            if let Some(request) = options.stage_subscription_request(&self.identity, None) {
-                match self
-                    .client
-                    .subscribe(&request, &CallOptions::default())
-                    .await
-                {
-                    Ok(subscription) => Some(subscription.value),
-                    Err(error) if delegated => return Err(error.into()),
-                    Err(error) => {
-                        completion_incomplete = true;
-                        tracing::warn!(%error, "stage completion subscription unavailable");
-                        None
-                    }
+        let mut subscription_request = options.stage_subscription_request(&self.identity);
+        let mut subscription = if let Some(request) = subscription_request.as_ref() {
+            match self
+                .client
+                .subscribe(request, &CallOptions::default())
+                .await
+            {
+                Ok(subscription) => Some(subscription.value),
+                Err(error) if delegated => return Err(error.into()),
+                Err(error) => {
+                    completion_incomplete = true;
+                    tracing::warn!(%error, "stage completion subscription unavailable");
+                    None
                 }
-            } else {
-                completion_incomplete = true;
-                None
-            };
+            }
+        } else {
+            None
+        };
         let stage_events_subscribed = subscription.is_some();
         let progress_start = Instant::now();
         let eligible_turns = turns.iter().filter(|turn| turn.is_encode_eligible());
@@ -108,12 +107,30 @@ impl BrainEvalHarness {
                 resp.pending_stages,
                 options.captured_trace(resp.trace.as_ref()),
             ));
-            drain_stage_events(
-                &mut subscription,
-                &mut memory_lifecycles,
-                &mut completion_incomplete,
-            )
-            .await;
+            if let Some(stream) = subscription.as_mut() {
+                let drain = drain_stage_events(
+                    stream,
+                    &mut memory_lifecycles,
+                    tokio::time::Instant::now(),
+                    false,
+                )
+                .await;
+                match drain {
+                    JournalDrain::Ready => {}
+                    JournalDrain::Lagged(cursor) => {
+                        if let Some(request) = subscription_request.as_mut() {
+                            request.from_cursor = Some(cursor);
+                        }
+                        close_lagged_subscription(
+                            stream,
+                            tokio::time::Instant::now() + STAGE_SETTLE_WAIT,
+                        )
+                        .await;
+                        subscription = None;
+                    }
+                    JournalDrain::Closed => subscription = None,
+                }
+            }
             if resp.was_deduplicated {
                 deduplicated += 1;
             } else {
@@ -142,74 +159,54 @@ impl BrainEvalHarness {
         }
 
         let deadline = tokio::time::Instant::now() + STAGE_SETTLE_WAIT;
-        drain_stage_events_until_settled(
-            &mut subscription,
-            &mut memory_lifecycles,
-            &mut completion_incomplete,
-            deadline,
-        )
-        .await;
-        if stage_events_subscribed && subscription.is_none() {
-            for _ in 0..MAX_STAGE_REPLAYS {
-                let Some(anchor) = stage_replay_anchor(&memory_lifecycles) else {
-                    break;
-                };
-                if tokio::time::Instant::now() >= deadline {
-                    break;
+        if stage_events_subscribed {
+            let request = subscription_request
+                .as_mut()
+                .expect("open subscription has a request");
+            let target = memory_lifecycles
+                .iter()
+                .map(|write| write.lsn)
+                .max()
+                .filter(|lsn| *lsn != 0);
+            if let Some(target) = target {
+                let outstanding = pending_in_flight(&memory_lifecycles);
+                if outstanding > 0 {
+                    info!(
+                        writes_outstanding = outstanding,
+                        "waiting for write lifecycle terminals"
+                    );
                 }
-                let Some(request) =
-                    options.stage_subscription_request(&self.identity, Some(anchor.get()))
-                else {
-                    break;
-                };
-                let replay = tokio::time::timeout_at(
-                    deadline,
-                    self.client.subscribe(&request, &CallOptions::default()),
-                )
-                .await;
-                match replay {
-                    Err(_) => {
-                        tracing::warn!("stage completion replay deadline reached");
-                        break;
-                    }
-                    Ok(Ok(replay)) => subscription = Some(replay.value),
-                    Ok(Err(error)) => {
-                        tracing::warn!(%error, "stage completion replay unavailable");
-                        break;
-                    }
-                }
-                info!(
-                    from_lsn = anchor.get(),
-                    "replaying declared stage completions"
+                let ((), settlement) = tokio::join!(
+                    self.finish_lifecycle_subscription(
+                        &mut subscription,
+                        request,
+                        &mut memory_lifecycles,
+                        deadline,
+                    ),
+                    self.wait_settled(Some(target), STAGE_SETTLE_WAIT),
                 );
-                drain_stage_events_until_settled(
-                    &mut subscription,
-                    &mut memory_lifecycles,
-                    &mut completion_incomplete,
-                    deadline,
-                )
-                .await;
-                if pending_in_flight(&memory_lifecycles) == 0 {
-                    completion_incomplete = false;
-                    break;
+                if let Err(error) = &settlement {
+                    tracing::warn!(%error, "space settlement could not confirm ingest");
                 }
-                if subscription.is_some() {
-                    break;
-                }
+                completion_incomplete = settlement.is_err()
+                    || memory_lifecycles.iter().any(|write| !write.is_settled());
             }
         }
-        if let Some(subscription) = subscription {
+        if let Some(mut subscription) = subscription {
             if let Err(error) = subscription.unsubscribe(&CallOptions::default()).await {
                 if delegated {
                     return Err(error.into());
                 }
-                completion_incomplete = true;
+                tracing::warn!(%error, "write lifecycle unsubscribe failed");
             }
         }
-        let in_flight = memory_lifecycles
-            .iter()
-            .filter(|lifecycle| lifecycle.has_unobserved_pending_stage())
-            .count() as u64;
+        let in_flight = pending_in_flight(&memory_lifecycles);
+        if stage_events_subscribed && in_flight > 0 {
+            tracing::warn!(
+                writes_outstanding = in_flight,
+                "write lifecycle terminal observations incomplete"
+            );
+        }
         log_ingest_progress(attempted, attempted, in_flight, total, progress_start, wait);
 
         let latency_ms = elapsed_ms(start);
@@ -223,6 +220,63 @@ impl BrainEvalHarness {
             stage_events_subscribed,
         })
     }
+
+    async fn finish_lifecycle_subscription(
+        &self,
+        subscription: &mut Option<brain_db_sdk::Subscription<brain_db_sdk::transport::BrainStream>>,
+        request: &mut SubscribeRequest,
+        writes: &mut [MemoryWriteLifecycle],
+        deadline: tokio::time::Instant,
+    ) {
+        while pending_in_flight(writes) > 0 && tokio::time::Instant::now() < deadline {
+            if subscription.is_none() {
+                if request.from_cursor.is_none() {
+                    break;
+                }
+                match tokio::time::timeout_at(
+                    deadline,
+                    self.client.subscribe(request, &CallOptions::default()),
+                )
+                .await
+                {
+                    Ok(Ok(resumed)) => *subscription = Some(resumed.value),
+                    Ok(Err(error)) => {
+                        tracing::warn!(%error, "write lifecycle resume failed");
+                        break;
+                    }
+                    Err(error) => {
+                        tracing::warn!(%error, "write lifecycle resume deadline reached");
+                        break;
+                    }
+                }
+            }
+            let stream = subscription.as_mut().expect("subscription opened");
+            match drain_stage_events(stream, writes, deadline, true).await {
+                JournalDrain::Ready => break,
+                JournalDrain::Lagged(cursor) => {
+                    tracing::warn!(
+                        position = cursor.position,
+                        "resuming lagged write lifecycle subscription"
+                    );
+                    request.from_cursor = Some(cursor);
+                    close_lagged_subscription(stream, deadline).await;
+                    *subscription = None;
+                }
+                JournalDrain::Closed => break,
+            }
+        }
+    }
+}
+
+async fn close_lagged_subscription(
+    stream: &mut brain_db_sdk::Subscription<brain_db_sdk::transport::BrainStream>,
+    deadline: tokio::time::Instant,
+) {
+    match tokio::time::timeout_at(deadline, stream.unsubscribe(&CallOptions::default())).await {
+        Ok(Ok(_)) => {}
+        Ok(Err(error)) => tracing::warn!(%error, "lagged subscription unsubscribe failed"),
+        Err(error) => tracing::warn!(%error, "lagged subscription unsubscribe timed out"),
+    }
 }
 
 impl HarnessOptions {
@@ -230,11 +284,7 @@ impl HarnessOptions {
         trace.filter(|_| self.write_trace)
     }
 
-    fn stage_subscription_request(
-        self,
-        identity: &HarnessIdentity,
-        from_lsn: Option<u64>,
-    ) -> Option<SubscribeRequest> {
+    fn stage_subscription_request(self, identity: &HarnessIdentity) -> Option<SubscribeRequest> {
         self.stage_subscribe.then(|| SubscribeRequest {
             filter: SubscriptionFilter {
                 session_filter: None,
@@ -244,7 +294,7 @@ impl HarnessOptions {
                 memory_ids: None,
             },
             include_history: false,
-            from_lsn,
+            from_cursor: None,
             max_inflight: 1024,
             act_as: identity.act_as(permissions::RECALL),
         })
@@ -252,13 +302,14 @@ impl HarnessOptions {
 }
 
 fn encode_request(turn: &TurnRecord, identity: &HarnessIdentity, wait: WaitMode) -> EncodeRequest {
-    let mut builder = EncodeBuilder::new(turn.content.as_str());
+    let mut builder = EncodeBuilder::new(turn.content.as_str()).session(turn.session_id);
+    if let Some(speaker) = &turn.speaker {
+        builder = builder.speaker(speaker);
+    }
     if let Some(timestamp) = turn.occurred_at_unix_nanos {
         builder = builder.occurred_at(timestamp);
     }
-    let mut request = builder.wait(wait).build();
-    request.act_as = identity.act_as(permissions::ENCODE);
-    request
+    identity.delegate_encode(builder).wait(wait).build()
 }
 
 /// Outcome of one [`BrainEvalHarness::ingest`] call.
@@ -291,7 +342,11 @@ impl IngestOutcome {
         for lifecycle in &self.memory_lifecycles {
             ledger.record_write(
                 lifecycle.pending_stages.len(),
-                lifecycle.unobserved_pending_stage_count(),
+                if lifecycle.is_settled() {
+                    0
+                } else {
+                    lifecycle.unobserved_pending_stage_count()
+                },
             );
         }
         if self.stage_events_subscribed && self.completion_incomplete {
@@ -302,7 +357,6 @@ impl IngestOutcome {
 }
 
 const PROGRESS_EVERY: u64 = 10;
-const MAX_STAGE_REPLAYS: usize = 3;
 const STAGE_SETTLE_WAIT: Duration = Duration::from_secs(300);
 
 fn log_ingest_progress(
@@ -346,6 +400,8 @@ mod observation_tests {
 
     fn user_turn() -> TurnRecord {
         TurnRecord {
+            speaker: None,
+            session_id: 0,
             role: "user".into(),
             content: "benchmark turn".into(),
             occurred_at_unix_nanos: Some(42),
@@ -387,17 +443,16 @@ mod observation_tests {
             assert_eq!(act_as.namespace, "eval");
             assert_eq!(act_as.space, "conversation");
             assert_eq!(act_as.grant, permissions::ENCODE);
-            for from_lsn in [None, Some(42)] {
-                let request = options.stage_subscription_request(&identity, from_lsn);
-                assert_eq!(request.is_some(), stage_subscribe);
-                if let Some(request) = request {
-                    assert_eq!(request.from_lsn, from_lsn);
-                    assert_eq!(request.filter.spaces, Some(vec![identity.space_id()]));
-                    let act_as = request.act_as.unwrap();
-                    assert_eq!(act_as.namespace, "eval");
-                    assert_eq!(act_as.space, "conversation");
-                    assert_eq!(act_as.grant, permissions::RECALL);
-                }
+            let request = options.stage_subscription_request(&identity);
+            assert_eq!(request.is_some(), stage_subscribe);
+            if let Some(request) = request {
+                assert_eq!(request.from_cursor, None);
+                assert!(!request.include_history);
+                assert_eq!(request.filter.spaces, Some(vec![identity.space_id()]));
+                let act_as = request.act_as.unwrap();
+                assert_eq!(act_as.namespace, "eval");
+                assert_eq!(act_as.space, "conversation");
+                assert_eq!(act_as.grant, permissions::RECALL);
             }
         }
     }
@@ -408,9 +463,7 @@ mod observation_tests {
         let defaults =
             identity.ingest_options(|| HarnessOptions::from_legacy_environment(|_| None));
         assert!(defaults.write_trace);
-        let request = defaults
-            .stage_subscription_request(&identity, None)
-            .unwrap();
+        let request = defaults.stage_subscription_request(&identity).unwrap();
         assert!(request.act_as.is_none());
         assert_eq!(request.filter.spaces, Some(vec![identity.space_id()]));
 
@@ -428,9 +481,7 @@ mod observation_tests {
                     assert!(encode.act_as.is_none());
                 }
                 assert_eq!(
-                    options
-                        .stage_subscription_request(&identity, None)
-                        .is_some(),
+                    options.stage_subscription_request(&identity).is_some(),
                     disabled_key != ENV_STAGE_SUBSCRIBE,
                 );
             }
@@ -442,7 +493,7 @@ mod observation_tests {
 mod declared_stage_ledger_tests {
     use brain_db_sdk::wire::types::{StageKind, StageOutcome};
 
-    use super::{drain_stage_events_until_settled, IngestOutcome};
+    use super::IngestOutcome;
     use crate::client::harness::{MemoryStageCompletion, MemoryWriteLifecycle};
 
     fn lifecycle(lsn: u64, declared: &[StageKind], observed: &[StageKind]) -> MemoryWriteLifecycle {
@@ -455,6 +506,23 @@ mod declared_stage_ledger_tests {
             pending_stages: declared.to_vec(),
             total_latency_us: None,
             stages: Vec::new(),
+            journal: if declared == observed {
+                vec![super::super::ObservedLifecycleEvent {
+                    event: brain_db_sdk::wire::types::LifecycleEvent {
+                        cursor: brain_db_sdk::wire::types::SubscriptionCursor {
+                            generation: [0; 16],
+                            position: 1,
+                        },
+                        write_lsn: lsn,
+                        member: 0,
+                        attempt: 0,
+                        state: brain_db_sdk::wire::types::LifecycleState::Settled,
+                    },
+                    observed_at_unix_nanos: 2,
+                }]
+            } else {
+                Vec::new()
+            },
             observed_completions: observed
                 .iter()
                 .map(|stage_kind| MemoryStageCompletion {
@@ -521,20 +589,13 @@ mod declared_stage_ledger_tests {
         assert!(ledger.has_unreported());
     }
 
-    #[tokio::test]
-    async fn an_unsubscribed_ingest_retains_declared_pending_work() {
-        let mut out = outcome(
+    #[test]
+    fn an_unsubscribed_ingest_retains_declared_pending_work() {
+        let out = outcome(
             vec![lifecycle(1, &[StageKind::Extractor], &[])],
             false,
-            false,
+            true,
         );
-        drain_stage_events_until_settled(
-            &mut None,
-            &mut out.memory_lifecycles,
-            &mut out.completion_incomplete,
-            tokio::time::Instant::now(),
-        )
-        .await;
         assert!(out.completion_incomplete);
         assert!(out.memory_lifecycles[0].has_unobserved_pending_stage());
         assert_eq!(out.declared_stage_ledger().unreported, 1);

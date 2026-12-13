@@ -23,15 +23,26 @@ fn session_index(label: &str) -> Option<u64> {
 }
 
 /// The text one LoCoMo turn is ingested as: the speaker's utterance,
-/// attributed, and prefixed with its date when the conversation carries
-/// one. Retrieval ground truth is keyed on this string, so a stored
+/// attributed, prefixed with its date and followed by its image caption
+/// when present. Retrieval ground truth is keyed on this string, so a stored
 /// memory's text and the turn it came from must render identically here.
 #[must_use]
-pub fn turn_content(when: Option<&str>, speaker: &str, text: &str) -> String {
-    match when {
+pub fn turn_content(
+    when: Option<&str>,
+    speaker: &str,
+    text: &str,
+    caption: Option<&str>,
+) -> String {
+    let mut content = match when {
         Some(date) => format!("[{date}] {speaker}: {text}"),
         None => format!("{speaker}: {text}"),
+    };
+    if let Some(caption) = caption {
+        content.push_str(" [shares an image: ");
+        content.push_str(caption);
+        content.push(']');
     }
+    content
 }
 
 /// Partition a `conversation` object into its sessions, in chronological
@@ -41,9 +52,9 @@ pub fn turn_content(when: Option<&str>, speaker: &str, text: &str) -> String {
 ///
 /// # Errors
 ///
-/// Fails when a `session_<N>` value is not an array of turns, or when a
-/// `session_<N>_date_time` is present but is not a string, naming that
-/// session either way.
+/// Fails when a session number is zero, a `session_<N>` value is not an
+/// array of turns, or a `session_<N>_date_time` is present but is not a
+/// string. The error names the session.
 pub fn build_sessions(
     conversation: BTreeMap<String, serde_json::Value>,
 ) -> Result<Vec<Session>, String> {
@@ -121,18 +132,17 @@ pub fn build_sessions(
     // topical fragments, not one continuous narrative. Ingest order decides
     // which pairs are candidates; the cosine gate decides which candidates
     // become edges.
-    //
-    // The worker's third gate, same-session (`DEFAULT_CROSS_SESSION` is
-    // false), neither bites nor protects these session boundaries:
-    // `Session::session_id` is diagnostic only, and the harness encodes
-    // every turn of every session through the SDK's default session 0, so
-    // the whole conversation arrives as one server-side session.
     session_arrays.sort_by_key(|&(index, _, _)| index);
 
     // Build sessions once per sample; every QA in this sample
     // re-uses them via shared `conversation_id`.
     let mut sessions = Vec::with_capacity(session_arrays.len());
-    for (_, label, value) in session_arrays {
+    for (session_id, label, value) in session_arrays {
+        if session_id == 0 {
+            return Err(format!(
+                "session `{label}` must have a positive session number"
+            ));
+        }
         // A session that does not deserialize fails the load. This is the
         // only point where the ingested corpus could fall short of the file,
         // and silently: a session left out takes its turns out of every QA in
@@ -149,14 +159,16 @@ pub fn build_sessions(
                     // session's. Map every speaker to a `user` turn
                     // (both sides contribute facts) and prefix the
                     // speaker name to preserve attribution.
-                    let (speaker, text, date_time) = t.into_parts();
+                    let (speaker, text, date_time, caption) = t.into_parts();
                     let when = date_time.as_deref().or(session_date.as_deref());
-                    let content = turn_content(when, &speaker, &text);
+                    let content = turn_content(when, &speaker, &text, caption.as_deref());
                     // Also pass the date as a structured event time so
                     // the server anchors relative dates in the utterance
                     // ("yesterday") to the message date, not ingest time.
                     let occurred_at_unix_nanos = when.and_then(parse_locomo_datetime);
                     TurnRecord {
+                        speaker: Some(speaker),
+                        session_id,
                         role: "user".to_owned(),
                         content,
                         occurred_at_unix_nanos,
@@ -282,6 +294,20 @@ mod tests {
             .expect("session_2");
         let texts: Vec<&str> = session_2.turns.iter().map(|t| t.content.as_str()).collect();
         assert_eq!(texts, vec!["Alice: first", "Bob: second", "Alice: third"]);
+    }
+
+    #[test]
+    fn turns_carry_their_numeric_session_suffix() {
+        let mut instances = Vec::new();
+        one_sample(twelve_session_text())
+            .expand_into(&mut instances)
+            .expect("expand fixture");
+        let session_ids: Vec<_> = instances[0]
+            .sessions
+            .iter()
+            .flat_map(|session| session.turns.iter().map(|turn| turn.session_id))
+            .collect();
+        assert_eq!(session_ids, [1, 2, 2, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12]);
     }
 
     /// A `session_<N>` whose value is not an array of turns fails the load

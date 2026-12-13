@@ -17,7 +17,7 @@ use uuid::Uuid;
 #[path = "run_contract/peer.rs"]
 mod peer;
 
-use peer::{Event, MintPeer, Peer, Scenario, Q1_ORACLE_CUE, Q1_ORACLE_MEMORY};
+use peer::{Event, MintPeer, Peer, Scenario, Q1_ORACLE_CUE, Q1_ORACLE_MEMORY, WRITE_LSN};
 
 const ADMIN_TOKEN: &str = "private-admin-token-fixture";
 const TOKEN: &str = "private-data-token-fixture";
@@ -441,6 +441,7 @@ fn online_run_with_peer(
     extra: &[&str],
 ) -> (Output, Vec<Event>) {
     let mut command = sandbox.command();
+    command.arg("dmr");
     let extra = [&["--concurrency", "2"][..], extra].concat();
     online_run_with_command(
         sandbox,
@@ -462,7 +463,8 @@ fn online_run_with_command(
     command: &mut Command,
     observer: Observer<'_>,
 ) -> (Output, Vec<Event>) {
-    let metrics = (!extra.contains(&"--metrics-url")).then(|| peer.metrics(QUIET_METRICS, Some(0)));
+    let metrics =
+        (!extra.contains(&"--metrics-url")).then(|| peer.diagnostic_metrics(QUIET_METRICS));
     if let Some(metrics) = &metrics {
         command.env("BRAIN_EVAL_METRICS_URL", metrics.url());
     }
@@ -482,7 +484,6 @@ fn online_run_with_command(
         )
         .env("BRAIN_EVAL_ADMIN_SECRET", ADMIN_TOKEN)
         .args([
-            "dmr",
             "--endpoint",
             &peer.endpoint().to_string(),
             "--namespace",
@@ -696,6 +697,19 @@ fn assert_online_report(sandbox: &Sandbox, reports: &str) -> (Value, Value) {
         .as_array()
         .expect("reported questions");
     assert_eq!(questions.len(), 2);
+    let context_sum: u64 = questions
+        .iter()
+        .map(|row| {
+            row["reader_context_tokens"]
+                .as_u64()
+                .expect("question reader context")
+        })
+        .sum();
+    assert_eq!(report["read"]["reader_context_tokens_sum"], context_sum);
+    assert_eq!(
+        report["read"]["reader_context_tokens_mean"].as_f64(),
+        Some(context_sum as f64 / questions.len() as f64),
+    );
     for id in ["q1", "q2"] {
         assert!(questions
             .iter()
@@ -715,11 +729,87 @@ fn read_json(path: &Path) -> Value {
 
 #[tokio::test]
 async fn delegated_space_create_is_idempotent_and_ack_waits_for_stages() {
+    assert_ingest_lifecycle(Scenario::StageAck, false, 1).await;
+}
+
+#[tokio::test]
+async fn ingest_encodes_session_turns_in_input_order() {
+    use brain_db_sdk::wire::{cbor::from_cbor_bytes, types::AuthOkPayload};
+    use brain_eval::client::{
+        harness::{CheckedService, HarnessOptions},
+        turn::TurnRecord,
+        Secret,
+    };
+
+    let peer = Peer::start(Scenario::Normal);
+    let principal: AuthOkPayload = from_cbor_bytes(include_bytes!(
+        "../../../brain-sdk/conformance/corpus/resp_auth_ok_act_as.bin"
+    ))
+    .expect("decode fixture principal");
+    let service = CheckedService::connect(
+        peer.endpoint(),
+        "acme".into(),
+        principal.space_id,
+        Secret::new(TOKEN),
+        false,
+    )
+    .await
+    .expect("connect fixture service")
+    .with_harness_options(HarnessOptions::new(false, false));
+    let harness = service
+        .connect_conversation("fixture:session-order".into())
+        .await
+        .expect("connect fixture space");
+    harness.create_space().await.expect("create fixture space");
+
+    let expected = [
+        (2, "zebra", Some("Alice")),
+        (2, "apple", Some("Bob")),
+        (10, "lemon", None),
+    ];
+    let turns = expected.map(|(session_id, content, speaker)| TurnRecord {
+        speaker: speaker.map(str::to_owned),
+        session_id,
+        content: content.into(),
+        role: "user".into(),
+        occurred_at_unix_nanos: None,
+    });
+    harness.ingest(&turns).await.expect("ingest fixture turns");
+    harness.close().await.expect("close fixture space");
+
+    let events = peer.finish();
+    let observed: Vec<_> = events
+        .iter()
+        .filter_map(Event::encode)
+        .map(|request| {
+            (
+                request.session_id,
+                request.text.as_str(),
+                request.speaker.as_deref(),
+            )
+        })
+        .collect();
+    assert_eq!(observed, expected);
+}
+
+#[tokio::test]
+async fn lifecycle_ingest_retains_failed_terminal() {
+    assert_ingest_lifecycle(Scenario::StageAckFailed, true, 1).await;
+}
+
+#[tokio::test]
+async fn lifecycle_ingest_resumes_lagged_subscription() {
+    assert_ingest_lifecycle(Scenario::StageAckLagged, false, 2).await;
+}
+
+async fn assert_ingest_lifecycle(scenario: Scenario, failed: bool, subscriptions: usize) {
     use brain_db_sdk::wire::cbor::from_cbor_bytes;
-    use brain_db_sdk::wire::types::AuthOkPayload;
+    use brain_db_sdk::wire::types::{
+        AuthOkPayload, LifecycleFailureCause, LifecycleStage, LifecycleState,
+    };
     use brain_eval::client::{harness::CheckedService, turn::TurnRecord, Secret};
 
-    let peer = Peer::start(Scenario::StageAck);
+    let peer = Peer::start(scenario);
     let principal: AuthOkPayload = from_cbor_bytes(include_bytes!(
         "../../../brain-sdk/conformance/corpus/resp_auth_ok_act_as.bin"
     ))
@@ -741,6 +831,8 @@ async fn delegated_space_create_is_idempotent_and_ack_waits_for_stages() {
     assert!(!harness.create_space().await.unwrap());
     let ingest = harness
         .ingest(&[TurnRecord {
+            speaker: None,
+            session_id: 0,
             role: "user".into(),
             content: "The fixture sends a durable acknowledgement first.".into(),
             occurred_at_unix_nanos: None,
@@ -748,13 +840,33 @@ async fn delegated_space_create_is_idempotent_and_ack_waits_for_stages() {
         .await
         .unwrap();
     assert_eq!(ingest.attempted, 1);
-    assert!(!ingest.completion_incomplete);
-    assert!(ingest.declared_stage_ledger().proves_completion());
-    assert_eq!(ingest.memory_lifecycles[0].observed_completions.len(), 1);
+    assert_eq!(ingest.completion_incomplete, failed);
+    assert_eq!(ingest.declared_stage_ledger().proves_completion(), !failed);
+    let write = &ingest.memory_lifecycles[0];
+    assert_eq!(write.observed_completions.len(), 1);
+    let expected = if failed {
+        LifecycleState::Failed {
+            stage: LifecycleStage::Extraction,
+            cause: LifecycleFailureCause::RetryExhausted,
+        }
+    } else {
+        LifecycleState::Settled
+    };
+    assert_eq!(write.terminal().unwrap().event.state, expected);
     harness.close().await.unwrap();
-    let creates: Vec<_> = peer
-        .finish()
-        .into_iter()
+    let events = peer.finish();
+    assert_eq!(
+        events
+            .iter()
+            .filter(|event| event.opcode() == Opcode::SubscribeReq)
+            .count(),
+        subscriptions
+    );
+    assert!(events
+        .iter()
+        .any(|event| event.opcode() == Opcode::SpaceStatusReq));
+    let creates: Vec<_> = events
+        .iter()
         .filter(|event| event.opcode() == Opcode::SpaceCreateReq)
         .collect();
     assert_eq!(creates.len(), 2);
@@ -772,7 +884,7 @@ fn benchmark_events(events: &[Event]) -> Vec<&Event> {
         .filter(|event| {
             !matches!(
                 event.opcode(),
-                Opcode::Hello | Opcode::Auth | Opcode::SpaceCreateReq
+                Opcode::Hello | Opcode::Auth | Opcode::SpaceCreateReq | Opcode::SpaceStatusReq
             )
         })
         .collect()
@@ -882,6 +994,161 @@ fn online_ingest_and_external_replay_reuse_conversation_selectors() {
     }
 }
 
+fn assert_dataset_contributors(dataset: &str, file: &str, rows: Vec<Value>) {
+    use std::collections::{BTreeMap, BTreeSet};
+
+    let sandbox = Sandbox::new();
+    let folder = sandbox.0.join("datasets").join(dataset);
+    fs::create_dir_all(&folder).expect("create dataset fixture directory");
+    fs::write(folder.join(file), serde_json::to_vec(&rows).unwrap())
+        .expect("write dataset fixture");
+    let (output, events) = online_run_with_command(
+        &sandbox,
+        Peer::start(Scenario::Normal),
+        "reports",
+        false,
+        &["--concurrency", "2"],
+        sandbox.command().arg(dataset),
+        None,
+    );
+    assert_success(&output);
+
+    let mut subjects = BTreeMap::<&str, Vec<&str>>::new();
+    for event in events
+        .iter()
+        .filter(|event| event.opcode() == Opcode::EncodeReq)
+    {
+        assert!(event.accepted_write());
+        let actor = event.identity();
+        assert!(
+            !actor.subject.is_empty(),
+            "ENCODE subject for {}",
+            actor.space
+        );
+        subjects
+            .entry(&actor.space)
+            .or_default()
+            .push(&actor.subject);
+    }
+    assert_eq!(subjects.len(), 2);
+    let distinct: BTreeSet<_> = subjects
+        .values()
+        .map(|writes| {
+            assert_eq!(writes.len(), 2, "one write from each session");
+            assert_eq!(writes[0], writes[1], "one subject across sessions");
+            writes[0]
+        })
+        .collect();
+    assert_eq!(
+        distinct.len(),
+        2,
+        "distinct conversations have distinct subjects"
+    );
+}
+
+#[test]
+fn locomo_304_caption_is_ingested_and_matches_forensic_text() {
+    assert_locomo_turn_text(
+        serde_json::json!({
+            "dia_id": "D1:1",
+            "speaker": "Alice",
+            "text": "Look at this.",
+            "blip_caption": "A blue bicycle.",
+            "img_url": ["https://example.invalid/bicycle.jpg"]
+        }),
+        "[1:56 pm on 8 May, 2023] Alice: Look at this. [shares an image: A blue bicycle.]",
+    );
+}
+
+#[test]
+fn locomo_304_missing_caption_preserves_turn() {
+    assert_locomo_turn_text(
+        serde_json::json!({
+            "dia_id": "D1:1",
+            "speaker": "Alice",
+            "text": "Look at this.",
+            "img_url": ["https://example.invalid/bicycle.jpg"]
+        }),
+        "[1:56 pm on 8 May, 2023] Alice: Look at this.",
+    );
+}
+
+fn assert_locomo_turn_text(turn: Value, expected: &str) {
+    use brain_eval::bench::core::benchmark::Benchmark;
+    use brain_eval::bench::datasets::locomo::LocomoBenchmark;
+    use brain_eval::bench::lanes::load_conversations;
+
+    let sandbox = Sandbox::new();
+    let datasets = sandbox.0.join("datasets");
+    let locomo = datasets.join("locomo");
+    fs::create_dir_all(&locomo).expect("create LoCoMo fixture directory");
+    let path = locomo.join("locomo10.json");
+    let rows = serde_json::json!([{
+        "sample_id": "caption-fixture",
+        "conversation": {
+            "session_1": [turn],
+            "session_1_date_time": "1:56 pm on 8 May, 2023"
+        },
+        "qa": [{"question": "What did Alice say?", "answer": "Look at this.", "category": 1}]
+    }]);
+    fs::write(&path, serde_json::to_vec(&rows).unwrap()).expect("write LoCoMo fixture");
+
+    let instances = LocomoBenchmark.load(&datasets).expect("load ingest turns");
+    assert_eq!(instances[0].sessions[0].turns[0].content, expected);
+
+    let conversations = load_conversations(&path).expect("load forensic turns");
+    assert_eq!(
+        conversations[0]
+            .turns
+            .values()
+            .map(String::as_str)
+            .collect::<Vec<_>>(),
+        [expected]
+    );
+}
+
+#[test]
+fn locomo_delegated_encode_uses_a_stable_contributor() {
+    let rows = (1..=2)
+        .map(|n| {
+            serde_json::json!({
+                "sample_id": format!("c{n}"),
+                "conversation": {
+                    "speaker_a": "Alice",
+                    "speaker_b": "Bob",
+                    "session_1": [{"speaker": "Alice", "text": format!("Color {n} is blue.")}],
+                    "session_2": [{"speaker": "Bob", "text": format!("Color {n} is still blue.")}]
+                },
+                "qa": [{"question": format!("Color {n}?"), "answer": "blue", "category": 1}]
+            })
+        })
+        .collect();
+    assert_dataset_contributors("locomo", "locomo10.json", rows);
+}
+
+#[test]
+fn longmemeval_delegated_encode_uses_a_stable_contributor() {
+    let rows = (1..=2)
+        .map(|n| {
+            serde_json::json!({
+                "question_id": format!("q{n}"),
+                "question_type": "multi-session",
+                "question": format!("Color {n}?"),
+                "question_date": "2023/05/30 (Tue) 23:40",
+                "answer": "blue",
+                "answer_session_ids": ["s1", "s2"],
+                "haystack_session_ids": ["s1", "s2"],
+                "haystack_dates": ["2023/05/20 (Sat) 02:21", "2023/05/21 (Sun) 09:27"],
+                "haystack_sessions": [
+                    [{"role": "user", "content": format!("Color {n} is blue.")}],
+                    [{"role": "user", "content": format!("Color {n} is still blue.")}]
+                ]
+            })
+        })
+        .collect();
+    assert_dataset_contributors("longmemeval", "longmemeval_s.json", rows);
+}
+
 fn progress_rows(sandbox: &Sandbox, reports: &str) -> Result<Vec<Vec<Value>>, String> {
     let entries = match fs::read_dir(sandbox.0.join(reports)) {
         Ok(entries) => entries,
@@ -972,7 +1239,7 @@ fn live_progress_isolates_event_file_open_failure() {
         &padded,
         false,
         &["--concurrency", "2"],
-        sandbox.command().env("RUST_LOG", "info"),
+        sandbox.command().arg("dmr").env("RUST_LOG", "info"),
         None,
     );
     assert_success(&output);
@@ -1065,7 +1332,7 @@ fn live_progress_local_cli() {
         "live",
         false,
         &["--concurrency", "2", "--persist-spaces", "spaces.json"],
-        &mut sandbox.command(),
+        sandbox.command().arg("dmr"),
         Some(&mut || {
             if observed_seq.is_some() {
                 return Ok(());
@@ -1376,7 +1643,7 @@ fn measure_local_progress(sandbox: &Sandbox, mut expected_read: Value) {
                     .current_dir(&sandbox.0)
                     .arg("-l")
                     .arg(&binary)
-                    .arg("run");
+                    .args(["run", "dmr"]);
                 let (output, _) = online_run_with_command(
                     sandbox,
                     Peer::start_with_recall_delay(Duration::from_millis(100)),
@@ -1466,8 +1733,6 @@ const QUIET_METRICS: &str = concat!(
     "brain_extractor_items_written_total{item_kind=\"entity\"} 11\n",
     "brain_statement_embed_rows_embedded_total 0\n",
 );
-const EXTRACTION_ONLY_METRICS: &str =
-    "brain_extractor_tier_runs_total{tier=\"llm\",status=\"ran\"} 7\n";
 
 #[test]
 fn delegated_question_error_limit_stops_before_the_next_question() {
@@ -1564,52 +1829,208 @@ fn online_ack_repetition_carries_corpus_wait_identity() {
     }
 }
 
-#[test]
-fn unsettled_ingest_refuses_before_recall_or_publication() {
-    for (scenario, metrics_body, verdict) in [
+#[tokio::test]
+async fn runner_waits_for_space_settlement_before_first_question() {
+    use brain_db_sdk::error::WaitSettledError;
+    use brain_db_sdk::wire::types::{AuthOkPayload, LifecycleFailureCause, LifecycleStage};
+    use brain_eval::client::{
+        harness::{CheckedService, HarnessOptions},
+        turn::TurnRecord,
+        Secret,
+    };
+
+    let sandbox = Sandbox::new();
+    write_online_dataset(&sandbox);
+    let peer = Peer::start(Scenario::PendingThenSettled);
+    let metrics = peer.metrics(QUIET_METRICS, Some(1));
+    let (output, events) = online_run_with_peer(
+        &sandbox,
+        peer,
+        "reports",
+        false,
+        &["--max-questions", "1", "--metrics-url", &metrics.url()],
+    );
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let write = events
+        .iter()
+        .find(|event| event.accepted_write())
+        .expect("accepted write");
+    let conversation: Vec<_> = events
+        .iter()
+        .filter(|event| {
+            matches!(
+                event.opcode(),
+                Opcode::EncodeReq | Opcode::SpaceStatusReq | Opcode::RecallReq
+            )
+        })
+        .collect();
+    assert!(conversation.iter().all(|event| {
+        event.identity().namespace == write.identity().namespace
+            && event.identity().space == write.identity().space
+    }));
+    assert_eq!(
+        conversation
+            .iter()
+            .map(|event| (event.opcode(), event.settled_through_lsn()))
+            .collect::<Vec<_>>(),
+        [
+            (Opcode::EncodeReq, None),
+            (Opcode::SpaceStatusReq, Some(0)),
+            (Opcode::SpaceStatusReq, Some(0)),
+            (Opcode::SpaceStatusReq, Some(WRITE_LSN)),
+            (Opcode::RecallReq, None),
+        ],
+        "question must follow settlement through the accepted write",
+    );
+    metrics.finish();
+
+    {
+        let scenario = Scenario::SettlementDenied;
+        let cause = "fixture refusal";
+        let sandbox = Sandbox::new();
+        write_online_dataset(&sandbox);
+        let (output, events) = online_run_with_peer(
+            &sandbox,
+            Peer::start(scenario),
+            "reports",
+            true,
+            &["--max-questions", "1", "--persist-spaces", "spaces.json"],
+        );
+        assert_eq!(output.status.code(), Some(1));
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(
+            stderr.contains("conversation c1 settlement failed"),
+            "{stderr}"
+        );
+        assert!(stderr.contains(cause), "{stderr}");
+        let write = events
+            .iter()
+            .find(|event| event.accepted_write())
+            .expect("accepted write");
+        let polls: Vec<_> = events
+            .iter()
+            .filter(|event| event.opcode() == Opcode::SpaceStatusReq)
+            .collect();
+        assert_eq!(polls.len(), 1);
+        assert_eq!(polls[0].identity().namespace, write.identity().namespace);
+        assert_eq!(polls[0].identity().space, write.identity().space);
+        assert!(!events
+            .iter()
+            .any(|event| event.opcode() == Opcode::RecallReq));
+        assert!(!sandbox.0.join("spaces.json").exists());
+        assert!(report_files(&sandbox, "reports").iter().all(|file| file
+            .extension()
+            .is_some_and(|extension| extension == "jsonl")));
+    }
+
+    for (scenario, cause) in [
         (
-            Scenario::PendingAck,
-            QUIET_METRICS,
-            "had still not reported a completion",
+            Scenario::FailedPendingAck,
+            LifecycleFailureCause::RetryExhausted,
         ),
         (
-            Scenario::AckWithoutPending,
-            EXTRACTION_ONLY_METRICS,
-            "write-path settlement was unobserved",
+            Scenario::FailedAckWithoutPending,
+            LifecycleFailureCause::PermanentProviderFailure,
         ),
     ] {
         let sandbox = Sandbox::new();
         write_online_dataset(&sandbox);
-        let peer = Peer::start(scenario);
-        let metrics = peer.metrics(metrics_body, Some(0));
         let (output, events) = online_run_with_peer(
             &sandbox,
-            peer,
+            Peer::start(scenario),
             "reports",
             true,
-            &[
-                "--metrics-url",
-                &metrics.url(),
-                "--persist-spaces",
-                "spaces.json",
-            ],
+            &["--max-questions", "1"],
         );
-        metrics.finish();
-        assert_eq!(output.status.code(), Some(1));
         let stderr = String::from_utf8_lossy(&output.stderr);
-        assert!(stderr.contains("write pipeline did not settle"), "{stderr}");
-        assert!(stderr.contains(verdict), "{stderr}");
-        let ops = benchmark_events(&events);
-        assert_eq!(ops.len(), 2);
-        assert!(ops
+        if matches!(scenario, Scenario::FailedPendingAck) {
+            assert_eq!(output.status.code(), Some(1), "{stderr}");
+            assert!(
+                stderr.contains("the write pipeline did not settle"),
+                "{stderr}"
+            );
+        } else {
+            assert!(output.status.success(), "{stderr}");
+        }
+        let first_question = events
             .iter()
-            .all(|event| event.accepted_write() && event.wait() == Some(WaitMode::Ack)));
-        assert!(!sandbox.0.join("spaces.json").exists());
-        let files = report_files(&sandbox, "reports");
-        assert!(files.iter().all(|file| file
-            .extension()
-            .is_some_and(|extension| extension == "jsonl")));
+            .position(|event| event.opcode() == Opcode::RecallReq)
+            .expect("question after terminal failure");
+        assert!(
+            events[..first_question]
+                .iter()
+                .filter(|event| event.opcode() == Opcode::SpaceStatusReq)
+                .count()
+                >= if matches!(scenario, Scenario::FailedPendingAck) {
+                    3
+                } else {
+                    2
+                }
+        );
+        let sidecar = report_files(&sandbox, "reports")
+            .into_iter()
+            .find(|file| file.to_string_lossy().ends_with(".run.json"))
+            .expect("published run sidecar");
+        let report = read_json(&sidecar);
+        let context = &report["read"]["per_question"][0]["write_settlement"];
+        assert_eq!(context["failed_writes"], 1);
+        assert_eq!(
+            context["first_failure"]["stage"],
+            serde_json::json!(LifecycleStage::Extraction)
+        );
+        assert_eq!(context["first_failure"]["cause"], serde_json::json!(cause));
+        assert_eq!(context["first_failure"]["write_lsn"], WRITE_LSN);
     }
+
+    let peer = Peer::start(Scenario::SettlementDeadline);
+    let principal: AuthOkPayload = brain_db_sdk::wire::cbor::from_cbor_bytes(include_bytes!(
+        "../../../brain-sdk/conformance/corpus/resp_auth_ok_act_as.bin"
+    ))
+    .expect("decode fixture principal");
+    let service = CheckedService::connect(
+        peer.endpoint(),
+        "acme".into(),
+        principal.space_id,
+        Secret::new(TOKEN),
+        false,
+    )
+    .await
+    .expect("connect fixture service")
+    .with_harness_options(HarnessOptions::new(false, false));
+    let harness = service
+        .connect_conversation("fixture:deadline".into())
+        .await
+        .expect("connect deadline space");
+    harness.create_space().await.expect("create deadline space");
+    let ingest = harness
+        .ingest(&[TurnRecord {
+            speaker: None,
+            session_id: 0,
+            role: "user".into(),
+            content: Q1_ORACLE_CUE.into(),
+            occurred_at_unix_nanos: None,
+        }])
+        .await
+        .expect("accept deadline fixture write");
+    let target = ingest.memory_lifecycles[0].lsn;
+    assert_eq!(target, WRITE_LSN);
+    let timeout = Duration::from_millis(125);
+    assert!(matches!(
+        harness.wait_settled(Some(target), timeout).await,
+        Err(WaitSettledError::Timeout(elapsed)) if elapsed == timeout
+    ));
+    harness.close().await.expect("close deadline space");
+    let events = peer.finish();
+    assert!(events
+        .iter()
+        .any(|event| event.settled_through_lsn() == Some(0)));
+    assert!(!events
+        .iter()
+        .any(|event| event.opcode() == Opcode::RecallReq));
 }
 
 /// Preconfigure a running staging Brain server with a dedicated Eval namespace.

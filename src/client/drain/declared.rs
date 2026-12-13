@@ -1,11 +1,8 @@
 //! Settlement proved from the server's own stage-completion events, for the
 //! exact writes a run made.
 //!
-//! An ENCODE acknowledgement carries `pending_stages`: the background stages
-//! still outstanding for THAT write. A `StageCompleted` event on SUBSCRIBE
-//! names the `memory_id` whose stage finished. So this evidence answers one
-//! question exactly — did the stages these writes declared finish? — and it
-//! cannot answer any other.
+//! ENCODE acknowledgements declare background work. The exact-space journal
+//! identifies the terminal outcome for each acknowledged write position.
 //!
 //! What falls outside it is work no write asked for. The HyPE refresh sweep
 //! revisits already-encoded memories round-robin and regenerates their

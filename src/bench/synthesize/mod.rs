@@ -40,6 +40,8 @@ pub struct SynthOutput {
     /// (heuristic path, or an abstention that needs no call) or when the
     /// provider reported no usable `usage` — never read as zero.
     pub tokens: Option<u64>,
+    /// Tokens in the reader memory block using o200k_base.
+    pub reader_context_tokens: u64,
 }
 
 /// Build a candidate answer from a RECALL outcome (heuristic path).
@@ -135,12 +137,20 @@ impl LlmSynthesizer {
     ) -> SynthOutput {
         if outcome.memories.is_empty() {
             return SynthOutput {
+                reader_context_tokens: 0,
                 answer: DONT_KNOW.to_owned(),
                 tokens: None,
             };
         }
-        let prompt = prompt::synthesis_prompt(question, &outcome.memories, episodic_cap);
-        match self.client.complete(&prompt, 512).await {
+        let context = prompt::memory_block(&outcome.memories, episodic_cap);
+        let prompt = prompt::render_reader_prompt(question, &context);
+        let span = tracing::Span::current();
+        let context_tokens = tokio::task::spawn_blocking(move || {
+            span.in_scope(|| tiktoken_rs::o200k_base_singleton().count_ordinary(&context) as u64)
+        });
+        let response = self.client.complete(&prompt, 512).await;
+        let reader_context_tokens = context_tokens.await.expect("reader context tokenizer");
+        match response {
             // An empty reply still cost what it cost, so the fallback keeps
             // the usage: the answer degraded, the bill did not.
             Ok(out) if out.text.trim().is_empty() => {
@@ -148,16 +158,19 @@ impl LlmSynthesizer {
                 SynthOutput {
                     answer: synthesize_answer(question, outcome, qtype, episodic_cap),
                     tokens: out.usage.total(),
+                    reader_context_tokens,
                 }
             }
             Ok(out) => SynthOutput {
                 answer: out.text.trim().to_owned(),
                 tokens: out.usage.total(),
+                reader_context_tokens,
             },
             Err(e) => {
                 self.warn_once(&e);
                 SynthOutput {
                     answer: synthesize_answer(question, outcome, qtype, episodic_cap),
+                    reader_context_tokens,
                     // A failed call's spend is unknowable — it may have
                     // generated and been billed before the error.
                     tokens: None,
@@ -186,7 +199,16 @@ mod tests {
     /// [`super::prompt`]'s tests, which render that text into the prompt.
     pub fn mem(text: &str) -> MemoryResult {
         MemoryResult {
+            speaker: None,
             matched_statements: Vec::new(),
+            exchange: vec![brain_db_sdk::wire::types::ExchangeMember {
+                memory_id: 1,
+                text: text.into(),
+                occurred_at_unix_nanos: None,
+                created_at_unix_nanos: 0,
+                speaker: None,
+                matched: true,
+            }],
             memory_id: 0,
             text: text.to_owned(),
             similarity_score: 0.0,
@@ -231,7 +253,7 @@ mod tests {
 
     #[cfg(feature = "live-llm")]
     #[tokio::test]
-    async fn provider_failure_and_empty_reply_use_heuristic_synthesis() {
+    async fn recall_reader_keeps_context_tokens_on_provider_failure_and_empty_reply() {
         use crate::bench::score::llm_judge::tests::{with_scoring_reply, REPLY_SENTINEL};
 
         assert!(LlmSynthesizer::from_binding(None).unwrap().is_none());
@@ -257,6 +279,11 @@ mod tests {
             .await;
             assert_eq!(result.answer, "1. Berlin");
             assert_eq!(result.tokens, tokens);
+            assert_eq!(
+                result.reader_context_tokens,
+                tiktoken_rs::o200k_base_singleton().count_ordinary("1.\n   [matched] Berlin\n")
+                    as u64,
+            );
             assert!(logs.contains(error_kind));
         }
     }

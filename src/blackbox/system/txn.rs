@@ -5,7 +5,7 @@ use brain_db_sdk::wire::types::{
     permissions, ActAs, SpaceCreateRequest, TxnBeginRequest, TxnCommitRequest,
 };
 use brain_db_sdk::CallOptions;
-use brain_db_sdk::{EncodeBuilder, RecallBuilder};
+use brain_db_sdk::{derive_space_id, EncodeBuilder, RecallBuilder};
 
 use super::support::{any_text_contains, poll_recall_until};
 use super::ScenarioOutcome;
@@ -115,6 +115,10 @@ async fn run_delegated_txn(server: &ServerHandle) -> Result<ScenarioOutcome, Har
     let salt = hex16(svc_space);
     let delegated_ns = format!("tenant_txn_{salt}");
     let delegated_space = format!("space-txn-{salt}");
+    let contributor = format!(
+        "eval:{}",
+        uuid::Uuid::from_bytes(derive_space_id(&delegated_ns, &delegated_space))
+    );
     let marker = format!("delegated-txn-{salt}");
     let text = format!("{marker}: the pager code is 8080");
 
@@ -133,7 +137,7 @@ async fn run_delegated_txn(server: &ServerHandle) -> Result<ScenarioOutcome, Har
         space: delegated_space,
         // The delegated BEGIN requires ENCODE and the delegated visibility check requires RECALL.
         grant: permissions::ENCODE | permissions::RECALL,
-        subject: String::new(),
+        subject: contributor,
     };
 
     h.client()

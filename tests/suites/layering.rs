@@ -107,6 +107,8 @@ fn client_does_not_reach_up_into_bench() {
 #[test]
 fn the_turn_record_lives_in_client() {
     let turn = brain_eval::client::turn::TurnRecord {
+        speaker: None,
+        session_id: 0,
         role: "user".to_owned(),
         content: "i moved to berlin".to_owned(),
         occurred_at_unix_nanos: None,

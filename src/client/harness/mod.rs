@@ -14,10 +14,13 @@
 //!   `Many` (a set), or `None` (abstention). A traced read exposes its
 //!   retrieval lanes through the native response.
 
-use std::time::{Instant, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use brain_db_sdk::wire::types::{ActAs, WireUuid};
-use brain_db_sdk::{derive_space_id, BrainClient, BrainError};
+use brain_db_sdk::error::WaitSettledError;
+use brain_db_sdk::wire::types::{
+    permissions, ActAs, SpaceStatusRequest, SpaceStatusResponse, WireUuid,
+};
+use brain_db_sdk::{derive_space_id, BrainClient, BrainError, CallOptions, EncodeBuilder};
 
 use crate::client::auth::MintError;
 use crate::client::CredentialError;
@@ -31,7 +34,8 @@ pub use connect::CheckedService;
 pub use ingest::IngestOutcome;
 pub use recall::{answer_kind, AnswerKind, RecallOutcome};
 pub use stages::{
-    MemoryStageCompletion, MemoryWriteLifecycle, MemoryWriteStage, ENV_STAGE_SUBSCRIBE,
+    MemoryStageCompletion, MemoryWriteLifecycle, MemoryWriteStage, ObservedLifecycleEvent,
+    ENV_STAGE_SUBSCRIBE,
 };
 
 /// Errors surfaced by the harness.
@@ -121,6 +125,7 @@ struct ConversationIdentity {
     namespace: String,
     selector: String,
     space_id: WireUuid,
+    contributor: String,
 }
 
 impl ConversationIdentity {
@@ -128,8 +133,10 @@ impl ConversationIdentity {
         if selector.trim().is_empty() {
             return Err(HarnessError::EmptyConversationSelector);
         }
+        let space_id = derive_space_id(namespace, &selector);
         Ok(Self {
-            space_id: derive_space_id(namespace, &selector),
+            space_id,
+            contributor: format!("eval:{}", uuid::Uuid::from_bytes(space_id)),
             namespace: namespace.to_owned(),
             selector,
         })
@@ -166,6 +173,17 @@ impl HarnessIdentity {
             Self::Delegated(identity, _) => Some(identity.act_as(grant)),
         }
     }
+
+    fn delegate_encode(&self, builder: EncodeBuilder) -> EncodeBuilder {
+        match self {
+            Self::Direct(_) => builder,
+            Self::Delegated(identity, _) => builder.act_as(
+                &identity.namespace,
+                &identity.selector,
+                &identity.contributor,
+            ),
+        }
+    }
 }
 
 /// One driver bound to one space.
@@ -185,6 +203,72 @@ impl BrainEvalHarness {
     #[must_use]
     pub fn act_as(&self, grant: u32) -> Option<ActAs> {
         self.identity.act_as(grant)
+    }
+
+    /// Wait until Brain can search accepted writes through the target LSN.
+    /// With no target, use the space's accepted watermark from the first snapshot.
+    pub async fn wait_settled(
+        &self,
+        target: Option<u64>,
+        timeout: Duration,
+    ) -> Result<(), WaitSettledError> {
+        let request = SpaceStatusRequest {
+            act_as: self.act_as(permissions::RECALL),
+        };
+        self.client
+            .wait_settled(&request, &CallOptions::default(), timeout, target)
+            .await
+            .map(|_| ())
+    }
+
+    /// Return the space snapshot once the requested writes are searchable or
+    /// all queued and running work has drained after a terminal failure.
+    pub async fn wait_for_question_context(
+        &self,
+        target: Option<u64>,
+        timeout: Duration,
+    ) -> Result<SpaceStatusResponse, WaitSettledError> {
+        let deadline = tokio::time::Instant::now() + timeout;
+        let request = SpaceStatusRequest {
+            act_as: self.act_as(permissions::RECALL),
+        };
+        let options = CallOptions::default();
+        let target = match self
+            .client
+            .wait_settled(&request, &options, timeout, target)
+            .await
+        {
+            Ok(answer) => return Ok(answer.value),
+            Err(WaitSettledError::Failed(_)) => target.unwrap_or_default(),
+            Err(error) => return Err(error),
+        };
+
+        loop {
+            let status =
+                tokio::time::timeout_at(deadline, self.client.space_status(&request, &options))
+                    .await
+                    .map_err(|_| WaitSettledError::Timeout(timeout))??
+                    .value;
+            let drained = [
+                status.extraction_pending,
+                status.entity_resolution_pending,
+                status.statement_indexing_pending,
+                status.lexical_publication_pending,
+                status.statement_vectors_queued,
+                status.statement_vectors_in_flight,
+                status.auto_edges_pending,
+                status.temporal_edges_pending,
+            ]
+            .into_iter()
+            .all(|pending| pending == 0);
+            if status.accepted_write_lsn >= target && drained {
+                return Ok(status);
+            }
+            tokio::time::sleep_until(
+                deadline.min(tokio::time::Instant::now() + Duration::from_millis(250)),
+            )
+            .await;
+        }
     }
 
     /// Borrow the underlying SDK client (escape hatch for tests touching

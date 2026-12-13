@@ -148,12 +148,15 @@ impl DmrRow {
             sessions: self
                 .sessions
                 .into_iter()
-                .map(|s| Session {
+                .enumerate()
+                .map(|(index, s)| Session {
                     session_id: s.session_id,
                     turns: s
                         .turns
                         .into_iter()
                         .map(|t| TurnRecord {
+                            speaker: None,
+                            session_id: index as u64 + 1,
                             role: t.role,
                             content: t.content,
                             occurred_at_unix_nanos: None,

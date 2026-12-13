@@ -47,6 +47,8 @@ pub fn chronological_sessions(sessions: Vec<Vec<LmeTurn>>, dates: &[String]) -> 
                 .map(|turn| {
                     let (role, content) = turn.into_parts();
                     TurnRecord {
+                        speaker: Some(role.clone()),
+                        session_id: index as u64 + 1,
                         role,
                         content,
                         // The session's date, as a structured event time, so the

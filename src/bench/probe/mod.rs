@@ -144,6 +144,8 @@ async fn probe_write(harness: &BrainEvalHarness) -> Result<bool, ProbeError> {
     let outcome = harness
         .ingest_with_wait(
             &[TurnRecord {
+                speaker: None,
+                session_id: 0,
                 role: "user".to_string(),
                 content: WRITE_TEXT.to_string(),
                 occurred_at_unix_nanos: None,
@@ -518,6 +520,7 @@ mod stage_completion_tests {
             pending_stages: declared.to_vec(),
             total_latency_us: None,
             stages: Vec::new(),
+            journal: Vec::new(),
             observed_completions: observed
                 .iter()
                 .map(|(stage_kind, outcome)| MemoryStageCompletion {

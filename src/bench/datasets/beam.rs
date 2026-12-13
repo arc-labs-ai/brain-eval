@@ -223,6 +223,8 @@ impl BeamRow {
                     turns: turns
                         .into_iter()
                         .map(|turn| TurnRecord {
+                            speaker: None,
+                            session_id: session_index as u64 + 1,
                             role: turn.role,
                             content: turn.content,
                             occurred_at_unix_nanos: turn

@@ -59,6 +59,8 @@ fn turns(lines: &[&str]) -> Vec<TurnRecord> {
     lines
         .iter()
         .map(|l| TurnRecord {
+            speaker: None,
+            session_id: 0,
             role: "user".to_owned(),
             content: (*l).to_owned(),
             occurred_at_unix_nanos: None,

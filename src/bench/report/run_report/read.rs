@@ -3,7 +3,9 @@
 
 use serde::{Deserialize, Serialize};
 
-use brain_db_sdk::wire::types::{MatchedStatement, MemoryResult, RecallTrace, RetrieverNameWire};
+use brain_db_sdk::wire::types::{
+    ExchangeMember, MatchedStatement, MemoryResult, RecallTrace, RetrieverNameWire,
+};
 
 use crate::bench::core::outcome::QuestionResult;
 
@@ -19,6 +21,12 @@ pub struct ReadReport {
     pub per_question: Vec<QuestionRecord>,
     /// Roll-up of per-question failure stages.
     pub failure_attribution: FailureAttribution,
+    /// Reader context tokens (o200k_base) summed across questions.
+    #[serde(default)]
+    pub reader_context_tokens_sum: u64,
+    /// Reader context tokens (o200k_base) per question, including zero when no reader ran.
+    #[serde(default)]
+    pub reader_context_tokens_mean: f64,
 }
 
 /// A per-question record: the summary [`QuestionResult`] plus the full
@@ -28,6 +36,9 @@ pub struct QuestionRecord {
     /// The summary result, flattened so its fields sit at this level.
     #[serde(flatten)]
     pub result: QuestionResult,
+    /// Tokens in the reader memory block using o200k_base.
+    #[serde(default)]
+    pub reader_context_tokens: u64,
     /// The full retrieved memories — every scored field the SDK returned,
     /// not just `.text`.
     #[serde(default)]
@@ -41,6 +52,9 @@ pub struct QuestionRecord {
     /// Structured trace from the measured RECALL response.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub recall_trace: Option<Box<RecallTrace>>,
+    /// Exact-space settlement snapshot when derivation failures affect this question context.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub write_settlement: Option<brain_db_sdk::wire::types::SpaceStatusResponse>,
 }
 
 /// A captured server-side query trace.
@@ -70,6 +84,9 @@ pub struct RetrievedMemory {
     /// Statement evidence surfaced by this recall, including its subjects.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub matched_statements: Vec<MatchedStatement>,
+    /// Source turns in session order, with the recalled turn marked.
+    #[serde(default)]
+    pub exchange: Vec<RetrievedExchangeMember>,
     /// Cosine similarity of the semantic retriever.
     pub similarity_score: f32,
     /// Post-fusion score.
@@ -87,6 +104,36 @@ pub struct RetrievedMemory {
     pub graph: Option<MemoryGraph>,
 }
 
+/// A reported turn with a decimal memory ID.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct RetrievedExchangeMember {
+    /// Decimal wire memory ID.
+    pub memory_id: String,
+    /// Projected UTF-8 text.
+    pub text: String,
+    /// Event time if recorded for the turn.
+    pub occurred_at_unix_nanos: Option<u64>,
+    /// Server write time.
+    pub created_at_unix_nanos: u64,
+    /// Source speaker when known.
+    pub speaker: Option<String>,
+    /// Whether the turn is the ranked hit.
+    pub matched: bool,
+}
+
+impl From<&ExchangeMember> for RetrievedExchangeMember {
+    fn from(member: &ExchangeMember) -> Self {
+        Self {
+            memory_id: member.memory_id.to_string(),
+            text: member.text.clone(),
+            occurred_at_unix_nanos: member.occurred_at_unix_nanos,
+            created_at_unix_nanos: member.created_at_unix_nanos,
+            speaker: member.speaker.clone(),
+            matched: member.matched,
+        }
+    }
+}
+
 impl RetrievedMemory {
     /// Project the SDK's `MemoryResult` into the report.
     #[must_use]
@@ -95,6 +142,11 @@ impl RetrievedMemory {
             memory_id: m.memory_id.to_string(),
             text: m.text.clone(),
             matched_statements: m.matched_statements.clone(),
+            exchange: m
+                .exchange
+                .iter()
+                .map(RetrievedExchangeMember::from)
+                .collect(),
             similarity_score: m.similarity_score,
             fused_score: m.fused_score,
             rerank_score: m.rerank_score,
@@ -175,8 +227,10 @@ mod tests {
                 write_stored: 1,
                 write_deduplicated: 0,
             },
+            reader_context_tokens: 0,
             retrieved: vec![RetrievedMemory {
                 matched_statements: Vec::new(),
+                exchange: Vec::new(),
                 memory_id: "42".to_owned(),
                 text: "Alice works at Acme".to_owned(),
                 similarity_score: 0.8,
@@ -188,6 +242,7 @@ mod tests {
             }],
             fail_stage: None,
             recall_trace: None,
+            write_settlement: None,
             plan_trace: Some(PlanTrace {
                 trace_text: "route: semantic+lexical+graph\nfusion: rrf k=60".to_owned(),
                 total_latency_ms: 4.2,
@@ -209,11 +264,22 @@ mod tests {
     }
 
     #[test]
-    fn statement_and_semantic_retrievers_survive_wire_projection_and_json() {
-        use brain_db_sdk::wire::types::{MemoryKindWire, MemoryResult, RetrieverNameWire};
+    fn recall_exchange_and_retrievers_survive_wire_projection_and_json() {
+        use brain_db_sdk::wire::types::{
+            ExchangeMember, MemoryKindWire, MemoryResult, RetrieverNameWire,
+        };
 
         let wire = MemoryResult {
+            speaker: None,
             matched_statements: Vec::new(),
+            exchange: vec![ExchangeMember {
+                memory_id: 42,
+                text: "retained memory".into(),
+                occurred_at_unix_nanos: None,
+                created_at_unix_nanos: 0,
+                speaker: None,
+                matched: true,
+            }],
             memory_id: 42,
             text: "retained memory".into(),
             similarity_score: 0.5,
@@ -248,6 +314,8 @@ mod tests {
             serde_json::json!(["semantic", "statement"])
         );
         assert_eq!(json["memory_id"], "42");
+        assert_eq!(json["exchange"][0]["memory_id"], "42");
+        assert_eq!(json["exchange"][0]["matched"], true);
         assert!(json["rerank_score"].is_null());
         let restored: RetrievedMemory = serde_json::from_value(json).unwrap();
         assert_eq!(restored.contributing_retrievers, ["semantic", "statement"]);

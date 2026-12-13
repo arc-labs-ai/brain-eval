@@ -38,7 +38,7 @@ pub use graph::{
     GraphEntityView, GraphRelationView, GraphStatementView, MemoryExtraction, MemoryGraph,
 };
 pub use lifecycle::{MemoryLifecycle, MemoryLifecycleStage, ObservedStageCompletion};
-pub use read::{PlanTrace, QuestionRecord, ReadReport, RetrievedMemory};
+pub use read::{PlanTrace, QuestionRecord, ReadReport, RetrievedExchangeMember, RetrievedMemory};
 pub use write::{ConversationWrite, WriteReport};
 
 /// The current [`RunReport`] schema version. Bumped on any
@@ -78,10 +78,19 @@ impl RunReport {
     pub fn new(
         run: RunMetadata,
         write: WriteReport,
-        read: ReadReport,
+        mut read: ReadReport,
         metrics: EvalMetrics,
         competitors: Vec<CompetitorRow>,
     ) -> Self {
+        read.reader_context_tokens_sum = read
+            .per_question
+            .iter()
+            .map(|record| record.reader_context_tokens)
+            .sum();
+        if !read.per_question.is_empty() {
+            read.reader_context_tokens_mean =
+                read.reader_context_tokens_sum as f64 / read.per_question.len() as f64;
+        }
         Self {
             schema_version: RUN_REPORT_SCHEMA_VERSION,
             run,

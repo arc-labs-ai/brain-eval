@@ -162,11 +162,15 @@ impl SupersessionStressBenchmark {
         let mut turns = Vec::with_capacity(pairs.len() * 2);
         for p in pairs {
             turns.push(TurnRecord {
+                speaker: None,
+                session_id: 0,
                 role: "user".to_owned(),
                 content: p.old_turn.clone(),
                 occurred_at_unix_nanos: None,
             });
             turns.push(TurnRecord {
+                speaker: None,
+                session_id: 0,
                 role: "user".to_owned(),
                 content: p.new_turn.clone(),
                 occurred_at_unix_nanos: None,

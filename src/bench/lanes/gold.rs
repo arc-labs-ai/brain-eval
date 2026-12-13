@@ -68,6 +68,8 @@ struct RawTurn {
     dia_id: Option<String>,
     #[serde(default)]
     date_time: Option<String>,
+    #[serde(default)]
+    blip_caption: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -132,7 +134,15 @@ pub fn load_conversations(path: &Path) -> Result<Vec<LanesConversation>, String>
                         .date_time
                         .as_deref()
                         .or(dates.get(&session).map(String::as_str));
-                    turns.insert(dia_id, turn_content(when, &turn.speaker, &turn.text));
+                    turns.insert(
+                        dia_id,
+                        turn_content(
+                            when,
+                            &turn.speaker,
+                            &turn.text,
+                            turn.blip_caption.as_deref(),
+                        ),
+                    );
                 }
             }
             let questions = sample

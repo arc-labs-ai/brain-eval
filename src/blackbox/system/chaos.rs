@@ -249,6 +249,7 @@ fn client_config(token: &str) -> ClientConfig {
 /// An ENCODE with a fresh request id (every call writes a real row).
 fn encode_req(text: &str) -> EncodeRequest {
     EncodeRequest {
+        speaker: None,
         text: text.to_string(),
         session_id: 0,
         txn_id: None,

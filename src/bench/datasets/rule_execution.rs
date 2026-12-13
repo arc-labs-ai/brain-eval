@@ -233,6 +233,8 @@ impl Benchmark for RuleExecutionBenchmark {
                             .memories
                             .into_iter()
                             .map(|content| TurnRecord {
+                                speaker: None,
+                                session_id: 0,
                                 role: "user".to_owned(),
                                 content,
                                 occurred_at_unix_nanos: None,

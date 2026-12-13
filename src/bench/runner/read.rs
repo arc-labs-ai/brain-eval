@@ -66,6 +66,7 @@ pub async fn run_question(
         retrieval_failed,
         system_answer,
         synth_tokens,
+        reader_context_tokens,
         recall_trace,
     ) = match recall {
         Ok((outcome, trace)) => {
@@ -84,6 +85,7 @@ pub async fn run_question(
                 SynthOutput {
                     answer: String::new(),
                     tokens: None,
+                    reader_context_tokens: 0,
                 }
             } else {
                 runner.synth_answer(instance, &outcome).await
@@ -95,6 +97,7 @@ pub async fn run_question(
                 false,
                 synth.answer,
                 synth.tokens,
+                synth.reader_context_tokens,
                 trace,
             )
         }
@@ -111,6 +114,7 @@ pub async fn run_question(
                 true,
                 String::new(),
                 None,
+                0,
                 None,
             )
         }
@@ -206,6 +210,7 @@ pub async fn run_question(
         plan_trace: None,
         recall_trace,
         judge_tokens,
+        reader_context_tokens,
     }
 }
 
@@ -226,6 +231,7 @@ pub struct QuestionRun {
     /// currently surfaces. Publishing it per question needs a field on
     /// `QuestionResult`, whose construction sites span ten files.
     judge_tokens: Option<u64>,
+    reader_context_tokens: u64,
 }
 
 impl QuestionRun {
@@ -248,13 +254,16 @@ impl QuestionRun {
             plan_trace,
             recall_trace,
             judge_tokens: _,
+            reader_context_tokens,
         } = self;
         let record = QuestionRecord {
             result: result.clone(),
+            reader_context_tokens,
             retrieved,
             fail_stage,
             plan_trace,
             recall_trace,
+            write_settlement: None,
         };
         (record, result)
     }
@@ -520,6 +529,7 @@ mod question_run_tests {
             result: failed_question_result(&instance, "read refused".into(), false),
             retrieved: vec![RetrievedMemory {
                 matched_statements: Vec::new(),
+                exchange: Vec::new(),
                 memory_id: "42".into(),
                 text: "evidence".into(),
                 similarity_score: 0.5,
@@ -536,6 +546,7 @@ mod question_run_tests {
                 total_latency_ms: 1.5,
             }),
             judge_tokens,
+            reader_context_tokens: 0,
         }
     }
 

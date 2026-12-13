@@ -9,11 +9,7 @@ use brain_db_sdk::wire::types::{StageKind, StageOutcome};
 pub struct MemoryLifecycle {
     /// Decimal memory id returned by ENCODE.
     pub memory_id: String,
-    /// Log sequence number ENCODE assigned this write; `0` for a
-    /// deduplication hit. Provenance only — subscription events are
-    /// joined on `memory_id`, because a `StageCompleted` event carries
-    /// the WAL position of the stage notification record rather than of
-    /// the encode.
+    /// ENCODE position used to join lifecycle events, or zero for a deduplicated ACK.
     #[serde(default)]
     pub lsn: u64,
     /// Stable hash of the submitted text.
@@ -28,8 +24,10 @@ pub struct MemoryLifecycle {
     /// Stage completions observed after acknowledgement.
     #[serde(default)]
     pub observed_completions: Vec<ObservedStageCompletion>,
-    /// Arrival time of the last observed pending-stage completion, when all
-    /// pending stages were observed.
+    /// Typed journal transitions with client observation times.
+    #[serde(default)]
+    pub journal: Vec<crate::client::harness::ObservedLifecycleEvent>,
+    /// Observation time of the Settled terminal, or receipt time for a deduplicated ACK.
     #[serde(default)]
     pub fully_written_at_unix_nanos: Option<u128>,
     /// Sum of validate/embed/reserve/persist durations.

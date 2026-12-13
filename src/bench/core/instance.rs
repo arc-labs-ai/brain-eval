@@ -111,6 +111,8 @@ mod serialized_shape_tests {
             sessions: vec![Session {
                 session_id: "session-0".to_owned(),
                 turns: vec![TurnRecord {
+                    speaker: None,
+                    session_id: 0,
                     role: "user".to_owned(),
                     content: "i moved to berlin".to_owned(),
                     occurred_at_unix_nanos: Some(1_700_000_000_000_000_000),

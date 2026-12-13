@@ -72,9 +72,11 @@ mod tests {
         };
         let record = QuestionRecord {
             result: result.clone(),
+            reader_context_tokens: 0,
             retrieved: Vec::new(),
             fail_stage: None,
             recall_trace: None,
+            write_settlement: None,
             plan_trace: None,
         };
         rows.push(idx, record, result);

@@ -11,10 +11,12 @@ use brain_db_sdk::wire::envelope::ReceiptOutcome;
 use brain_db_sdk::wire::frame::{FLAG_EOS, HEADER_SIZE, OFF_PAYLOAD_LEN};
 use brain_db_sdk::wire::types::{
     permissions, ActAs, AuthCredentials, AuthOkPayload, AuthPayload, EncodeRequest, EncodeResponse,
-    ErrorCategoryWire, ErrorCodeWire, ErrorResponse, EventType, LlmCredentialVerifyResponse,
-    MemoryKindWire, MemoryResult, RecallRequest, RecallResponseFrame, SchemaGetRequest,
-    SpaceCreateResponse, StageKind, StageOutcome, SubscriptionEvent, UnsubscribeRequest,
-    UnsubscribeResponse, VerifyOutcome, WaitMode,
+    ErrorCategoryWire, ErrorCodeWire, ErrorResponse, EventType, LaggedEvent, LifecycleEvent,
+    LifecycleFailureCause, LifecycleObligation, LifecycleStage, LifecycleState,
+    LlmCredentialVerifyResponse, MemoryKindWire, MemoryResult, RecallRequest, RecallResponseFrame,
+    SchemaGetRequest, SpaceCreateResponse, SpaceStatusFailure, SpaceStatusResponse, StageKind,
+    SubscribeRequest, SubscriptionCursor, SubscriptionEvent, SubscriptionJournalEvent,
+    UnsubscribeRequest, UnsubscribeResponse, VerifyOutcome, WaitMode,
 };
 use brain_db_sdk::wire::{Frame, Opcode};
 use brain_db_sdk::{Receipt, RequestEnvelope, ResponseEnvelope, ServerRequestId};
@@ -28,7 +30,8 @@ pub const Q1_ORACLE_MEMORY: &str = "q1 oracle-only fixture memory";
 const IO_TIMEOUT: Duration = Duration::from_secs(18);
 const MAX_CONNECTIONS: usize = 16;
 const MAX_SCRAPES: usize = 64;
-const MAX_FRAMES: usize = 8;
+const MAX_FRAMES: usize = 9;
+pub const WRITE_LSN: u64 = 1;
 const MAX_PAYLOAD: usize = 8192;
 
 #[derive(Clone, Copy)]
@@ -39,18 +42,34 @@ pub enum Scenario {
     CredentialMissing,
     Normal,
     Direct,
-    PendingAck,
+    PendingThenSettled,
+    SettlementDeadline,
+    SettlementDenied,
+    FailedPendingAck,
+    FailedAckWithoutPending,
     EncodeRefused,
     StageAck,
+    StageAckLagged,
+    StageAckFailed,
     AckWithoutPending,
+}
+
+impl Scenario {
+    fn streams_lifecycle(self) -> bool {
+        matches!(
+            self,
+            Self::StageAck | Self::StageAckLagged | Self::StageAckFailed
+        )
+    }
 }
 
 #[derive(Debug)]
 pub struct Event {
     opcode: Opcode,
     identity: Option<ActAs>,
+    settled_through_lsn: Option<u64>,
     accepted_write: bool,
-    wait: Option<WaitMode>,
+    encode: Option<EncodeRequest>,
 }
 
 impl Event {
@@ -62,8 +81,16 @@ impl Event {
         self.identity.as_ref().expect("delegated fixture request")
     }
 
+    pub fn settled_through_lsn(&self) -> Option<u64> {
+        self.settled_through_lsn
+    }
+
     pub fn wait(&self) -> Option<WaitMode> {
-        self.wait
+        self.encode().map(|request| request.wait)
+    }
+
+    pub fn encode(&self) -> Option<&EncodeRequest> {
+        self.encode.as_ref()
     }
 
     pub fn accepted_write(&self) -> bool {
@@ -175,6 +202,19 @@ impl Peer {
     }
 
     pub fn metrics(&self, body: &'static str, expected_recalls: Option<usize>) -> MetricsPeer {
+        self.serve_metrics(body, expected_recalls, expected_recalls.is_some())
+    }
+
+    pub fn diagnostic_metrics(&self, body: &'static str) -> MetricsPeer {
+        self.serve_metrics(body, None, true)
+    }
+
+    fn serve_metrics(
+        &self,
+        body: &'static str,
+        expected_recalls: Option<usize>,
+        custom_path: bool,
+    ) -> MetricsPeer {
         let recalls = Arc::clone(&self.recalls);
         MetricsPeer(Worker::start(move |listener, stop| {
             let mut scrapes = 0;
@@ -182,7 +222,7 @@ impl Peer {
             while let Some(mut stream) = accept_until(&listener, stop, deadline) {
                 scrapes += 1;
                 assert!(scrapes <= MAX_SCRAPES, "too many fixture scrapes");
-                serve_metrics(&mut stream, &recalls, expected_recalls, body);
+                serve_metrics(&mut stream, &recalls, expected_recalls, custom_path, body);
             }
             scrapes
         }))
@@ -322,6 +362,7 @@ fn serve_metrics(
     stream: &mut TcpStream,
     recalls: &AtomicUsize,
     expected_recalls: Option<usize>,
+    custom_path: bool,
     body: &str,
 ) {
     stream
@@ -338,15 +379,18 @@ fn serve_metrics(
         );
         request.push(byte[0]);
     }
+    let expected_request = if custom_path {
+        b"GET /custom-metrics HTTP/1.1\r\n".as_slice()
+    } else {
+        b"GET /metrics HTTP/1.1\r\n".as_slice()
+    };
+    assert!(request.starts_with(expected_request));
     if let Some(expected_recalls) = expected_recalls {
-        assert!(request.starts_with(b"GET /custom-metrics HTTP/1.1\r\n"));
         assert_eq!(
             recalls.load(Ordering::Acquire),
             expected_recalls,
             "recall count at metrics scrape"
         );
-    } else {
-        assert!(request.starts_with(b"GET /metrics HTTP/1.1\r\n"));
     }
     stream
         .set_write_timeout(Some(IO_TIMEOUT))
@@ -395,7 +439,9 @@ fn serve(
     let mut expected_handshake = Some(Opcode::Hello);
     let mut refused = false;
     let mut subscription = None;
-    const ALLOWED: [Opcode; 12] = [
+    let mut status_polls = 0;
+    let mut settled_through_lsn = None;
+    const ALLOWED: [Opcode; 13] = [
         Opcode::Hello,
         Opcode::Auth,
         Opcode::Bye,
@@ -406,10 +452,12 @@ fn serve(
         Opcode::UnsubscribeReq,
         Opcode::EncodeReq,
         Opcode::RecallReq,
+        Opcode::SpaceStatusReq,
         Opcode::LlmCredentialGetReq,
         Opcode::LlmCredentialVerifyReq,
     ];
-    for _ in 0..MAX_FRAMES {
+    let frame_budget = MAX_FRAMES + 2 * usize::from(matches!(scenario, Scenario::StageAckLagged));
+    for _ in 0..frame_budget {
         let Some(frame) = read_frame(&mut stream, deadline) else {
             assert!(
                 expected_handshake.is_none(),
@@ -440,25 +488,35 @@ fn serve(
             Opcode::GetCapabilitiesReq => {
                 Some(delegation(body, permissions::ENCODE | permissions::RECALL))
             }
-            Opcode::SchemaGetReq | Opcode::RecallReq | Opcode::SubscribeReq => {
-                Some(delegation(body, permissions::RECALL))
-            }
+            Opcode::SchemaGetReq
+            | Opcode::RecallReq
+            | Opcode::SubscribeReq
+            | Opcode::SpaceStatusReq => Some(delegation(body, permissions::RECALL)),
             Opcode::SpaceCreateReq | Opcode::EncodeReq => {
                 Some(delegation(body, permissions::ENCODE))
             }
             _ => None,
         };
-        let wait = if opcode == Opcode::EncodeReq {
+        let encode = if opcode == Opcode::EncodeReq {
             let request: EncodeRequest = decode(body);
             assert_eq!(request.wait, WaitMode::Ack);
             let observed = events.lock().expect("recording peer events");
+            let write_scope = identity
+                .as_ref()
+                .map(|actor| (&actor.namespace, &actor.space));
             assert!(observed.iter().any(|event| {
-                event.opcode == Opcode::SpaceCreateReq && event.identity == identity
+                event.opcode == Opcode::SpaceCreateReq
+                    && event
+                        .identity
+                        .as_ref()
+                        .map(|actor| (&actor.namespace, &actor.space))
+                        == write_scope
             }));
-            Some(request.wait)
+            Some(request)
         } else {
             None
         };
+        let mut resumed = false;
         let reply = match opcode {
             Opcode::Hello => {
                 expected_handshake = Some(Opcode::Auth);
@@ -522,16 +580,22 @@ fn serve(
                     to_cbor_bytes(&response),
                 )
             }
-            Opcode::SubscribeReq if matches!(scenario, Scenario::StageAck) => {
+            Opcode::SubscribeReq if scenario.streams_lifecycle() => {
+                let request: SubscribeRequest = decode(body);
+                if let Some(cursor) = request.from_cursor {
+                    assert!(matches!(scenario, Scenario::StageAckLagged));
+                    assert_eq!(cursor, fixture_cursor(1));
+                    resumed = true;
+                }
                 assert!(subscription.replace(frame.stream_id).is_none());
                 (Opcode::SubscribeEvent, 0, Vec::new())
             }
-            Opcode::UnsubscribeReq if matches!(scenario, Scenario::StageAck) => {
+            Opcode::UnsubscribeReq if scenario.streams_lifecycle() => {
                 let request: UnsubscribeRequest = decode(body);
                 assert_eq!(subscription.take(), Some(request.target_stream_id));
                 let response = UnsubscribeResponse {
                     target_stream_id: request.target_stream_id,
-                    final_lsn: 2,
+                    final_cursor: None,
                 };
                 (Opcode::UnsubscribeResp, FLAG_EOS, to_cbor_bytes(&response))
             }
@@ -565,22 +629,77 @@ fn serve(
                 ErrorCategoryWire::Conflict,
             ),
             Opcode::EncodeReq
-                if matches!(scenario, Scenario::Normal | Scenario::Direct) || wait.is_some() =>
+                if matches!(scenario, Scenario::Normal | Scenario::Direct) || encode.is_some() =>
             {
                 let mut response: EncodeResponse = decode(response_body(include_bytes!(
                     "../../../../brain-sdk/conformance/corpus/resp_encode.bin"
                 )));
+                response.lsn = WRITE_LSN;
                 response.pending_stages.clear();
-                if matches!(scenario, Scenario::PendingAck | Scenario::StageAck) {
+                if matches!(scenario, Scenario::FailedPendingAck) || scenario.streams_lifecycle() {
                     response.pending_stages.push(StageKind::Extractor);
                 }
                 response.trace = None;
                 response.has_active_schema = false;
                 (Opcode::EncodeResp, FLAG_EOS, to_cbor_bytes(&response))
             }
+            Opcode::SpaceStatusReq if matches!(scenario, Scenario::SettlementDenied) => refusal(
+                ErrorCodeWire::PermissionDenied,
+                ErrorCategoryWire::Authorization,
+            ),
+            Opcode::SpaceStatusReq => {
+                status_polls += 1;
+                let cause = match scenario {
+                    Scenario::FailedPendingAck | Scenario::StageAckFailed => {
+                        Some(LifecycleFailureCause::RetryExhausted)
+                    }
+                    Scenario::FailedAckWithoutPending => {
+                        Some(LifecycleFailureCause::PermanentProviderFailure)
+                    }
+                    _ => None,
+                };
+                let failure = cause.map(|cause| SpaceStatusFailure {
+                    write_lsn: WRITE_LSN,
+                    member: 0,
+                    stage: LifecycleStage::Extraction,
+                    cause,
+                });
+                let pending = match scenario {
+                    Scenario::PendingThenSettled | Scenario::FailedPendingAck => status_polls <= 2,
+                    Scenario::SettlementDeadline => true,
+                    _ => false,
+                };
+                let settled = !pending && failure.is_none();
+                let response = SpaceStatusResponse {
+                    accepted_write_lsn: WRITE_LSN,
+                    settled_through_lsn: if settled { WRITE_LSN } else { 0 },
+                    settled,
+                    extraction_pending: 0,
+                    entity_resolution_pending: 0,
+                    statement_indexing_pending: 0,
+                    lexical_publication_pending: u64::from(pending),
+                    statement_vectors_queued: 0,
+                    statement_vectors_in_flight: 0,
+                    auto_edges_pending: 0,
+                    temporal_edges_pending: 0,
+                    failed_writes: u64::from(failure.is_some()),
+                    first_failure: failure.clone(),
+                    latest_failure: failure,
+                };
+                settled_through_lsn = Some(response.settled_through_lsn);
+                (Opcode::SpaceStatusResp, FLAG_EOS, to_cbor_bytes(&response))
+            }
             Opcode::RecallReq
                 if matches!(scenario, Scenario::Normal | Scenario::Direct)
-                    || matches!(scenario, Scenario::AckWithoutPending | Scenario::PendingAck) =>
+                    || matches!(
+                        scenario,
+                        Scenario::PendingThenSettled
+                            | Scenario::SettlementDeadline
+                            | Scenario::SettlementDenied
+                            | Scenario::AckWithoutPending
+                            | Scenario::FailedPendingAck
+                            | Scenario::FailedAckWithoutPending
+                    ) =>
             {
                 let empty = response_body(
                     include_bytes!("../../../../brain-sdk/conformance/corpus/frame_recall_eos.bin")
@@ -609,8 +728,9 @@ fn serve(
         events.lock().expect("recording peer events").push(Event {
             opcode,
             identity,
+            settled_through_lsn: settled_through_lsn.take(),
             accepted_write: reply.0 == Opcode::EncodeResp,
-            wait,
+            encode,
         });
         if opcode == Opcode::RecallReq {
             if !timing.before_reply(body) {
@@ -643,44 +763,114 @@ fn serve(
         stream
             .write_all(&reply.encode().expect("encode fixture frame"))
             .expect("send fixture response");
-        if response_opcode == Opcode::EncodeResp && matches!(scenario, Scenario::StageAck) {
-            thread::sleep(Duration::from_millis(50));
-            let (_, body) =
-                ResponseEnvelope::decode_prefix(&reply.payload).expect("fixture response envelope");
-            let ack: EncodeResponse = decode(body);
-            let event = SubscriptionEvent {
-                event_type: EventType::StageCompleted,
-                memory_id: ack.memory_id,
-                session_id: 0,
-                text: String::new(),
-                kind: MemoryKindWire::Episodic,
-                salience: 0.0,
-                timestamp_unix_nanos: 0,
-                lsn: ack.lsn + 1,
-                graph_payload: None,
-                edge_payload: None,
-                stage_kind: Some(StageKind::Extractor),
-                stage_outcome: Some(StageOutcome::Ok),
-                stage_payload: None,
+        if scenario.streams_lifecycle() && (response_opcode == Opcode::EncodeResp || resumed) {
+            let stream_id = subscription.expect("subscribe before encode");
+            if matches!(scenario, Scenario::StageAckLagged) && !resumed {
+                send_journal(
+                    &mut stream,
+                    stream_id,
+                    SubscriptionJournalEvent::Lagged(LaggedEvent {
+                        cursor: fixture_cursor(1),
+                        first_missed: 1,
+                        last_missed: 1,
+                    }),
+                );
+                continue;
+            }
+            let obligation = LifecycleObligation {
+                stage: LifecycleStage::Extraction,
+                item: [0; 16],
+                token: 1,
             };
-            let frame = Frame::new(
-                Opcode::SubscribeEvent.as_u16(),
-                0,
-                subscription.expect("subscribe before encode"),
-                to_cbor_bytes(&event),
-            );
-            stream
-                .write_all(&frame.encode().expect("encode stage completion"))
-                .expect("send stage completion");
+            let terminal = if matches!(scenario, Scenario::StageAckFailed) {
+                LifecycleState::Failed {
+                    stage: LifecycleStage::Extraction,
+                    cause: LifecycleFailureCause::RetryExhausted,
+                }
+            } else {
+                LifecycleState::Settled
+            };
+            let stage_result = if matches!(terminal, LifecycleState::Settled) {
+                vec![
+                    LifecycleState::Started { obligation },
+                    LifecycleState::Completed {
+                        obligation,
+                        count: 1,
+                    },
+                    terminal,
+                ]
+            } else {
+                vec![LifecycleState::Started { obligation }, terminal]
+            };
+            for (index, state) in stage_result.into_iter().enumerate() {
+                send_journal(
+                    &mut stream,
+                    stream_id,
+                    SubscriptionJournalEvent::Lifecycle(LifecycleEvent {
+                        cursor: fixture_cursor(index as u64 + 2),
+                        write_lsn: WRITE_LSN,
+                        member: 0,
+                        attempt: 0,
+                        state,
+                    }),
+                );
+            }
         }
     }
     panic!("peer connection exceeded its frame budget");
 }
 
+fn fixture_cursor(position: u64) -> SubscriptionCursor {
+    SubscriptionCursor {
+        generation: [0; 16],
+        position,
+    }
+}
+
+fn send_journal(stream: &mut TcpStream, stream_id: u32, journal: SubscriptionJournalEvent) {
+    let event = SubscriptionEvent {
+        event_type: match journal {
+            SubscriptionJournalEvent::Lifecycle(_) => EventType::Lifecycle,
+            SubscriptionJournalEvent::Lagged(_) => EventType::Lagged,
+        },
+        memory_id: 0,
+        session_id: 0,
+        text: String::new(),
+        kind: MemoryKindWire::Episodic,
+        salience: 0.0,
+        timestamp_unix_nanos: 0,
+        lsn: 0,
+        graph_payload: None,
+        edge_payload: None,
+        stage_kind: None,
+        stage_outcome: None,
+        stage_payload: None,
+        journal: Some(Box::new(journal)),
+    };
+    let frame = Frame::new(
+        Opcode::SubscribeEvent.as_u16(),
+        0,
+        stream_id,
+        to_cbor_bytes(&event),
+    );
+    stream
+        .write_all(&frame.encode().expect("encode journal transition"))
+        .expect("send journal transition");
+}
+
 fn q1_oracle_reply(empty: &[u8]) -> Vec<u8> {
     let mut response: RecallResponseFrame = decode(empty);
     response.memories.push(MemoryResult {
+        speaker: None,
         matched_statements: Vec::new(),
+        exchange: vec![brain_db_sdk::wire::types::ExchangeMember {
+            memory_id: 1,
+            text: Q1_ORACLE_MEMORY.to_owned(),
+            occurred_at_unix_nanos: None,
+            created_at_unix_nanos: 1,
+            speaker: None,
+            matched: true,
+        }],
         memory_id: 1,
         text: Q1_ORACLE_MEMORY.to_owned(),
         similarity_score: 0.875,

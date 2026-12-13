@@ -680,6 +680,7 @@ mod tests {
 
     fn trace_fixture(retrievers: Vec<RecallTraceRetriever>) -> RecallTrace {
         RecallTrace {
+            occurrence: brain_db_sdk::wire::types::RecallTraceOccurrence::default(),
             retrievers,
             space_reads: vec![],
             filter_chain: RecallTraceFilterChain {
@@ -700,10 +701,11 @@ mod tests {
                 dropped_by_limit: vec![],
             },
             rerank: None,
+            diagnostics: Default::default(),
             total_latency_ms: 0.0,
             fusion: None,
             assembly: RecallTraceAssembly {
-                graph_only_demoted: vec![],
+                graph_only: vec![],
                 statement_sourced: vec![],
                 projector_dropped: vec![],
                 order_into_resolution: vec![],

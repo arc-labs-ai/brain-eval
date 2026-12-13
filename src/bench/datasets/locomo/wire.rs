@@ -34,12 +34,14 @@ pub struct LocomoTurn {
     // temporal questions have an absolute date to retrieve.
     #[serde(default)]
     date_time: Option<String>,
+    #[serde(default)]
+    blip_caption: Option<String>,
 }
 
 impl LocomoTurn {
-    /// Consume the raw turn's speaker, text and optional timestamp.
-    pub fn into_parts(self) -> (String, String, Option<String>) {
-        (self.speaker, self.text, self.date_time)
+    /// Consume the speaker, text, optional timestamp and optional image caption.
+    pub fn into_parts(self) -> (String, String, Option<String>, Option<String>) {
+        (self.speaker, self.text, self.date_time, self.blip_caption)
     }
 }
 

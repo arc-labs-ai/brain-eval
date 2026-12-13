@@ -45,9 +45,15 @@ pub enum EvalError {
     /// Something went wrong driving the harness (TCP, handshake, op error).
     #[error("harness error: {0}")]
     Harness(#[from] crate::client::harness::HarnessError),
-    /// The ingest barrier could not establish settlement before recall.
-    #[error(transparent)]
-    Drain(#[from] crate::client::drain::DrainNotSettled),
+    /// Brain could not confirm settlement before the conversation's first question.
+    #[error("conversation {conversation} settlement failed: {source}")]
+    Settlement {
+        /// Benchmark conversation whose writes were being checked.
+        conversation: String,
+        /// The SDK's refusal, terminal write failure, or deadline error.
+        #[source]
+        source: brain_db_sdk::error::WaitSettledError,
+    },
     /// Generic pipeline failure with a free-text description.
     #[error("pipeline error: {0}")]
     Pipeline(String),
