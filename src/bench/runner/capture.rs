@@ -1,6 +1,4 @@
-//! Opt-in capture that observes a read without measuring it: the server's plan
-//! trace for a cue, the typed graph behind each retrieved memory, and one
-//! conversation-wide graph export.
+//! Opt-in conversation-wide typed graph export.
 //!
 //! Every capture here costs extra server round-trips, so a failure warns and
 //! yields an empty or incomplete capture — extraction observability never
@@ -10,81 +8,15 @@ use std::collections::BTreeMap;
 
 use tracing::warn;
 
-use super::EvalRunner;
-use crate::bench::core::instance::EvalInstance;
 use crate::bench::report::run_report::{
-    GraphEntityView, GraphRelationView, GraphStatementView, MemoryGraph, PlanTrace, RetrievedMemory,
+    GraphEntityView, GraphRelationView, GraphStatementView, MemoryGraph,
 };
 use crate::client::harness::BrainEvalHarness;
 use brain_db_sdk::wire::types::{
-    permissions, ActAs, GraphEdge, GraphFetchRequest, GraphFetchResponseFrame, GraphNode,
-    QueryRequest, QueryTraceRequest, RetrieverSelectionWire,
+    permissions, ActAs, GraphEdge, GraphEdgeKindWire, GraphFetchRequest, GraphFetchResponseFrame,
+    GraphNode, GraphNodeKindWire,
 };
 use brain_db_sdk::CallOptions;
-use brain_db_sdk::RecallBuilder;
-
-/// Capture the server's `QUERY_TRACE` for this question's cue. Best-effort:
-/// a trace failure warns and yields `None`.
-pub async fn capture_plan_trace(
-    runner: &EvalRunner,
-    harness: &BrainEvalHarness,
-    instance: &EvalInstance,
-) -> Option<PlanTrace> {
-    let req = QueryTraceRequest {
-        query: trace_query_request(&instance.question, runner.config.max_results),
-        act_as: harness.act_as(permissions::RECALL),
-    };
-    match harness
-        .client()
-        .query_trace(&req, &CallOptions::default())
-        .await
-    {
-        Ok(resp) => Some(PlanTrace::from_wire(&resp.value)),
-        Err(e) => {
-            warn!(
-                question_id = %instance.question_id,
-                error = %e,
-                "query_trace capture failed; plan_trace omitted",
-            );
-            None
-        }
-    }
-}
-
-/// Re-recall this question with graph enrichment and attach each returned
-/// memory's extracted graph to the matching entry in `retrieved` (by id).
-/// Best-effort: a failure warns and leaves the graphs unset.
-pub async fn attach_retrieved_graph(
-    runner: &EvalRunner,
-    harness: &BrainEvalHarness,
-    instance: &EvalInstance,
-    retrieved: &mut [RetrievedMemory],
-) {
-    let mut req = RecallBuilder::new(instance.question.as_str())
-        .max_results(runner.config.max_results)
-        .include_graph(true)
-        .include_text(true)
-        .build();
-    req.act_as = harness.act_as(permissions::RECALL);
-    let enriched = match harness.client().recall(&req, &CallOptions::default()).await {
-        Ok(a) => a.value,
-        Err(e) => {
-            warn!(
-                question_id = %instance.question_id,
-                error = %e,
-                "graph-enriched recall failed; retrieved graphs omitted",
-            );
-            return;
-        }
-    };
-    for m in &enriched.memories {
-        let Some(g) = &m.graph else { continue };
-        let id = m.memory_id.to_string();
-        if let Some(rm) = retrieved.iter_mut().find(|r| r.memory_id == id) {
-            rm.graph = Some(MemoryGraph::from_wire(g));
-        }
-    }
-}
 
 /// GRAPH_FETCH is deliberately a conversation-level export. A 500-row page
 /// keeps the request bounded, while this cap prevents a corrupt continuation
@@ -239,15 +171,21 @@ impl GraphCollector {
 
     fn finish(mut self) -> GraphCapture {
         dedup_first(&mut self.capture.nodes, |left, right| {
-            (left.id, left.kind).cmp(&(right.id, right.kind))
+            (left.id, left.kind as u8).cmp(&(right.id, right.kind as u8))
         });
         dedup_first(&mut self.capture.edges, |left, right| {
-            (left.from_id, left.to_id, left.kind, left.label.as_str()).cmp(&(
-                right.from_id,
-                right.to_id,
-                right.kind,
-                right.label.as_str(),
-            ))
+            (
+                left.from_id,
+                left.to_id,
+                left.kind as u8,
+                left.label.as_str(),
+            )
+                .cmp(&(
+                    right.from_id,
+                    right.to_id,
+                    right.kind as u8,
+                    right.label.as_str(),
+                ))
         });
         self.capture.complete = self.pages != 0 && self.last_cursor_empty && !self.stopped;
         self.capture
@@ -298,12 +236,12 @@ fn memory_graph_from_fetch(capture: &GraphCapture) -> MemoryGraph {
     let labels = capture
         .nodes
         .iter()
-        .map(|node| ((node.kind, node.id), node.label.as_str()))
+        .map(|node| ((node.kind as u8, node.id), node.label.as_str()))
         .collect::<BTreeMap<_, _>>();
     let entities = capture
         .nodes
         .iter()
-        .filter(|node| node.kind == 0)
+        .filter(|node| node.kind == GraphNodeKindWire::Entity)
         .map(|node| GraphEntityView {
             name: node.label.clone(),
             type_qname: node.type_qname.clone(),
@@ -312,12 +250,16 @@ fn memory_graph_from_fetch(capture: &GraphCapture) -> MemoryGraph {
     let statements = capture
         .edges
         .iter()
-        .filter(|edge| edge.kind == 1)
+        .filter(|edge| edge.kind == GraphEdgeKindWire::Fact)
         .filter_map(|edge| {
             Some(GraphStatementView {
-                subject: labels.get(&(0, edge.from_id))?.to_string(),
+                subject: labels
+                    .get(&(GraphNodeKindWire::Entity as u8, edge.from_id))?
+                    .to_string(),
                 predicate: edge.label.clone(),
-                object: labels.get(&(0, edge.to_id))?.to_string(),
+                object: labels
+                    .get(&(GraphNodeKindWire::Entity as u8, edge.to_id))?
+                    .to_string(),
                 confidence: 0.0,
             })
         })
@@ -325,12 +267,16 @@ fn memory_graph_from_fetch(capture: &GraphCapture) -> MemoryGraph {
     let relations = capture
         .edges
         .iter()
-        .filter(|edge| edge.kind == 0)
+        .filter(|edge| edge.kind == GraphEdgeKindWire::Relation)
         .filter_map(|edge| {
             Some(GraphRelationView {
-                subject: labels.get(&(0, edge.from_id))?.to_string(),
+                subject: labels
+                    .get(&(GraphNodeKindWire::Entity as u8, edge.from_id))?
+                    .to_string(),
                 predicate: edge.label.clone(),
-                object: labels.get(&(0, edge.to_id))?.to_string(),
+                object: labels
+                    .get(&(GraphNodeKindWire::Entity as u8, edge.to_id))?
+                    .to_string(),
             })
         })
         .collect();
@@ -341,26 +287,6 @@ fn memory_graph_from_fetch(capture: &GraphCapture) -> MemoryGraph {
     }
 }
 
-/// Build the `QueryRequest` the `QUERY_TRACE` capture traces: Auto routing,
-/// default fusion, no filters — the same shape a plain RECALL takes.
-fn trace_query_request(text: &str, limit: u32) -> QueryRequest {
-    QueryRequest {
-        session_filter: None,
-        text: text.to_string(),
-        entity_anchor: None,
-        kind_filter: Vec::new(),
-        predicate_filter: Vec::new(),
-        time_filter: None,
-        as_of_record_time_unix_nanos: None,
-        confidence_min: None,
-        include_tombstoned: false,
-        include_superseded: false,
-        limit,
-        retrievers: RetrieverSelectionWire::Auto,
-        fusion_config: None,
-    }
-}
-
 #[cfg(test)]
 mod graph_capture_tests {
     use super::{
@@ -368,9 +294,11 @@ mod graph_capture_tests {
         GRAPH_FETCH_MAX_PAGES,
     };
 
-    use super::{GraphCollector, GraphEdge, GRAPH_CAPTURE_MAX_ROWS};
+    use super::{
+        GraphCollector, GraphEdge, GraphEdgeKindWire, GraphNodeKindWire, GRAPH_CAPTURE_MAX_ROWS,
+    };
 
-    fn node(id: u128, kind: u8, label: &str) -> GraphNode {
+    fn node(id: u128, kind: GraphNodeKindWire, label: &str) -> GraphNode {
         GraphNode {
             id: id.to_le_bytes(),
             kind,
@@ -379,7 +307,7 @@ mod graph_capture_tests {
         }
     }
 
-    fn edge(from: u128, to: u128, kind: u8, label: &str) -> GraphEdge {
+    fn edge(from: u128, to: u128, kind: GraphEdgeKindWire, label: &str) -> GraphEdge {
         GraphEdge {
             from_id: from.to_le_bytes(),
             to_id: to.to_le_bytes(),
@@ -399,13 +327,17 @@ mod graph_capture_tests {
 
     #[test]
     fn first_seen_node_payload_and_kind_are_preserved() {
-        let first = node(1, 0, "first");
+        let first = node(1, GraphNodeKindWire::Entity, "first");
         let allocation = first.label.as_ptr();
-        let mut repeated = node(1, 0, "later");
+        let mut repeated = node(1, GraphNodeKindWire::Entity, "later");
         repeated.type_qname = "changed:Type".into();
         let capture = collect_graph_pages(
             vec![Ok(rows(
-                vec![first, repeated, node(1, 1, "statement")],
+                vec![
+                    first,
+                    repeated,
+                    node(1, GraphNodeKindWire::Statement, "statement"),
+                ],
                 vec![],
             ))],
             GRAPH_FETCH_MAX_PAGES,
@@ -414,17 +346,24 @@ mod graph_capture_tests {
         assert_eq!(capture.nodes[0].label, "first");
         assert_eq!(capture.nodes[0].type_qname, "brain:Thing");
         assert_eq!(capture.nodes[0].label.as_ptr(), allocation);
-        assert_eq!(capture.nodes[1].kind, 1);
+        assert_eq!(capture.nodes[1].kind, GraphNodeKindWire::Statement);
         assert!(capture.complete);
     }
 
     #[test]
     fn edge_identity_includes_endpoints_kind_and_full_label() {
         let labels = ["a", "a\0", "aé", "ab"];
-        let mut edges: Vec<_> = labels.iter().map(|label| edge(1, 2, 0, label)).collect();
-        edges.extend([edge(2, 2, 0, "a"), edge(1, 3, 0, "a"), edge(1, 2, 1, "a")]);
+        let mut edges: Vec<_> = labels
+            .iter()
+            .map(|label| edge(1, 2, GraphEdgeKindWire::Relation, label))
+            .collect();
+        edges.extend([
+            edge(2, 2, GraphEdgeKindWire::Relation, "a"),
+            edge(1, 3, GraphEdgeKindWire::Relation, "a"),
+            edge(1, 2, GraphEdgeKindWire::Fact, "a"),
+        ]);
         let first_label = edges[0].label.as_ptr();
-        edges.push(edge(1, 2, 0, "a"));
+        edges.push(edge(1, 2, GraphEdgeKindWire::Relation, "a"));
         let capture = collect_graph_pages(vec![Ok(rows(vec![], edges))], GRAPH_FETCH_MAX_PAGES);
         assert_eq!(capture.edges.len(), 7);
         assert_eq!(capture.edges[0].label.as_ptr(), first_label);
@@ -444,12 +383,24 @@ mod graph_capture_tests {
         let capture = collect_graph_pages(
             vec![
                 Ok(rows(
-                    vec![node(3, 0, "three"), node(1, 0, "one")],
-                    vec![edge(3, 1, 0, "z"), edge(1, 3, 0, "a")],
+                    vec![
+                        node(3, GraphNodeKindWire::Entity, "three"),
+                        node(1, GraphNodeKindWire::Entity, "one"),
+                    ],
+                    vec![
+                        edge(3, 1, GraphEdgeKindWire::Relation, "z"),
+                        edge(1, 3, GraphEdgeKindWire::Relation, "a"),
+                    ],
                 )),
                 Ok(rows(
-                    vec![node(3, 0, "replacement"), node(2, 0, "two")],
-                    vec![edge(3, 1, 0, "z"), edge(2, 3, 0, "b")],
+                    vec![
+                        node(3, GraphNodeKindWire::Entity, "replacement"),
+                        node(2, GraphNodeKindWire::Entity, "two"),
+                    ],
+                    vec![
+                        edge(3, 1, GraphEdgeKindWire::Relation, "z"),
+                        edge(2, 3, GraphEdgeKindWire::Relation, "b"),
+                    ],
                 )),
             ],
             GRAPH_FETCH_MAX_PAGES,
@@ -477,20 +428,22 @@ mod graph_capture_tests {
         for overflow_nodes in [true, false] {
             let mut collector = GraphCollector::new(GRAPH_FETCH_MAX_PAGES);
             assert!(collector.push(Ok(rows(
-                vec![node(1, 0, "prior")],
-                vec![edge(1, 2, 0, "prior")]
+                vec![node(1, GraphNodeKindWire::Entity, "prior")],
+                vec![edge(1, 2, GraphEdgeKindWire::Relation, "prior")]
             ))));
             let count = GRAPH_CAPTURE_MAX_ROWS;
             let frame = if overflow_nodes {
                 rows(
-                    (0..count).map(|i| node(i as u128 + 2, 0, "node")).collect(),
+                    (0..count)
+                        .map(|i| node(i as u128 + 2, GraphNodeKindWire::Entity, "node"))
+                        .collect(),
                     vec![],
                 )
             } else {
                 rows(
                     vec![],
                     (0..count)
-                        .map(|i| edge(i as u128 + 2, 3, 0, "edge"))
+                        .map(|i| edge(i as u128 + 2, 3, GraphEdgeKindWire::Relation, "edge"))
                         .collect(),
                 )
             };
@@ -521,10 +474,10 @@ mod graph_capture_tests {
         let mut collector = GraphCollector::new(GRAPH_FETCH_MAX_PAGES);
         assert!(!collector.push(Ok(rows(
             (0..=GRAPH_CAPTURE_MAX_ROWS)
-                .map(|_| node(1, 0, "same"))
+                .map(|_| node(1, GraphNodeKindWire::Entity, "same"))
                 .collect(),
             (0..=GRAPH_CAPTURE_MAX_ROWS)
-                .map(|_| edge(1, 2, 0, "same"))
+                .map(|_| edge(1, 2, GraphEdgeKindWire::Relation, "same"))
                 .collect(),
         ))));
         assert_eq!(collector.capture.nodes.len(), GRAPH_CAPTURE_MAX_ROWS);
@@ -541,10 +494,10 @@ mod graph_capture_tests {
         let capture = collect_graph_pages(
             vec![Ok(rows(
                 (0..GRAPH_CAPTURE_MAX_ROWS)
-                    .map(|i| node(i as u128, 0, "node"))
+                    .map(|i| node(i as u128, GraphNodeKindWire::Entity, "node"))
                     .collect(),
                 (0..GRAPH_CAPTURE_MAX_ROWS)
-                    .map(|i| edge(i as u128, 2, 0, "edge"))
+                    .map(|i| edge(i as u128, 2, GraphEdgeKindWire::Relation, "edge"))
                     .collect(),
             ))],
             GRAPH_FETCH_MAX_PAGES,
@@ -558,7 +511,10 @@ mod graph_capture_tests {
     #[test]
     fn zero_page_budget_accepts_nothing() {
         let mut collector = GraphCollector::new(0);
-        assert!(!collector.push(Ok(rows(vec![node(1, 0, "unused")], vec![]))));
+        assert!(!collector.push(Ok(rows(
+            vec![node(1, GraphNodeKindWire::Entity, "unused")],
+            vec![]
+        ))));
         let capture = collector.finish();
         assert!(!capture.complete);
         assert!(capture.nodes.is_empty());
@@ -570,8 +526,14 @@ mod graph_capture_tests {
     fn late_error_preserves_deduplicated_prior_rows() {
         let mut collector = GraphCollector::new(GRAPH_FETCH_MAX_PAGES);
         assert!(collector.push(Ok(rows(
-            vec![node(1, 0, "first"), node(1, 0, "later")],
-            vec![edge(1, 2, 0, "same"), edge(1, 2, 0, "same")]
+            vec![
+                node(1, GraphNodeKindWire::Entity, "first"),
+                node(1, GraphNodeKindWire::Entity, "later")
+            ],
+            vec![
+                edge(1, 2, GraphEdgeKindWire::Relation, "same"),
+                edge(1, 2, GraphEdgeKindWire::Relation, "same")
+            ]
         ))));
         assert!(!collector.push(Err("original RPC failure".into())));
         assert!(!collector.push(Err("replacement".into())));
@@ -587,7 +549,7 @@ mod graph_capture_tests {
         GraphFetchResponseFrame {
             nodes: vec![GraphNode {
                 id: [label.as_bytes()[0]; 16],
-                kind: 0,
+                kind: GraphNodeKindWire::Entity,
                 label: label.to_owned(),
                 type_qname: "brain:Thing".to_owned(),
             }],

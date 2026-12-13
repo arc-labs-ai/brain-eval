@@ -18,6 +18,14 @@ pub const DRAIN_WORKERS: [&str; 5] = [
     "causal_edge",
 ];
 
+/// Activity gauges shared by extraction, provider calls, and space writes.
+pub const WRITE_ACTIVITY: [&str; 4] = [
+    "brain_extraction_queue_depth",
+    "brain_llm_calls_in_flight",
+    "brain_derivation_prep_holds_in_flight",
+    "brain_space_write_queue_depth_max",
+];
+
 /// Total queued work across the write-path workers, or `None` when the
 /// server publishes no `brain_worker_pending_work` gauge at all.
 ///

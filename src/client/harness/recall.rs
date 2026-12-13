@@ -2,9 +2,9 @@
 
 use std::time::Instant;
 
-use brain_db_sdk::wire::types::{permissions, AnswerShapeWire, MemoryResult, RecallScopeWire};
-use brain_db_sdk::CallOptions;
+use brain_db_sdk::wire::types::{permissions, AnswerShapeWire, MemoryResult, RecallTrace};
 use brain_db_sdk::RecallBuilder;
+use brain_db_sdk::{BrainError, CallOptions};
 
 use serde::{Deserialize, Serialize};
 
@@ -20,46 +20,55 @@ impl BrainEvalHarness {
     /// the returned set size — not a ranking knob; the answer's shape
     /// comes from the stored data, never from this count.
     pub async fn recall(&self, cue: &str, max_results: u32) -> Result<RecallOutcome, HarnessError> {
-        self.recall_scoped(cue, max_results, RecallScopeWire::Space)
-            .await
+        Ok(self.recall_with_trace(cue, max_results, false).await?.0)
     }
 
-    /// Run a RECALL at an explicit [`RecallScopeWire`]. `Space` (the default via
-    /// [`Self::recall`]) searches this harness's own space; `Namespace` fans
-    /// out across every space in the caller's namespace (never crossing
-    /// namespaces). The namespace-wide eval scenario uses this to compare the
-    /// two read scopes over one persona split across spaces.
-    pub async fn recall_scoped(
+    /// Return the result and the structured trace of that same exact-space read.
+    pub async fn recall_with_trace(
         &self,
         cue: &str,
         max_results: u32,
-        scope: RecallScopeWire,
-    ) -> Result<RecallOutcome, HarnessError> {
+        trace: bool,
+    ) -> Result<(RecallOutcome, Option<Box<RecallTrace>>), HarnessError> {
         let start = Instant::now();
         let mut request = RecallBuilder::new(cue)
             .max_results(max_results)
             .include_text(true)
-            .scope(scope)
+            .trace(trace)
             .build();
         request.act_as = self.act_as(permissions::RECALL);
-        let answer = self
-            .client
-            .recall(&request, &CallOptions::default())
-            .await?
-            .value;
-        let latency_ms = elapsed_ms(start);
-        Ok(RecallOutcome {
-            shape: answer.shape,
-            memories: answer.memories,
-            latency_ms,
-        })
+        let options = CallOptions::default();
+        let (shape, memories, trace) = if trace {
+            let mut frames = self.client.recall_frames(&request, &options).await?.value;
+            let final_frame = frames
+                .last_mut()
+                .ok_or_else(|| BrainError::Protocol("traced RECALL returned no frames".into()))?;
+            let shape = final_frame.shape;
+            let trace = final_frame.trace.take();
+            let memories = frames
+                .into_iter()
+                .flat_map(|frame| frame.memories)
+                .collect();
+            (shape, memories, trace)
+        } else {
+            let answer = self.client.recall(&request, &options).await?.value;
+            (answer.shape, answer.memories, None)
+        };
+        Ok((
+            RecallOutcome {
+                shape,
+                memories,
+                latency_ms: elapsed_ms(start),
+            },
+            trace,
+        ))
     }
 }
 
 /// Eval's classification of a recall result.
 /// [`RecallOutcome::answer_kind`] maps recall shapes to these kinds.
 /// `Singular` and `Scalar` map to `Single`, `Set` and `Contested` to
-/// `Many`, and `Empty` to `None`. For `Passages` and `Unknown`, zero,
+/// `Many`, and `Empty` to `None`. For `Passages`, zero,
 /// one, or more returned memories map to `None`, `Single`, or `Many`
 /// respectively. `Error` represents a failed ingest or retrieval.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -111,14 +120,14 @@ impl RecallOutcome {
     }
 }
 
-/// Classify a recall shape for eval, using the memory count for passages and unknown shapes.
+/// Classify a recall shape for eval, using the memory count for passages.
 #[must_use]
 pub fn answer_kind(shape: AnswerShapeWire, memory_count: usize) -> AnswerKind {
     match shape {
         AnswerShapeWire::Singular | AnswerShapeWire::Scalar => AnswerKind::Single,
         AnswerShapeWire::Set | AnswerShapeWire::Contested => AnswerKind::Many,
         AnswerShapeWire::Empty => AnswerKind::None,
-        AnswerShapeWire::Passages | AnswerShapeWire::Unknown => match memory_count {
+        AnswerShapeWire::Passages => match memory_count {
             0 => AnswerKind::None,
             1 => AnswerKind::Single,
             _ => AnswerKind::Many,
@@ -151,15 +160,12 @@ mod tests {
     #[test]
     fn recall_classification_preserves_eval_kinds() {
         use AnswerKind::{Many, None, Single};
-        use AnswerShapeWire::{Contested, Empty, Passages, Scalar, Set, Singular, Unknown};
+        use AnswerShapeWire::{Contested, Empty, Passages, Scalar, Set, Singular};
 
         for (shape, count, expected) in [
             (Passages, 0, None),
             (Passages, 1, Single),
             (Passages, 3, Many),
-            (Unknown, 0, None),
-            (Unknown, 1, Single),
-            (Unknown, 3, Many),
             (Singular, 1, Single),
             (Scalar, 0, Single),
             (Set, 3, Many),
@@ -174,7 +180,7 @@ mod tests {
         }
 
         let outcome = RecallOutcome {
-            shape: Unknown,
+            shape: Empty,
             memories: Vec::new(),
             latency_ms: 0,
         };

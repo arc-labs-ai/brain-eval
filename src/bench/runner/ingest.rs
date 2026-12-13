@@ -23,9 +23,7 @@ pub struct IngestAggregate {
     memory_lifecycles: Vec<crate::client::harness::MemoryWriteLifecycle>,
     completion_observation_incomplete: bool,
     /// What this conversation's writes declared outstanding and how much of
-    /// it the completion stream reported. `None` when any session wrote with
-    /// no subscription open, which is an absence of evidence rather than
-    /// evidence of outstanding work.
+    /// it the completion stream reported.
     declared_stages: Option<DeclaredStageLedger>,
     /// Brain refuses all writes in this namespace until its LLM credential is
     /// registered, so the benchmark cannot produce a meaningful result.
@@ -60,7 +58,7 @@ pub async fn ingest_sessions(
                 total_latency_ms = total_latency_ms.saturating_add(out.latency_ms);
                 attempted = attempted.saturating_add(out.attempted);
                 declared_stages =
-                    merge_declared_stages(declared_stages, out.declared_stage_ledger());
+                    merge_declared_stages(declared_stages, Some(out.declared_stage_ledger()));
                 stored_ids.extend(out.stored_ids);
                 memory_lifecycles.extend(out.memory_lifecycles);
                 completion_observation_incomplete |= out.completion_incomplete;
@@ -232,6 +230,7 @@ pub fn failed_record(r: QuestionResult) -> QuestionRecord {
         result: r,
         retrieved: Vec::new(),
         fail_stage: None,
+        recall_trace: None,
         plan_trace: None,
     }
 }

@@ -284,19 +284,9 @@ pub struct IngestOutcome {
 }
 
 impl IngestOutcome {
-    /// What this ingest's writes declared outstanding, and how much of it
-    /// the completion stream reported, for the write-drain barrier.
-    ///
-    /// `None` when no subscription was ever open: no stage was observed, so
-    /// the absence of completions is an absence of evidence rather than
-    /// evidence of outstanding work, and the barrier must fall back to the
-    /// metrics path rather than charge the run for a stage nobody was
-    /// listening for.
+    /// Record the pending stages named by ACKs and their observed completions.
     #[must_use]
-    pub fn declared_stage_ledger(&self) -> Option<DeclaredStageLedger> {
-        if !self.stage_events_subscribed {
-            return None;
-        }
+    pub fn declared_stage_ledger(&self) -> DeclaredStageLedger {
         let mut ledger = DeclaredStageLedger::default();
         for lifecycle in &self.memory_lifecycles {
             ledger.record_write(
@@ -304,10 +294,10 @@ impl IngestOutcome {
                 lifecycle.unobserved_pending_stage_count(),
             );
         }
-        if self.completion_incomplete {
+        if self.stage_events_subscribed && self.completion_incomplete {
             ledger.mark_observation_incomplete();
         }
-        Some(ledger)
+        ledger
     }
 }
 
@@ -506,9 +496,7 @@ mod declared_stage_ledger_tests {
             true,
             false,
         );
-        let ledger = out
-            .declared_stage_ledger()
-            .expect("a subscription was open");
+        let ledger = out.declared_stage_ledger();
         assert_eq!(ledger.writes, 2);
         assert_eq!(ledger.declared, 3);
         assert_eq!(ledger.unreported, 0);
@@ -527,19 +515,14 @@ mod declared_stage_ledger_tests {
             true,
             true,
         );
-        let ledger = out
-            .declared_stage_ledger()
-            .expect("a subscription was open");
+        let ledger = out.declared_stage_ledger();
         assert_eq!(ledger.unreported, 1);
         assert!(!ledger.proves_completion());
         assert!(ledger.has_unreported());
     }
 
-    /// With no subscription there is no event evidence, and the absence must
-    /// not read as an outstanding stage: the barrier falls back to the
-    /// metrics path instead.
     #[tokio::test]
-    async fn an_unsubscribed_ingest_preserves_pending_work_without_a_ledger() {
+    async fn an_unsubscribed_ingest_retains_declared_pending_work() {
         let mut out = outcome(
             vec![lifecycle(1, &[StageKind::Extractor], &[])],
             false,
@@ -554,6 +537,7 @@ mod declared_stage_ledger_tests {
         .await;
         assert!(out.completion_incomplete);
         assert!(out.memory_lifecycles[0].has_unobserved_pending_stage());
-        assert_eq!(out.declared_stage_ledger(), None);
+        assert_eq!(out.declared_stage_ledger().unreported, 1);
+        assert!(out.declared_stage_ledger().has_unreported());
     }
 }

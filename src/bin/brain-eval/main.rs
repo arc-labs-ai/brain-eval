@@ -45,8 +45,7 @@ use crate::args::{
     parse_bool_flag, parse_endpoint_flag, parse_only_conversation_flag, resolve_endpoint,
 };
 use crate::commands::{
-    acceptance_cmd, matrix_cmd, namespace_wide_cmd, probe_cmd, reclaim_latency_cmd, soak_cmd,
-    summary_cmd,
+    acceptance_cmd, matrix_cmd, probe_cmd, reclaim_latency_cmd, soak_cmd, summary_cmd,
 };
 use crate::console::{print_cost_preface, print_summary, print_usage};
 use crate::meta_judge::meta_judge_cmd;
@@ -137,8 +136,6 @@ enum SystemCommand {
     Soak,
     /// Offline dataset matrix.
     Matrix,
-    /// Cross-space recall scope check.
-    NamespaceWide,
     /// Recompute metrics from a streamed partial-results file.
     Summary,
     /// Meta-evaluate a judge against a gold label set.
@@ -155,7 +152,6 @@ fn system_command(name: &str) -> Option<SystemCommand> {
         "soak" => SystemCommand::Soak,
         "reclaim-latency" => SystemCommand::ReclaimLatency,
         "matrix" | "dataset-matrix" => SystemCommand::Matrix,
-        "namespace-wide" | "nswide" => SystemCommand::NamespaceWide,
         "summary" | "report" => SystemCommand::Summary,
         "meta-judge" | "judge-meta" => SystemCommand::MetaJudge,
         "lanes" => SystemCommand::Lanes,
@@ -257,9 +253,6 @@ async fn dispatch_async(args: &[String]) -> ExitCode {
             return soak_cmd(resolve_endpoint(endpoint_override), reference).await;
         }
         Some(SystemCommand::Matrix) => return matrix_cmd(),
-        Some(SystemCommand::NamespaceWide) => {
-            return namespace_wide_cmd(resolve_endpoint(endpoint_override)).await
-        }
         // Recompute a full report from a streamed partial-results file —
         // recovers metrics from a run that was interrupted mid-flight.
         Some(SystemCommand::Summary) => return summary_cmd(&args[1..]),
@@ -526,11 +519,6 @@ mod tests {
             system_command("dataset-matrix"),
             Some(SystemCommand::Matrix)
         );
-        assert_eq!(
-            system_command("namespace-wide"),
-            Some(SystemCommand::NamespaceWide)
-        );
-        assert_eq!(system_command("nswide"), Some(SystemCommand::NamespaceWide));
         assert_eq!(system_command("summary"), Some(SystemCommand::Summary));
         assert_eq!(system_command("report"), Some(SystemCommand::Summary));
         assert_eq!(system_command("lanes"), Some(SystemCommand::Lanes));

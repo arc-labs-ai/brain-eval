@@ -45,6 +45,9 @@ pub enum EvalError {
     /// Something went wrong driving the harness (TCP, handshake, op error).
     #[error("harness error: {0}")]
     Harness(#[from] crate::client::harness::HarnessError),
+    /// The ingest barrier could not establish settlement before recall.
+    #[error(transparent)]
+    Drain(#[from] crate::client::drain::DrainNotSettled),
     /// Generic pipeline failure with a free-text description.
     #[error("pipeline error: {0}")]
     Pipeline(String),

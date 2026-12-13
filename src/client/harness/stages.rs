@@ -119,7 +119,6 @@ impl MemoryWriteLifecycle {
                             EncodeTraceStageStatus::Skipped => "skipped",
                             EncodeTraceStageStatus::Failed => "failed",
                             EncodeTraceStageStatus::Timeout => "timeout",
-                            EncodeTraceStageStatus::Unknown => "unknown",
                         }
                         .to_owned(),
                         latency_us: stage.latency_us,

@@ -8,10 +8,7 @@
 //!   (`Resolved`, same id).
 //! - **No-match, no create** — resolving a never-seen name with
 //!   `allow_create = false` is `NotFound`, not a silent mint.
-//! - **No-match, allow_create** — with `allow_create = true` on an unknown
-//!   name the resolver's tier-5 create-fallback mints a new entity and returns
-//!   `Created`; an exact re-resolve then returns that id. (`allow_create =
-//!   false` on an unknown name is `NotFound`, per the earlier bullet.)
+//! - **No-match, allow_create** — exact-space resolve refuses implicit creation.
 //! - **Rename keeps identity** — after `rename_entity(..., move_to_alias =
 //!   true)`, the entity resolves under its new canonical name *and* still under
 //!   the old name (now an alias): a rename moves the label, not the identity.
@@ -21,9 +18,10 @@
 //! The observe-only fuzzy scaffold ([`super::scaffolds`]) records those.
 
 use brain_db_sdk::wire::types::{
-    EntityCreateRequest, EntityRenameRequest, EntityResolveRequest, ResolutionOutcomeWire,
+    EntityCreateRequest, EntityRenameRequest, EntityResolveRequest, ErrorCodeWire,
+    ResolutionOutcomeWire,
 };
-use brain_db_sdk::CallOptions;
+use brain_db_sdk::{BrainError, CallOptions};
 
 use super::super::ScenarioOutcome;
 use super::PERSON_TYPE_ID;
@@ -109,41 +107,22 @@ async fn run(server: &ServerHandle) -> Result<ScenarioOutcome, HarnessError> {
         ));
     }
 
-    // --- no match, allow_create → tier-5 create-fallback → Created -------
-    let unseen_create = format!("Ferdinand Unseen {suffix}");
-    let created = h
+    let creation = h
         .client()
-        .resolve_entity(&resolve_req(&unseen_create, true), &CallOptions::default())
-        .await?
-        .value;
-    if created.outcome != ResolutionOutcomeWire::Created || created.resolved_entity == [0u8; 16] {
-        h.close().await?;
-        return Ok(ScenarioOutcome::fail(
-            NAME,
-            format!(
-                "resolve with allow_create=true on an unknown name gave {:?} id={:?}, \
-                 expected Created with a fresh id (tier-5 create-fallback)",
-                created.outcome, created.resolved_entity
-            ),
-        ));
-    }
-    // The freshly-created entity now resolves exactly to that id.
-    let refetch = h
-        .client()
-        .resolve_entity(&resolve_req(&unseen_create, false), &CallOptions::default())
-        .await?
-        .value;
-    if refetch.outcome != ResolutionOutcomeWire::Resolved
-        || refetch.resolved_entity != created.resolved_entity
-    {
-        h.close().await?;
-        return Ok(ScenarioOutcome::fail(
-            NAME,
-            format!(
-                "after create-fallback, exact re-resolve gave {:?} id={:?}, expected Resolved id={:?}",
-                refetch.outcome, refetch.resolved_entity, created.resolved_entity
-            ),
-        ));
+        .resolve_entity(&resolve_req(&unseen, true), &CallOptions::default())
+        .await;
+    match creation {
+        Err(BrainError::Server {
+            code: ErrorCodeWire::ExactSpaceUnsupported,
+            ..
+        }) => {}
+        Err(error) => return Err(error.into()),
+        Ok(_) => {
+            return Ok(ScenarioOutcome::fail(
+                NAME,
+                "resolve created an entity in an exact space",
+            ))
+        }
     }
 
     // --- rename keeps identity under both names -------------------------
@@ -154,7 +133,6 @@ async fn run(server: &ServerHandle) -> Result<ScenarioOutcome, HarnessError> {
             &EntityRenameRequest {
                 entity_id: id,
                 new_canonical_name: new_name.clone(),
-                move_to_alias: true,
                 act_as: None,
             },
             &CallOptions::default(),
@@ -207,7 +185,7 @@ async fn run(server: &ServerHandle) -> Result<ScenarioOutcome, HarnessError> {
     Ok(ScenarioOutcome::pass(
         NAME,
         "§19/06 resolution breadth: exact→Resolved; unknown+no-create→NotFound; \
-         unknown+allow_create→Created (tier-5 fallback) then re-resolves to that id; \
+         unknown+allow_create was refused; \
          rename kept identity under the new canonical name and the old-name alias",
     ))
 }

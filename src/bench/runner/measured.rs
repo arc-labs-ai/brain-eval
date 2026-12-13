@@ -74,6 +74,7 @@ mod tests {
             result: result.clone(),
             retrieved: Vec::new(),
             fail_stage: None,
+            recall_trace: None,
             plan_trace: None,
         };
         rows.push(idx, record, result);

@@ -52,13 +52,7 @@ async fn server_for(
 
 /// A harness bound to a fresh space on `server`.
 async fn harness_on(server: &ServerHandle) -> BrainEvalHarness {
-    BrainEvalHarness::connect_minted(
-        &server.key_minter(),
-        server.endpoint(),
-        *uuid::Uuid::new_v4().as_bytes(),
-    )
-    .await
-    .expect("connect to booted server")
+    server.connect().await.expect("connect to booted server")
 }
 
 fn turns(lines: &[&str]) -> Vec<TurnRecord> {

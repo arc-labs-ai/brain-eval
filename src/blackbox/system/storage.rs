@@ -25,7 +25,6 @@ use brain_db_sdk::CallOptions;
 use brain_db_sdk::EncodeBuilder;
 
 use super::{finish_volume_scenario, ScenarioOutcome, VolumeScenarioError};
-use crate::client::harness::BrainEvalHarness;
 use crate::client::metrics::PrometheusMetrics;
 use crate::client::server::{DockerServerOpts, ServerHandle};
 
@@ -76,13 +75,10 @@ async fn measure(
         .map_err(|e| format!("baseline scrape: {e}"))?;
     let meta_before = baseline.sum("brain_metadata_size_bytes").unwrap_or(0.0);
 
-    let h = BrainEvalHarness::connect_minted(
-        &server.key_minter(),
-        server.endpoint(),
-        *uuid::Uuid::new_v4().as_bytes(),
-    )
-    .await
-    .map_err(|e| format!("connect: {e}"))?;
+    let h = server
+        .connect()
+        .await
+        .map_err(|e| format!("connect: {e}"))?;
     for i in 0..n {
         let text = format!("footprint item {i}: a durable memory carrying ordinary prose");
         let req = EncodeBuilder::new(text.as_str()).build();

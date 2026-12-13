@@ -462,12 +462,18 @@ impl ServerHandle {
 
     /// Connect to a fresh space in this server's default namespace.
     pub async fn connect(&self) -> Result<BrainEvalHarness, HarnessError> {
-        BrainEvalHarness::connect_minted(
-            &self.key_minter(),
-            self.endpoint,
-            *uuid::Uuid::new_v4().as_bytes(),
-        )
-        .await
+        self.connect_fresh(*uuid::Uuid::new_v4().as_bytes()).await
+    }
+
+    /// Provision a fresh scenario space with the requested identity.
+    pub async fn connect_fresh(
+        &self,
+        space_id: WireUuid,
+    ) -> Result<BrainEvalHarness, HarnessError> {
+        let harness =
+            BrainEvalHarness::connect_minted(&self.key_minter(), self.endpoint, space_id).await?;
+        harness.create_space().await?;
+        Ok(harness)
     }
 
     /// Configure and connect to a scenario-owned namespace on this server.
@@ -477,7 +483,9 @@ impl ServerHandle {
         namespace: impl Into<String>,
     ) -> Result<BrainEvalHarness, HarnessError> {
         let minter = self.namespace_minter(namespace).await?;
-        BrainEvalHarness::connect_minted(&minter, self.endpoint, space_id).await
+        let harness = BrainEvalHarness::connect_minted(&minter, self.endpoint, space_id).await?;
+        harness.create_space().await?;
+        Ok(harness)
     }
 
     /// Build a namespace-specific minter and register that namespace when this

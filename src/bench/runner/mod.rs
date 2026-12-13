@@ -39,7 +39,7 @@ use self::assemble::{
     memory_lifecycle_report, metrics_for_arm, publish_reports, question_counts,
     restore_instance_order,
 };
-use self::capture::capture_conversation_graph;
+pub use self::capture::capture_conversation_graph;
 use self::guards::guard_repetitions;
 use self::ingest::{failed_question_result, failed_record, ingest_sessions, ConvWrite};
 use self::measured::MeasuredRows;
@@ -921,9 +921,7 @@ impl EvalRunner {
         } else {
             full_trace_enabled()
         };
-        let drain_metrics_addr = (!delegated
-            && (self.config.requires_write_drain() || !env_truthy("BRAIN_EVAL_NO_DRAIN")))
-        .then(|| self.config.drain_metrics());
+        let drain_metrics_addr = (!delegated).then(|| self.config.drain_metrics());
 
         struct Planned<'a> {
             conv_key: String,
@@ -1240,6 +1238,34 @@ impl EvalRunner {
             }
         }
 
+        let mut delegated_extraction = None;
+        let drain = match &self.access {
+            RunAccess::Delegated { metrics_url, .. } if !is_read_only && ingested_any => Some(
+                observe_write_path_with_scrapes(
+                    metrics_url.as_ref(),
+                    "all-conversations",
+                    declared_stages.as_ref(),
+                    |sample| {
+                        ExtractionHealth::record_observation(&mut delegated_extraction, sample)
+                    },
+                )
+                .await,
+            ),
+            RunAccess::Direct if ingested_any => match drain_metrics_addr {
+                Some(addr) => Some(
+                    drain_write_path_declared(addr, "all-conversations", declared_stages.as_ref())
+                        .await,
+                ),
+                None => None,
+            },
+            _ => None,
+        };
+        if !self.config.verify_memory_list {
+            if let Some(outcome) = &drain {
+                outcome.require_settled()?;
+            }
+        }
+
         // ---- phase 2: read back and judge, bounded-concurrently ----
         //
         // Conversations are independent by construction — each owns a
@@ -1519,28 +1545,6 @@ impl EvalRunner {
             question_results.push(result);
         }
 
-        let mut delegated_extraction = None;
-        let drain = match &self.access {
-            RunAccess::Delegated { metrics_url, .. } if !is_read_only => Some(
-                observe_write_path_with_scrapes(
-                    metrics_url.as_ref(),
-                    "all-conversations",
-                    declared_stages.as_ref(),
-                    |sample| {
-                        ExtractionHealth::record_observation(&mut delegated_extraction, sample)
-                    },
-                )
-                .await,
-            ),
-            RunAccess::Direct if ingested_any => match drain_metrics_addr {
-                Some(addr) => Some(
-                    drain_write_path_declared(addr, "all-conversations", declared_stages.as_ref())
-                        .await,
-                ),
-                None => None,
-            },
-            _ => None,
-        };
         // Record how many questions the LLM judge graded with its heuristic
         // fallback, so a run where the judge died partway can never look
         // fully LLM-judged in the saved report.
@@ -1706,7 +1710,7 @@ impl EvalRunner {
             summary: report.metrics.write_quality.clone(),
             conversations: conversation_writes,
             extraction,
-            drain: read_time_drain.or_else(|| drain.map(|outcome| outcome.stats)),
+            drain: drain.map(|outcome| outcome.stats).or(read_time_drain),
             stage_latency,
         };
         report = attach_write_evidence(report, &write, persist.as_mut())?;
@@ -1982,21 +1986,6 @@ fn full_trace_enabled() -> bool {
         ),
         Err(_) => false,
     }
-}
-
-/// Parse an environment variable as a boolean flag. Unset, empty, or any
-/// non-affirmative value is `false`; `1`/`true`/`yes`/`on` (case-insensitive)
-/// are `true`. Used for opt-out toggles where presence alone must NOT flip
-/// the flag — `FLAG=0` and `FLAG=false` keep the default behaviour.
-fn env_truthy(var: &str) -> bool {
-    std::env::var(var)
-        .map(|v| {
-            matches!(
-                v.trim().to_ascii_lowercase().as_str(),
-                "1" | "true" | "yes" | "on"
-            )
-        })
-        .unwrap_or(false)
 }
 
 #[cfg(test)]

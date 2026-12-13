@@ -145,7 +145,13 @@ async fn link(
                 from_entity: from,
                 to_entity: to,
                 properties_blob: Vec::new(),
-                evidence: EvidenceRefWire::Inline(Vec::new()),
+                evidence: EvidenceRefWire::Inline(vec![
+                    crate::blackbox::seed_evidence(
+                        h.client(),
+                        &format!("Relation from {from:02x?} to {to:02x?}"),
+                    )
+                    .await?,
+                ]),
                 extractor_id: 0,
                 confidence: 0.9,
                 valid_from_unix_nanos: now,

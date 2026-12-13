@@ -446,3 +446,161 @@ brain_extractor_items_written_total{item_kind=\"relation\"} 0\n"
         assert!(health.caveat().unwrap().contains("2 item(s) dropped"));
     }
 }
+
+#[cfg(test)]
+mod resolved_metrics_tests {
+    use std::time::Duration;
+
+    use reqwest::{Client, Url};
+
+    use super::ExtractionHealth;
+    use crate::client::drain::{
+        observe_write_path_with_limits, DrainLimits, DrainOutcome, DrainVerdict,
+    };
+    use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+
+    const GAUGE: &str = "brain_worker_pending_work{worker=\"extractor\"} 0\n";
+    const LLM: &str = "brain_extractor_tier_runs_total{tier=\"llm\",status=\"ran\"} 7\n";
+    const EXACT: u64 = 9_007_199_254_740_993;
+
+    async fn observe_responses<const N: usize>(
+        responses: [(&str, &str); N],
+    ) -> (DrainOutcome, Option<ExtractionHealth>) {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind metrics stub");
+        let addr = listener.local_addr().expect("metrics stub address");
+        let url = Url::parse(&format!("http://{addr}/eval-metrics")).expect("metrics URL");
+        let serve = async {
+            for (status, body) in responses {
+                let (stream, _) = listener.accept().await.expect("accept scrape");
+                let mut stream = BufReader::new(stream);
+                let mut line = String::new();
+                stream.read_line(&mut line).await.expect("request line");
+                assert_eq!(line, "GET /eval-metrics HTTP/1.1\r\n");
+                loop {
+                    line.clear();
+                    assert_ne!(stream.read_line(&mut line).await.expect("header"), 0);
+                    if line == "\r\n" {
+                        break;
+                    }
+                }
+                let response = format!(
+                    "HTTP/1.1 {status}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len(),
+                );
+                stream
+                    .get_mut()
+                    .write_all(response.as_bytes())
+                    .await
+                    .expect("reply to scrape");
+            }
+        };
+        let mut extraction = None;
+        let observe = observe_write_path_with_limits(
+            Client::builder()
+                .no_proxy()
+                .build()
+                .expect("metrics client"),
+            &url,
+            "test",
+            DrainLimits {
+                interval: Duration::from_millis(1),
+                stable_polls: 2,
+                min_wait: Duration::ZERO,
+                max_wait: Duration::from_secs(5),
+                plateau_window: Duration::from_millis(20),
+                hype_quiet_polls: 2,
+            },
+            None,
+            |sample| ExtractionHealth::record_observation(&mut extraction, sample),
+        );
+        let ((), outcome) = tokio::time::timeout(Duration::from_secs(6), async {
+            tokio::join!(serve, observe)
+        })
+        .await
+        .expect("finish the finite metrics exchange");
+        (outcome, extraction)
+    }
+
+    #[tokio::test]
+    async fn settled_observation_keeps_exact_counts_from_the_terminal_scrape() {
+        let body = format!(
+            "{GAUGE}brain_extractor_items_written_total{{item_kind=\"entity\"}} {EXACT}\n\
+             brain_statement_embed_rows_embedded_total 0\n"
+        );
+        let initial = format!("{GAUGE}{LLM}");
+        let (outcome, health) = observe_responses([("200 OK", &initial), ("200 OK", &body)]).await;
+        assert_eq!(outcome.verdict, DrainVerdict::QueuesEmpty);
+        assert!(outcome.stats.flushed);
+        assert_eq!(outcome.stats.extractor_items_written, Some(EXACT));
+        assert_eq!(outcome.stats.statement_rows_embedded, Some(0));
+        let health = health.expect("terminal extraction");
+        let health = serde_json::to_value(health).expect("serialize extraction health");
+        assert_eq!(health["entities"], EXACT);
+        assert!(health["statements"].is_null());
+        assert!(health["tier_ran_llm"].is_null());
+    }
+
+    #[tokio::test]
+    async fn gauge_only_terminal_scrape_settles_and_preserves_extraction() {
+        let initial =
+            format!("{GAUGE}brain_extractor_items_written_total{{item_kind=\"entity\"}} 0\n");
+        let (outcome, health) = observe_responses([("200 OK", &initial), ("200 OK", GAUGE)]).await;
+        assert_eq!(outcome.verdict, DrainVerdict::QueuesEmpty);
+        assert!(outcome.stats.flushed);
+        let stats = serde_json::to_value(&outcome.stats).expect("serialize drain");
+        assert!(stats["extractor_items_written"].is_null());
+        assert!(stats["statement_rows_embedded"].is_null());
+        let health = health.expect("earlier extraction");
+        let health = serde_json::to_value(health).expect("serialize extraction health");
+        assert_eq!(health["entities"], 0);
+    }
+
+    #[tokio::test]
+    async fn failed_followup_leaves_settlement_unobserved_and_keeps_the_usable_sample() {
+        let initial =
+            format!("{GAUGE}brain_extractor_items_written_total{{item_kind=\"entity\"}} 2\n");
+        let (outcome, health) =
+            observe_responses([("200 OK", &initial), ("503 Service Unavailable", "")]).await;
+        assert_eq!(outcome.verdict, DrainVerdict::Unobserved);
+        assert!(!outcome.stats.flushed);
+        assert_eq!(outcome.stats.extractor_items_written, None);
+        let health = health.expect("earlier extraction");
+        let health = serde_json::to_value(health).expect("serialize extraction health");
+        assert_eq!(health["entities"], 2);
+    }
+
+    #[tokio::test]
+    async fn extraction_only_response_preserves_health_without_settlement() {
+        let (outcome, health) = observe_responses([("200 OK", LLM)]).await;
+        assert_eq!(outcome.verdict, DrainVerdict::Unobserved);
+        assert!(!outcome.stats.flushed);
+        assert_eq!(outcome.stats.extractor_items_written, None);
+        assert_eq!(outcome.stats.statement_rows_embedded, None);
+        let health = serde_json::to_value(health.expect("LLM extraction observation"))
+            .expect("serialize extraction health");
+        assert_eq!(health["tier_ran_llm"], 7);
+    }
+
+    #[tokio::test]
+    async fn irrelevant_followup_leaves_settlement_unobserved_and_preserves_extraction() {
+        let initial = format!("{GAUGE}{LLM}");
+        let (outcome, health) =
+            observe_responses([("200 OK", &initial), ("200 OK", "unrelated_metric 1\n")]).await;
+        assert_eq!(outcome.verdict, DrainVerdict::Unobserved);
+        let health = serde_json::to_value(health.expect("earlier extraction"))
+            .expect("serialize extraction health");
+        assert_eq!(health["tier_ran_llm"], 7);
+    }
+
+    #[tokio::test]
+    async fn successful_response_without_write_metrics_is_unobserved() {
+        let (outcome, health) = observe_responses([("200 OK", "unrelated_metric 1\n")]).await;
+        assert_eq!(outcome.verdict, DrainVerdict::Unobserved);
+        assert!(!outcome.stats.flushed);
+        assert_eq!(outcome.stats.extractor_items_written, None);
+        assert_eq!(outcome.stats.statement_rows_embedded, None);
+        assert!(health.is_none());
+    }
+}

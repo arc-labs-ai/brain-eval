@@ -12,6 +12,7 @@ use brain_db_sdk::{BrainClient, BrainError, EncodeBuilder};
 use super::ConcurrentConfig;
 use crate::blackbox::marker::{short_hex, unix_nanos_now};
 use crate::blackbox::scale::{Targets, VerbTarget};
+use crate::blackbox::seed_evidence;
 
 /// Built-in `Person` entity type id (seeded `brain:` schema).
 const PERSON_TYPE_ID: u32 = 1;
@@ -104,8 +105,15 @@ impl TputVerb {
 pub enum WorkerPlan {
     Encode,
     Resolve(String),
-    Statement([u8; 16]),
-    Relation([u8; 16], [u8; 16]),
+    Statement {
+        subject: [u8; 16],
+        evidence: [u8; 16],
+    },
+    Relation {
+        from: [u8; 16],
+        to: [u8; 16],
+        evidence: [u8; 16],
+    },
 }
 
 /// Shared per-verb setup, indexable per worker.
@@ -114,10 +122,8 @@ pub enum Prepared {
     Shared(WorkerPlan),
     /// One entity name every worker resolves (ENTITY_RESOLVE).
     Resolve(String),
-    /// One subject entity per worker (STATEMENT_CREATE).
-    Statement(Vec<[u8; 16]>),
-    /// One (from, to) entity pair per worker (RELATION_CREATE).
-    Relation(Vec<([u8; 16], [u8; 16])>),
+    /// One graph write target per worker.
+    Graph(Vec<WorkerPlan>),
 }
 
 impl Prepared {
@@ -125,11 +131,7 @@ impl Prepared {
         match self {
             Prepared::Shared(p) => p.clone(),
             Prepared::Resolve(name) => WorkerPlan::Resolve(name.clone()),
-            Prepared::Statement(subjects) => WorkerPlan::Statement(subjects[w]),
-            Prepared::Relation(pairs) => {
-                let (f, t) = pairs[w];
-                WorkerPlan::Relation(f, t)
-            }
+            Prepared::Graph(plans) => plans[w].clone(),
         }
     }
 }
@@ -155,9 +157,11 @@ pub async fn prepare(
             let mut subjects = Vec::with_capacity(cfg.clients);
             for w in 0..cfg.clients {
                 let name = format!("Stmt Subject {w} {}", short_hex(client.space_id()));
-                subjects.push(create_entity(client, &name).await?);
+                let subject = create_entity(client, &name).await?;
+                let evidence = seed_evidence(client, &name).await?;
+                subjects.push(WorkerPlan::Statement { subject, evidence });
             }
-            Ok(Prepared::Statement(subjects))
+            Ok(Prepared::Graph(subjects))
         }
 
         TputVerb::RelationCreate => {
@@ -173,9 +177,14 @@ pub async fn prepare(
                     &format!("Rel To {w} {}", short_hex(client.space_id())),
                 )
                 .await?;
-                pairs.push((from, to));
+                let evidence = seed_evidence(
+                    client,
+                    &format!("Relation target {w} {}", short_hex(client.space_id())),
+                )
+                .await?;
+                pairs.push(WorkerPlan::Relation { from, to, evidence });
             }
-            Ok(Prepared::Relation(pairs))
+            Ok(Prepared::Graph(pairs))
         }
     }
 }
@@ -200,7 +209,7 @@ pub async fn run_one(client: &BrainClient, plan: &WorkerPlan, seq: u64) -> Resul
             client.resolve_entity(&req, &CallOptions::default()).await?;
             Ok(())
         }
-        WorkerPlan::Statement(subject) => {
+        WorkerPlan::Statement { subject, evidence } => {
             let req = StatementCreateRequest {
                 session_id: 0,
                 kind: StatementKindWire::Fact,
@@ -208,7 +217,7 @@ pub async fn run_one(client: &BrainClient, plan: &WorkerPlan, seq: u64) -> Resul
                 predicate: format!("{}:{STATEMENT_PREDICATE_NAME}", client.namespace()),
                 object: StatementObjectWire::Value(StatementValueWire::Text(format!("name-{seq}"))),
                 confidence: 0.9,
-                evidence: EvidenceRefWire::Inline(Vec::new()),
+                evidence: EvidenceRefWire::Inline(vec![*evidence]),
                 extractor_id: 0,
                 // Distinct valid_from per op keeps cumulative rows distinct.
                 valid_from_unix_nanos: unix_nanos_now().saturating_add(seq),
@@ -222,14 +231,14 @@ pub async fn run_one(client: &BrainClient, plan: &WorkerPlan, seq: u64) -> Resul
                 .await?;
             Ok(())
         }
-        WorkerPlan::Relation(from, to) => {
+        WorkerPlan::Relation { from, to, evidence } => {
             let req = RelationCreateRequest {
                 session_id: 0,
                 relation_type: RELATION_TYPE.to_string(),
                 from_entity: *from,
                 to_entity: *to,
                 properties_blob: Vec::new(),
-                evidence: EvidenceRefWire::Inline(Vec::new()),
+                evidence: EvidenceRefWire::Inline(vec![*evidence]),
                 extractor_id: 0,
                 confidence: 0.9,
                 valid_from_unix_nanos: unix_nanos_now().saturating_add(seq),

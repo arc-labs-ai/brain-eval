@@ -121,6 +121,7 @@ mod report_write_tests {
                     result: report.per_question[0].clone(),
                     retrieved: Vec::new(),
                     fail_stage: None,
+                    recall_trace: None,
                     plan_trace: Some(PlanTrace {
                         trace_text: "fixture query trace".to_owned(),
                         total_latency_ms: 1.0,

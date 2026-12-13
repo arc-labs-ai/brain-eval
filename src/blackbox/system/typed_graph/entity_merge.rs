@@ -254,7 +254,9 @@ async fn create_tone(
                 predicate: PREDICATE.to_string(),
                 object: StatementObjectWire::Value(StatementValueWire::Text(tone.to_string())),
                 confidence: 0.95,
-                evidence: EvidenceRefWire::Inline(Vec::new()),
+                evidence: EvidenceRefWire::Inline(vec![
+                    crate::blackbox::seed_evidence(h.client(), tone).await?,
+                ]),
                 extractor_id: 0,
                 valid_from_unix_nanos: unix_nanos_now(),
                 valid_to_unix_nanos: 0,

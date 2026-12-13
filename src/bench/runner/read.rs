@@ -3,7 +3,7 @@
 
 use tracing::warn;
 
-use super::{capture, EvalRunner};
+use super::EvalRunner;
 use crate::bench::config::EvalArm;
 use crate::bench::core::instance::EvalInstance;
 use crate::bench::core::outcome::{AnswerKind, JudgeResult, QuestionResult, SupportGrade, Verdict};
@@ -12,7 +12,7 @@ use crate::bench::synthesize::SynthOutput;
 use crate::client::harness::{BrainEvalHarness, RecallOutcome};
 use brain_db_sdk::wire::types::{
     permissions, AnswerShapeWire, MemoryListDirWire, MemoryListRequest, MemoryListSortWire,
-    MemoryListTimeAxisWire,
+    MemoryListTimeAxisWire, RecallTrace,
 };
 use brain_db_sdk::CallOptions;
 
@@ -31,42 +31,44 @@ pub async fn run_question(
     full_trace: bool,
 ) -> QuestionRun {
     let recall = match arm {
-        EvalArm::None => Ok(RecallOutcome {
-            shape: AnswerShapeWire::Empty,
-            memories: Vec::new(),
-            latency_ms: 0,
-        }),
+        EvalArm::None => Ok((
+            RecallOutcome {
+                shape: AnswerShapeWire::Empty,
+                memories: Vec::new(),
+                latency_ms: 0,
+            },
+            None,
+        )),
         EvalArm::Measured => {
             harness
-                .recall(&instance.question, runner.config.max_results)
+                .recall_with_trace(&instance.question, runner.config.max_results, full_trace)
                 .await
         }
-        EvalArm::Oracle => {
-            harness
-                .recall(oracle_cue(instance), runner.config.max_results)
-                .await
-        }
-        EvalArm::Shuffled => {
-            harness
-                .recall(
-                    shuffled_instance.map_or(instance.question.as_str(), oracle_cue),
-                    runner.config.max_results,
-                )
-                .await
-        }
+        EvalArm::Oracle => harness
+            .recall(oracle_cue(instance), runner.config.max_results)
+            .await
+            .map(|outcome| (outcome, None)),
+        EvalArm::Shuffled => harness
+            .recall(
+                shuffled_instance.map_or(instance.question.as_str(), oracle_cue),
+                runner.config.max_results,
+            )
+            .await
+            .map(|outcome| (outcome, None)),
     };
 
     // Keep the FULL retrieved memories, not just their text — the run
     // report captures every scored field the SDK returned.
     let (
         answer_kind,
-        mut retrieved,
+        retrieved,
         read_latency_ms,
         retrieval_failed,
         system_answer,
         synth_tokens,
+        recall_trace,
     ) = match recall {
-        Ok(outcome) => {
+        Ok((outcome, trace)) => {
             let answer_kind = outcome.answer_kind();
             let retrieved: Vec<RetrievedMemory> = outcome
                 .memories
@@ -93,6 +95,7 @@ pub async fn run_question(
                 false,
                 synth.answer,
                 synth.tokens,
+                trace,
             )
         }
         Err(e) => {
@@ -101,21 +104,17 @@ pub async fn run_question(
                 error = %e,
                 "recall failed; recording as retrieval_failed",
             );
-            (AnswerKind::Error, Vec::new(), 0, true, String::new(), None)
+            (
+                AnswerKind::Error,
+                Vec::new(),
+                0,
+                true,
+                String::new(),
+                None,
+                None,
+            )
         }
     };
-
-    // Stage-level read capture (full-trace only): the server's per-stage
-    // plan/execution trace for this cue, and the extracted typed-graph per
-    // retrieved memory (a second recall with graph enrichment, matched to
-    // the measured hits by id). Both are extra round-trips, so they are
-    // gated on `BRAIN_EVAL_FULL_TRACE`; a failure warns and leaves the
-    // capture empty rather than failing the question.
-    let mut plan_trace: Option<PlanTrace> = None;
-    if arm == EvalArm::Measured && full_trace && !retrieval_failed {
-        plan_trace = capture::capture_plan_trace(runner, harness, instance).await;
-        capture::attach_retrieved_graph(runner, harness, instance, &mut retrieved).await;
-    }
 
     // The summary result carries texts only (metrics read them); the
     // run-report record carries the full `retrieved` alongside.
@@ -204,7 +203,8 @@ pub async fn run_question(
         result,
         retrieved,
         fail_stage,
-        plan_trace,
+        plan_trace: None,
+        recall_trace,
         judge_tokens,
     }
 }
@@ -216,6 +216,7 @@ pub struct QuestionRun {
     retrieved: Vec<RetrievedMemory>,
     fail_stage: Option<FailStage>,
     plan_trace: Option<PlanTrace>,
+    recall_trace: Option<Box<RecallTrace>>,
     /// Harness-side LLM tokens grading this question cost — the verdict call
     /// and the support call added.
     ///
@@ -245,6 +246,7 @@ impl QuestionRun {
             retrieved,
             fail_stage,
             plan_trace,
+            recall_trace,
             judge_tokens: _,
         } = self;
         let record = QuestionRecord {
@@ -252,6 +254,7 @@ impl QuestionRun {
             retrieved,
             fail_stage,
             plan_trace,
+            recall_trace,
         };
         (record, result)
     }
@@ -516,6 +519,7 @@ mod question_run_tests {
         QuestionRun {
             result: failed_question_result(&instance, "read refused".into(), false),
             retrieved: vec![RetrievedMemory {
+                matched_statements: Vec::new(),
                 memory_id: "42".into(),
                 text: "evidence".into(),
                 similarity_score: 0.5,
@@ -526,6 +530,7 @@ mod question_run_tests {
                 graph: None,
             }],
             fail_stage: Some(FailStage::WrongAnswerSupportUnknown),
+            recall_trace: None,
             plan_trace: Some(PlanTrace {
                 trace_text: "trace evidence".into(),
                 total_latency_ms: 1.5,

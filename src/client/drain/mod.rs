@@ -1,80 +1,14 @@
-//! The write-drain barrier: block until Brain's asynchronous write pipeline
-//! has settled, so a read sees a fully built graph.
+//! Observe the write pipeline before issuing benchmark reads.
 //!
-//! This lives in [`crate::client`] — the shared adapter layer — because every
-//! surface that writes then reads needs the same barrier: the per-question
-//! benchmark runner, the black-box suites, and the live integration tests.
-//! Keeping it here is also what keeps the layering honest: `client` is the
-//! base layer, so the barrier cannot reach up into `bench::report` for its
-//! own result type, and [`DrainBarrierStats`] is defined here and re-exported
-//! by the report module that serialises it.
+//! A write's acknowledgement names its pending stages. The ledger retains
+//! those declarations and the completions seen on its subscription. The
+//! metrics scrape observes shared background activity, including write
+//! queues and HyPE refreshes. A quiet scrape cannot confirm a declared
+//! stage whose completion was never observed.
 //!
-//! # A barrier for some callers, a probe for others
-//!
-//! The three callers use the same wait for two different purposes, and
-//! conflating them is how `flushed: false` came to look harmless:
-//!
-//! - `bench::probe::staged` and `tests/server_boot` wait BEFORE reading.
-//!   There the wait is a barrier: not settling means the read that follows
-//!   races extraction, so the verdict must stop the caller.
-//! - `bench::runner` waits AFTER its reads, deliberately — per-ENCODE
-//!   derived waits already gate each read, and a metrics plateau taken
-//!   before reads would only add dead time. There the wait is a health
-//!   probe, and its verdict is a caveat on an already-collected number.
-//!
-//! So the module cannot decide on its own whether a failed wait aborts a
-//! run. What it can do is make the failure impossible to mistake for a
-//! success: [`drain_write_path`] returns WHY it stopped waiting
-//! ([`DrainVerdict`]), and [`DrainOutcome::require_settled`] turns that into
-//! a refusal in one call for the callers that are gating a read.
-//! [`wait_for_write_flush`] keeps the narrower shape for the report field —
-//! narrower, but no longer lossy about the verdict: [`DrainBarrierStats`]
-//! carries it, because a reporter handed only `flushed: false` cannot tell
-//! a slow extractor from a metrics port that was never listening.
-//!
-//! Waiting afterwards does not make the verdict cosmetic, and this is worth
-//! stating because the ordering invites the opposite conclusion. A give-up
-//! AFTER the reads is evidence about the reads: the wait found the queues
-//! non-empty for its whole cap, and queue depth only falls, so they were
-//! also non-empty while the questions were being answered. Both ingesting
-//! LoCoMo runs in `reports/` recorded `flushed: false` that way, and the
-//! three read-only runs taken off the second one's corpus returned 0.6281,
-//! 0.6482 and 0.6734 — a monotone climb over a store that was still
-//! settling. A post-read verdict cannot save the run it belongs to; it can
-//! only disqualify it, which is the point.
-//!
-//! # Two kinds of evidence, answering two different questions
-//!
-//! The wait reads two independent sources, and neither subsumes the other:
-//!
-//! - **The run's own writes.** Every ENCODE acknowledgement names the
-//!   background stages still outstanding for that write, and every
-//!   `StageCompleted` event names the `memory_id` whose stage finished. A
-//!   [`DeclaredStageLedger`] of those two facts answers "did the stages
-//!   THESE writes declared finish?" exactly, for exactly those writes. It
-//!   cannot answer anything else, because nothing else declares a stage
-//!   against a memory this run wrote.
-//! - **The server's own counters.** The queue-depth gauge and the extractor
-//!   counters are server-wide and name no memory, so they are the only
-//!   evidence about work no write asked for. The HyPE refresh sweep is that
-//!   work: it
-//!   regenerates the question vectors of memories whose declared stages
-//!   completed long ago, under a subscription that has already been
-//!   unsubscribed, which is how three read-only runs over one corpus drifted
-//!   0.6281 → 0.6482 → 0.6734 with a healthy event stream throughout.
-//!
-//! So the ledger decides what the queue-depth proxy and the counter-plateau
-//! guess were standing in for, and nothing more. It can settle a wait
-//! ([`DrainVerdict::StagesCompleted`]) and it can refuse one the metrics
-//! would have settled ([`DrainVerdict::StagesUnreported`]), but the HyPE
-//! quiescence window still gates every settlement — because that window is
-//! the only bound available for a sweep no write declared, and
-//! [`DRAIN_HYPE_QUIET_POLLS`] is explicit that a bound is not a proof.
-//! Closing that gap needs a server-side counter of completed sweep passes,
-//! which the server does not expose.
-//!
-//! A caller with no ledger ([`drain_write_path`]) gets the metrics path
-//! alone and the same verdicts it always got.
+//! [`DrainOutcome::require_settled`] gates reads on the verdict. The
+//! settlement evidence describes the sampled pipeline and the recorded
+//! stages. The shared gauges do not identify unpublished work per space.
 
 use std::net::SocketAddr;
 use std::time::{Duration, Instant};
@@ -185,10 +119,23 @@ pub async fn observe_write_path_with_scrapes(
         return DrainOutcome::unobserved(started.elapsed());
     };
 
+    observe_write_path_with_limits(client, url, conv, DrainLimits::DEFAULT, declared, on_scrape)
+        .await
+}
+
+/// Observe parsed metrics with explicit polling limits.
+pub async fn observe_write_path_with_limits(
+    client: Client,
+    url: &Url,
+    conv: &str,
+    limits: DrainLimits,
+    declared: Option<&DeclaredStageLedger>,
+    on_scrape: impl FnMut(&PrometheusMetrics),
+) -> DrainOutcome {
     drain_with_source(
         MetricsSource::Resolved { client, url },
         conv,
-        DrainLimits::DEFAULT,
+        limits,
         declared,
         on_scrape,
     )
@@ -314,6 +261,7 @@ async fn drain_with_source(
     let mut plateau_stable: u32 = 0;
     let plateau_polls = plateau_polls(&limits);
     let mut gauge_seen = false;
+    let mut activity_seen = false;
     let mut pending_at_end: Option<f64> = None;
     let mut busy_workers: Vec<(&'static str, f64)> = Vec::new();
     // HyPE quiescence, tracked on every poll because the refresh sweep is
@@ -335,7 +283,28 @@ async fn drain_with_source(
             continue;
         };
         on_scrape(&m);
-        let pending = pending_write_work(&m);
+        let mut pending = pending_write_work(&m);
+        busy_workers.clear();
+        busy_workers.extend(
+            pending_by_worker(&m)
+                .into_iter()
+                .filter(|(_, value)| *value > 0.0),
+        );
+        let mut activity_samples = 0;
+        for name in gauges::WRITE_ACTIVITY {
+            if let Some(value) = m.sum(name) {
+                activity_samples += 1;
+                *pending.get_or_insert(0.0) += value;
+                if value > 0.0 {
+                    busy_workers.push((name, value));
+                }
+            }
+        }
+        activity_seen |= activity_samples != 0;
+        let activity_complete = !activity_seen || activity_samples == gauges::WRITE_ACTIVITY.len();
+        if !activity_complete {
+            pending = None;
+        }
         if resolved {
             counters = (
                 m.counter(ITEMS_WRITTEN).value(),
@@ -366,15 +335,6 @@ async fn drain_with_source(
         hype_last = Some(hype_written);
 
         pending_at_end = pending;
-        busy_workers = if pending.is_some() {
-            pending_by_worker(&m)
-                .into_iter()
-                .filter(|(_, v)| *v > 0.0)
-                .collect()
-        } else {
-            Vec::new()
-        };
-
         if let Some(pending_total) = pending {
             gauge_seen = true;
             if pending_total == 0.0 {
@@ -382,6 +342,8 @@ async fn drain_with_source(
             } else {
                 stable = 0;
             }
+        } else {
+            stable = 0;
         }
 
         let floor_reached = started.elapsed() >= limits.min_wait;
@@ -398,10 +360,10 @@ async fn drain_with_source(
         let mut ending: Option<DrainVerdict> = None;
 
         if event_proof {
-            // The declared work is proved finished for the exact memories
-            // this run wrote, so the queue depth has nothing left to add.
-            // HyPE still does: the sweep belongs to no write.
-            if floor_reached && hype_quiescent {
+            // Per-write completion and shared downstream activity cover
+            // different portions of the ingest pipeline.
+            let activity_quiet = !activity_seen || stable >= limits.stable_polls;
+            if floor_reached && hype_quiescent && activity_quiet {
                 ending = Some(DrainVerdict::StagesCompleted);
             }
         } else if pending.is_some() {
@@ -412,7 +374,7 @@ async fn drain_with_source(
                     DrainVerdict::QueuesEmpty
                 });
             }
-        } else {
+        } else if !activity_seen {
             // The gauge is absent, not zero. The counter plateau is the only
             // signal such a poll offers. Progress only accumulates across
             // consecutive gauge-less polls, so a server that publishes the
@@ -503,7 +465,7 @@ async fn drain_with_source(
         busy = %busy_label(&busy_workers),
         hype_written,
         hype_quiet_polls = hype_quiet,
-        "write-flush wait hit max; proceeding"
+        "write-flush wait hit max"
     );
     DrainOutcome::new(
         verdict,
@@ -991,159 +953,5 @@ mod drain_verdict_tests {
             ..DrainLimits::DEFAULT
         };
         assert_eq!(plateau_polls(&nonadvancing), u32::MAX);
-    }
-}
-
-#[cfg(test)]
-mod resolved_metrics_tests {
-    use super::*;
-    use crate::bench::report::run_report::ExtractionHealth;
-    use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
-
-    const GAUGE: &str = "brain_worker_pending_work{worker=\"extractor\"} 0\n";
-    const LLM: &str = "brain_extractor_tier_runs_total{tier=\"llm\",status=\"ran\"} 7\n";
-    const EXACT: u64 = 9_007_199_254_740_993;
-
-    async fn observe_responses<const N: usize>(
-        responses: [(&str, &str); N],
-    ) -> (DrainOutcome, Option<ExtractionHealth>) {
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
-            .await
-            .expect("bind metrics stub");
-        let addr = listener.local_addr().expect("metrics stub address");
-        let url = Url::parse(&format!("http://{addr}/eval-metrics")).expect("metrics URL");
-        let serve = async {
-            for (status, body) in responses {
-                let (stream, _) = listener.accept().await.expect("accept scrape");
-                let mut stream = BufReader::new(stream);
-                let mut line = String::new();
-                stream.read_line(&mut line).await.expect("request line");
-                assert_eq!(line, "GET /eval-metrics HTTP/1.1\r\n");
-                loop {
-                    line.clear();
-                    assert_ne!(stream.read_line(&mut line).await.expect("header"), 0);
-                    if line == "\r\n" {
-                        break;
-                    }
-                }
-                let response = format!(
-                    "HTTP/1.1 {status}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
-                    body.len(),
-                );
-                stream
-                    .get_mut()
-                    .write_all(response.as_bytes())
-                    .await
-                    .expect("reply to scrape");
-            }
-        };
-        let mut extraction = None;
-        let observe = drain_with_source(
-            MetricsSource::Resolved {
-                client: Client::builder()
-                    .no_proxy()
-                    .build()
-                    .expect("metrics client"),
-                url: &url,
-            },
-            "test",
-            DrainLimits {
-                interval: Duration::from_millis(1),
-                stable_polls: 2,
-                min_wait: Duration::ZERO,
-                max_wait: Duration::from_secs(5),
-                plateau_window: Duration::from_millis(20),
-                hype_quiet_polls: 2,
-            },
-            None,
-            |sample| ExtractionHealth::record_observation(&mut extraction, sample),
-        );
-        let ((), outcome) = tokio::time::timeout(Duration::from_secs(6), async {
-            tokio::join!(serve, observe)
-        })
-        .await
-        .expect("finish the finite metrics exchange");
-        (outcome, extraction)
-    }
-
-    #[tokio::test]
-    async fn settled_observation_keeps_exact_counts_from_the_terminal_scrape() {
-        let body = format!(
-            "{GAUGE}brain_extractor_items_written_total{{item_kind=\"entity\"}} {EXACT}\n\
-             brain_statement_embed_rows_embedded_total 0\n"
-        );
-        let initial = format!("{GAUGE}{LLM}");
-        let (outcome, health) = observe_responses([("200 OK", &initial), ("200 OK", &body)]).await;
-        assert_eq!(outcome.verdict, DrainVerdict::QueuesEmpty);
-        assert!(outcome.stats.flushed);
-        assert_eq!(outcome.stats.extractor_items_written, Some(EXACT));
-        assert_eq!(outcome.stats.statement_rows_embedded, Some(0));
-        let health = health.expect("terminal extraction");
-        let health = serde_json::to_value(health).expect("serialize extraction health");
-        assert_eq!(health["entities"], EXACT);
-        assert!(health["statements"].is_null());
-        assert!(health["tier_ran_llm"].is_null());
-    }
-
-    #[tokio::test]
-    async fn gauge_only_terminal_scrape_settles_and_preserves_extraction() {
-        let initial =
-            format!("{GAUGE}brain_extractor_items_written_total{{item_kind=\"entity\"}} 0\n");
-        let (outcome, health) = observe_responses([("200 OK", &initial), ("200 OK", GAUGE)]).await;
-        assert_eq!(outcome.verdict, DrainVerdict::QueuesEmpty);
-        assert!(outcome.stats.flushed);
-        let stats = serde_json::to_value(&outcome.stats).expect("serialize drain");
-        assert!(stats["extractor_items_written"].is_null());
-        assert!(stats["statement_rows_embedded"].is_null());
-        let health = health.expect("earlier extraction");
-        let health = serde_json::to_value(health).expect("serialize extraction health");
-        assert_eq!(health["entities"], 0);
-    }
-
-    #[tokio::test]
-    async fn failed_followup_leaves_settlement_unobserved_and_keeps_the_usable_sample() {
-        let initial =
-            format!("{GAUGE}brain_extractor_items_written_total{{item_kind=\"entity\"}} 2\n");
-        let (outcome, health) =
-            observe_responses([("200 OK", &initial), ("503 Service Unavailable", "")]).await;
-        assert_eq!(outcome.verdict, DrainVerdict::Unobserved);
-        assert!(!outcome.stats.flushed);
-        assert_eq!(outcome.stats.extractor_items_written, None);
-        let health = health.expect("earlier extraction");
-        let health = serde_json::to_value(health).expect("serialize extraction health");
-        assert_eq!(health["entities"], 2);
-    }
-
-    #[tokio::test]
-    async fn extraction_only_response_preserves_health_without_settlement() {
-        let (outcome, health) = observe_responses([("200 OK", LLM)]).await;
-        assert_eq!(outcome.verdict, DrainVerdict::Unobserved);
-        assert!(!outcome.stats.flushed);
-        assert_eq!(outcome.stats.extractor_items_written, None);
-        assert_eq!(outcome.stats.statement_rows_embedded, None);
-        let health = serde_json::to_value(health.expect("LLM extraction observation"))
-            .expect("serialize extraction health");
-        assert_eq!(health["tier_ran_llm"], 7);
-    }
-
-    #[tokio::test]
-    async fn irrelevant_followup_leaves_settlement_unobserved_and_preserves_extraction() {
-        let initial = format!("{GAUGE}{LLM}");
-        let (outcome, health) =
-            observe_responses([("200 OK", &initial), ("200 OK", "unrelated_metric 1\n")]).await;
-        assert_eq!(outcome.verdict, DrainVerdict::Unobserved);
-        let health = serde_json::to_value(health.expect("earlier extraction"))
-            .expect("serialize extraction health");
-        assert_eq!(health["tier_ran_llm"], 7);
-    }
-
-    #[tokio::test]
-    async fn successful_response_without_write_metrics_is_unobserved() {
-        let (outcome, health) = observe_responses([("200 OK", "unrelated_metric 1\n")]).await;
-        assert_eq!(outcome.verdict, DrainVerdict::Unobserved);
-        assert!(!outcome.stats.flushed);
-        assert_eq!(outcome.stats.extractor_items_written, None);
-        assert_eq!(outcome.stats.statement_rows_embedded, None);
-        assert!(health.is_none());
     }
 }

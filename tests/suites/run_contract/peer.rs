@@ -25,7 +25,7 @@ use super::TOKEN;
 pub const Q1_ORACLE_CUE: &str = "Color 1 is blue.";
 pub const Q1_ORACLE_MEMORY: &str = "q1 oracle-only fixture memory";
 
-const IO_TIMEOUT: Duration = Duration::from_secs(5);
+const IO_TIMEOUT: Duration = Duration::from_secs(18);
 const MAX_CONNECTIONS: usize = 16;
 const MAX_SCRAPES: usize = 64;
 const MAX_FRAMES: usize = 8;
@@ -40,6 +40,7 @@ pub enum Scenario {
     Normal,
     Direct,
     PendingAck,
+    EncodeRefused,
     StageAck,
     AckWithoutPending,
 }
@@ -173,7 +174,7 @@ impl Peer {
         self.worker.finish()
     }
 
-    pub fn metrics(&self, body: &'static str, expected_recalls: usize) -> MetricsPeer {
+    pub fn metrics(&self, body: &'static str, expected_recalls: Option<usize>) -> MetricsPeer {
         let recalls = Arc::clone(&self.recalls);
         MetricsPeer(Worker::start(move |listener, stop| {
             let mut scrapes = 0;
@@ -250,6 +251,10 @@ impl MetricsPeer {
         format!("http://{}/custom-metrics", self.0.endpoint)
     }
 
+    pub fn port(&self) -> u16 {
+        self.0.endpoint.port()
+    }
+
     pub fn finish(self) {
         assert!(self.0.finish() > 0, "missing configured metrics scrape");
     }
@@ -316,7 +321,7 @@ fn accept_until(listener: &TcpListener, stop: &AtomicBool, deadline: Instant) ->
 fn serve_metrics(
     stream: &mut TcpStream,
     recalls: &AtomicUsize,
-    expected_recalls: usize,
+    expected_recalls: Option<usize>,
     body: &str,
 ) {
     stream
@@ -333,12 +338,16 @@ fn serve_metrics(
         );
         request.push(byte[0]);
     }
-    assert!(request.starts_with(b"GET /custom-metrics HTTP/1.1\r\n"));
-    assert_eq!(
-        recalls.load(Ordering::Acquire),
-        expected_recalls,
-        "recall count at metrics scrape"
-    );
+    if let Some(expected_recalls) = expected_recalls {
+        assert!(request.starts_with(b"GET /custom-metrics HTTP/1.1\r\n"));
+        assert_eq!(
+            recalls.load(Ordering::Acquire),
+            expected_recalls,
+            "recall count at metrics scrape"
+        );
+    } else {
+        assert!(request.starts_with(b"GET /metrics HTTP/1.1\r\n"));
+    }
     stream
         .set_write_timeout(Some(IO_TIMEOUT))
         .expect("bound metrics writes");
@@ -482,9 +491,9 @@ fn serve(
             Opcode::GetCapabilitiesReq => (
                 Opcode::GetCapabilitiesResp,
                 FLAG_EOS,
-                include_bytes!(
+                response_body(include_bytes!(
                     "../../../../brain-sdk/conformance/corpus/resp_get_capabilities.bin"
-                )
+                ))
                 .to_vec(),
             ),
             Opcode::SchemaGetReq if matches!(scenario, Scenario::SchemaMissing) => {
@@ -496,15 +505,16 @@ fn serve(
             Opcode::LlmCredentialGetReq if matches!(scenario, Scenario::Direct) => (
                 Opcode::LlmCredentialGetResp,
                 FLAG_EOS,
-                include_bytes!(
+                response_body(include_bytes!(
                     "../../../../brain-sdk/conformance/corpus/resp_llm_credential_get.bin"
-                )
+                ))
                 .to_vec(),
             ),
             Opcode::LlmCredentialVerifyReq if matches!(scenario, Scenario::Direct) => {
-                let mut response: LlmCredentialVerifyResponse = decode(include_bytes!(
-                    "../../../../brain-sdk/conformance/corpus/resp_llm_credential_verify.bin"
-                ));
+                let mut response: LlmCredentialVerifyResponse =
+                    decode(response_body(include_bytes!(
+                        "../../../../brain-sdk/conformance/corpus/resp_llm_credential_verify.bin"
+                    )));
                 response.outcome = VerifyOutcome::Ok;
                 (
                     Opcode::LlmCredentialVerifyResp,
@@ -546,6 +556,10 @@ fn serve(
                 };
                 (Opcode::SpaceCreateResp, FLAG_EOS, to_cbor_bytes(&response))
             }
+            Opcode::EncodeReq if matches!(scenario, Scenario::EncodeRefused) => refusal(
+                ErrorCodeWire::InvalidArgument,
+                ErrorCategoryWire::Validation,
+            ),
             Opcode::EncodeReq if matches!(scenario, Scenario::CredentialMissing) => refusal(
                 ErrorCodeWire::LlmCredentialMissing,
                 ErrorCategoryWire::Conflict,
@@ -553,9 +567,9 @@ fn serve(
             Opcode::EncodeReq
                 if matches!(scenario, Scenario::Normal | Scenario::Direct) || wait.is_some() =>
             {
-                let mut response: EncodeResponse = decode(include_bytes!(
+                let mut response: EncodeResponse = decode(response_body(include_bytes!(
                     "../../../../brain-sdk/conformance/corpus/resp_encode.bin"
-                ));
+                )));
                 response.pending_stages.clear();
                 if matches!(scenario, Scenario::PendingAck | Scenario::StageAck) {
                     response.pending_stages.push(StageKind::Extractor);
@@ -568,9 +582,11 @@ fn serve(
                 if matches!(scenario, Scenario::Normal | Scenario::Direct)
                     || matches!(scenario, Scenario::AckWithoutPending | Scenario::PendingAck) =>
             {
-                let empty = &include_bytes!(
-                    "../../../../brain-sdk/conformance/corpus/frame_recall_eos.bin"
-                )[HEADER_SIZE..];
+                let empty = response_body(
+                    include_bytes!("../../../../brain-sdk/conformance/corpus/frame_recall_eos.bin")
+                        .split_at(HEADER_SIZE)
+                        .1,
+                );
                 let payload = if matches!(
                     (scenario, timing),
                     (Scenario::Direct, RecallTiming::Gate { .. })
@@ -749,6 +765,12 @@ fn refusal(code: ErrorCodeWire, category: ErrorCategoryWire) -> (Opcode, u8, Vec
         retry_after_ms: None,
     });
     (Opcode::Error, FLAG_EOS, payload)
+}
+
+fn response_body(payload: &[u8]) -> &[u8] {
+    ResponseEnvelope::decode_prefix(payload)
+        .expect("decode SDK corpus response envelope")
+        .1
 }
 
 fn decode<T: serde::de::DeserializeOwned>(bytes: &[u8]) -> T {

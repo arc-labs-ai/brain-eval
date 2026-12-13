@@ -54,7 +54,6 @@ toml_fields!(
     metrics_url,
     require_namespace_schema,
     write_trace,
-    ingest_wait,
     question_error_limit,
     stage_subscribe,
     dataset,
@@ -664,10 +663,6 @@ fn resolve_with(
         .map(parse_metrics_url)
         .transpose()?;
     let require_namespace_schema = inputs.field("require_namespace_schema")?.unwrap_or(false);
-    let ingest_wait = match inputs.text("ingest_wait")?.as_deref().map(str::trim) {
-        None | Some("ack") => IngestWaitMode::Ack,
-        Some(_) => return Err(invalid("ingest_wait", "requires ack for exact spaces")),
-    };
     let write_trace = inputs.field("write_trace")?.unwrap_or(true);
     let stage_subscribe = inputs.field("stage_subscribe")?.unwrap_or(true);
 
@@ -738,7 +733,7 @@ fn resolve_with(
     .map_err(settings_error)?;
     let retrieval_only = inputs.field("retrieval_only")?.unwrap_or(false);
     let runner_config = DelegatedRunConfig::new(endpoint, namespace, settings)
-        .with_ingest_wait(ingest_wait)
+        .with_ingest_wait(IngestWaitMode::Ack)
         .with_question_error_limit(inputs.field("question_error_limit")?)
         .with_selection(
             only_conversation,
@@ -1127,23 +1122,16 @@ stability_tolerance = 0.25
     }
 
     #[test]
-    fn delegated_ingest_wait_config_reaches_runner_with_write_trace_enabled() {
-        let plan = resolve_case(
-            &[],
-            "ingest_wait = 'derived'",
-            &[("BRAIN_EVAL_INGEST_WAIT", "ack")],
-        )
-        .unwrap();
+    fn delegated_runs_use_ack_and_reject_retired_config_keys() {
+        let plan = resolve_case(&[], "", &[]).unwrap();
         assert!(plan.write_trace());
         assert_eq!(
             plan.runner_config().as_run_config().ingest_wait,
             IngestWaitMode::Ack
         );
         assert_eq!(plan.safe_projection()["ingest_wait"], "ack");
-        let error = resolve_case(&[], "", &[("BRAIN_EVAL_INGEST_WAIT", "derived")])
-            .err()
-            .unwrap();
-        assert_eq!(error, "ingest_wait requires ack for exact spaces");
+        let error = resolve_case(&[], "ingest_wait = 'ack'", &[]).err().unwrap();
+        assert!(error.contains("unknown Eval field"));
     }
 
     #[test]

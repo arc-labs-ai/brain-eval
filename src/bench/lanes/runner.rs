@@ -52,13 +52,12 @@ impl ScoredList {
         }
     }
 
-    fn for_retriever(name: RetrieverNameWire) -> Option<Self> {
+    fn for_retriever(name: RetrieverNameWire) -> Self {
         match name {
-            RetrieverNameWire::Semantic => Some(Self::Semantic),
-            RetrieverNameWire::Lexical => Some(Self::Lexical),
-            RetrieverNameWire::Graph => Some(Self::Graph),
-            RetrieverNameWire::Statement => Some(Self::Statement),
-            RetrieverNameWire::Unknown => None,
+            RetrieverNameWire::Semantic => Self::Semantic,
+            RetrieverNameWire::Lexical => Self::Lexical,
+            RetrieverNameWire::Graph => Self::Graph,
+            RetrieverNameWire::Statement => Self::Statement,
         }
     }
 
@@ -364,9 +363,7 @@ fn project_trace(trace: &RecallTrace, returned: &[u128]) -> TraceLists {
     let mut lanes = BTreeMap::new();
     let mut lane_candidates: BTreeMap<String, Vec<LaneCandidate>> = BTreeMap::new();
     for entry in &trace.retrievers {
-        let Some(list) = ScoredList::for_retriever(entry.name) else {
-            continue;
-        };
+        let list = ScoredList::for_retriever(entry.name);
         let mut counts = [0_usize; 4];
         let ranked = entry
             .candidates
@@ -377,7 +374,6 @@ fn project_trace(trace: &RecallTrace, returned: &[u128]) -> TraceLists {
                     RecallCandidateKind::Statement => 1,
                     RecallCandidateKind::Entity => 2,
                     RecallCandidateKind::Relation => 3,
-                    RecallCandidateKind::Unknown => return None,
                 };
                 counts[index] += 1;
                 (candidate.kind == RecallCandidateKind::Memory).then_some(candidate.item_id)
@@ -422,9 +418,9 @@ fn project_trace(trace: &RecallTrace, returned: &[u128]) -> TraceLists {
                 lane_scores: item
                     .lane_scores
                     .iter()
-                    .filter_map(|(name, score)| {
-                        let list = ScoredList::for_retriever(*name)?;
-                        Some((list.id().to_owned(), *score))
+                    .map(|(name, score)| {
+                        let list = ScoredList::for_retriever(*name);
+                        (list.id().to_owned(), *score)
                     })
                     .collect(),
             })
@@ -478,7 +474,6 @@ fn status_name(status: RecallTraceRetrieverStatus) -> &'static str {
         RecallTraceRetrieverStatus::Skipped => "skipped",
         RecallTraceRetrieverStatus::Timeout => "timeout",
         RecallTraceRetrieverStatus::Failure => "failure",
-        RecallTraceRetrieverStatus::Unknown => "unknown",
     }
 }
 
@@ -488,7 +483,6 @@ fn candidate_kind_name(kind: RecallCandidateKind) -> &'static str {
         RecallCandidateKind::Statement => "statement",
         RecallCandidateKind::Entity => "entity",
         RecallCandidateKind::Relation => "relation",
-        RecallCandidateKind::Unknown => "unknown",
     }
 }
 
@@ -747,10 +741,7 @@ mod tests {
             items: vec![RecallTraceFusionItem {
                 memory_id: 42,
                 rrf_score: 0.015625,
-                lane_scores: vec![
-                    (RetrieverNameWire::Statement, 0.75),
-                    (RetrieverNameWire::Unknown, 0.25),
-                ],
+                lane_scores: vec![(RetrieverNameWire::Statement, 0.75)],
             }],
         });
 
@@ -771,7 +762,6 @@ mod tests {
             assert_eq!(metrics[lane].recall_at_1, 0.0);
         }
         assert_eq!(projected.lanes["statement"].memory_candidates, 1);
-        assert!(!projected.lanes.contains_key("unknown"));
         let candidates = &projected.lane_candidates["statement"];
         assert_eq!(candidates.len(), 1);
         assert_eq!((candidates[0].item_id, candidates[0].score), (42, 0.75));
@@ -790,7 +780,6 @@ mod tests {
             RetrieverNameWire::Semantic,
             RetrieverNameWire::Lexical,
             RetrieverNameWire::Graph,
-            RetrieverNameWire::Unknown,
         ]
         .into_iter()
         .map(|name| RecallTraceRetriever {

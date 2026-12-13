@@ -7,6 +7,7 @@ use std::time::Duration;
 
 use brain_db_sdk::retry::{with_retry, RetryPolicy};
 use brain_db_sdk::wire::types::ErrorCodeWire;
+use brain_db_sdk::wire::types::SpaceCreateRequest;
 use brain_db_sdk::CallOptions;
 use brain_db_sdk::{
     Auth, BrainClient, BrainError, ClientConfig, EncodeBuilder, ForgetBuilder, RecallBuilder,
@@ -973,6 +974,15 @@ pub async fn prepare_reclaim_corpus(
         };
         let client = connect(endpoint, minter, space).await?;
         let prepared = async {
+            client
+                .create_space(
+                    &SpaceCreateRequest {
+                        metadata: None,
+                        act_as: None,
+                    },
+                    &CallOptions::default(),
+                )
+                .await?;
             let mut forgotten = Vec::new();
             for (local_index, i) in (index..memories).step_by(spaces).enumerate() {
                 let request = EncodeBuilder::new(LoadGenerator::memory(i))
@@ -1053,7 +1063,19 @@ pub async fn run_reclaim_latency(
     let recall = connect(endpoint, minter, recall_space).await?;
     let encode_space = (cfg.encode_rate > 0).then(Uuid::new_v4);
     let encode = match encode_space {
-        Some(space) => Some(connect(endpoint, minter, space).await?),
+        Some(space) => {
+            let client = connect(endpoint, minter, space).await?;
+            client
+                .create_space(
+                    &SpaceCreateRequest {
+                        metadata: None,
+                        act_as: None,
+                    },
+                    &CallOptions::default(),
+                )
+                .await?;
+            Some(client)
+        }
         None => None,
     };
     let stream_limit =

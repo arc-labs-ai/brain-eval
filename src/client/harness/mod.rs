@@ -11,9 +11,8 @@
 //! - [`BrainEvalHarness::recall`] — issue a RECALL and return a
 //!   [`RecallOutcome`] carrying the server's *answer shape*: the memories
 //!   the smart router decided to return, tagged `Single` (one memory),
-//!   `Many` (a set), or `None` (honest abstention). There is no read mode
-//!   and no separate retrieval lane exposed on the wire — the server runs
-//!   one unified real-memory path and the router shapes the result.
+//!   `Many` (a set), or `None` (abstention). A traced read exposes its
+//!   retrieval lanes through the native response.
 
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
@@ -55,9 +54,7 @@ pub enum HarnessError {
     #[error("provision a Brain service token with ACT_AS, ENCODE, and RECALL and without ADMIN")]
     ServicePermissions,
     /// The SDK connection or handshake failed.
-    #[error(
-        "Brain service connection failed; check the endpoint, wire compatibility, and data token"
-    )]
+    #[error("Brain service connection failed; check the endpoint and data token")]
     ServiceConnection(#[source] BrainError),
     /// The exact delegated namespace and grants could not be verified.
     #[error("Brain delegation probe failed; check ACT_AS for the configured namespace and ENCODE and RECALL grants")]

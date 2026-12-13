@@ -47,7 +47,13 @@ async fn run(server: &ServerHandle) -> Result<ScenarioOutcome, HarnessError> {
                 from_entity,
                 to_entity,
                 properties_blob: Vec::new(),
-                evidence: EvidenceRefWire::Inline(Vec::new()),
+                evidence: EvidenceRefWire::Inline(vec![
+                    crate::blackbox::seed_evidence(
+                        h.client(),
+                        &format!("Relation scenario {suffix}"),
+                    )
+                    .await?,
+                ]),
                 extractor_id: 0,
                 confidence: 0.9,
                 valid_from_unix_nanos: now,

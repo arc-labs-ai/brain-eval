@@ -42,7 +42,7 @@ use std::net::SocketAddr;
 use std::time::Duration;
 
 use crate::client::auth::KeyMinter;
-use crate::client::harness::HarnessError;
+use crate::client::harness::{BrainEvalHarness, HarnessError};
 
 mod report;
 mod verbs;
@@ -89,7 +89,7 @@ impl ConcurrentConfig {
 /// Drive each configured verb concurrently and collect a report. All
 /// connections bind one fresh space id so the load lands on one shard.
 /// Per-verb failures are folded into the report (never aborting the run),
-/// so the `Result` is always `Ok`; the signature is kept for API symmetry.
+/// while space provisioning errors abort setup.
 pub async fn run_concurrent_throughput(
     minter: &KeyMinter,
     endpoint: SocketAddr,
@@ -99,6 +99,9 @@ pub async fn run_concurrent_throughput(
     // the same minted token.
     let space_id = *uuid::Uuid::new_v4().as_bytes();
     let token = minter.mint(space_id).await?;
+    let harness = BrainEvalHarness::connect_with_token(endpoint, space_id, token.clone()).await?;
+    harness.create_space().await?;
+    harness.close().await?;
     let mut results = Vec::with_capacity(cfg.verbs.len());
     for (i, verb) in cfg.verbs.iter().enumerate() {
         // Let the shard drain the previous verb's in-flight work so each

@@ -130,13 +130,10 @@ async fn encode_retry_storm_is_idempotent_by_idempotency_key() {
         .await
         .expect("server should be reachable (external) or boot and become healthy (docker)");
     let space_id = *uuid::Uuid::new_v4().as_bytes();
-    let harness = brain_eval::client::harness::BrainEvalHarness::connect_minted(
-        &server.key_minter(),
-        server.endpoint(),
-        space_id,
-    )
-    .await
-    .expect("connect to server");
+    let harness = server
+        .connect_fresh(space_id)
+        .await
+        .expect("connect to server");
     let client = harness.client();
     assert_eq!(
         memory_count(client).await,

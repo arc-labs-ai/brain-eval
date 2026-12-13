@@ -55,10 +55,10 @@ async fn run_restart_recovery(
     );
 
     let written = async {
-        let h =
-            BrainEvalHarness::connect_minted(&server1.key_minter(), server1.endpoint(), space_id)
-                .await
-                .map_err(|e| format!("connect #1: {e}"))?;
+        let h = server1
+            .connect_fresh(space_id)
+            .await
+            .map_err(|e| format!("connect #1: {e}"))?;
         for i in 0..N {
             let text = format!("{marker}: durable fact number {i}");
             let req = EncodeBuilder::new(text.as_str()).build();
@@ -159,10 +159,10 @@ async fn run_graceful_drain(
     let space_id = *uuid::Uuid::new_v4().as_bytes();
     let marker = format!("drain-marker-{}", crate::blackbox::marker::hex16(space_id));
     let written = async {
-        let h =
-            BrainEvalHarness::connect_minted(&server1.key_minter(), server1.endpoint(), space_id)
-                .await
-                .map_err(|e| format!("connect #1: {e}"))?;
+        let h = server1
+            .connect_fresh(space_id)
+            .await
+            .map_err(|e| format!("connect #1: {e}"))?;
         for i in 0..N {
             let text = format!("{marker}: drained fact number {i}");
             // Default Ack wait: WAL-durable, derivation may still be in flight —

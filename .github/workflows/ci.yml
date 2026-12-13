@@ -44,10 +44,9 @@ jobs:
         uses: actions/checkout@v7
         with:
           repository: arc-labs-ai/brain-sdk
-          ref: 4ec25602eb8636591a3e5c5c5311cd4f00c4bc0a
+          ref: feat/rearchitecture
           path: brain-sdk
           token: ${{ secrets.BRAIN_REPO_TOKEN || github.token }}
-
 
       - name: Install Rust
         uses: dtolnay/rust-toolchain@stable
@@ -145,7 +144,7 @@ jobs:
         uses: actions/checkout@v7
         with:
           repository: arc-labs-ai/brain-sdk
-          ref: 4ec25602eb8636591a3e5c5c5311cd4f00c4bc0a
+          ref: feat/rearchitecture
           path: brain-sdk
           token: ${{ secrets.BRAIN_REPO_TOKEN || github.token }}
 
@@ -155,7 +154,7 @@ jobs:
         uses: actions/checkout@v7
         with:
           repository: arc-labs-ai/brain-db
-          ref: 5d28910aa30b24017d78dbfa640d074a6c3770ff
+          ref: f88bac4a26de16b43efb5141ecadf456429296d1
           path: brain-db
           token: ${{ secrets.BRAIN_REPO_TOKEN || github.token }}
 

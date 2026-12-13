@@ -1,7 +1,9 @@
 //! Transaction visibility: what a txn's own reads see before commit, what
 //! everyone sees after it, and whose space a delegated commit lands in.
 
-use brain_db_sdk::wire::types::{permissions, ActAs, TxnBeginRequest, TxnCommitRequest};
+use brain_db_sdk::wire::types::{
+    permissions, ActAs, SpaceCreateRequest, TxnBeginRequest, TxnCommitRequest,
+};
 use brain_db_sdk::CallOptions;
 use brain_db_sdk::{EncodeBuilder, RecallBuilder};
 
@@ -128,14 +130,24 @@ async fn run_delegated_txn(server: &ServerHandle) -> Result<ScenarioOutcome, Har
     let h = BrainEvalHarness::connect_with_token(server.endpoint(), svc_space, token).await?;
     let delegated = ActAs {
         namespace: delegated_ns,
-        // 0.4 renamed this and changed its meaning: `space` is a structured,
-        // opaque selector the server derives the 16-byte storage id from at
-        // ingress, not a pre-derived id. The value here was already a string.
         space: delegated_space,
         // The delegated BEGIN requires ENCODE and the delegated visibility check requires RECALL.
         grant: permissions::ENCODE | permissions::RECALL,
         subject: String::new(),
     };
+
+    h.client()
+        .create_space(
+            &SpaceCreateRequest {
+                metadata: None,
+                act_as: Some(ActAs {
+                    grant: permissions::ENCODE,
+                    ..delegated.clone()
+                }),
+            },
+            &CallOptions::default(),
+        )
+        .await?;
 
     // BEGIN as the delegated identity; delegation is fixed for the whole txn.
     let txn_id = *uuid::Uuid::new_v4().as_bytes();

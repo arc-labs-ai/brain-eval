@@ -19,7 +19,6 @@ use std::time::Duration;
 
 use brain_db_sdk::{wire::types::LlmCredentialGetRequest, Auth, BrainClient, CallOptions};
 use brain_eval::client::drain::drain_write_path;
-use brain_eval::client::harness::BrainEvalHarness;
 use brain_eval::client::server::{DockerServerOpts, ServerHandle};
 
 #[tokio::test]
@@ -72,10 +71,10 @@ async fn start_docker_boots_a_usable_server() {
     // Drive a real round-trip through the harness against the booted server.
     // Mint a data-plane key through the booted server's admin plane.
     let space_id = *uuid::Uuid::new_v4().as_bytes();
-    let harness =
-        BrainEvalHarness::connect_minted(&server.key_minter(), server.endpoint(), space_id)
-            .await
-            .expect("connect to booted server");
+    let harness = server
+        .connect_fresh(space_id)
+        .await
+        .expect("connect to booted server");
 
     let request =
         brain_db_sdk::EncodeBuilder::new("the sky over Lisbon turned amber at dusk").build();

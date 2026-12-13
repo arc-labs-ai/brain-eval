@@ -1,5 +1,5 @@
 //! The system subcommands: `matrix`, `probe`, `acceptance`, `soak`,
-//! `namespace-wide` and `summary`.
+//! and `summary`.
 //!
 //! Every suite in `blackbox` returns its report and this module turns that
 //! report into an exit code, so the gate a command enforces is stated in the
@@ -17,7 +17,6 @@ use brain_eval::bench::datasets::{
 };
 use brain_eval::bench::probe::staged::{run_prepared_staged, PreparedStagedProbe};
 use brain_eval::blackbox::acceptance::{run_acceptance, AcceptanceConfig};
-use brain_eval::blackbox::namespace_wide::run_namespace_wide;
 use brain_eval::blackbox::scale::{prepare_reclaim_corpus, run_reclaim_latency};
 use brain_eval::blackbox::soak::{run_soak, SoakConfig};
 use brain_eval::client::server::finish_probe;
@@ -246,34 +245,6 @@ pub async fn acceptance_cmd(endpoint: SocketAddr, full: bool) -> ExitCode {
         ExitCode::SUCCESS
     } else {
         eprintln!("acceptance: FAIL — a correctness gate did not pass");
-        ExitCode::from(1)
-    }
-}
-
-/// `brain-eval namespace-wide` — ingest one namespace across several spaces
-/// and compare space-scoped against namespace-wide recall.
-///
-/// The gate is that namespace-wide strictly beats space-scoped: it must unlock
-/// the sibling-space answers the baseline cannot reach. Equal scores exit
-/// non-zero even when every question was answered, because nothing was then
-/// shown to be unlocked.
-pub async fn namespace_wide_cmd(endpoint: SocketAddr) -> ExitCode {
-    println!("brain-eval :: namespace-wide RECALL scenario");
-    println!("  endpoint  : {endpoint}");
-    println!();
-
-    let report = match run_namespace_wide(endpoint).await {
-        Ok(report) => report,
-        Err(error) => {
-            eprintln!("namespace-wide scenario failed: {error}");
-            return ExitCode::from(1);
-        }
-    };
-    print!("{}", report.to_text());
-
-    if report.passed() {
-        ExitCode::SUCCESS
-    } else {
         ExitCode::from(1)
     }
 }

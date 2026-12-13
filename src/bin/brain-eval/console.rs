@@ -268,7 +268,6 @@ pub const USAGE: &str =
          \x20                 shortened reference run reports how few samples the drift\n\
          \x20                 and leak guards got\n\
          \x20 matrix          offline dataset availability, counts, types, and capabilities\n\
-         \x20 namespace-wide  cross-space RECALL scope check (namespace-wide hits > space-scoped)\n\
          \x20 summary <file>  recompute metrics from a streamed .partial.jsonl\n\
          \x20                 (recover results from an interrupted run)\n\
          \x20 meta-judge <gold.jsonl>\n\
@@ -287,7 +286,7 @@ pub const USAGE: &str =
          \n\
          env: BRAIN_EVAL_ENDPOINT, BRAIN_EVAL_MAX_QUESTIONS, BRAIN_EVAL_TOP_K,\n\
          \x20    BRAIN_EVAL_OUTPUT_DIR, BRAIN_EVAL_FORMATS, BRAIN_EVAL_QUESTION_TYPES,\n\
-         \x20    BRAIN_EVAL_NO_DRAIN, BRAIN_EVAL_DRAIN_ADMIN_PORT, BRAIN_EVAL_INGEST_WAIT\n\
+         \x20    BRAIN_EVAL_DRAIN_ADMIN_PORT, BRAIN_EVAL_INGEST_WAIT\n\
          \n\
          auth (external server only; the docker-boot harness sets these itself):\n\
          \x20    BRAIN_EVAL_ADMIN_SECRET   required to mint data-plane keys via the admin plane\n\

@@ -112,7 +112,6 @@ async fn run_schema_transition(server: &ServerHandle) -> Result<ScenarioOutcome,
                 scope: SchemaScope::Namespace,
                 schema_document: anchor_doc,
                 dry_run: false,
-                allow_breaking: false,
                 act_as: None,
             },
             &CallOptions::default(),
@@ -130,6 +129,7 @@ async fn run_schema_transition(server: &ServerHandle) -> Result<ScenarioOutcome,
         ));
     }
 
+    let evidence = crate::blackbox::seed_evidence(h.client(), "The subject is calm.").await?;
     let make_req = |value: &str| StatementCreateRequest {
         session_id: 0,
         kind: StatementKindWire::Fact,
@@ -137,7 +137,7 @@ async fn run_schema_transition(server: &ServerHandle) -> Result<ScenarioOutcome,
         predicate: predicate.clone(),
         object: StatementObjectWire::Value(StatementValueWire::Text(value.to_string())),
         confidence: 0.9,
-        evidence: EvidenceRefWire::Inline(Vec::new()),
+        evidence: EvidenceRefWire::Inline(vec![evidence]),
         extractor_id: 0,
         valid_from_unix_nanos: now,
         valid_to_unix_nanos: 0,
@@ -182,7 +182,6 @@ async fn run_schema_transition(server: &ServerHandle) -> Result<ScenarioOutcome,
                 scope: SchemaScope::Namespace,
                 schema_document: doc,
                 dry_run: false,
-                allow_breaking: false,
                 act_as: None,
             },
             &CallOptions::default(),
@@ -256,7 +255,6 @@ async fn run_contradiction(server: &ServerHandle) -> Result<ScenarioOutcome, Har
                 scope: SchemaScope::Namespace,
                 schema_document: doc,
                 dry_run: false,
-                allow_breaking: false,
                 act_as: None,
             },
             &CallOptions::default(),
@@ -274,6 +272,9 @@ async fn run_contradiction(server: &ServerHandle) -> Result<ScenarioOutcome, Har
     let subject = make_person(&h, &format!("Contra Subject {}", &hex16(space_id)[..8])).await?;
     let predicate = format!("{ns}:located_in");
     let now = unix_nanos_now();
+    let evidence =
+        crate::blackbox::seed_evidence(h.client(), "The subject is located in Paris or Tokyo.")
+            .await?;
     let mk = |value: &str, ts: u64| StatementCreateRequest {
         session_id: 0,
         kind: StatementKindWire::Fact,
@@ -281,7 +282,7 @@ async fn run_contradiction(server: &ServerHandle) -> Result<ScenarioOutcome, Har
         predicate: predicate.clone(),
         object: StatementObjectWire::Value(StatementValueWire::Text(value.to_string())),
         confidence: 0.9,
-        evidence: EvidenceRefWire::Inline(Vec::new()),
+        evidence: EvidenceRefWire::Inline(vec![evidence]),
         extractor_id: 0,
         valid_from_unix_nanos: ts,
         valid_to_unix_nanos: 0,
@@ -436,7 +437,9 @@ async fn run_conf(server: &ServerHandle) -> Result<ScenarioOutcome, HarnessError
                     "dry {suffix}"
                 ))),
                 confidence: SENT,
-                evidence: EvidenceRefWire::Inline(Vec::new()),
+                evidence: EvidenceRefWire::Inline(vec![
+                    crate::blackbox::seed_evidence(h.client(), &format!("dry {suffix}")).await?,
+                ]),
                 extractor_id: 0,
                 valid_from_unix_nanos: now,
                 valid_to_unix_nanos: 0,

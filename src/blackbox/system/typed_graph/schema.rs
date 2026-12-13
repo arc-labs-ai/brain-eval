@@ -66,7 +66,6 @@ async fn run(server: &ServerHandle) -> Result<ScenarioOutcome, HarnessError> {
                 scope: SchemaScope::Namespace,
                 schema_document: doc.clone(),
                 dry_run: false,
-                allow_breaking: false,
                 act_as: None,
             },
             &CallOptions::default(),

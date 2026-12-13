@@ -462,6 +462,10 @@ fn online_run_with_command(
     command: &mut Command,
     observer: Observer<'_>,
 ) -> (Output, Vec<Event>) {
+    let metrics = (!extra.contains(&"--metrics-url")).then(|| peer.metrics(QUIET_METRICS, Some(0)));
+    if let Some(metrics) = &metrics {
+        command.env("BRAIN_EVAL_METRICS_URL", metrics.url());
+    }
     let admin = TcpListener::bind(("127.0.0.1", 0)).expect("bind admin observer");
     admin
         .set_nonblocking(true)
@@ -745,7 +749,7 @@ async fn delegated_space_create_is_idempotent_and_ack_waits_for_stages() {
         .unwrap();
     assert_eq!(ingest.attempted, 1);
     assert!(!ingest.completion_incomplete);
-    assert!(ingest.declared_stage_ledger().unwrap().proves_completion());
+    assert!(ingest.declared_stage_ledger().proves_completion());
     assert_eq!(ingest.memory_lifecycles[0].observed_completions.len(), 1);
     harness.close().await.unwrap();
     let creates: Vec<_> = peer
@@ -1195,6 +1199,7 @@ fn live_progress_control_only_waits_for_every_arm() {
     let reports = "live-control-only";
     let (peer, gate) = Peer::start_with_recall_gate(Scenario::Direct, Q1_ORACLE_CUE);
     let mint = MintPeer::start();
+    let metrics = peer.metrics(QUIET_METRICS, None);
     let mut command = sandbox.base_command();
     command
         .args(["dmr", "--endpoint", &peer.endpoint().to_string()])
@@ -1210,7 +1215,7 @@ fn live_progress_control_only_waits_for_every_arm() {
         .env("BRAIN_EVAL_STAGE_SUBSCRIBE", "0")
         .env("BRAIN_EVAL_WRITE_TRACE", "0")
         .env("BRAIN_EVAL_INGEST_WAIT", "ack")
-        .env("BRAIN_EVAL_NO_DRAIN", "1");
+        .env("BRAIN_EVAL_DRAIN_ADMIN_PORT", metrics.port().to_string());
     let mut released = false;
     let output = execute_observed(
         &mut command,
@@ -1464,69 +1469,13 @@ const QUIET_METRICS: &str = concat!(
 const EXTRACTION_ONLY_METRICS: &str =
     "brain_extractor_tier_runs_total{tier=\"llm\",status=\"ran\"} 7\n";
 
-fn run_with_metrics(
-    sandbox: &Sandbox,
-    scenario: Scenario,
-    body: &'static str,
-    exit_code: i32,
-) -> (Value, Value) {
-    write_online_dataset(sandbox);
-    let peer = Peer::start(scenario);
-    let pending = matches!(scenario, Scenario::PendingAck);
-    let metrics = peer.metrics(body, if pending { 0 } else { 2 });
-    let (output, events) = online_run_with_peer(
-        sandbox,
-        peer,
-        "reports",
-        true,
-        &[
-            "--metrics-url",
-            &metrics.url(),
-            "--persist-spaces",
-            "spaces.json",
-        ],
-    );
-    metrics.finish();
-    assert_eq!(
-        output.status.code(),
-        Some(exit_code),
-        "fresh run: {}",
-        String::from_utf8_lossy(&output.stderr)
-    );
-    let ops = benchmark_events(&events);
-    let expected = if pending { 2 } else { 4 };
-    assert_eq!(ops.len(), expected);
-    assert!(ops[..2]
-        .iter()
-        .all(|event| { event.accepted_write() && event.wait() == Some(WaitMode::Ack) }));
-    assert!(ops[2..]
-        .iter()
-        .all(|event| event.opcode() == Opcode::RecallReq));
-
-    let (summary, detailed) = assert_online_report(sandbox, "reports");
-    let manifest = read_json(&sandbox.0.join("spaces.json"));
-    let selectors = ["c1", "c2"].map(|conversation| {
-        manifest["delegated_identity"]["selectors"][conversation]
-            .as_str()
-            .expect("persisted selector")
-    });
-    assert_ne!(selectors[0], selectors[1]);
-    assert_selector_pair(&ops[..2], selectors);
-    if !pending {
-        assert_selector_pair(&ops[2..], selectors);
-    }
-    assert_eq!(summary["drain"], detailed["write"]["drain"]);
-    assert_eq!(summary["drain"], manifest["ingest_drain"]);
-    (summary, detailed)
-}
-
 #[test]
 fn delegated_question_error_limit_stops_before_the_next_question() {
     let sandbox = Sandbox::new();
     write_online_dataset(&sandbox);
     let (output, events) = online_run(
         &sandbox,
-        Scenario::PendingAck,
+        Scenario::EncodeRefused,
         "reports",
         &["--question-error-limit", "1"],
     );
@@ -1546,13 +1495,6 @@ fn delegated_question_error_limit_stops_before_the_next_question() {
     );
 }
 
-fn assert_unsettled_drain(drain: &Value, verdict: &str) {
-    assert_eq!(drain["verdict"], verdict);
-    assert_eq!(drain["flushed"], false);
-    assert!(drain["extractor_items_written"].is_null());
-    assert!(drain["statement_rows_embedded"].is_null());
-}
-
 #[test]
 fn online_ack_repetition_carries_corpus_wait_identity() {
     for write_trace in [false, true] {
@@ -1560,7 +1502,7 @@ fn online_ack_repetition_carries_corpus_wait_identity() {
         let wait = WaitMode::Ack;
         let wait_id = "ack";
         let exit_code = 0;
-        let verdict = "unobserved";
+        let verdict = "queues_empty";
         let sandbox = Sandbox::new();
         write_online_dataset(&sandbox);
         let (output, events) = online_run_with_peer(
@@ -1590,7 +1532,8 @@ fn online_ack_repetition_carries_corpus_wait_identity() {
                 .contains(ProtocolBlockReason::UnderivedIngest.description()),
             wait == WaitMode::Ack,
         );
-        assert_unsettled_drain(&summary["drain"], verdict);
+        assert_eq!(summary["drain"]["verdict"], verdict);
+        assert_eq!(summary["drain"]["flushed"], true);
         assert_eq!(summary["drain"], detailed["write"]["drain"]);
         assert_eq!(summary["drain"], manifest["ingest_drain"]);
 
@@ -1622,44 +1565,51 @@ fn online_ack_repetition_carries_corpus_wait_identity() {
 }
 
 #[test]
-fn online_ack_late_metrics_cannot_attest_reads() {
-    let sandbox = Sandbox::new();
-    let (summary, detailed) = run_with_metrics(&sandbox, Scenario::PendingAck, QUIET_METRICS, 1);
-    assert_eq!(summary["meta"]["ingest_wait"], "ack");
-    assert_eq!(detailed["run"]["ingest_wait"], "ack");
-    assert_eq!(summary["comparability"]["ingest_wait"], "ack");
-    assert!(summary["comparability"]["verdict"]
-        .as_str()
-        .expect("comparison verdict")
-        .contains(ProtocolBlockReason::UnderivedIngest.description()));
-    let tasks = &summary["meta"]["task_completeness"];
-    assert_eq!(tasks["incomplete_derivation_unobserved"], 2);
-    assert_eq!(tasks["meets_publication_bar"], false);
-    assert_eq!(tasks, &detailed["run"]["task_completeness"]);
-    let text_path = report_files(&sandbox, "reports")
-        .into_iter()
-        .find(|path| path.extension().and_then(|extension| extension.to_str()) == Some("txt"))
-        .expect("text report");
-    let text = fs::read_to_string(text_path).expect("read text report");
-    assert!(text
-        .lines()
-        .any(|line| line.starts_with("PUBLICATION  : does not meet the publication bar; ")));
-    assert_unsettled_drain(&summary["drain"], "declared_stages_unconfirmed_at_read");
-    assert_eq!(summary["extraction"]["entities"], 11);
-    assert_eq!(summary["extraction"], detailed["write"]["extraction"]);
-}
-
-#[test]
-fn online_extraction_only_metrics_preserve_observations() {
-    let (summary, detailed) = run_with_metrics(
-        &Sandbox::new(),
-        Scenario::AckWithoutPending,
-        EXTRACTION_ONLY_METRICS,
-        0,
-    );
-    assert_unsettled_drain(&summary["drain"], "unobserved");
-    assert_eq!(summary["extraction"]["tier_ran_llm"], 7);
-    assert_eq!(summary["extraction"], detailed["write"]["extraction"]);
+fn unsettled_ingest_refuses_before_recall_or_publication() {
+    for (scenario, metrics_body, verdict) in [
+        (
+            Scenario::PendingAck,
+            QUIET_METRICS,
+            "had still not reported a completion",
+        ),
+        (
+            Scenario::AckWithoutPending,
+            EXTRACTION_ONLY_METRICS,
+            "write-path settlement was unobserved",
+        ),
+    ] {
+        let sandbox = Sandbox::new();
+        write_online_dataset(&sandbox);
+        let peer = Peer::start(scenario);
+        let metrics = peer.metrics(metrics_body, Some(0));
+        let (output, events) = online_run_with_peer(
+            &sandbox,
+            peer,
+            "reports",
+            true,
+            &[
+                "--metrics-url",
+                &metrics.url(),
+                "--persist-spaces",
+                "spaces.json",
+            ],
+        );
+        metrics.finish();
+        assert_eq!(output.status.code(), Some(1));
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(stderr.contains("write pipeline did not settle"), "{stderr}");
+        assert!(stderr.contains(verdict), "{stderr}");
+        let ops = benchmark_events(&events);
+        assert_eq!(ops.len(), 2);
+        assert!(ops
+            .iter()
+            .all(|event| event.accepted_write() && event.wait() == Some(WaitMode::Ack)));
+        assert!(!sandbox.0.join("spaces.json").exists());
+        let files = report_files(&sandbox, "reports");
+        assert!(files.iter().all(|file| file
+            .extension()
+            .is_some_and(|extension| extension == "jsonl")));
+    }
 }
 
 /// Preconfigure a running staging Brain server with a dedicated Eval namespace.

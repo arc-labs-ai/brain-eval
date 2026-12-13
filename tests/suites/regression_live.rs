@@ -34,7 +34,8 @@
 
 use std::time::Duration;
 
-use brain_db_sdk::{Auth, BrainClient, ClientConfig};
+use brain_db_sdk::wire::types::SpaceCreateRequest;
+use brain_db_sdk::{Auth, BrainClient, CallOptions, ClientConfig};
 use brain_eval::blackbox::scale::{
     no_regression, run_recall_quality, RecallQualityReport, RecallTargets,
 };
@@ -94,6 +95,16 @@ async fn recall_quality_no_regression() {
         let client = BrainClient::connect_with(server.endpoint(), config)
             .await
             .expect("connect");
+        client
+            .create_space(
+                &SpaceCreateRequest {
+                    metadata: None,
+                    act_as: None,
+                },
+                &CallOptions::default(),
+            )
+            .await
+            .expect("provision probe space");
         let salt = hex16(client.space_id());
         let report = run_recall_quality(
             &client,

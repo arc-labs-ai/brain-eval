@@ -43,7 +43,6 @@ pub struct RunConfig {
     /// Brain-server endpoint the harness connects to.
     pub endpoint: SocketAddr,
     drain_metrics_port: Option<u16>,
-    require_write_drain: bool,
     full_trace: bool,
     datasets_dir: Option<PathBuf>,
     question_ids: Option<Vec<String>>,
@@ -422,7 +421,6 @@ impl RunConfig {
             arms: parse_arms(None),
             endpoint,
             drain_metrics_port: None,
-            require_write_drain: false,
             full_trace: false,
             datasets_dir: None,
             question_ids: None,
@@ -477,19 +475,6 @@ impl RunConfig {
             self.drain_metrics_port
                 .unwrap_or(crate::client::DEFAULT_METRICS_PORT),
         )
-    }
-
-    /// Drain writes even when the legacy environment opt-out is set.
-    #[must_use]
-    pub fn requiring_write_drain(mut self) -> Self {
-        self.require_write_drain = true;
-        self
-    }
-
-    /// Whether this caller requires write-drain evidence.
-    #[must_use]
-    pub fn requires_write_drain(&self) -> bool {
-        self.require_write_drain
     }
 
     /// Use this metrics port for drain checks on the configured endpoint's host.
@@ -674,7 +659,6 @@ impl RunConfig {
             arms: parse_arms(std::env::var("BRAIN_EVAL_ARMS").ok().as_deref()),
             endpoint,
             drain_metrics_port: drain_metrics_port_from_env(),
-            require_write_drain: false,
             full_trace: false,
             datasets_dir: None,
             question_ids: None,

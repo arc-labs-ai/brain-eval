@@ -73,6 +73,16 @@ async fn run(opts: DockerServerOpts) -> Result<ScenarioOutcome, VolumeScenarioEr
             .map_err(|error| VolumeScenarioError::boot(&format!("cycle {cycle}: boot"), error))?;
 
         let pre_write = async {
+            if cycle == 0 {
+                let harness = server
+                    .connect_fresh(space_id)
+                    .await
+                    .map_err(|e| format!("provision crash-test space: {e}"))?;
+                harness
+                    .close()
+                    .await
+                    .map_err(|e| format!("close provisioning client: {e}"))?;
+            }
             let token = server
                 .key_minter()
                 .mint(space_id)

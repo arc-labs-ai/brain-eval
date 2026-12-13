@@ -3,7 +3,7 @@
 
 use serde::{Deserialize, Serialize};
 
-use brain_db_sdk::wire::types::{MemoryResult, QueryTraceResponse, RetrieverNameWire};
+use brain_db_sdk::wire::types::{MatchedStatement, MemoryResult, RecallTrace, RetrieverNameWire};
 
 use crate::bench::core::outcome::QuestionResult;
 
@@ -35,12 +35,12 @@ pub struct QuestionRecord {
     /// Which stage lost a non-correct answer, if attributable.
     #[serde(default)]
     pub fail_stage: Option<FailStage>,
-    /// The server's per-read plan/execution trace for this question's cue —
-    /// the `QUERY_TRACE` output (routing → retrievers → fusion → filter chain,
-    /// with per-stage latencies). Captured only when full-trace is on
-    /// (`BRAIN_EVAL_FULL_TRACE`); `None` otherwise.
+    /// Rendered query diagnostic recorded in existing reports.
     #[serde(default)]
     pub plan_trace: Option<PlanTrace>,
+    /// Structured trace from the measured RECALL response.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub recall_trace: Option<Box<RecallTrace>>,
 }
 
 /// A captured server-side query trace.
@@ -60,17 +60,6 @@ pub struct PlanTrace {
     pub total_latency_ms: f64,
 }
 
-impl PlanTrace {
-    /// Capture from the SDK's `QUERY_TRACE` response.
-    #[must_use]
-    pub fn from_wire(r: &QueryTraceResponse) -> Self {
-        Self {
-            trace_text: r.trace_text.clone(),
-            total_latency_ms: r.total_latency_ms,
-        }
-    }
-}
-
 /// A retrieved memory, carrying the scored fields the summary report drops.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct RetrievedMemory {
@@ -78,6 +67,9 @@ pub struct RetrievedMemory {
     pub memory_id: String,
     /// Memory text.
     pub text: String,
+    /// Statement evidence surfaced by this recall, including its subjects.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub matched_statements: Vec<MatchedStatement>,
     /// Cosine similarity of the semantic retriever.
     pub similarity_score: f32,
     /// Post-fusion score.
@@ -90,23 +82,19 @@ pub struct RetrievedMemory {
     /// Retriever families that surfaced this memory.
     #[serde(default)]
     pub contributing_retrievers: Vec<String>,
-    /// The extracted typed-graph attached to this memory by recall's graph
-    /// enrichment — exactly what the write pipeline produced. Populated only
-    /// when full-trace is on (`BRAIN_EVAL_FULL_TRACE`) and the enriched recall
-    /// carried a graph for this id; `None` otherwise.
+    /// Typed graph supplied with the memory, when present in the response.
     #[serde(default)]
     pub graph: Option<MemoryGraph>,
 }
 
 impl RetrievedMemory {
-    /// Project the SDK's `MemoryResult` down to the report shape. Captures the
-    /// graph enrichment when the source memory carried one (i.e. the recall
-    /// was issued with `include_graph`).
+    /// Project the SDK's `MemoryResult` into the report.
     #[must_use]
     pub fn from_wire(m: &MemoryResult) -> Self {
         Self {
             memory_id: m.memory_id.to_string(),
             text: m.text.clone(),
+            matched_statements: m.matched_statements.clone(),
             similarity_score: m.similarity_score,
             fused_score: m.fused_score,
             rerank_score: m.rerank_score,
@@ -121,15 +109,13 @@ impl RetrievedMemory {
     }
 }
 
-/// Map a wire retriever family to its lower-case name, preserving newer
-/// unrecognised values as `unknown` rather than assigning a known family.
+/// Map a wire retriever family to its lower-case report name.
 fn retriever_name(r: RetrieverNameWire) -> &'static str {
     match r {
         RetrieverNameWire::Semantic => "semantic",
         RetrieverNameWire::Lexical => "lexical",
         RetrieverNameWire::Graph => "graph",
         RetrieverNameWire::Statement => "statement",
-        RetrieverNameWire::Unknown => "unknown",
     }
 }
 
@@ -190,6 +176,7 @@ mod tests {
                 write_deduplicated: 0,
             },
             retrieved: vec![RetrievedMemory {
+                matched_statements: Vec::new(),
                 memory_id: "42".to_owned(),
                 text: "Alice works at Acme".to_owned(),
                 similarity_score: 0.8,
@@ -200,6 +187,7 @@ mod tests {
                 graph: Some(graph.clone()),
             }],
             fail_stage: None,
+            recall_trace: None,
             plan_trace: Some(PlanTrace {
                 trace_text: "route: semantic+lexical+graph\nfusion: rrf k=60".to_owned(),
                 total_latency_ms: 4.2,
@@ -221,7 +209,7 @@ mod tests {
     }
 
     #[test]
-    fn statement_and_unknown_retrievers_survive_wire_projection_and_json() {
+    fn statement_and_semantic_retrievers_survive_wire_projection_and_json() {
         use brain_db_sdk::wire::types::{MemoryKindWire, MemoryResult, RetrieverNameWire};
 
         let wire = MemoryResult {
@@ -238,7 +226,6 @@ mod tests {
             last_accessed_at_unix_nanos: 0,
             edges: None,
             contributing_retrievers: vec![
-                RetrieverNameWire::from_raw(254),
                 RetrieverNameWire::Semantic,
                 RetrieverNameWire::Statement,
             ],
@@ -258,14 +245,11 @@ mod tests {
         let json = serde_json::to_value(&projected).unwrap();
         assert_eq!(
             json["contributing_retrievers"],
-            serde_json::json!(["unknown", "semantic", "statement"])
+            serde_json::json!(["semantic", "statement"])
         );
         assert_eq!(json["memory_id"], "42");
         assert!(json["rerank_score"].is_null());
         let restored: RetrievedMemory = serde_json::from_value(json).unwrap();
-        assert_eq!(
-            restored.contributing_retrievers,
-            ["unknown", "semantic", "statement"]
-        );
+        assert_eq!(restored.contributing_retrievers, ["semantic", "statement"]);
     }
 }

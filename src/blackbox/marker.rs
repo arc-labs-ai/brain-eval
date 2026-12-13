@@ -41,24 +41,13 @@ pub fn unix_nanos_now() -> u64 {
 mod tests {
     use super::*;
 
-    /// The body every collapsed `hex16` but `namespace_wide`'s carried, kept
+    /// The body the scenarios carried, kept
     /// here so the merged helper is checked against what it replaced rather
     /// than against a restatement of itself.
     fn hex16_via_push_str(id: [u8; 16]) -> String {
         let mut s = String::with_capacity(32);
         for b in id {
             s.push_str(&format!("{b:02x}"));
-        }
-        s
-    }
-
-    /// The body `namespace_wide`'s `hex16` carried — a different
-    /// implementation of the same mapping.
-    fn hex16_via_write(b: [u8; 16]) -> String {
-        let mut s = String::with_capacity(32);
-        for x in b {
-            use std::fmt::Write as _;
-            let _ = write!(s, "{x:02x}");
         }
         s
     }
@@ -90,7 +79,6 @@ mod tests {
         for id in probe_ids() {
             let merged = hex16(id);
             assert_eq!(merged, hex16_via_push_str(id), "push_str body, id {id:?}");
-            assert_eq!(merged, hex16_via_write(id), "write! body, id {id:?}");
         }
     }
 

@@ -91,9 +91,8 @@ arc-labs-ai/
 
 The SDK package version must satisfy `brain-db-sdk = "0.4"`. Keep the patch
 and lockfile: the published SDK does not supply this checkout's complete
-namespace-credential contract. CI checks out compatible SDK/server revisions
-at these sibling paths. A standalone eval clone needs the matching SDK
-checkout before Cargo can build it.
+namespace-credential contract. CI checks out the SDK’s `feat/rearchitecture` branch. A standalone Eval
+clone needs that branch at the sibling SDK path before Cargo can build it.
 
 
 ## Authentication (mandatory)
@@ -104,7 +103,10 @@ that namespace and a known service principal space UUID. Provision the token
 with `ACT_AS` restricted to that **exact namespace**, grant only the data
 permissions the benchmark requires (`ENCODE` and `RECALL`), and omit
 `ADMIN`. Set `service_space_id` to the service principal's UUID. Each
-conversation has its own delegated space.
+conversation has its own delegated space. Eval sends native requests through
+the SDK envelope and creates each fresh space before subscribing or writing.
+Read-only runs reuse the exact namespace and space selectors saved in the
+manifest.
 [Connection and identity checks](src/client/harness/connect.rs#L63).
 
 Normal startup verifies the authenticated namespace, service space, and
@@ -128,8 +130,8 @@ establish provider credential presence.
 The benchmark uses the SDK data plane for benchmark operations and writes
 report artifacts locally. Admin key minting (`BRAIN_EVAL_ADMIN_SECRET`,
 `BRAIN_EVAL_ADMIN_PORT`), image tags, model volumes, and container lifecycle
-settings belong to separate legacy commands and live test harnesses.
-[Legacy harness](src/client/harness/connect.rs#L142).
+settings belong to the direct-auth diagnostics and live test harnesses.
+[Direct connection](src/client/harness/connect.rs#L171).
 
 ## Judges
 
@@ -457,6 +459,7 @@ namespace = "eval"
 service_space_id = "12345678-1234-4abc-8def-123456789abc"
 data_token_env = "EVAL_DATA_TOKEN"
 dataset = "smoke"
+metrics_url = "http://127.0.0.1:9091/metrics"
 max_questions = 3
 top_k = 10
 output_dir = "./eval-reports"
@@ -471,7 +474,9 @@ brain-eval run --config eval.toml
 Settings resolve once in **CLI > environment > TOML > defaults** order.
 Use `--config` or `BRAIN_EVAL_CONFIG` to pick the file. For example,
 `--top-k 5` takes precedence over `BRAIN_EVAL_TOP_K=8` and `top_k = 10`.
-Use underscores in TOML keys and uppercase underscores after
+Unknown TOML keys and command options fail validation. Ingest uses durable
+ACK, with background completion observed separately. Use underscores in TOML
+keys and uppercase underscores after
 `BRAIN_EVAL_` in environment overrides. Put only environment variable
 **names** in token and key bindings. Keep secret values in the process
 environment and out of TOML, command arguments, URLs, logs, and reports.
@@ -503,10 +508,46 @@ proxy_key_env = "EVAL_PROXY_KEY"
 Run the same validation and execution commands. See [Judges](#judges) for
 per-provider overrides. These settings configure Eval's calls only.
 
-Set `metrics_url` to a complete read-only metrics URL if the operator
-exposes one. When the endpoint is absent or unavailable, reports mark
-write-path settlement `Unobserved` (`unobserved` in serialized evidence).
-[Metrics observation](src/client/drain/mod.rs#L158).
+Set `metrics_url` to the complete read-only Brain metrics URL for an ingest
+run. Eval waits before issuing benchmark questions. The barrier checks declared
+write-stage completions when observed and polls the extractor backlog,
+scheduler work, in-flight LLM calls, derivation preparation, and space write
+lanes. Space write-lane activity includes admitted statement-vector writes.
+A declared stage needs its completion event. An unavailable metrics endpoint
+or an unsettled barrier stops the run before
+benchmark questions. Read-only replay has no ingest barrier.
+[Eval barrier](src/client/drain/mod.rs#L300).
+[Brain metrics](../brain-db/crates/brain-server/src/metrics/format.rs#L712).
+[Statement vector writes](../brain-db/crates/brain-server/src/shard/space_operations/writes.rs#L269).
+
+The gauges are shared across spaces and can include unrelated traffic. A quiet
+sample cannot establish that a particular space has published all statement
+lexical entries and vectors. The statement-vector task runs outside the
+scheduler worker roster, and vectors still waiting in the durable queue
+have not entered the measured write lane.
+[Statement vector task](../brain-db/crates/brain-server/src/shard/mod.rs#L6723).
+[Durable queue](../brain-db/crates/brain-server/src/shard/space_operations/derivation.rs#L977).
+
+### Run LoCoMo or LongMemEval-S
+
+Fetch the datasets from the Eval checkout, then run either benchmark with the
+operator-provisioned identity and metrics URL from `eval.toml`.
+
+```bash
+export BRAIN_EVAL_DATASETS_DIR="$HOME/brain-eval-datasets"
+./scripts/fetch-datasets.sh
+brain-eval run --config eval.toml --dataset locomo --max-questions 10 \
+  --output-dir ./eval-reports/locomo
+brain-eval run --config eval.toml --dataset longmemeval-s --max-questions 10 \
+  --output-dir ./eval-reports/longmemeval
+```
+
+For a full pass, replace `--max-questions 10` with `--all-questions`.
+Set `full_trace = true` to save the measured RECALL’s structured trace in the
+`*.run.json` sidecar. It includes retriever lanes and statement-sourced
+promotions. Returned memories carry matched statement text, subject, and event
+time when Brain supplies them.
+[Read report](src/bench/report/run_report/read.rs).
 
 ### Follow a run and inspect a question
 
@@ -628,7 +669,7 @@ cargo test --locked -p brain-eval --lib -- bench::datasets::locomo::
 cargo clippy --locked -p brain-eval --all-targets -- -D warnings
 ```
 
-### Legacy live integration test against an external server
+### Direct-auth live integration test against an external server
 
 `brain-server` is Linux-only (Glommio + `io_uring`); run it on a Linux host
 or inside the sibling `brain-db` repo's dev container (`just docker-up`).
@@ -650,24 +691,6 @@ BRAIN_EVAL_ENDPOINT=127.0.0.1:9090 \
 
 ---
 
-## Running LongMemEval-S end to end
-
-Use the same operator-provisioned service identity and `eval.toml` from
-[Quick start](#quick-start). Fetch the dataset from the `brain-eval` checkout
-and start with ten questions.
-
-```bash
-export BRAIN_EVAL_DATASETS_DIR="$HOME/brain-eval-datasets"
-./scripts/fetch-datasets.sh
-brain-eval run --config eval.toml --dataset longmemeval-s --max-questions 10 \
-  --output-dir ./eval-reports/longmemeval
-```
-
-Inspect the HTML, JSON, or text report in `./eval-reports/longmemeval`.
-For a full pass, replace `--max-questions 10` with `--all-questions`.
-For live judging, configure the models and key bindings in
-[Quick start](#quick-start).
-
 ### What the numbers mean
 
 - `metrics.accuracy` is `mean(score)` over the **graded** questions, where a `Verdict::Correct` scores 1.0, a `Verdict::Partial` 0.5 and a `Verdict::Incorrect` 0.0. It is therefore not the `correct / graded` fraction unless no answer took half credit, and the same value means two different things depending on which case produced it. The text report says which: a `scoring regime` line sits directly under the accuracy figure and reads either `binary — no partial credits …` or `PARTIAL CREDIT — …`, and in the partial case it names how many points the partials carry, their share of the figure, and the binary re-score (`a partial counts wrong`) that a binary-scored leaderboard would read. When partials contributed and the benchmark has published baselines, a `WARNING: not apples-to-apples` line is printed above the **Competitor comparison** rows, pointing at the binary re-score instead of the headline. See [Comparability limit](#comparability-limit).
@@ -679,13 +702,14 @@ For live judging, configure the models and key bindings in
 
 ### Sanity-check without a live server
 
-Everything except retrieval is exercised by the unit + parser tests — no server, no datasets, no mocks:
+The standard suite covers dataset loading, scoring, reporting, and native
+request sequencing against a local recording peer.
 
 ```bash
-cargo test
+cargo test --locked -p brain-eval
 ```
 
-This covers the dataset loaders (against checked-in fixtures), the judge, metrics, retrieval math, and the reporters. The retrieval roundtrip is genuinely real-only: every suite under `tests/suites/` except `longmemeval_loader` — `basic_e2e`, `runner_e2e`, `scale_smoke`, `server_boot`, `durability`, `membership_invariants`, `system_scenarios`, `typed_graph_external`, `typed_graph_scaffolds`, and the nine `*_live` suites — is `#[ignore]`d and requires a live server, opted into via the `live` nextest profile (`cargo nextest run --profile live --run-ignored ignored-only`).
+The live suites use real Brain and are ignored by default.
 
 `tests/` compiles to **one** binary, `all` (see [Architecture](#architecture)), so a suite can no longer be selected by binary name: `--test basic_e2e` has nothing to match. Narrow to one suite by module path instead — `cargo nextest run --profile live --run-ignored ignored-only -E 'test(suites::basic_e2e::)'`, or `BRAIN_EVAL_ENDPOINT=… cargo test --test all suites::basic_e2e -- --ignored --nocapture`.
 
@@ -878,7 +902,7 @@ before. So a module path quoted anywhere in this file — `bench::synthesize`,
 `bench::score::meta_judge`, `crate::bench::score::metrics::SignalMetric` — is
 still correct even where it no longer names a file.
 
-## Environment variables for legacy commands and tests
+## Environment variables for direct-auth commands and tests
 
 For the `run` resolver and its defaults, see [Quick start](#quick-start) and
 `brain-eval run --help`. The table below describes the separate legacy entry
@@ -903,10 +927,9 @@ points.
 | `BRAIN_EVAL_ADMIN_SECRET` | _(unset)_ | Admin bearer secret — **required** to mint data-plane keys against an **external** server; must equal the server's own `BRAIN__ADMIN__TOKEN` (the docker-boot harness sets this itself). See [Authentication](#authentication-mandatory). |
 | `BRAIN_EVAL_ADMIN_PORT` | `9092` | Admin listener port on the endpoint host. |
 | `BRAIN_EVAL_NAMESPACE` | `eval` | Tenant namespace minted keys bind to. |
-| `BRAIN_EVAL_NO_DRAIN` | _(unset = health check)_ | Truthy (`1`/`true`/`yes`/`on`) skips the secondary async write-time extraction health check. |
-| `BRAIN_EVAL_DRAIN_ADMIN_PORT` | `9091` | Metrics port polled for the secondary extraction-health check above (the server's public `/metrics`, not the admin plane). |
-| `BRAIN_EVAL_INGEST_WAIT` | `ack` | Exact-space ENCODE acknowledges the durable write. Eval observes any declared stages through its subscription before recall. |
-| `BRAIN_EVAL_FULL_TRACE` | _(unset = off)_ | Default OFF. An explicit truthy value (`1`/`true`/`yes`/`on`) opts in to full-trace capture in `*.run.json`: a bounded, paginated `GRAPH_FETCH` export taken once per conversation space, rather than one extraction lookup per stored memory. It costs extra server round-trips (roughly 20 for a full run instead of 5,882), so leave it off for a large run. |
+| `BRAIN_EVAL_DRAIN_ADMIN_PORT` | `9091` | Brain metrics listener port used by the direct-auth settle step. |
+| `BRAIN_EVAL_INGEST_WAIT` | `ack` | Wait setting for direct diagnostic entry points. The delegated `run` command always uses durable ACK. |
+| `BRAIN_EVAL_FULL_TRACE` | _(unset = off)_ | A truthy value records the structured measured RECALL trace and a paginated GRAPH_FETCH export for each conversation in `*.run.json`. |
 | `BRAIN_EVAL_WRITE_TRACE` | _(unset = on)_ | Default ON. Retains each encode's client issue/return timestamps, text hash, server trace timeline, and total latency in `*.run.json`; stage distributions include median, p95, failures, and timeouts. Set falsey to avoid this trace payload. |
 | `BRAIN_EVAL_STAGE_SUBSCRIBE` | _(unset = on)_ | Default ON. Opens a SUBSCRIBE stream during ingest to observe `StageCompleted` events and record fully-written timestamps. If disabled or unavailable, ingest continues and the report marks completion observation incomplete. |
 | `BRAIN_EVAL_RESTART_RECOVERY` | _(unset)_ | `1` enables restart-recovery for the smoke `brain-eval acceptance` configuration. `--full` already includes it. The Docker gates use `brain:latest`, the `brain-models` volume, `BRAIN_EMBED_OPENAI_KEY`, and `BRAIN__LLM__API_KEY`. |

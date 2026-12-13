@@ -40,6 +40,10 @@ where
                     return;
                 }
             }
+            Err(error @ ServerError::VolumeRemovalTimeout { .. }) => {
+                tracing::warn!(volume, %error, "Docker volume cleanup deadline exhausted");
+                return;
+            }
             Err(error) => {
                 tracing::warn!(volume, %error, "Docker volume cleanup failed");
                 return;

@@ -32,14 +32,13 @@
 use std::net::SocketAddr;
 use std::time::Duration;
 
-use brain_db_sdk::wire::types::{
-    GraphEnrichment, QueryRequest, QueryTraceRequest, RetrieverSelectionWire, StageKind,
-    StageOutcome, WaitMode,
-};
+use brain_db_sdk::wire::types::{RecallTrace, StageKind, StageOutcome, WaitMode};
 use brain_db_sdk::CallOptions;
-use brain_db_sdk::{BrainClient, RecallBuilder};
+use brain_db_sdk::RecallBuilder;
 
 use crate::bench::core::outcome::AnswerKind;
+use crate::bench::report::run_report::MemoryGraph;
+use crate::bench::runner::capture_conversation_graph;
 use crate::client::auth::KeyMinter;
 use crate::client::harness::{answer_kind, BrainEvalHarness, HarnessError, MemoryWriteLifecycle};
 use crate::client::turn::TurnRecord;
@@ -74,6 +73,9 @@ const EXTRACTION_POLL_INTERVAL: Duration = Duration::from_secs(3);
 #[derive(Debug, thiserror::Error)]
 #[non_exhaustive]
 pub enum ProbeError {
+    /// Conversation graph export did not complete.
+    #[error("graph export: {0}")]
+    GraphCapture(String),
     /// Connecting / minting a key / closing failed.
     #[error("harness: {0}")]
     Harness(#[from] HarnessError),
@@ -111,8 +113,9 @@ pub async fn run_probe(minter: &KeyMinter, endpoint: SocketAddr) -> Result<bool,
     let harness =
         BrainEvalHarness::connect_minted(minter, endpoint, *uuid::Uuid::new_v4().as_bytes())
             .await?;
+    harness.create_space().await?;
     let write_ok = probe_write(&harness).await?;
-    let read_ok = probe_read(harness.client()).await?;
+    let read_ok = probe_read(&harness).await?;
     harness.close().await?;
 
     println!();
@@ -129,7 +132,6 @@ pub async fn run_probe(minter: &KeyMinter, endpoint: SocketAddr) -> Result<bool,
 // ===========================================================================
 
 async fn probe_write(harness: &BrainEvalHarness) -> Result<bool, ProbeError> {
-    let client = harness.client();
     println!("═══════════════════ WRITE ═══════════════════");
     println!("  text : \"{WRITE_TEXT}\"");
     println!();
@@ -187,18 +189,12 @@ async fn probe_write(harness: &BrainEvalHarness) -> Result<bool, ProbeError> {
         !life.pending_stages.is_empty(),
     ));
 
-    // S4–S9 are asynchronous. Poll the graph the write built until it
-    // settles (or we give up). Read-back is name-based via recall's graph
-    // enrichment — no entity-type-id needed.
+    // S4–S9 are asynchronous. Poll the space's typed graph.
     println!("  waiting for the extractor stage (S4–S9) to settle …");
-    let graph = poll_graph(client, WRITE_SUBJECT).await?;
+    let graph = poll_graph(harness).await?;
     println!();
 
-    let entity_names: Vec<&str> = graph
-        .entities
-        .iter()
-        .map(|e| e.name.as_deref().unwrap_or_default())
-        .collect();
+    let entity_names: Vec<&str> = graph.entities.iter().map(|e| e.name.as_str()).collect();
     let has_subject = contains_token(&entity_names, EXPECT_SUBJECT_TOKEN);
     let has_employer = contains_token(&entity_names, EXPECT_EMPLOYER);
 
@@ -282,51 +278,42 @@ fn stage_completion(life: &MemoryWriteLifecycle, stage: StageKind) -> (String, b
     }
 }
 
-/// Poll recall (with graph enrichment) until the async extractor produces
-/// statements/relations, or we exhaust the budget. Returns the merged
-/// enrichment across all returned memories.
-async fn poll_graph(client: &BrainClient, subject: &str) -> Result<GraphEnrichment, ProbeError> {
-    let mut merged = empty_graph();
-    for attempt in 0..EXTRACTION_POLL_ATTEMPTS {
-        let req = RecallBuilder::new(subject)
-            .subject(subject)
-            .include_graph(true)
-            .include_text(true)
-            .max_results(10)
-            .build();
-        let ans = client.recall(&req, &CallOptions::default()).await?.value;
+/// Export the typed graph of the harness's exact space.
+async fn export_graph(harness: &BrainEvalHarness) -> Result<MemoryGraph, ProbeError> {
+    let capture = capture_conversation_graph(harness).await;
+    let complete = capture.is_complete();
+    let (graph, error) = capture.into_graph_and_error();
+    if !complete {
+        return Err(ProbeError::GraphCapture(error.unwrap_or_else(|| {
+            "space export ended before cursor exhaustion".to_owned()
+        })));
+    }
+    Ok(graph)
+}
 
-        merged = empty_graph();
-        for m in &ans.memories {
-            if let Some(g) = &m.graph {
-                merged.entities.extend(g.entities.iter().cloned());
-                merged.statements.extend(g.statements.iter().cloned());
-                merged.relations.extend(g.relations.iter().cloned());
-            }
-        }
-        if !merged.statements.is_empty() || !merged.relations.is_empty() {
-            println!("  extraction settled after ~{}s", attempt * 3);
-            return Ok(merged);
+/// Poll until the space publishes a statement or relation, or the budget ends.
+async fn poll_graph(harness: &BrainEvalHarness) -> Result<MemoryGraph, ProbeError> {
+    for attempt in 1..EXTRACTION_POLL_ATTEMPTS {
+        let graph = export_graph(harness).await?;
+        if !graph.statements.is_empty() || !graph.relations.is_empty() {
+            println!("  extraction visible after poll {attempt}");
+            return Ok(graph);
         }
         tokio::time::sleep(EXTRACTION_POLL_INTERVAL).await;
     }
-    println!(
-        "  gave up after ~{}s — extraction produced no statements/relations",
-        EXTRACTION_POLL_ATTEMPTS * 3
-    );
-    Ok(merged)
+    export_graph(harness).await
 }
 
 /// True iff some statement or relation joins the subject to the employer.
-fn employment_link(graph: &GraphEnrichment) -> bool {
+fn employment_link(graph: &MemoryGraph) -> bool {
     let stmt_link = graph.statements.iter().any(|s| {
-        let subject = s.subject_name.as_deref().unwrap_or_default();
-        let object = s.object_label.as_deref().unwrap_or_default();
+        let subject = s.subject.as_str();
+        let object = s.object.as_str();
         token_in(subject, EXPECT_SUBJECT_TOKEN) && token_in(object, EXPECT_EMPLOYER)
     });
     let rel_link = graph.relations.iter().any(|r| {
-        let from = r.from_name.as_deref().unwrap_or_default();
-        let to = r.to_name.as_deref().unwrap_or_default();
+        let from = r.subject.as_str();
+        let to = r.object.as_str();
         (token_in(from, EXPECT_SUBJECT_TOKEN) && token_in(to, EXPECT_EMPLOYER))
             || (token_in(from, EXPECT_EMPLOYER) && token_in(to, EXPECT_SUBJECT_TOKEN))
     });
@@ -334,26 +321,26 @@ fn employment_link(graph: &GraphEnrichment) -> bool {
 }
 
 /// Render the extracted statements + relations as a compact "got" string.
-fn describe_graph_facts(graph: &GraphEnrichment) -> String {
+fn describe_graph_facts(graph: &MemoryGraph) -> String {
     if graph.statements.is_empty() && graph.relations.is_empty() {
         return "no statements or relations".to_string();
     }
     let mut parts: Vec<String> = Vec::new();
     for s in &graph.statements {
-        let subject = s.subject_name.as_deref().unwrap_or_default();
+        let subject = s.subject.as_str();
         parts.push(format!(
             "stmt[{subject}]: {subject} --{}--> {} (conf {:.2})",
             s.predicate,
-            s.object_label.as_deref().unwrap_or_default(),
+            s.object.as_str(),
             s.confidence
         ));
     }
     for r in &graph.relations {
         parts.push(format!(
             "rel: {} --{}--> {}",
-            r.from_name.as_deref().unwrap_or_default(),
+            r.subject.as_str(),
             r.predicate,
-            r.to_name.as_deref().unwrap_or_default()
+            r.object.as_str()
         ));
     }
     parts.join("; ")
@@ -363,7 +350,7 @@ fn describe_graph_facts(graph: &GraphEnrichment) -> String {
 // READ
 // ===========================================================================
 
-async fn probe_read(client: &BrainClient) -> Result<bool, ProbeError> {
+async fn probe_read(harness: &BrainEvalHarness) -> Result<bool, ProbeError> {
     println!();
     println!("═══════════════════ READ ═══════════════════");
     println!("  question : \"{READ_QUESTION}\"");
@@ -371,51 +358,41 @@ async fn probe_read(client: &BrainClient) -> Result<bool, ProbeError> {
 
     let mut rows: Vec<StageRow> = Vec::new();
 
-    // R6 rerank + R7 filter chain live in the server trace text blob (and,
-    // for rerank ordering, the stage journal). Print the trace so the
-    // operator sees the filter-chain survivor counts + per-retriever line.
-    let trace = client
-        .query_trace(
-            &QueryTraceRequest {
-                query: query_request(READ_QUESTION),
-                act_as: None,
-            },
-            &CallOptions::default(),
-        )
+    let request = RecallBuilder::new(READ_QUESTION)
+        .subject(WRITE_SUBJECT)
+        .include_text(true)
+        .max_results(10)
+        .trace(true)
+        .build();
+    let frames = harness
+        .client()
+        .recall_frames(&request, &CallOptions::default())
         .await?
         .value;
-    rows.push(StageRow::info(
-        "R6 rerank",
-        "cross-encoder reorders the head (if loaded)",
-        "ordering is server-side — see journal stage=R6_rerank".to_string(),
-    ));
-    rows.push(StageRow::info(
-        "R7 filter",
-        "type/temporal/confidence/tombstone/supersession applied",
-        "survivor counts in the trace below".to_string(),
-    ));
-
-    // R8: the router's shaped answer + whether it surfaced the employer.
-    let rans = client
-        .recall(
-            &RecallBuilder::new(READ_QUESTION)
-                .include_graph(true)
-                .include_text(true)
-                .max_results(10)
-                .build(),
-            &CallOptions::default(),
-        )
-        .await?
-        .value;
-    let found = read_surfaces(&rans, EXPECT_EMPLOYER);
+    let final_frame = frames
+        .last()
+        .ok_or_else(|| brain_db_sdk::BrainError::Protocol("RECALL returned no frames".into()))?;
+    render_recall_trace(final_frame.trace.as_deref());
+    let memory_count = frames.iter().map(|frame| frame.memories.len()).sum();
+    let shape = final_frame.shape;
+    let found = frames
+        .iter()
+        .flat_map(|frame| &frame.memories)
+        .any(|memory| {
+            token_in(&memory.text, EXPECT_EMPLOYER)
+                || memory
+                    .matched_statements
+                    .iter()
+                    .any(|statement| token_in(&statement.text, EXPECT_EMPLOYER))
+        });
     rows.push(StageRow::check(
         "R8 shape",
         format!("router surfaces the employer (\"{EXPECT_EMPLOYER}\")"),
         format!(
             "answer_kind = {}, {} memor{} returned, employer_present = {found}",
-            answer_kind_name(answer_kind(rans.shape, rans.memories.len())),
-            rans.memories.len(),
-            plural(rans.memories.len()),
+            answer_kind_name(answer_kind(shape, memory_count)),
+            memory_count,
+            plural(memory_count),
         ),
         found,
     ));
@@ -423,67 +400,41 @@ async fn probe_read(client: &BrainClient) -> Result<bool, ProbeError> {
     render_rows(&rows);
 
     println!();
-    println!("  ── server trace (QUERY_TRACE) ──");
-    for line in trace.trace_text.lines() {
-        println!("    {line}");
-    }
-
     Ok(found)
 }
 
-/// Build a full `QueryRequest` — there is no builder, so every field is
-/// set explicitly: Auto routing, default fusion, no filters.
-fn query_request(text: &str) -> QueryRequest {
-    QueryRequest {
-        session_filter: None,
-        text: text.to_string(),
-        entity_anchor: None,
-        kind_filter: Vec::new(),
-        predicate_filter: Vec::new(),
-        time_filter: None,
-        as_of_record_time_unix_nanos: None,
-        confidence_min: None,
-        include_tombstoned: false,
-        include_superseded: false,
-        limit: 10,
-        retrievers: RetrieverSelectionWire::Auto,
-        fusion_config: None,
+fn render_recall_trace(trace: Option<&RecallTrace>) {
+    let Some(trace) = trace else {
+        println!("  structured RECALL trace unavailable");
+        return;
+    };
+    println!(
+        "  RECALL trace: {:.2} ms, {} statement-sourced promotions",
+        trace.total_latency_ms,
+        trace.assembly.statement_sourced.len()
+    );
+    for retriever in &trace.retrievers {
+        println!(
+            "    {:?}: {} candidates",
+            retriever.name, retriever.candidate_count
+        );
     }
-}
-
-/// True iff any returned memory's text or graph enrichment contains the
-/// token (case-insensitive).
-fn read_surfaces(ans: &brain_db_sdk::RecallAnswer, token: &str) -> bool {
-    ans.memories.iter().any(|m| {
-        if token_in(&m.text, token) {
-            return true;
-        }
-        m.graph.as_ref().is_some_and(|g| {
-            g.entities
-                .iter()
-                .any(|e| token_in(e.name.as_deref().unwrap_or_default(), token))
-                || g.statements
-                    .iter()
-                    .any(|s| token_in(s.object_label.as_deref().unwrap_or_default(), token))
-                || g.relations
-                    .iter()
-                    .any(|r| token_in(r.to_name.as_deref().unwrap_or_default(), token))
-        })
-    })
+    println!(
+        "    filter survivors: {} → {}",
+        trace.filter_chain.before, trace.filter_chain.after_limit
+    );
 }
 
 // ===========================================================================
 // Rendering + small helpers
 // ===========================================================================
 
-/// One row of a stage table: the stage, what we wanted, what we got, and a
-/// verdict (`Some(true/false)` for a checked stage, `None` for one whose
-/// detail lives server-side and is only informational here).
+/// One checked stage and its observed outcome.
 struct StageRow {
     stage: String,
     want: String,
     got: String,
-    verdict: Option<bool>,
+    verdict: bool,
 }
 
 impl StageRow {
@@ -492,7 +443,7 @@ impl StageRow {
             stage: stage.into(),
             want: want.into(),
             got,
-            verdict: Some(ok),
+            verdict: ok,
         }
     }
 
@@ -501,37 +452,16 @@ impl StageRow {
             stage: stage.into(),
             want: want.into(),
             got: got.into(),
-            verdict: Some(true),
-        }
-    }
-
-    fn info(stage: impl Into<String>, want: impl Into<String>, got: String) -> Self {
-        Self {
-            stage: stage.into(),
-            want: want.into(),
-            got,
-            verdict: None,
+            verdict: true,
         }
     }
 }
 
 fn render_rows(rows: &[StageRow]) {
     for r in rows {
-        let mark = match r.verdict {
-            Some(true) => "✓",
-            Some(false) => "✗",
-            None => "·",
-        };
+        let mark = if r.verdict { "✓" } else { "✗" };
         println!("  [{mark}] {:<14} want: {}", r.stage, r.want);
         println!("               got : {}", r.got);
-    }
-}
-
-fn empty_graph() -> GraphEnrichment {
-    GraphEnrichment {
-        entities: Vec::new(),
-        statements: Vec::new(),
-        relations: Vec::new(),
     }
 }
 
@@ -664,8 +594,8 @@ mod tests {
     use super::*;
     use crate::client::harness::RecallOutcome;
 
-    fn graph(from: Option<&str>, to: Option<&str>) -> GraphEnrichment {
-        GraphEnrichment {
+    fn graph(from: Option<&str>, to: Option<&str>) -> MemoryGraph {
+        MemoryGraph::from_wire(&brain_db_sdk::wire::types::GraphEnrichment {
             entities: vec![EnrichedEntity {
                 id: [1; 16],
                 name: from.map(str::to_owned),
@@ -685,7 +615,7 @@ mod tests {
                 predicate: "employedBy".to_owned(),
                 to_name: to.map(str::to_owned),
             }],
-        }
+        })
     }
 
     #[test]
@@ -719,7 +649,6 @@ mod tests {
             (AnswerShapeWire::Contested, "Many"),
             (AnswerShapeWire::Empty, "None"),
             (AnswerShapeWire::Passages, "None"),
-            (AnswerShapeWire::Unknown, "None"),
         ] {
             let outcome = RecallOutcome {
                 shape,

@@ -77,7 +77,9 @@ async fn run(server: &ServerHandle) -> Result<ScenarioOutcome, HarnessError> {
                     "even {suffix}"
                 ))),
                 confidence: 0.9,
-                evidence: EvidenceRefWire::Inline(Vec::new()),
+                evidence: EvidenceRefWire::Inline(vec![
+                    crate::blackbox::seed_evidence(h.client(), &format!("even {suffix}")).await?,
+                ]),
                 extractor_id: 0,
                 valid_from_unix_nanos: now,
                 valid_to_unix_nanos: 0,

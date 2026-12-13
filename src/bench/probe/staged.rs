@@ -22,11 +22,7 @@
 //! pure wire client and reports the wire-observable stages.
 
 use std::collections::BTreeMap;
-use std::time::Duration;
 
-use std::collections::HashSet;
-
-use brain_db_sdk::wire::types::QueryTraceRequest;
 use brain_db_sdk::CallOptions;
 use brain_db_sdk::{EncodeBuilder, RecallBuilder};
 
@@ -38,15 +34,10 @@ use crate::bench::Judge;
 use crate::client::auth::KeyMinter;
 use crate::client::harness::BrainEvalHarness;
 
-use super::{answer_kind_name, query_request, ProbeError};
+use super::{answer_kind_name, export_graph, render_recall_trace, ProbeError};
 
 /// Number of top memories `synthesize_answer` folds into the answer.
 const EPISODIC_CAP: usize = 10;
-
-/// How long to wait for a conversation's async extraction to settle
-/// before reading back its graph. Generous: extraction is LLM-bound.
-const DRAIN_ATTEMPTS: u32 = 40;
-const DRAIN_INTERVAL: Duration = Duration::from_secs(3);
 
 /// A staged probe judge resolved before benchmark or server work.
 pub struct PreparedStagedProbe {
@@ -149,6 +140,9 @@ pub async fn run_prepared_staged(
             uuid::Uuid::from_bytes(space_id).hyphenated()
         );
         let harness = BrainEvalHarness::connect_minted(minter, endpoint, space_id).await?;
+        if reuse_space.is_none() {
+            harness.create_space().await?;
+        }
 
         // Focused tracer: dump every read stage for one question, then stop.
         // Skips the yield count + the rest of the reads.
@@ -175,7 +169,7 @@ pub async fn run_prepared_staged(
         let write_line = if reuse_space.is_some() {
             // ---- reads-only: the write happened in a prior run; skip ingest
             // + drain and just count the graph that is already there. ----
-            let yld = drain_and_count(&harness, &turn_texts).await?;
+            let yld = count_graph(&harness).await?;
             format!(
                 "WRITE [{conv}] REUSED prior ingest ({turns} turns) | extraction: {} entities, {} statements, {} relations",
                 yld.entities, yld.statements, yld.relations,
@@ -215,7 +209,7 @@ pub async fn run_prepared_staged(
                     .require_settled()?;
             }
 
-            let yld = drain_and_count(&harness, &turn_texts).await?;
+            let yld = count_graph(&harness).await?;
             // Per-tier success + drop counts from the server's own metrics —
             // a low yield is attributable to a failed/dropped stage.
             let health = match metrics_addr {
@@ -315,8 +309,7 @@ impl ReadRecord {
 
 /// Trace one read through every stage, printing "what we got" at each so a
 /// single failure can be diagnosed end to end: the server's own per-stage
-/// trace incl. the retrievers, fusion, and filter chain (R7, via
-/// `QUERY_TRACE`), the router's shaped answer + returned memory texts (R8),
+/// trace includes the retrievers, fusion and filter chain (R7), the router's shaped answer + returned memory texts (R8),
 /// and finally the grade + support verdict. A gold-retrievability probe
 /// re-recalls with the gold phrase to test whether the supporting memory is
 /// retrievable *at all* — separating "the gold isn't stored/indexed" from
@@ -336,25 +329,10 @@ async fn focus_read(
     println!("  type     : {}", inst.question_type.tag());
     println!();
 
-    // R7: the server's own per-stage trace (routing → retrievers → fusion →
-    // filter chain), delivered over the wire — no server debug logs needed.
-    let tr = client
-        .query_trace(
-            &QueryTraceRequest {
-                query: query_request(&inst.question),
-                act_as: None,
-            },
-            &CallOptions::default(),
-        )
-        .await?
-        .value;
-    println!("  ── server per-stage trace ──");
-    for line in tr.trace_text.lines() {
-        println!("    {line}");
-    }
-
-    // R8: the router's shaped answer + the memory texts it actually returned.
-    let recall = harness.recall(&inst.question, EPISODIC_CAP as u32).await?;
+    let (recall, trace) = harness
+        .recall_with_trace(&inst.question, EPISODIC_CAP as u32, true)
+        .await?;
+    render_recall_trace(trace.as_deref());
     println!(
         "  R8 recall: shape={}, {} memories returned:",
         answer_kind_name(recall.answer_kind()),
@@ -367,7 +345,8 @@ async fn focus_read(
     // Gold-retrievability probe: can the supporting memory be surfaced by a
     // gold-flavored cue at all? If yes here but no above, it's a
     // question↔memory mismatch, not a storage/index gap.
-    let cue = format!("{} {}", subject_hint(&inst.question), inst.answer);
+    let subject = subject_hint(&inst.question);
+    let cue = format!("{subject} {}", inst.answer);
     let probe = harness.recall(&cue, 5).await?;
     println!(
         "  gold-retrievability (cue = \"{cue}\"): {} hits",
@@ -377,51 +356,28 @@ async fn focus_read(
         println!("    · {}", truncate(&m.text, 130));
     }
 
-    // Extracted typed graph attached to the recalled memories — exactly what
-    // the write pipeline produced (entities / statements / relations) for each.
-    let enriched = client
-        .recall(
+    let frames = client
+        .recall_frames(
             &RecallBuilder::new(&inst.question)
+                .subject(subject)
                 .max_results(EPISODIC_CAP as u32)
-                .include_graph(true)
                 .include_text(true)
+                .trace(true)
                 .build(),
             &CallOptions::default(),
         )
         .await?
         .value;
-    println!();
-    println!("  ── extracted graph on recalled memories ──");
-    for m in enriched.memories.iter().take(6) {
-        println!("    · [{}]", truncate(&m.text, 90));
-        match &m.graph {
-            None => println!("        (no graph enrichment — memory not extracted)"),
-            Some(g) => {
-                for e in g.entities.iter().take(8) {
-                    println!(
-                        "        entity   : {} :: {}",
-                        e.name.as_deref().unwrap_or_default(),
-                        e.type_qname
-                    );
-                }
-                for s in g.statements.iter().take(8) {
-                    println!(
-                        "        statement: {} --{}--> {} (conf {:.2})",
-                        s.subject_name.as_deref().unwrap_or_default(),
-                        s.predicate,
-                        s.object_label.as_deref().unwrap_or_default(),
-                        s.confidence
-                    );
-                }
-                for r in g.relations.iter().take(8) {
-                    println!(
-                        "        relation : {} --{}--> {}",
-                        r.from_name.as_deref().unwrap_or_default(),
-                        r.predicate,
-                        r.to_name.as_deref().unwrap_or_default()
-                    );
-                }
-            }
+    println!("  ── subject-hinted RECALL ──");
+    if let Some(trace) = frames.last().and_then(|frame| frame.trace.as_ref()) {
+        println!(
+            "    statement-sourced promotions: {}",
+            trace.assembly.statement_sourced.len()
+        );
+    }
+    for memory in frames.iter().flat_map(|frame| &frame.memories).take(6) {
+        for statement in &memory.matched_statements {
+            println!("    {}: {}", statement.subject, statement.text);
         }
     }
 
@@ -532,87 +488,13 @@ struct ExtractionYield {
     relations: usize,
 }
 
-/// Wait for the async extractor to settle, then count the typed graph by
-/// recalling **every** ingested turn with graph enrichment and unioning the
-/// result. This covers the whole corpus (each written memory is queried by
-/// its own text), unlike a single-cue sample. Entity-type ids aren't needed
-/// (the enumeration verbs require one in v1.0), and the counts dedup by
-/// lowercased display string so the same fact surfacing on multiple hits is
-/// counted once.
-async fn drain_and_count(
-    harness: &BrainEvalHarness,
-    turns: &[String],
-) -> Result<ExtractionYield, ProbeError> {
-    let client = harness.client();
-    // Poll the *last* ingested turn — it is extracted last, so its graph
-    // carrying facts means the extraction queue has essentially caught up
-    // (better than the first turn, which settles almost immediately).
-    let probe_cue = turns.last().map(String::as_str).unwrap_or_default();
-
-    // Settle: poll that memory until its graph carries facts.
-    for _ in 0..DRAIN_ATTEMPTS {
-        let ans = client
-            .recall(
-                &RecallBuilder::new(probe_cue)
-                    .include_graph(true)
-                    .max_results(5)
-                    .build(),
-                &CallOptions::default(),
-            )
-            .await?
-            .value;
-        let has_facts = ans.memories.iter().any(|m| {
-            m.graph
-                .as_ref()
-                .is_some_and(|g| !g.statements.is_empty() || !g.relations.is_empty())
-        });
-        if has_facts {
-            break;
-        }
-        tokio::time::sleep(DRAIN_INTERVAL).await;
-    }
-
-    // Union the graph across every ingested turn.
-    let mut ents: HashSet<String> = HashSet::new();
-    let mut stmts: HashSet<(String, String, String)> = HashSet::new();
-    let mut rels: HashSet<(String, String, String)> = HashSet::new();
-    for text in turns {
-        let ans = client
-            .recall(
-                &RecallBuilder::new(text.as_str())
-                    .include_graph(true)
-                    .max_results(3)
-                    .build(),
-                &CallOptions::default(),
-            )
-            .await?
-            .value;
-        for m in &ans.memories {
-            let Some(g) = &m.graph else { continue };
-            for e in &g.entities {
-                ents.insert(e.name.as_deref().unwrap_or_default().to_lowercase());
-            }
-            for s in &g.statements {
-                stmts.insert((
-                    s.subject_name.as_deref().unwrap_or_default().to_lowercase(),
-                    s.predicate.clone(),
-                    s.object_label.as_deref().unwrap_or_default().to_lowercase(),
-                ));
-            }
-            for r in &g.relations {
-                rels.insert((
-                    r.from_name.as_deref().unwrap_or_default().to_lowercase(),
-                    r.predicate.clone(),
-                    r.to_name.as_deref().unwrap_or_default().to_lowercase(),
-                ));
-            }
-        }
-    }
-
+/// Count distinct nodes and facts from the space's bounded graph export.
+async fn count_graph(harness: &BrainEvalHarness) -> Result<ExtractionYield, ProbeError> {
+    let graph = export_graph(harness).await?;
     Ok(ExtractionYield {
-        entities: ents.len(),
-        statements: stmts.len(),
-        relations: rels.len(),
+        entities: graph.entities.len(),
+        statements: graph.statements.len(),
+        relations: graph.relations.len(),
     })
 }
 

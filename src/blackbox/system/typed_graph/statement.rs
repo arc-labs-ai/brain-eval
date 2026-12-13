@@ -79,7 +79,9 @@ async fn run(server: &ServerHandle) -> Result<ScenarioOutcome, HarnessError> {
                 predicate: PREDICATE.to_string(),
                 object: StatementObjectWire::Value(StatementValueWire::Text(tone_a.clone())),
                 confidence: 0.95,
-                evidence: EvidenceRefWire::Inline(Vec::new()),
+                evidence: EvidenceRefWire::Inline(vec![
+                    crate::blackbox::seed_evidence(h.client(), &tone_a).await?,
+                ]),
                 extractor_id: 0,
                 valid_from_unix_nanos: now,
                 valid_to_unix_nanos: 0,
@@ -175,6 +177,7 @@ async fn run(server: &ServerHandle) -> Result<ScenarioOutcome, HarnessError> {
     // the first; the response reports the auto-superseded prior id and a
     // non-zero chain root.
     let tone_b = format!("verbose {suffix}");
+    let evidence = crate::blackbox::seed_evidence(h.client(), &tone_b).await?;
     let superseding = h
         .client()
         .create_statement(
@@ -185,7 +188,7 @@ async fn run(server: &ServerHandle) -> Result<ScenarioOutcome, HarnessError> {
                 predicate: PREDICATE.to_string(),
                 object: StatementObjectWire::Value(StatementValueWire::Text(tone_b)),
                 confidence: 0.97,
-                evidence: EvidenceRefWire::Inline(Vec::new()),
+                evidence: EvidenceRefWire::Inline(vec![evidence]),
                 extractor_id: 0,
                 valid_from_unix_nanos: now + 1,
                 valid_to_unix_nanos: 0,

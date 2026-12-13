@@ -85,7 +85,7 @@ fn valid_gpt6(model: &str) -> bool {
     version
         .split('.')
         .all(|part| !part.is_empty() && part.bytes().all(|byte| byte.is_ascii_digit()))
-        && suffix.map_or(true, valid_suffix)
+        && suffix.is_none_or(valid_suffix)
 }
 
 /// Validate the shared evaluator model selection or use the OpenAI default.
