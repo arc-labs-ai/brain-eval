@@ -8,6 +8,7 @@ use crate::bench::config::EvalArm;
 use crate::bench::core::instance::EvalInstance;
 use crate::bench::core::outcome::{AnswerKind, JudgeResult, QuestionResult, SupportGrade, Verdict};
 use crate::bench::report::run_report::{FailStage, PlanTrace, QuestionRecord, RetrievedMemory};
+use crate::bench::synthesize::prompt::memory_block;
 use crate::bench::synthesize::SynthOutput;
 use crate::client::harness::{BrainEvalHarness, RecallOutcome};
 use brain_db_sdk::wire::types::{
@@ -67,6 +68,7 @@ pub async fn run_question(
         system_answer,
         synth_tokens,
         reader_context_tokens,
+        reader_context,
         recall_trace,
     ) = match recall {
         Ok((outcome, trace)) => {
@@ -90,6 +92,8 @@ pub async fn run_question(
             } else {
                 runner.synth_answer(instance, &outcome).await
             };
+            let reader_context = (!runner.config.retrieval_only && !outcome.memories.is_empty())
+                .then(|| memory_block(&outcome.memories, runner.config.max_results as usize));
             (
                 answer_kind,
                 retrieved,
@@ -98,6 +102,7 @@ pub async fn run_question(
                 synth.answer,
                 synth.tokens,
                 synth.reader_context_tokens,
+                reader_context,
                 trace,
             )
         }
@@ -115,6 +120,7 @@ pub async fn run_question(
                 String::new(),
                 None,
                 0,
+                None,
                 None,
             )
         }
@@ -143,14 +149,12 @@ pub async fn run_question(
     } else {
         runner.judge_answer(instance, &system_answer).await
     };
-    // Grade retrieval independently of synthesis: did Brain surface the
-    // memory that supports the gold answer? Skip on a retrieval error
-    // (nothing meaningful to grade).
+    // Grade whether the reader's evidence supports the gold answer.
     let support = if retrieval_failed || runner.config.retrieval_only {
         SupportGrade::not_graded()
     } else {
         runner
-            .judge_support(instance, &retrieved_memory_contents)
+            .judge_support(instance, reader_context.as_slice())
             .await
     };
     let context_supported = support.supported;

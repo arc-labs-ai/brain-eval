@@ -21,7 +21,8 @@ use brain_db_sdk::wire::types::MemoryResult;
 /// decline with exactly "I don't know." when no snippet supports an answer.
 pub const SYNTHESIS_PROMPT_VERSION: &str = "v1";
 
-/// Format the top-`cap` memory snippets as a numbered block for a prompt.
+/// Render the top-`cap` recall hits as numbered evidence for the reader and
+/// support judge. A hit without an exchange contributes its own text.
 pub fn memory_block(results: &[MemoryResult], cap: usize) -> String {
     let n = results.len().min(cap.max(1));
     let mut out = String::new();
@@ -31,18 +32,24 @@ pub fn memory_block(results: &[MemoryResult], cap: usize) -> String {
             write!(out, " {speaker}").expect("writing to String");
         }
         out.push('\n');
-        for turn in &m.exchange {
-            out.push_str("   ");
-            if let Some(event_at) = turn.occurred_at_unix_nanos {
-                write!(out, "[{}] ", event_date(event_at)).expect("writing to String");
+        if m.exchange.is_empty() {
+            write_turn(
+                &mut out,
+                &m.text,
+                m.occurred_at_unix_nanos,
+                m.speaker.as_deref(),
+                true,
+            );
+        } else {
+            for turn in &m.exchange {
+                write_turn(
+                    &mut out,
+                    &turn.text,
+                    turn.occurred_at_unix_nanos,
+                    turn.speaker.as_deref(),
+                    turn.matched,
+                );
             }
-            if turn.matched {
-                out.push_str("[matched] ");
-            }
-            if let Some(speaker) = &turn.speaker {
-                write!(out, "{speaker}: ").expect("writing to String");
-            }
-            writeln!(out, "{}", turn.text).expect("writing to String");
         }
         for statement in &m.matched_statements {
             out.push_str("   ");
@@ -53,6 +60,26 @@ pub fn memory_block(results: &[MemoryResult], cap: usize) -> String {
         }
     }
     out
+}
+
+fn write_turn(
+    out: &mut String,
+    text: &str,
+    occurred_at: Option<u64>,
+    speaker: Option<&str>,
+    matched: bool,
+) {
+    out.push_str("   ");
+    if let Some(event_at) = occurred_at {
+        write!(out, "[{}] ", event_date(event_at)).expect("writing to String");
+    }
+    if matched {
+        out.push_str("[matched] ");
+    }
+    if let Some(speaker) = speaker {
+        write!(out, "{speaker}: ").expect("writing to String");
+    }
+    writeln!(out, "{text}").expect("writing to String");
 }
 
 fn event_date(unix_nanos: u64) -> String {
@@ -261,6 +288,75 @@ mod tests {
         let rendered = synthesis_prompt("q", &[memory], 1);
         let exchange = "1.\n   [1970-01-02] Ana: preceding turn\n   [matched] matched turn\n";
         assert!(rendered.contains(exchange));
+    }
+
+    #[test]
+    fn reader_block_feeds_context_judge() {
+        use brain_db_sdk::wire::types::{ExchangeMember, MatchedStatement};
+
+        let mut hydrated = mem("I moved it this morning.");
+        hydrated.memory_id = hydrated.exchange[0].memory_id;
+        hydrated.exchange.insert(
+            0,
+            ExchangeMember {
+                memory_id: 2,
+                text: "The relay is in the workshop.".into(),
+                occurred_at_unix_nanos: None,
+                created_at_unix_nanos: 0,
+                speaker: None,
+                matched: false,
+            },
+        );
+        hydrated.exchange.push(ExchangeMember {
+            memory_id: 3,
+            text: "It is beside the spare cable.".into(),
+            occurred_at_unix_nanos: None,
+            created_at_unix_nanos: 0,
+            speaker: None,
+            matched: false,
+        });
+        hydrated.matched_statements.push(MatchedStatement {
+            text: "The relay belongs to the test bench.".into(),
+            subject: "relay".into(),
+            event_at_unix_nanos: None,
+        });
+
+        let mut anchor = mem("The cabinet is locked.");
+        anchor.memory_id = 4;
+        anchor.exchange.clear();
+        let memories = [hydrated, anchor, mem("The switch is off.")];
+        let expected = concat!(
+            "1.\n",
+            "   The relay is in the workshop.\n",
+            "   [matched] I moved it this morning.\n",
+            "   It is beside the spare cable.\n",
+            "   The relay belongs to the test bench.\n",
+            "2.\n",
+            "   [matched] The cabinet is locked.\n",
+        );
+        assert_eq!(memory_block(&memories, 2), expected);
+        let prompt = synthesis_prompt("Where is the relay?", &memories, 2);
+        assert!(prompt.ends_with(&format!("Memories:\n{expected}\nAnswer:")));
+
+        let runner_source: String = include_str!("../runner/read.rs")
+            .split_whitespace()
+            .collect();
+        let runner_contains =
+            |snippet: &str| runner_source.contains(&snippet.split_whitespace().collect::<String>());
+        assert!(runner_contains(
+            "use crate::bench::synthesize::prompt::memory_block;"
+        ));
+        assert!(
+            runner_contains(
+                "let reader_context = (!runner.config.retrieval_only && !outcome.memories.is_empty())
+                    .then(|| memory_block(&outcome.memories, runner.config.max_results as usize));"
+            ),
+            "the judge context must use the reader's renderer, recall hits, and cap"
+        );
+        assert!(
+            runner_contains(".judge_support(instance, reader_context.as_slice())"),
+            "the runner must pass the reader block to the context judge"
+        );
     }
 
     #[test]
