@@ -39,7 +39,7 @@ pub struct EvalInstance {
 pub struct Session {
     /// Human-readable session id (used only for diagnostics).
     pub session_id: String,
-    /// Turns in chronological order.
+    /// Turns in chronological order, each carrying its own source metadata.
     pub turns: Vec<TurnRecord>,
 }
 
@@ -90,15 +90,29 @@ impl QuestionType {
 
 #[cfg(test)]
 mod serialized_shape_tests {
+    use brain_db_sdk::wire::types::{
+        CivilDateTime, SourceContext, SourceDocument, SourceTime, TimePrecision,
+    };
+
     use super::{EvalInstance, QuestionType, Session};
     use crate::client::turn::TurnRecord;
 
-    /// An `EvalInstance` is written into run artifacts, so its JSON is a
-    /// contract with every artifact already on disk: field names, field order,
-    /// and the snake_case question-type tag. A turn is serialized through
-    /// `Session::turns` regardless of which module declares it, so this is
-    /// also what proves moving `TurnRecord` out of this module changed no
-    /// artifact.
+    const INSTANCE_JSON: &str = r#"{"question_id":"q1","question":"where do i live?","answer":"berlin","question_type":"knowledge_update","dataset_category":null,"conversation_id":"c1","sessions":[{"session_id":"session-1","turns":[{"session_id":1,"role":"user","content":"i moved to berlin","source_context":{"said_at":{"Civil":{"dt":{"year":2022,"month":11,"day":11,"hour":0,"minute":6,"second":0,"nanosecond":0},"precision":"Minute"}},"speaker":"Nate","document":{"id":"D1:1"}}}]}]}"#;
+
+    const SAID_AT: SourceTime = SourceTime::Civil {
+        dt: CivilDateTime {
+            year: 2022,
+            month: 11,
+            day: 11,
+            hour: 0,
+            minute: 6,
+            second: 0,
+            nanosecond: 0,
+        },
+        precision: TimePrecision::Minute,
+    };
+
+    /// Run artifacts carry source metadata alongside the utterance.
     #[test]
     fn eval_instance_json_is_field_for_field_stable() {
         let instance = EvalInstance {
@@ -109,39 +123,43 @@ mod serialized_shape_tests {
             dataset_category: None,
             conversation_id: Some("c1".to_owned()),
             sessions: vec![Session {
-                session_id: "session-0".to_owned(),
+                session_id: "session-1".to_owned(),
                 turns: vec![TurnRecord {
-                    speaker: None,
-                    session_id: 0,
+                    session_id: 1,
                     role: "user".to_owned(),
                     content: "i moved to berlin".to_owned(),
-                    occurred_at_unix_nanos: Some(1_700_000_000_000_000_000),
+                    source_context: Some(SourceContext {
+                        said_at: Some(SAID_AT),
+                        speaker: Some("Nate".to_owned()),
+                        document: Some(SourceDocument {
+                            id: Some("D1:1".to_owned()),
+                            title: None,
+                        }),
+                        ..SourceContext::default()
+                    }),
                 }],
             }]
             .into(),
         };
         let json = serde_json::to_string(&instance).expect("instance serializes");
-        assert_eq!(
-            json,
-            r#"{"question_id":"q1","question":"where do i live?","answer":"berlin","question_type":"knowledge_update","dataset_category":null,"conversation_id":"c1","sessions":[{"session_id":"session-0","turns":[{"role":"user","content":"i moved to berlin","occurred_at_unix_nanos":1700000000000000000}]}]}"#
-        );
+        assert_eq!(json, INSTANCE_JSON);
     }
 
-    /// The same bytes read back, so an artifact written by an earlier run
-    /// still loads.
     #[test]
     fn eval_instance_json_round_trips() {
-        let json = r#"{"question_id":"q1","question":"where do i live?","answer":"berlin","question_type":"knowledge_update","dataset_category":null,"conversation_id":"c1","sessions":[{"session_id":"session-0","turns":[{"role":"user","content":"i moved to berlin","occurred_at_unix_nanos":1700000000000000000}]}]}"#;
-        let instance: EvalInstance = serde_json::from_str(json).expect("instance deserializes");
+        let instance: EvalInstance =
+            serde_json::from_str(INSTANCE_JSON).expect("instance deserializes");
         assert_eq!(instance.question_type, QuestionType::KnowledgeUpdate);
         let turn = &instance.sessions[0].turns[0];
         assert_eq!(turn.role, "user");
-        assert_eq!(turn.occurred_at_unix_nanos, Some(1_700_000_000_000_000_000));
+        assert_eq!(turn.content, "i moved to berlin");
+        assert_eq!(turn.source_turn_id(), Some("D1:1"));
+        assert_eq!(turn.source_context.as_ref().unwrap().said_at, Some(SAID_AT));
     }
 
     #[test]
     fn cloning_an_instance_shares_session_and_turn_allocations() {
-        let original: EvalInstance = serde_json::from_str(r#"{"question_id":"q","question":"Q","answer":"A","question_type":"single_hop","dataset_category":null,"conversation_id":"c","sessions":[{"session_id":"s","turns":[{"role":"user","content":"retained history","occurred_at_unix_nanos":null}]}]}"#).unwrap();
+        let original: EvalInstance = serde_json::from_str(r#"{"question_id":"q","question":"Q","answer":"A","question_type":"single_hop","dataset_category":null,"conversation_id":"c","sessions":[{"session_id":"s","turns":[{"role":"user","content":"retained history"}]}]}"#).unwrap();
         let cloned = original.clone();
         assert!(std::sync::Arc::ptr_eq(&original.sessions, &cloned.sessions));
         assert_eq!(

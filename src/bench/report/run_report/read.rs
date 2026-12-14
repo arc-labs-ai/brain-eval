@@ -4,7 +4,8 @@
 use serde::{Deserialize, Serialize};
 
 use brain_db_sdk::wire::types::{
-    ExchangeMember, MatchedStatement, MemoryResult, RecallTrace, RetrieverNameWire,
+    ExchangeMember, MatchedStatement, MemoryResult, PromotedEventTime, RecallTrace,
+    RetrieverNameWire, SourceTime,
 };
 
 use crate::bench::core::outcome::QuestionResult;
@@ -81,6 +82,12 @@ pub struct RetrievedMemory {
     pub memory_id: String,
     /// Memory text.
     pub text: String,
+    /// Source time at the precision supplied by the source.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub said_at: Option<SourceTime>,
+    /// Resolved time of the assertion that promoted the hit.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub event_time: Option<PromotedEventTime>,
     /// Statement evidence surfaced by this recall, including its subjects.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub matched_statements: Vec<MatchedStatement>,
@@ -111,8 +118,12 @@ pub struct RetrievedExchangeMember {
     pub memory_id: String,
     /// Projected UTF-8 text.
     pub text: String,
-    /// Event time if recorded for the turn.
-    pub occurred_at_unix_nanos: Option<u64>,
+    /// Source time at the precision supplied by the source.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub said_at: Option<SourceTime>,
+    /// Resolved time of the assertion that promoted this turn.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub event_time: Option<PromotedEventTime>,
     /// Server write time.
     pub created_at_unix_nanos: u64,
     /// Source speaker when known.
@@ -126,7 +137,8 @@ impl From<&ExchangeMember> for RetrievedExchangeMember {
         Self {
             memory_id: member.memory_id.to_string(),
             text: member.text.clone(),
-            occurred_at_unix_nanos: member.occurred_at_unix_nanos,
+            said_at: member.said_at,
+            event_time: member.event_time.clone(),
             created_at_unix_nanos: member.created_at_unix_nanos,
             speaker: member.speaker.clone(),
             matched: member.matched,
@@ -141,6 +153,8 @@ impl RetrievedMemory {
         Self {
             memory_id: m.memory_id.to_string(),
             text: m.text.clone(),
+            said_at: m.said_at,
+            event_time: m.event_time.clone(),
             matched_statements: m.matched_statements.clone(),
             exchange: m
                 .exchange
@@ -173,6 +187,8 @@ fn retriever_name(r: RetrieverNameWire) -> &'static str {
 
 #[cfg(test)]
 mod tests {
+    use brain_db_sdk::wire::types::{Modality, Polarity};
+
     use super::{PlanTrace, QuestionRecord, RetrievedMemory};
     use crate::bench::report::run_report::{
         GraphEntityView, GraphRelationView, GraphStatementView, MemoryGraph,
@@ -198,6 +214,8 @@ mod tests {
                 subject: "Alice Johnson".to_owned(),
                 predicate: "employedBy".to_owned(),
                 object: "Acme Corporation".to_owned(),
+                polarity: Polarity::Affirmed,
+                modality: Modality::Actual,
             }],
         };
         let record = QuestionRecord {
@@ -233,6 +251,8 @@ mod tests {
                 exchange: Vec::new(),
                 memory_id: "42".to_owned(),
                 text: "Alice works at Acme".to_owned(),
+                said_at: None,
+                event_time: None,
                 similarity_score: 0.8,
                 fused_score: 0.7,
                 rerank_score: Some(0.6),
@@ -266,22 +286,57 @@ mod tests {
     #[test]
     fn recall_exchange_and_retrievers_survive_wire_projection_and_json() {
         use brain_db_sdk::wire::types::{
-            ExchangeMember, MemoryKindWire, MemoryResult, RetrieverNameWire,
+            AssertionId, Bound, ExchangeMember, MemoryKindWire, MemoryResult, PromotedEventTime,
+            RetrieverNameWire, SourceTime, Span, TimeAnchor, TimeInterval, TimePoint,
+            TimePrecision,
         };
 
+        let said_at = SourceTime::Instant {
+            nanos: 1_749_721_200_000_000_000,
+            precision: TimePrecision::Minute,
+            zone: Some(0),
+        };
+        let event_time = PromotedEventTime {
+            assertion_id: AssertionId {
+                memory_id: 42,
+                generation: 2,
+                ordinal: 1,
+            },
+            interval: TimeInterval {
+                start: Bound::Closed(TimePoint::Instant(1_749_694_200_000_000_000)),
+                end: Bound::Closed(TimePoint::Instant(1_749_694_260_000_000_000)),
+            },
+            precision: TimePrecision::Minute,
+            approximate: false,
+            quote_span: Span { start: 7, end: 19 },
+            anchor: TimeAnchor::Absolute,
+            quote: Some("at 02:10 UTC".into()),
+        };
         let wire = MemoryResult {
             speaker: None,
             matched_statements: Vec::new(),
-            exchange: vec![ExchangeMember {
-                memory_id: 42,
-                text: "retained memory".into(),
-                occurred_at_unix_nanos: None,
-                created_at_unix_nanos: 0,
-                speaker: None,
-                matched: true,
-            }],
+            exchange: vec![
+                ExchangeMember {
+                    memory_id: 42,
+                    text: "Deploy at 02:10 UTC".into(),
+                    said_at: Some(said_at),
+                    event_time: Some(event_time.clone()),
+                    created_at_unix_nanos: 1,
+                    speaker: None,
+                    matched: true,
+                },
+                ExchangeMember {
+                    memory_id: 43,
+                    text: "Undated turn".into(),
+                    said_at: None,
+                    event_time: None,
+                    created_at_unix_nanos: 2,
+                    speaker: None,
+                    matched: false,
+                },
+            ],
             memory_id: 42,
-            text: "retained memory".into(),
+            text: "Deploy at 02:10 UTC".into(),
             similarity_score: 0.5,
             confidence: 0.75,
             salience: 0.5,
@@ -302,7 +357,8 @@ mod tests {
             lsn: 0,
             flags: 0,
             consolidated_at_unix_nanos: None,
-            occurred_at_unix_nanos: None,
+            said_at: Some(said_at),
+            event_time: Some(event_time.clone()),
             edges_out_count: 0,
             edges_in_count: 0,
             graph: None,
@@ -316,8 +372,17 @@ mod tests {
         assert_eq!(json["memory_id"], "42");
         assert_eq!(json["exchange"][0]["memory_id"], "42");
         assert_eq!(json["exchange"][0]["matched"], true);
+        assert!(json["exchange"][1].get("said_at").is_none());
+        assert!(json["exchange"][1].get("event_time").is_none());
         assert!(json["rerank_score"].is_null());
         let restored: RetrievedMemory = serde_json::from_value(json).unwrap();
         assert_eq!(restored.contributing_retrievers, ["semantic", "statement"]);
+        assert_eq!(restored.said_at, Some(said_at));
+        assert_eq!(restored.event_time.as_ref(), Some(&event_time));
+        assert_eq!(restored.exchange[0].said_at, Some(said_at));
+        assert_eq!(restored.exchange[0].event_time.as_ref(), Some(&event_time));
+        assert_eq!(restored.exchange[1].created_at_unix_nanos, 2);
+        assert_eq!(restored.exchange[1].said_at, None);
+        assert_eq!(restored.exchange[1].event_time, None);
     }
 }

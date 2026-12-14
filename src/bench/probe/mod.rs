@@ -32,7 +32,7 @@
 use std::net::SocketAddr;
 use std::time::Duration;
 
-use brain_db_sdk::wire::types::{RecallTrace, StageKind, StageOutcome, WaitMode};
+use brain_db_sdk::wire::types::{MemoryResult, RecallTrace, StageKind, StageOutcome, WaitMode};
 use brain_db_sdk::CallOptions;
 use brain_db_sdk::RecallBuilder;
 
@@ -144,11 +144,10 @@ async fn probe_write(harness: &BrainEvalHarness) -> Result<bool, ProbeError> {
     let outcome = harness
         .ingest_with_wait(
             &[TurnRecord {
-                speaker: None,
                 session_id: 0,
                 role: "user".to_string(),
                 content: WRITE_TEXT.to_string(),
-                occurred_at_unix_nanos: None,
+                source_context: None,
             }],
             WaitMode::Ack,
         )
@@ -375,6 +374,9 @@ async fn probe_read(harness: &BrainEvalHarness) -> Result<bool, ProbeError> {
         .last()
         .ok_or_else(|| brain_db_sdk::BrainError::Protocol("RECALL returned no frames".into()))?;
     render_recall_trace(final_frame.trace.as_deref());
+    for memory in frames.iter().flat_map(|frame| &frame.memories) {
+        render_memory_times(memory);
+    }
     let memory_count = frames.iter().map(|frame| frame.memories.len()).sum();
     let shape = final_frame.shape;
     let found = frames
@@ -403,6 +405,23 @@ async fn probe_read(harness: &BrainEvalHarness) -> Result<bool, ProbeError> {
 
     println!();
     Ok(found)
+}
+
+fn render_memory_times(memory: &MemoryResult) {
+    #[derive(serde::Serialize)]
+    struct Times<'a> {
+        said_at: Option<brain_db_sdk::wire::types::SourceTime>,
+        event_time: &'a Option<brain_db_sdk::wire::types::PromotedEventTime>,
+    }
+
+    let times = Times {
+        said_at: memory.said_at,
+        event_time: &memory.event_time,
+    };
+    match serde_json::to_string(&times) {
+        Ok(times) => println!("  memory_id = {}  {times}", memory.memory_id),
+        Err(error) => println!("  memory_id = {}  time display: {error}", memory.memory_id),
+    }
 }
 
 fn render_recall_trace(trace: Option<&RecallTrace>) {
@@ -591,7 +610,7 @@ mod stage_completion_tests {
 #[cfg(test)]
 mod tests {
     use brain_db_sdk::wire::types::{
-        AnswerShapeWire, EnrichedEntity, EnrichedRelation, EnrichedStatement,
+        AnswerShapeWire, EnrichedEntity, EnrichedRelation, EnrichedStatement, Modality, Polarity,
     };
 
     use super::*;
@@ -617,6 +636,8 @@ mod tests {
                 from_name: from.map(str::to_owned),
                 predicate: "employedBy".to_owned(),
                 to_name: to.map(str::to_owned),
+                polarity: Polarity::Affirmed,
+                modality: Modality::Actual,
             }],
         })
     }

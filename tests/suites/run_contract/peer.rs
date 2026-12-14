@@ -14,9 +14,10 @@ use brain_db_sdk::wire::types::{
     ErrorCategoryWire, ErrorCodeWire, ErrorResponse, EventType, LaggedEvent, LifecycleEvent,
     LifecycleFailureCause, LifecycleObligation, LifecycleStage, LifecycleState,
     LlmCredentialVerifyResponse, MemoryKindWire, MemoryResult, RecallRequest, RecallResponseFrame,
-    SchemaGetRequest, SpaceCreateResponse, SpaceStatusFailure, SpaceStatusResponse, StageKind,
-    SubscribeRequest, SubscriptionCursor, SubscriptionEvent, SubscriptionJournalEvent,
-    UnsubscribeRequest, UnsubscribeResponse, VerifyOutcome, WaitMode,
+    SchemaGetRequest, SchemaRederivationState, SchemaRederivationStatus, SpaceCreateResponse,
+    SpaceStatusFailure, SpaceStatusResponse, StageKind, SubscribeRequest, SubscriptionCursor,
+    SubscriptionEvent, SubscriptionJournalEvent, UnsubscribeRequest, UnsubscribeResponse,
+    VerifyOutcome, WaitMode,
 };
 use brain_db_sdk::wire::{Frame, Opcode};
 use brain_db_sdk::{Receipt, RequestEnvelope, ResponseEnvelope, ServerRequestId};
@@ -685,6 +686,16 @@ fn serve(
                     failed_writes: u64::from(failure.is_some()),
                     first_failure: failure.clone(),
                     latest_failure: failure,
+                    schema_rederivation: SchemaRederivationStatus {
+                        schema_generation_id: [1; 32],
+                        state: SchemaRederivationState::Idle,
+                        scan_complete: true,
+                        examined: 0,
+                        replaced: 0,
+                        skipped: 0,
+                        pending: 0,
+                        failed: 0,
+                    },
                 };
                 settled_through_lsn = Some(response.settled_through_lsn);
                 (Opcode::SpaceStatusResp, FLAG_EOS, to_cbor_bytes(&response))
@@ -866,7 +877,8 @@ fn q1_oracle_reply(empty: &[u8]) -> Vec<u8> {
         exchange: vec![brain_db_sdk::wire::types::ExchangeMember {
             memory_id: 1,
             text: Q1_ORACLE_MEMORY.to_owned(),
-            occurred_at_unix_nanos: None,
+            said_at: None,
+            event_time: None,
             created_at_unix_nanos: 1,
             speaker: None,
             matched: true,
@@ -890,7 +902,8 @@ fn q1_oracle_reply(empty: &[u8]) -> Vec<u8> {
         lsn: 1,
         flags: 0,
         consolidated_at_unix_nanos: None,
-        occurred_at_unix_nanos: None,
+        said_at: None,
+        event_time: None,
         edges_out_count: 0,
         edges_in_count: 0,
         graph: None,

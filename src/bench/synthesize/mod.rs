@@ -17,7 +17,9 @@
 
 pub mod prompt;
 
-use brain_db_sdk::wire::types::MemoryResult;
+use std::fmt::Write as _;
+
+use brain_db_sdk::wire::types::{CivilDateTime, MemoryResult, SourceTime, TimePrecision};
 
 use crate::bench::core::instance::QuestionType;
 use crate::client::harness::RecallOutcome;
@@ -74,6 +76,114 @@ fn numbered_block(results: &[MemoryResult], cap: usize) -> String {
         out.push_str(&format!("{}. {}", i + 1, m.text));
     }
     out
+}
+
+const NANOS_PER_SECOND: i128 = 1_000_000_000;
+const SECONDS_PER_DAY: i128 = 86_400;
+const NANOS_PER_DAY: i128 = NANOS_PER_SECOND * SECONDS_PER_DAY;
+
+fn write_statement_date(out: &mut String, event_at: u64) -> std::fmt::Result {
+    let [year, month, day] = civil_date(i128::from(event_at) / NANOS_PER_DAY);
+    write!(out, "[{year:04}-{month:02}-{day:02}] ")
+}
+
+fn write_source_time(out: &mut String, said_at: SourceTime) -> std::fmt::Result {
+    let (date, clock, precision, offset) = match said_at {
+        SourceTime::Civil { dt, precision } => {
+            let CivilDateTime {
+                year,
+                month,
+                day,
+                hour,
+                minute,
+                second,
+                nanosecond,
+            } = dt;
+            (
+                [i128::from(year), i128::from(month), i128::from(day)],
+                [
+                    i128::from(hour),
+                    i128::from(minute),
+                    i128::from(second),
+                    i128::from(nanosecond),
+                ],
+                precision,
+                None,
+            )
+        }
+        SourceTime::Instant {
+            nanos,
+            precision,
+            zone,
+        } => {
+            let offset = zone.unwrap_or(0);
+            let local_seconds = nanos.div_euclid(NANOS_PER_SECOND) + i128::from(offset);
+            let clock = local_seconds.rem_euclid(SECONDS_PER_DAY);
+            (
+                civil_date(local_seconds.div_euclid(SECONDS_PER_DAY)),
+                [
+                    clock / 3600,
+                    clock / 60 % 60,
+                    clock % 60,
+                    nanos.rem_euclid(NANOS_PER_SECOND),
+                ],
+                precision,
+                Some(offset),
+            )
+        }
+    };
+    let [year, month, day] = date;
+    let [hour, minute, second, nanosecond] = clock;
+    if (0..=9999).contains(&year) {
+        write!(out, "{year:04}")?;
+    } else {
+        write!(out, "{year:+07}")?;
+    }
+    match precision {
+        TimePrecision::Year => {}
+        TimePrecision::Season | TimePrecision::Month => write!(out, "-{month:02}")?,
+        _ => write!(out, "-{month:02}-{day:02}")?,
+    }
+    match precision {
+        TimePrecision::PartOfDay | TimePrecision::Hour => write!(out, "T{hour:02}")?,
+        TimePrecision::Minute => write!(out, "T{hour:02}:{minute:02}")?,
+        TimePrecision::Second => write!(out, "T{hour:02}:{minute:02}:{second:02}")?,
+        TimePrecision::Nanos => write!(out, "T{hour:02}:{minute:02}:{second:02}.{nanosecond:09}")?,
+        _ => {}
+    }
+    match offset {
+        None => {}
+        Some(0) => out.push('Z'),
+        Some(offset) => {
+            let sign = if offset < 0 { '-' } else { '+' };
+            let seconds = offset.unsigned_abs();
+            write!(out, "{sign}{:02}:{:02}", seconds / 3600, seconds / 60 % 60)?;
+            if seconds % 60 != 0 {
+                write!(out, ":{:02}", seconds % 60)?;
+            }
+        }
+    }
+    match precision {
+        TimePrecision::Season => out.push_str(" (season precision)"),
+        TimePrecision::Week => out.push_str(" (week precision)"),
+        TimePrecision::PartOfDay => out.push_str(" (part-of-day precision)"),
+        _ => {}
+    }
+    Ok(())
+}
+
+fn civil_date(unix_days: i128) -> [i128; 3] {
+    let shifted = unix_days + 719_468;
+    let era = shifted.div_euclid(146_097);
+    let day_of_era = shifted.rem_euclid(146_097);
+    let year_of_era =
+        (day_of_era - day_of_era / 1460 + day_of_era / 36_524 - day_of_era / 146_096) / 365;
+    let day_of_year = day_of_era - (365 * year_of_era + year_of_era / 4 - year_of_era / 100);
+    let month_from_march = (5 * day_of_year + 2) / 153;
+    let month = (month_from_march + 2) % 12 + 1;
+    let day = day_of_year - (153 * month_from_march + 2) / 5 + 1;
+    let year = year_of_era + era * 400 + i128::from(month <= 2);
+    [year, month, day]
 }
 
 /// LLM answer synthesizer for the episodic path. Compiled only under
@@ -204,7 +314,8 @@ mod tests {
             exchange: vec![brain_db_sdk::wire::types::ExchangeMember {
                 memory_id: 1,
                 text: text.into(),
-                occurred_at_unix_nanos: None,
+                said_at: None,
+                event_time: None,
                 created_at_unix_nanos: 0,
                 speaker: None,
                 matched: true,
@@ -228,7 +339,8 @@ mod tests {
             lsn: 0,
             flags: 0,
             consolidated_at_unix_nanos: None,
-            occurred_at_unix_nanos: None,
+            said_at: None,
+            event_time: None,
             edges_out_count: 0,
             edges_in_count: 0,
             graph: None,

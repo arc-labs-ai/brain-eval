@@ -67,9 +67,12 @@
 //!   {
 //!     "sample_id": "sample-0",
 //!     "conversation": {
+//!       "speaker_a": "Alice",
+//!       "speaker_b": "Bob",
+//!       "session_1_date_time": "1:56 pm on 8 May, 2023",
 //!       "session_1": [
-//!         {"speaker": "Alice", "text": "Hi Bob.", "date_time": "..."},
-//!         {"speaker": "Bob",   "text": "Hey."}
+//!         {"speaker": "Alice", "text": "Hi Bob.", "dia_id": "D1:1"},
+//!         {"speaker": "Bob",   "text": "Hey.", "dia_id": "D1:2"}
 //!       ],
 //!       "session_2": [ ... ]
 //!     },
@@ -97,7 +100,7 @@ mod sessions;
 mod wire;
 
 pub use dates::parse_locomo_datetime;
-pub use sessions::turn_content;
+pub use sessions::build_sessions;
 
 use wire::LocomoSample;
 

@@ -82,22 +82,18 @@
 //! the day sequence is sorted in all 500 rows, so the release ordered
 //! sessions by calendar day and left the clock time inside a day alone.
 //!
-//! Order is load-bearing because it is *ingest* order. On the server a memory
-//! row carries ingest time (`created_at_unix_ms`) and client event time
-//! (`occurred_at_unix_nanos`) as two separate fields; the space-timeline index
-//! is keyed on `created_at`, and the temporal-edge worker walks that index to
-//! choose each new memory's predecessor for its `FollowedBy` narrative edge.
-//! So the sequence we push sessions in is the narrative chain the server
-//! builds, whatever per-turn event times we also send. `chronological_sessions`
-//! therefore sorts on `haystack_dates` before ingest, and
-//! `sessions_are_ordered_by_date_not_by_array_position` pins it.
+//! Ingest order determines the server's `FollowedBy` narrative chain. Each
+//! turn also carries its session's civil `said_at` in source context. A
+//! timestamp with a clock has minute precision and a bare date has day
+//! precision. The release supplies no timezone.
 //!
 //! The sort is **stable**, and it only runs when the file hands us a complete,
 //! fully parseable chronology (`haystack_dates` the same length as
 //! `haystack_sessions`, every entry parsing). Sixty adjacent pairs in
 //! `longmemeval_s.json` carry identical timestamps; stability keeps those in
-//! release order rather than at the mercy of a sort's pivot choice. A row
-//! without usable dates is ingested in its source order, undisturbed.
+//! release order. If a session has day precision, sessions on that day keep
+//! their release order. A row without usable dates is ingested in source order
+//! with absent `said_at`.
 //!
 //! ## File layout
 //!
@@ -161,12 +157,11 @@ use crate::bench::core::instance::EvalInstance;
 use crate::bench::report::shape::DatasetBundle;
 use crate::bench::score::metrics::SignalMetric;
 
-mod dates;
 mod sessions;
 mod types;
 mod wire;
 
-pub use dates::parse_longmemeval_date;
+pub use wire::parse_longmemeval_date;
 
 use wire::LmeRow;
 

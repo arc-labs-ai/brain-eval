@@ -7,7 +7,10 @@ use std::process::{Command, Output, Stdio};
 use std::thread;
 use std::time::{Duration, Instant};
 
-use brain_db_sdk::wire::{types::WaitMode, Opcode};
+use brain_db_sdk::wire::{
+    types::{SourceContext, WaitMode},
+    Opcode,
+};
 use brain_eval::bench::core::outcome::QuestionResult;
 use brain_eval::bench::report::run_report::QuestionRecord;
 use brain_eval::bench::report::shape::ProtocolBlockReason;
@@ -768,11 +771,13 @@ async fn ingest_encodes_session_turns_in_input_order() {
         (10, "lemon", None),
     ];
     let turns = expected.map(|(session_id, content, speaker)| TurnRecord {
-        speaker: speaker.map(str::to_owned),
+        source_context: speaker.map(|speaker| SourceContext {
+            speaker: Some(speaker.into()),
+            ..SourceContext::default()
+        }),
         session_id,
         content: content.into(),
         role: "user".into(),
-        occurred_at_unix_nanos: None,
     });
     harness.ingest(&turns).await.expect("ingest fixture turns");
     harness.close().await.expect("close fixture space");
@@ -785,7 +790,10 @@ async fn ingest_encodes_session_turns_in_input_order() {
             (
                 request.session_id,
                 request.text.as_str(),
-                request.speaker.as_deref(),
+                request
+                    .source_context
+                    .as_ref()
+                    .and_then(|context| context.speaker.as_deref()),
             )
         })
         .collect();
@@ -831,11 +839,10 @@ async fn assert_ingest_lifecycle(scenario: Scenario, failed: bool, subscriptions
     assert!(!harness.create_space().await.unwrap());
     let ingest = harness
         .ingest(&[TurnRecord {
-            speaker: None,
             session_id: 0,
             role: "user".into(),
             content: "The fixture sends a durable acknowledgement first.".into(),
-            occurred_at_unix_nanos: None,
+            source_context: None,
         }])
         .await
         .unwrap();
@@ -2008,11 +2015,10 @@ async fn runner_waits_for_space_settlement_before_first_question() {
     harness.create_space().await.expect("create deadline space");
     let ingest = harness
         .ingest(&[TurnRecord {
-            speaker: None,
             session_id: 0,
             role: "user".into(),
             content: Q1_ORACLE_CUE.into(),
-            occurred_at_unix_nanos: None,
+            source_context: None,
         }])
         .await
         .expect("accept deadline fixture write");

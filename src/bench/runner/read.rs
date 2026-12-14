@@ -536,6 +536,8 @@ mod question_run_tests {
                 exchange: Vec::new(),
                 memory_id: "42".into(),
                 text: "evidence".into(),
+                said_at: None,
+                event_time: None,
                 similarity_score: 0.5,
                 fused_score: 0.25,
                 rerank_score: None,

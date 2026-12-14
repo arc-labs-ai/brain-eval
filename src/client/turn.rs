@@ -9,6 +9,7 @@
 //! A turn carries the session number used by ENCODE. Dataset grouping and
 //! question membership belong to [`crate::bench`].
 
+use brain_db_sdk::wire::types::SourceContext;
 use serde::{Deserialize, Serialize};
 
 /// One turn — a single utterance with role + content.
@@ -19,19 +20,11 @@ pub struct TurnRecord {
     pub session_id: u64,
     /// `"user"` or `"assistant"`.
     pub role: String,
-    /// Author supplied by the dataset, when known.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub speaker: Option<String>,
     /// The utterance text.
     pub content: String,
-    /// The real-world event time of this turn, in unix nanoseconds, when
-    /// the dataset carries an absolute timestamp (e.g. LoCoMo's per-session
-    /// / per-turn date). Passed to the server as structured `occurred_at` so
-    /// the temporal extractor anchors relative dates ("yesterday") to the
-    /// message date rather than the ingest time. `None` when the dataset
-    /// provides no absolute date.
-    #[serde(default)]
-    pub occurred_at_unix_nanos: Option<u64>,
+    /// Source metadata carried separately from the utterance.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source_context: Option<SourceContext>,
 }
 
 fn session_is_unset(session_id: &u64) -> bool {
@@ -39,6 +32,17 @@ fn session_is_unset(session_id: &u64) -> bool {
 }
 
 impl TurnRecord {
+    /// When a dataset identifies individual turns, the source document ID is the turn ID.
+    #[must_use]
+    pub fn source_turn_id(&self) -> Option<&str> {
+        self.source_context
+            .as_ref()?
+            .document
+            .as_ref()?
+            .id
+            .as_deref()
+    }
+
     /// Whether the harness issues an ENCODE for this turn.
     #[must_use]
     pub fn is_encode_eligible(&self) -> bool {

@@ -3,7 +3,7 @@
 
 use serde::{Deserialize, Serialize};
 
-use brain_db_sdk::wire::types::GraphEnrichment;
+use brain_db_sdk::wire::types::{GraphEnrichment, Modality, Polarity};
 
 /// The extracted typed-graph for one memory, flattened to display strings.
 ///
@@ -55,6 +55,8 @@ impl MemoryGraph {
                     subject: r.from_name.clone().unwrap_or_default(),
                     predicate: r.predicate.clone(),
                     object: r.to_name.clone().unwrap_or_default(),
+                    polarity: r.polarity,
+                    modality: r.modality,
                 })
                 .collect(),
         }
@@ -89,7 +91,7 @@ pub struct GraphStatementView {
     pub confidence: f32,
 }
 
-/// A typed relation flattened to its two endpoint names + connecting predicate.
+/// A typed relation with its endpoint names, predicate and qualifiers.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct GraphRelationView {
     /// Source endpoint display name.
@@ -98,6 +100,10 @@ pub struct GraphRelationView {
     pub predicate: String,
     /// Target endpoint display name.
     pub object: String,
+    /// Whether the relation is affirmed or denied.
+    pub polarity: Polarity,
+    /// The relation's modality.
+    pub modality: Modality,
 }
 
 /// The extracted graph for one stored memory, keyed by its id — the write-side
@@ -146,6 +152,8 @@ mod tests {
                 from_name: Some("Alice".into()),
                 predicate: "employedBy".into(),
                 to_name: None,
+                polarity: Polarity::Denied,
+                modality: Modality::Scheduled,
             }],
         };
         let projected = MemoryGraph::from_wire(&graph);
@@ -160,6 +168,8 @@ mod tests {
         assert_eq!(json["relations"][0]["subject"], "Alice");
         assert_eq!(json["relations"][0]["predicate"], "employedBy");
         assert_eq!(json["relations"][0]["object"], "");
+        assert_eq!(json["relations"][0]["polarity"], "denied");
+        assert_eq!(json["relations"][0]["modality"], "scheduled");
         let restored: MemoryGraph = serde_json::from_value(json).unwrap();
         assert!(!restored.is_empty());
         assert_eq!(restored.entities.len(), 2);

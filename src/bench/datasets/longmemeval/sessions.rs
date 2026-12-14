@@ -1,64 +1,75 @@
 //! Haystack session ordering: `haystack_dates` decides ingest order, and
 //! positional session ids are assigned after the sort.
 
+use brain_db_sdk::wire::SourceContext;
+
 use crate::bench::core::instance::Session;
 use crate::client::turn::TurnRecord;
 
-use super::dates::parse_longmemeval_date;
-use super::wire::LmeTurn;
+use super::wire::{LmeTurn, SessionTimestamp};
 
 /// Pair each haystack session with its `haystack_dates` entry, put the pairs
 /// in chronological order, and assign positional ids so `session-0` is the
-/// earliest session rather than whichever one the release happened to list
-/// first.
+/// earliest session.
 ///
-/// Reordering only happens when the row hands us a chronology we can trust
-/// end to end: `haystack_dates` the same length as `haystack_sessions`, and
-/// every entry parsing. A row that fails either test is ingested in its
-/// source order with no event times — better to lose the anchoring than to
-/// invent an order from a partial list. In `longmemeval_s.json` all 500 rows
-/// pass: the two arrays always agree in length and all 23,867 timestamps
-/// parse.
-///
-/// The sort is stable, which matters for the 60 adjacent pairs in the file
-/// that share a timestamp exactly.
+/// A complete set of valid dates orders sessions by civil day. Sessions on
+/// the same day are ordered by clock when every session that day has a clock.
+/// Ties, partial chronologies, and undated rows retain their source order.
 pub fn chronological_sessions(sessions: Vec<Vec<LmeTurn>>, dates: &[String]) -> Vec<Session> {
-    let stamps: Option<Vec<u64>> = if dates.len() == sessions.len() {
-        dates.iter().map(|d| parse_longmemeval_date(d)).collect()
+    let dates = if dates.len() == sessions.len() {
+        dates
     } else {
-        None
+        &[]
     };
-
-    let mut paired: Vec<(Option<u64>, Vec<LmeTurn>)> = match stamps {
-        Some(stamps) => stamps.into_iter().map(Some).zip(sessions).collect(),
-        // All keys `None`, so the stable sort below is a no-op and source
-        // order survives.
-        None => sessions.into_iter().map(|turns| (None, turns)).collect(),
-    };
-    paired.sort_by_key(|(when, _)| *when);
+    let mut paired: Vec<_> = sessions
+        .into_iter()
+        .enumerate()
+        .map(|(index, turns)| {
+            let when = dates
+                .get(index)
+                .and_then(|date| SessionTimestamp::parse(date));
+            (when, turns)
+        })
+        .collect();
+    let all_dated = paired.iter().all(|(when, _)| when.is_some());
+    if all_dated {
+        paired.sort_by_key(|(when, _)| when.map(SessionTimestamp::date));
+        for day in paired.chunk_by_mut(|(left, _), (right, _)| {
+            left.map(SessionTimestamp::date) == right.map(SessionTimestamp::date)
+        }) {
+            if day
+                .iter()
+                .all(|(when, _)| when.and_then(SessionTimestamp::clock).is_some())
+            {
+                day.sort_by_key(|(when, _)| when.and_then(SessionTimestamp::clock));
+            }
+        }
+    }
 
     paired
         .into_iter()
         .enumerate()
-        .map(|(index, (when, turns))| Session {
-            session_id: format!("session-{index}"),
-            turns: turns
-                .into_iter()
-                .map(|turn| {
-                    let (role, content) = turn.into_parts();
-                    TurnRecord {
-                        speaker: Some(role.clone()),
-                        session_id: index as u64 + 1,
-                        role,
-                        content,
-                        // The session's date, as a structured event time, so the
-                        // server anchors a relative reference in the utterance
-                        // ("last Tuesday") to when the session happened rather
-                        // than to when the benchmark ingested it.
-                        occurred_at_unix_nanos: when,
-                    }
-                })
-                .collect(),
+        .map(|(index, (when, turns))| {
+            let said_at = when.filter(|_| all_dated).map(SessionTimestamp::said_at);
+            Session {
+                session_id: format!("session-{index}"),
+                turns: turns
+                    .into_iter()
+                    .map(|turn| {
+                        let (role, content) = turn.into_parts();
+                        TurnRecord {
+                            source_context: Some(SourceContext {
+                                said_at,
+                                speaker: Some(role.clone()),
+                                ..SourceContext::default()
+                            }),
+                            session_id: index as u64 + 1,
+                            role,
+                            content,
+                        }
+                    })
+                    .collect(),
+            }
         })
         .collect()
 }
@@ -180,46 +191,45 @@ mod tests {
         );
     }
 
-    /// Equal timestamps keep their release order — the sort is stable. Sixty
-    /// adjacent pairs in `longmemeval_s.json` are exact ties, and a report
-    /// should not move depending on how a sort breaks them.
+    /// Same-day sessions keep their release order when clocks tie or are incomplete.
     #[test]
-    fn equal_timestamps_keep_release_order() {
-        let inst = instance_of(
-            r#"{
-                "question_id": "lme-tie",
-                "question_type": "multi-session",
-                "question": "q",
-                "answer": "a",
-                "haystack_dates": [
-                    "2023/05/20 (Sat) 02:21",
-                    "2023/05/20 (Sat) 02:21",
-                    "2023/05/20 (Sat) 02:21"
-                ],
-                "haystack_sessions": [
-                    [{"role": "user", "content": "first"}],
-                    [{"role": "user", "content": "second"}],
-                    [{"role": "user", "content": "third"}]
-                ]
-            }"#,
-        );
-        let order: Vec<&str> = inst
-            .sessions
-            .iter()
-            .map(|session| session.turns[0].content.as_str())
-            .collect();
-        assert_eq!(order, vec!["first", "second", "third"]);
+    fn same_day_ties_and_partial_clocks_keep_release_order() {
+        for dates in [
+            r#"["2023/05/20 (Sat) 02:21", "2023/05/20 (Sat) 02:21", "2023/05/20 (Sat) 02:21"]"#,
+            r#"["2023/05/20 (Sat) 02:21", "2023/05/20", "2023/05/20 (Sat) 01:21"]"#,
+        ] {
+            let inst = instance_of(&format!(
+                r#"{{
+                    "question_id": "lme-tie",
+                    "question_type": "multi-session",
+                    "question": "q",
+                    "answer": "a",
+                    "haystack_dates": {dates},
+                    "haystack_sessions": [
+                        [{{"role": "user", "content": "first"}}],
+                        [{{"role": "user", "content": "second"}}],
+                        [{{"role": "user", "content": "third"}}]
+                    ]
+                }}"#,
+            ));
+            let order: Vec<&str> = inst
+                .sessions
+                .iter()
+                .map(|session| session.turns[0].content.as_str())
+                .collect();
+            assert_eq!(order, ["first", "second", "third"], "dates={dates}");
+        }
     }
 
     /// A row whose dates are missing, short, or unparseable is ingested in
-    /// source order with no event times. Inventing an order from a partial
-    /// list would be worse than losing the anchoring.
+    /// source order with absent said-at.
     #[test]
     fn a_row_without_usable_dates_keeps_source_order() {
         for dates in [
             r#"[]"#,
             r#"["2023/05/25 (Thu) 03:27"]"#,
             r#"["not a date", "2023/05/20 (Sat) 02:21"]"#,
+            r#"["2023/05/25 (Thu) 24:00", "2023/05/20 (Sat) 02:21"]"#,
         ] {
             let inst = instance_of(&format!(
                 r#"{{
@@ -248,7 +258,7 @@ mod tests {
                 .sessions
                 .iter()
                 .flat_map(|session| &session.turns)
-                .all(|turn| turn.occurred_at_unix_nanos.is_none()));
+                .all(|turn| turn.source_context.as_ref().unwrap().said_at.is_none()));
         }
     }
 }

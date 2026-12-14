@@ -17,14 +17,15 @@
 //! 2. Every documented `question_type` tag maps to the right
 //!    [`QuestionType`] variant, and an `_abs` id outranks the tag.
 //! 3. Sessions are ingested in `haystack_dates` order, with turns intact.
-//! 4. Each turn carries its session's date as a structured event time.
+//! 4. Each turn carries its session's date as structured source time.
 //! 5. A row with no dates keeps its source order.
 
 use std::path::PathBuf;
 
+use brain_db_sdk::wire::types::{CivilDateTime, SourceTime, TimePrecision};
 use brain_eval::bench::core::benchmark::Benchmark;
 use brain_eval::bench::core::instance::{EvalInstance, QuestionType};
-use brain_eval::bench::datasets::longmemeval::{parse_longmemeval_date, LongMemEvalS};
+use brain_eval::bench::datasets::longmemeval::LongMemEvalS;
 
 /// Stage the smoke fixture under a temp `BRAIN_EVAL_DATASETS_DIR`-shaped
 /// directory and return the path. Each test gets its own temp dir.
@@ -196,36 +197,60 @@ fn a_knowledge_update_ingests_the_old_value_first() {
     );
 }
 
-/// Each turn carries its session's date as `occurred_at_unix_nanos`, so the
-/// server anchors a relative reference in the utterance ("last Monday") to
-/// when the session happened rather than to when the benchmark ingested it.
+/// Each turn carries its session's civil minute as the anchor for relative
+/// references in the utterance.
 #[test]
 fn turns_carry_their_session_date_as_an_event_time() {
     let dir = stage_smoke_fixture();
     let instances = LongMemEvalS.load(dir.path()).expect("parse");
     let single = instance(&instances, "smoke-001");
 
-    let expected = parse_longmemeval_date("2023/05/20 (Sat) 02:21").expect("fixture date parses");
-    assert_eq!(expected, 1_684_549_260_000_000_000);
+    let expected = SourceTime::Civil {
+        dt: CivilDateTime {
+            year: 2023,
+            month: 5,
+            day: 20,
+            hour: 2,
+            minute: 21,
+            second: 0,
+            nanosecond: 0,
+        },
+        precision: TimePrecision::Minute,
+    };
     for turn in &single.sessions[0].turns {
-        assert_eq!(turn.occurred_at_unix_nanos, Some(expected));
+        assert_eq!(
+            turn.source_context
+                .as_ref()
+                .and_then(|context| context.said_at),
+            Some(expected)
+        );
     }
 
-    // Ordered sessions carry ascending event times.
     let scrambled = instance(&instances, "smoke-006");
-    let stamps: Vec<Option<u64>> = scrambled
+    let stamps: Vec<_> = scrambled
         .sessions
         .iter()
-        .map(|s| s.turns[0].occurred_at_unix_nanos)
+        .map(|session| {
+            let Some(SourceTime::Civil {
+                dt,
+                precision: TimePrecision::Minute,
+            }) = session.turns[0]
+                .source_context
+                .as_ref()
+                .and_then(|context| context.said_at)
+            else {
+                panic!("each session must have a civil minute")
+            };
+            (dt.year, dt.month, dt.day, dt.hour, dt.minute)
+        })
         .collect();
-    assert!(stamps.iter().all(Option::is_some), "every session is dated");
     assert!(
         stamps.windows(2).all(|w| w[0] < w[1]),
-        "event times must ascend with ingest order: {stamps:?}",
+        "source times must ascend with ingest order: {stamps:?}",
     );
 }
 
-/// A row shipping no `haystack_dates` keeps its source order and gets no event
+/// A row shipping no `haystack_dates` keeps its source order and gets no source
 /// times. Inventing an order from a missing chronology would be worse than
 /// losing the anchoring.
 #[test]
@@ -238,11 +263,11 @@ fn an_undated_row_keeps_its_source_order() {
         session_order(&undated),
         vec!["undated first", "undated second"]
     );
-    assert!(undated
-        .sessions
-        .iter()
-        .flat_map(|s| &s.turns)
-        .all(|t| t.occurred_at_unix_nanos.is_none()));
+    assert!(undated.sessions.iter().flat_map(|s| &s.turns).all(|t| t
+        .source_context
+        .as_ref()
+        .and_then(|context| context.said_at)
+        .is_none()));
 }
 
 // ---------------------------------------------------------------------------

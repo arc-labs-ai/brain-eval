@@ -4,11 +4,14 @@
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
+use brain_db_sdk::wire::types::{SourceAttachment, SourceContext, SourceDocument, SourceTime};
 use serde::Deserialize;
 
 use crate::bench::core::instance::{EvalInstance, QuestionType, Session};
+use crate::client::turn::TurnRecord;
 
 use super::category::{map_category, ADVERSARIAL_REFUSAL};
+use super::dates::parse_locomo_datetime;
 use super::sessions::build_sessions;
 
 #[derive(Debug, Deserialize)]
@@ -29,19 +32,64 @@ pub struct LocomoSample {
 pub struct LocomoTurn {
     speaker: String,
     text: String,
-    // Per-turn timestamp when present; otherwise the session-level
-    // `session_<N>_date_time` is used. Stamped into the ingested text so
-    // temporal questions have an absolute date to retrieve.
-    #[serde(default)]
-    date_time: Option<String>,
-    #[serde(default)]
+    dia_id: Option<String>,
+    date_time: Option<LocomoTimestamp>,
     blip_caption: Option<String>,
+    locale: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(from = "String")]
+struct LocomoTimestamp(Option<SourceTime>);
+
+impl From<String> for LocomoTimestamp {
+    fn from(value: String) -> Self {
+        Self(parse_locomo_datetime(&value))
+    }
 }
 
 impl LocomoTurn {
-    /// Consume the speaker, text, optional timestamp and optional image caption.
-    pub fn into_parts(self) -> (String, String, Option<String>, Option<String>) {
-        (self.speaker, self.text, self.date_time, self.blip_caption)
+    pub fn speaker(&self) -> &str {
+        &self.speaker
+    }
+
+    pub fn into_record(
+        self,
+        session_id: u64,
+        session_date: Option<SourceTime>,
+        listener: Option<&str>,
+        session_locale: Option<&str>,
+    ) -> TurnRecord {
+        // An omitted turn clock inherits the session clock.
+        let said_at = match self.date_time {
+            Some(LocomoTimestamp(said_at)) => said_at,
+            None => session_date,
+        };
+        let document = self.dia_id.map(|id| SourceDocument {
+            id: Some(id),
+            title: None,
+        });
+        let attachments = self
+            .blip_caption
+            .map(|caption| SourceAttachment {
+                kind: "image".to_owned(),
+                caption: Some(caption),
+            })
+            .into_iter()
+            .collect();
+        TurnRecord {
+            session_id,
+            role: "user".to_owned(),
+            content: self.text,
+            source_context: Some(SourceContext {
+                said_at,
+                locale: self.locale.or_else(|| session_locale.map(str::to_owned)),
+                speaker: Some(self.speaker),
+                listener: listener.map(str::to_owned),
+                document,
+                attachments,
+            }),
+        }
     }
 }
 
@@ -258,79 +306,24 @@ mod tests {
     }
 
     #[test]
-    fn turn_content_is_date_stamped_and_attributed() {
-        let samples: Vec<LocomoSample> = serde_json::from_str(sample_text()).expect("parse");
-        let mut out = Vec::new();
-        for s in samples {
-            s.expand_into(&mut out).expect("expand");
-        }
-        // session_1 turn carries a per-turn date.
-        let first_turn = &out[0].sessions[0].turns[0];
-        assert_eq!(first_turn.role, "user");
-        assert_eq!(first_turn.content, "[2024-01-01] Alice: Hi Bob.");
-        // session_2 turn has no per-turn date → falls back to the
-        // session-level `session_2_date_time`.
-        let s2_turn = &out[0].sessions[1].turns[0];
-        assert!(s2_turn.content.starts_with("[2024-02-02] Alice:"));
-        assert!(s2_turn.content.contains("Did you finish the report?"));
-    }
-
-    #[test]
     fn speaker_metadata_is_not_a_session() {
-        // `speaker_a` / `speaker_b` scalars must not become sessions.
         let samples: Vec<LocomoSample> = serde_json::from_str(sample_text()).expect("parse");
         let mut out = Vec::new();
-        for s in samples {
-            s.expand_into(&mut out).expect("expand");
+        for sample in samples {
+            sample.expand_into(&mut out).expect("expand");
         }
         assert_eq!(out[0].sessions.len(), 2);
     }
 
     #[test]
-    fn locomo_turn_carries_structured_event_time() {
-        let samples: Vec<LocomoSample> = serde_json::from_str(sample_text()).expect("parse");
-        let mut out = Vec::new();
-        for s in samples {
-            s.expand_into(&mut out).expect("expand");
-        }
-        // session_1 turn has a per-turn `date_time` of "2024-01-01"; that ISO
-        // form isn't the "D Month, YYYY" LoCoMo shape, so it stays `None` —
-        // the field only populates for parseable LoCoMo dates.
-        let first_turn = &out[0].sessions[0].turns[0];
-        assert_eq!(first_turn.occurred_at_unix_nanos, None);
-    }
-
-    #[test]
-    fn locomo_turn_parses_prose_date() {
-        // A turn whose date is in LoCoMo's prose form populates the field.
-        let text = r#"[
-            {
-                "sample_id": "sample-1",
-                "conversation": {
-                    "session_1_date_time": "1:56 pm on 8 May, 2023",
-                    "session_1": [
-                        {"speaker": "Alice", "text": "Hi."}
-                    ]
-                },
-                "qa": [ {"question": "hi?", "answer": "hi", "category": 1} ]
-            }
-        ]"#;
-        let samples: Vec<LocomoSample> = serde_json::from_str(text).expect("parse");
-        let mut out = Vec::new();
-        for s in samples {
-            s.expand_into(&mut out).expect("expand");
-        }
-        let turn = &out[0].sessions[0].turns[0];
-        assert_eq!(turn.occurred_at_unix_nanos, Some(1_683_504_000_000_000_000));
-    }
-    #[test]
     fn turn_date_precedes_session_date_even_when_it_cannot_be_parsed() {
         let text = r#"{
             "sample_id": "date-precedence",
             "conversation": {
+                "locale": "en-CA",
                 "session_1_date_time": "1:56 pm on 8 May, 2023",
                 "session_1": [
-                    {"speaker": "Alice", "text": "own", "date_time": "1:56 pm on 9 May, 2023"},
+                    {"speaker": "Alice", "text": "own", "date_time": "2024-01-01", "locale": "fr-CA"},
                     {"speaker": "Bob", "text": "fallback"},
                     {"speaker": "Alice", "text": "invalid", "date_time": "not-a-date"}
                 ]
@@ -343,17 +336,144 @@ mod tests {
         let turns = &out[0].sessions[0].turns;
         assert_eq!(turns.len(), 3);
         assert!(turns.iter().all(|turn| turn.role == "user"));
-        assert_eq!(turns[0].content, "[1:56 pm on 9 May, 2023] Alice: own");
-        assert_eq!(turns[1].content, "[1:56 pm on 8 May, 2023] Bob: fallback");
-        assert_eq!(turns[2].content, "[not-a-date] Alice: invalid");
+        assert_eq!(turns[0].content, "own");
+        assert_eq!(turns[1].content, "fallback");
+        assert_eq!(turns[2].content, "invalid");
+        let contexts: Vec<_> = turns
+            .iter()
+            .map(|turn| turn.source_context.as_ref().unwrap())
+            .collect();
+        assert_eq!(contexts[0].said_at, parse_locomo_datetime("1 January 2024"));
+        assert_eq!(contexts[0].locale.as_deref(), Some("fr-CA"));
         assert_eq!(
-            turns[0].occurred_at_unix_nanos,
-            Some(1_683_590_400_000_000_000)
+            contexts[1].said_at,
+            parse_locomo_datetime("1:56 pm on 8 May, 2023")
+        );
+        assert_eq!(contexts[1].locale.as_deref(), Some("en-CA"));
+        assert!(contexts[2].said_at.is_none());
+        assert!(contexts[2].listener.is_none());
+    }
+
+    #[test]
+    fn locomo_source_context() {
+        use brain_db_sdk::wire::types::{
+            CivilDateTime, MemoryKindWire, MemoryResult, TimePrecision,
+        };
+
+        use crate::bench::synthesize::prompt::memory_block;
+
+        let utterance = "Wow Joanna, that must have been so exciting! It's incredible when you get those moments of joy. Anyway, I took my turtles to the beach in Tampa yesterday! They always bring me peace in the craziness of life.";
+        let caption = "a photo of a turtle in a sink with a reflection of its head";
+        let sample: LocomoSample = serde_json::from_value(serde_json::json!({
+            "sample_id": "conv-42",
+            "conversation": {
+                "speaker_a": "Joanna",
+                "speaker_b": "Nate",
+                "session_29_date_time": "12:06 am on 11 November, 2022",
+                "session_29": [{
+                    "speaker": "Nate",
+                    "text": utterance,
+                    "dia_id": "D29:6",
+                    "blip_caption": caption
+                }],
+                "session_30": [{
+                    "speaker": "Joanna",
+                    "text": utterance,
+                    "dia_id": "D30:1"
+                }]
+            },
+            "qa": [{"question": "q", "answer": "a", "category": 2}]
+        }))
+        .expect("parse LoCoMo sample");
+        let mut instances = Vec::new();
+        sample
+            .expand_into(&mut instances)
+            .expect("expand LoCoMo sample");
+
+        let dated = &instances[0].sessions[0].turns[0];
+        let undated = &instances[0].sessions[1].turns[0];
+        assert_eq!(dated.content, utterance);
+        assert_eq!(undated.content, utterance);
+        assert_eq!(dated.session_id, 29);
+        assert_eq!(dated.source_turn_id(), Some("D29:6"));
+        assert_eq!(undated.source_turn_id(), Some("D30:1"));
+
+        let context = dated.source_context.as_ref().expect("dated source context");
+        assert_eq!(context.speaker.as_deref(), Some("Nate"));
+        assert_eq!(context.listener.as_deref(), Some("Joanna"));
+        assert_eq!(context.locale, None);
+        assert_eq!(
+            context.attachments,
+            vec![SourceAttachment {
+                kind: "image".to_owned(),
+                caption: Some(caption.to_owned()),
+            }]
         );
         assert_eq!(
-            turns[1].occurred_at_unix_nanos,
-            Some(1_683_504_000_000_000_000)
+            context.said_at,
+            Some(SourceTime::Civil {
+                dt: CivilDateTime {
+                    year: 2022,
+                    month: 11,
+                    day: 11,
+                    hour: 0,
+                    minute: 6,
+                    second: 0,
+                    nanosecond: 0,
+                },
+                precision: TimePrecision::Minute,
+            })
         );
-        assert_eq!(turns[2].occurred_at_unix_nanos, None);
+
+        let undated_context = undated
+            .source_context
+            .as_ref()
+            .expect("undated source context");
+        assert!(undated_context.said_at.is_none());
+        assert!(undated_context.attachments.is_empty());
+        assert_eq!(undated_context.listener.as_deref(), Some("Nate"));
+
+        let hit = MemoryResult {
+            speaker: context.speaker.clone(),
+            memory_id: 1,
+            text: dated.content.clone(),
+            matched_statements: Vec::new(),
+            exchange: Vec::new(),
+            similarity_score: 0.0,
+            confidence: 0.0,
+            salience: 0.0,
+            kind: MemoryKindWire::Episodic,
+            space_id: [0; 16],
+            session_id: dated.session_id,
+            created_at_unix_nanos: 0,
+            last_accessed_at_unix_nanos: 0,
+            edges: None,
+            contributing_retrievers: Vec::new(),
+            fused_score: 0.0,
+            rerank_score: None,
+            salience_initial: 0.0,
+            access_count: 0,
+            lsn: 0,
+            flags: 0,
+            consolidated_at_unix_nanos: None,
+            said_at: context.said_at,
+            event_time: None,
+            edges_out_count: 0,
+            edges_in_count: 0,
+            graph: None,
+        };
+        let undated_hit = MemoryResult {
+            speaker: undated_context.speaker.clone(),
+            memory_id: 2,
+            text: undated.content.clone(),
+            session_id: undated.session_id,
+            said_at: undated_context.said_at,
+            ..hit.clone()
+        };
+        let rendered = memory_block(&[hit, undated_hit], 2);
+        assert_eq!(
+            rendered,
+            format!("1. Nate\n   [2022-11-11T00:06] [matched] Nate: {utterance}\n2. Joanna\n   [matched] Joanna: {utterance}\n")
+        );
     }
 }

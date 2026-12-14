@@ -249,11 +249,10 @@ fn client_config(token: &str) -> ClientConfig {
 /// An ENCODE with a fresh request id (every call writes a real row).
 fn encode_req(text: &str) -> EncodeRequest {
     EncodeRequest {
-        speaker: None,
         text: text.to_string(),
         session_id: 0,
         txn_id: None,
-        occurred_at_unix_nanos: None,
+        source_context: None,
         act_as: None,
         wait: brain_db_sdk::wire::types::WaitMode::Ack,
         allow_duplicates: false,

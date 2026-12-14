@@ -138,11 +138,10 @@ impl LexicalStressBenchmark {
             turns: CASES
                 .iter()
                 .map(|(_, memory, _, _, _)| TurnRecord {
-                    speaker: None,
                     session_id: 0,
                     role: "user".to_owned(),
                     content: (*memory).to_owned(),
-                    occurred_at_unix_nanos: None,
+                    source_context: None,
                 })
                 .collect(),
         }

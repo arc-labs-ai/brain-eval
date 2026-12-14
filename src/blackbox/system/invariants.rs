@@ -93,7 +93,6 @@ async fn run_idempotency(server: &ServerHandle) -> Result<ScenarioOutcome, Harne
 
     // Disable content deduplication so only the idempotency key can replay a write.
     let request = EncodeRequest {
-        speaker: None,
         allow_duplicates: true,
         ..encode_req(&text)
     };
@@ -110,7 +109,6 @@ async fn run_idempotency(server: &ServerHandle) -> Result<ScenarioOutcome, Harne
     // Same idempotency_key + different params → Conflict.
     let other = format!("Idempotent memory {suffix} BETA-different-params");
     let changed = EncodeRequest {
-        speaker: None,
         text: other,
         ..request
     };
@@ -382,11 +380,10 @@ async fn run_slot_version(server: &ServerHandle) -> Result<ScenarioOutcome, Harn
 /// Build an ACK write for the invariant probes.
 fn encode_req(text: &str) -> EncodeRequest {
     EncodeRequest {
-        speaker: None,
         text: text.to_string(),
         session_id: 0,
         txn_id: None,
-        occurred_at_unix_nanos: None,
+        source_context: None,
         act_as: None,
         wait: brain_db_sdk::wire::types::WaitMode::Ack,
         allow_duplicates: false,

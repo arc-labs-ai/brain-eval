@@ -234,11 +234,10 @@ mod tests {
 
     fn turn(role: &str, content: &str) -> TurnRecord {
         TurnRecord {
-            speaker: None,
             session_id: 0,
             role: role.to_owned(),
             content: content.to_owned(),
-            occurred_at_unix_nanos: None,
+            source_context: None,
         }
     }
 

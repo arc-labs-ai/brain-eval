@@ -16,12 +16,8 @@
 //!
 //! - The row count a run reports is whatever the conversion produced, which
 //!   may not be 500. Read it off the run, not off this comment.
-//! - The shape carries no timestamps, so every turn is ingested with
-//!   `occurred_at_unix_nanos: None` and the server anchors relative dates to
-//!   ingest time. If the conversion is ever extended to carry per-session
-//!   dates, pass them through the way
-//!   [`crate::bench::datasets::longmemeval`] does — single-hop retrieval
-//!   does not need them, but anything temporal would.
+//! - The conversion supplies no timestamps. DMR turns have no source
+//!   context, and relative dates have no said-at anchor.
 //!
 //! ## File layout
 //!
@@ -155,11 +151,10 @@ impl DmrRow {
                         .turns
                         .into_iter()
                         .map(|t| TurnRecord {
-                            speaker: None,
                             session_id: index as u64 + 1,
                             role: t.role,
                             content: t.content,
-                            occurred_at_unix_nanos: None,
+                            source_context: None,
                         })
                         .collect(),
                 })

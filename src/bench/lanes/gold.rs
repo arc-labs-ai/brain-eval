@@ -6,7 +6,7 @@ use std::path::Path;
 use serde::Deserialize;
 
 use super::evidence::{parse_evidence_refs, DiaId};
-use crate::bench::datasets::locomo::turn_content;
+use crate::bench::datasets::locomo::build_sessions;
 
 /// One LoCoMo conversation with the identifiers retrieval ground truth needs:
 /// every turn keyed by its `dia_id`, rendered as the text it is ingested as,
@@ -15,8 +15,7 @@ use crate::bench::datasets::locomo::turn_content;
 pub struct LanesConversation {
     /// The conversation's `sample_id`, e.g. `conv-26`.
     pub sample_id: String,
-    /// Turn text by reference, rendered through
-    /// [`crate::bench::datasets::locomo::turn_content`].
+    /// The exact ingested utterance for each turn reference.
     pub turns: BTreeMap<DiaId, String>,
     /// Every question in the conversation, in file order.
     pub questions: Vec<GoldQuestion>,
@@ -61,18 +60,6 @@ struct RawSample {
 }
 
 #[derive(Debug, Deserialize)]
-struct RawTurn {
-    speaker: String,
-    text: String,
-    #[serde(default)]
-    dia_id: Option<String>,
-    #[serde(default)]
-    date_time: Option<String>,
-    #[serde(default)]
-    blip_caption: Option<String>,
-}
-
-#[derive(Debug, Deserialize)]
 struct RawQuestion {
     question: String,
     #[serde(default)]
@@ -83,14 +70,6 @@ struct RawQuestion {
 
 fn default_sample_id() -> String {
     "sample-0".to_owned()
-}
-
-fn session_number(label: &str) -> Option<u32> {
-    let suffix = label.strip_prefix("session_")?;
-    if suffix.is_empty() || !suffix.bytes().all(|byte| byte.is_ascii_digit()) {
-        return None;
-    }
-    suffix.parse().ok()
 }
 
 /// Load every conversation in `locomo10.json`, carrying turn references and
@@ -107,42 +86,18 @@ pub fn load_conversations(path: &Path) -> Result<Vec<LanesConversation>, String>
         .into_iter()
         .map(|sample| {
             let sample_id = sample.sample_id;
-            let mut dates = BTreeMap::new();
-            let mut sessions = Vec::new();
-            for (label, value) in sample.conversation {
-                if let Some(session) = label.strip_suffix("_date_time").and_then(session_number) {
-                    let date = value.as_str().ok_or_else(|| {
-                        format!("sample `{sample_id}` session {session} date is not a string")
-                    })?;
-                    dates.insert(session, date.to_owned());
-                } else if let Some(session) = session_number(&label) {
-                    sessions.push((session, label, value));
-                }
-            }
-            sessions.sort_by_key(|(session, _, _)| *session);
+            let sessions = build_sessions(sample.conversation)
+                .map_err(|reason| format!("sample `{sample_id}`: {reason}"))?;
             let mut turns = BTreeMap::new();
-            for (session, label, value) in sessions {
-                let raw_turns: Vec<RawTurn> = serde_json::from_value(value).map_err(|error| {
-                    format!("sample `{sample_id}` session `{label}` is not a turn array: {error}")
-                })?;
-                for turn in raw_turns {
-                    let Some(dia_id) = turn.dia_id else { continue };
-                    let Some(dia_id) = parse_evidence_refs(&[dia_id]).into_iter().next() else {
-                        continue;
-                    };
-                    let when = turn
-                        .date_time
-                        .as_deref()
-                        .or(dates.get(&session).map(String::as_str));
-                    turns.insert(
-                        dia_id,
-                        turn_content(
-                            when,
-                            &turn.speaker,
-                            &turn.text,
-                            turn.blip_caption.as_deref(),
-                        ),
-                    );
+            for turn in sessions.into_iter().flat_map(|session| session.turns) {
+                let Some(source_id) = turn.source_turn_id() else {
+                    continue;
+                };
+                if let Some(dia_id) = parse_evidence_refs(&[source_id.to_owned()])
+                    .into_iter()
+                    .next()
+                {
+                    turns.insert(dia_id, turn.content);
                 }
             }
             let questions = sample
@@ -234,7 +189,7 @@ mod tests {
     const FIXTURE: &str = r#"[
       {"sample_id":"conv-26","conversation":{
         "session_1":[{"dia_id":"D1:1","speaker":"Alice","text":"hello"},{"dia_id":"D1:2","speaker":"Bob","text":"report"}],
-        "session_2_date_time":"day two","session_2":[{"dia_id":"D2:1","speaker":"Alice","text":"meeting"}]},
+        "session_2_date_time":"1:56 pm on 8 May, 2023","session_2":[{"dia_id":"D2:1","speaker":"Alice","text":"meeting","blip_caption":"conference table"}]},
         "qa":[{"question":"q1","category":1,"evidence":["D1:2"]},{"question":"q2","evidence":["D1:1 D2:1"]}]
       }
     ]"#;
@@ -274,13 +229,12 @@ mod tests {
     }
 
     #[test]
-    fn turn_text_carries_the_session_date_when_the_turn_has_none() {
+    fn gold_matches_the_utterance_without_source_metadata() {
         let text = &load(FIXTURE)[0].turns[&DiaId {
             session: 2,
             turn: 1,
         }];
-        assert!(text.starts_with('['));
-        assert!(text.contains("day two"));
+        assert_eq!(text, "meeting");
     }
 
     #[test]

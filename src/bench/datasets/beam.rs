@@ -19,28 +19,11 @@
 //!   harness has no grader for. Eight abilities at 40 apiece reach the
 //!   loader, and the drop is keyed on every gold field being empty, so a
 //!   release that gives those two abilities a gold recovers them.
-//! - **One `time_anchor` per session, not per turn, and every turn of a
-//!   session takes it.** The key is present on all 5,732 turns of the release
-//!   and carries a value on 90 — one per session, always that session's
-//!   opening turn, and a `user` turn in all 90 cases. Only non-blank `user`
-//!   turns are ingested, so the corpus is 2,866 turns, of which 90 carried an
-//!   event time and 2,776 carried none until `emit_questions` gained the fallback
-//!   to the session's own anchor that [`crate::bench::datasets::locomo`] has
-//!   to `session_<N>_date_time`. A turn's own anchor still wins, and an anchor
-//!   that does not parse leaves its turn undated rather than borrowing another
-//!   turn's date. `Month-DD-YYYY` with no clock time is the finest grain the
-//!   release carries, so one midnight-UTC instant per session discards nothing
-//!   the file has: a conversation's anchors are strictly increasing and never
-//!   less than 11 days apart — median 46.5, at most 105, over the release's 70
-//!   inter-session gaps — while order within a session is carried by ingest
-//!   order either way. The date is **not** prefixed into the turn text the way
-//!   LoCoMo prefixes `[date]`: 37.5% of the ingested turns already name an
-//!   explicit month, only 2.4% use relative date language, and BEAM's
-//!   `temporal_reasoning` golds cite dates stated in the prose rather than the
-//!   session's, so a prefix would add a second and more prominent date
-//!   competing with the one the question asks about. `BeamTurn` defaults the
-//!   field to `None`, so a release that drops it leaves every turn undated
-//!   silently rather than failing.
+//! - **One `time_anchor` per session.** The release supplies the opening
+//!   turn's date as `Month-DD-YYYY`. Turns without an anchor inherit the
+//!   session date. A malformed explicit anchor leaves its turn undated.
+//!   Valid dates are day-precision civil source times. The memory text
+//!   contains only the utterance.
 //! - **The `map_category` mapping is asserted by label name, and the evidence
 //!   the check wants is now in the file.** LoCoMo's multi-hop / single-hop
 //!   pairing read just as plausibly and was backwards; what settled it was
@@ -79,6 +62,7 @@
 
 use std::{collections::HashMap, path::Path, sync::Arc};
 
+use brain_db_sdk::wire::{SourceContext, SourceTime};
 use serde::Deserialize;
 
 use crate::bench::core::benchmark::{Benchmark, EvalError};
@@ -190,9 +174,8 @@ impl BeamRow {
     /// Expand one conversation into one [`EvalInstance`] per question, every
     /// instance sharing that conversation's sessions.
     ///
-    /// Every turn of a session carries that session's event time: its own
-    /// `time_anchor` when it has one, otherwise the first anchor the session
-    /// carries. An anchor that does not parse leaves its turn undated.
+    /// Each turn uses its own non-blank `time_anchor` or the first non-blank
+    /// session anchor. An anchor that does not parse leaves the turn undated.
     ///
     /// # Errors
     ///
@@ -208,11 +191,6 @@ impl BeamRow {
             .into_iter()
             .enumerate()
             .map(|(session_index, turns)| {
-                // BEAM dates a conversation at session granularity: one
-                // `time_anchor`, on the session's opening turn. Every turn of
-                // the session is an event of that session, so a turn without
-                // an anchor of its own takes the session's. A blank anchor
-                // counts as absent.
                 let session_anchor = turns
                     .iter()
                     .filter_map(|turn| turn.time_anchor.as_deref())
@@ -223,16 +201,19 @@ impl BeamRow {
                     turns: turns
                         .into_iter()
                         .map(|turn| TurnRecord {
-                            speaker: None,
                             session_id: session_index as u64 + 1,
                             role: turn.role,
                             content: turn.content,
-                            occurred_at_unix_nanos: turn
+                            source_context: turn
                                 .time_anchor
                                 .as_deref()
                                 .filter(|anchor| !anchor.trim().is_empty())
                                 .or(session_anchor.as_deref())
-                                .and_then(parse_beam_time_anchor),
+                                .and_then(parse_beam_time_anchor)
+                                .map(|said_at| SourceContext {
+                                    said_at: Some(said_at),
+                                    ..SourceContext::default()
+                                }),
                         })
                         .collect(),
                 }
@@ -282,9 +263,8 @@ fn map_category(category: &str) -> QuestionType {
     }
 }
 
-/// BEAM anchors contain an English month token and decimal day/year.
-/// Shared parsing owns month names, Gregorian validity and timestamp range.
-fn parse_beam_time_anchor(anchor: &str) -> Option<u64> {
+/// BEAM anchors contain an English month token and decimal day and year.
+fn parse_beam_time_anchor(anchor: &str) -> Option<SourceTime> {
     let mut parts = anchor.split('-');
     let month = parts.next()?.trim();
     let day = parts.next()?.trim();
@@ -307,6 +287,7 @@ fn parse_beam_time_anchor(anchor: &str) -> Option<u64> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use brain_db_sdk::wire::{CivilDateTime, TimePrecision};
     use std::collections::BTreeMap;
     use std::collections::HashSet;
 
@@ -426,29 +407,40 @@ mod tests {
                 .count(),
             20
         );
+        assert!(instances[0].sessions[0].turns[0].source_context.is_none());
         assert_eq!(
-            instances[0].sessions[0].turns[0].occurred_at_unix_nanos,
-            None
-        );
-        assert_eq!(
-            instances[0].sessions[0].turns[1].occurred_at_unix_nanos,
-            Some(1_710_460_800_000_000_000)
+            said_at(&instances[0].sessions[0].turns[1]),
+            Some(MARCH_15_2024)
         );
     }
 
-    const MARCH_15_2024: u64 = 1_710_460_800_000_000_000;
-    const APRIL_5_2024: u64 = 1_712_275_200_000_000_000;
-    const MAY_2_2024: u64 = 1_714_608_000_000_000_000;
+    const MARCH_15_2024: SourceTime = civil_day(2024, 3, 15);
+    const APRIL_5_2024: SourceTime = civil_day(2024, 4, 5);
+    const MAY_2_2024: SourceTime = civil_day(2024, 5, 2);
+
+    const fn civil_day(year: i32, month: u8, day: u8) -> SourceTime {
+        SourceTime::Civil {
+            dt: CivilDateTime {
+                year,
+                month,
+                day,
+                hour: 0,
+                minute: 0,
+                second: 0,
+                nanosecond: 0,
+            },
+            precision: TimePrecision::Day,
+        }
+    }
+
+    fn said_at(turn: &TurnRecord) -> Option<SourceTime> {
+        turn.source_context
+            .as_ref()
+            .and_then(|source| source.said_at)
+    }
 
     /// Every turn of a session carries that session's date, and a turn's own
     /// anchor wins over it.
-    ///
-    /// This is the release's shape: the `time_anchor` key is present on all
-    /// 5,732 turns and carries a value on 90, one per session at turn index 0.
-    /// Only non-blank `user` turns are ingested, so without the fallback 2,776
-    /// of the 2,866 turns the harness sends reach the server with no
-    /// `occurred_at` at all, and the date the file states for the session they
-    /// belong to is discarded.
     #[test]
     fn a_sessions_anchor_dates_every_turn_of_that_session() {
         let text = serde_json::json!({
@@ -471,21 +463,16 @@ mod tests {
         })
         .to_string();
         let instances = expand_all(&text).expect("a dated BEAM conversation loads");
-        let event_times = |session: &Session| {
-            session
-                .turns
-                .iter()
-                .map(|turn| turn.occurred_at_unix_nanos)
-                .collect::<Vec<_>>()
-        };
+        let source_times =
+            |session: &Session| session.turns.iter().map(said_at).collect::<Vec<_>>();
         assert_eq!(
-            event_times(&instances[0].sessions[0]),
+            source_times(&instances[0].sessions[0]),
             vec![Some(MARCH_15_2024); 3],
             "a turn with no `time_anchor` of its own must take its session's, \
              not reach the server undated"
         );
         assert_eq!(
-            event_times(&instances[0].sessions[1]),
+            source_times(&instances[0].sessions[1]),
             vec![Some(APRIL_5_2024), Some(APRIL_5_2024), Some(MAY_2_2024)],
             "a turn's own `time_anchor` must win over its session's"
         );
@@ -520,7 +507,7 @@ mod tests {
             instances[0].sessions[0]
                 .turns
                 .iter()
-                .all(|turn| turn.occurred_at_unix_nanos.is_none()),
+                .all(|turn| turn.source_context.is_none()),
             "a session whose only anchor does not parse must leave every turn \
              undated, not borrow a date from elsewhere"
         );
@@ -528,7 +515,7 @@ mod tests {
             instances[0].sessions[1]
                 .turns
                 .iter()
-                .map(|turn| turn.occurred_at_unix_nanos)
+                .map(said_at)
                 .collect::<Vec<_>>(),
             vec![Some(MARCH_15_2024); 3],
             "a blank `time_anchor` counts as absent: it must not become the \
@@ -558,7 +545,7 @@ mod tests {
                 instances[0].sessions[0]
                     .turns
                     .iter()
-                    .all(|turn| turn.occurred_at_unix_nanos.is_none()),
+                    .all(|turn| turn.source_context.is_none()),
                 "{anchor}"
             );
         }
@@ -567,8 +554,8 @@ mod tests {
     #[test]
     fn valid_leap_day_session_anchor_propagates() {
         for (anchor, expected) in [
-            ("February-29-2000", 951_782_400_000_000_000),
-            ("February-29-2024", 1_709_164_800_000_000_000),
+            ("February-29-2000", civil_day(2000, 2, 29)),
+            ("February-29-2024", civil_day(2024, 2, 29)),
         ] {
             let text = serde_json::json!({
                 "conversation_id": "leap-calendar",
@@ -580,13 +567,13 @@ mod tests {
                 "questions": [{"category": "temporal_reasoning", "question": "q", "ideal_response": "gold"}]
             }).to_string();
             let instances = expand_all(&text).expect("leap-day conversation loads");
-            let timestamps = instances[0].sessions[0]
+            let source_times = instances[0].sessions[0]
                 .turns
                 .iter()
-                .map(|turn| turn.occurred_at_unix_nanos)
+                .map(said_at)
                 .collect::<Vec<_>>();
             assert_eq!(
-                timestamps,
+                source_times,
                 vec![Some(expected), None, Some(expected)],
                 "{anchor}"
             );
@@ -906,8 +893,8 @@ mod tests {
             with_direct_dataset(&anchor_row(anchor).to_string(), |root| {
                 let instances = BeamBenchmark.load(root).unwrap();
                 let turns = &instances[0].sessions[0].turns;
-                assert_eq!(turns[0].occurred_at_unix_nanos, None, "{anchor}");
-                assert_eq!(turns[1].occurred_at_unix_nanos, None, "{anchor}");
+                assert!(turns[0].source_context.is_none(), "{anchor}");
+                assert!(turns[1].source_context.is_none(), "{anchor}");
             });
         }
     }
@@ -915,22 +902,19 @@ mod tests {
     #[test]
     fn supported_anchor_grammar_preserves_dates_and_inheritance() {
         for (anchor, expected) in [
-            ("May-8-2023", 1_683_504_000_000_000_000),
-            ("may-08-2023", 1_683_504_000_000_000_000),
-            ("MAY-008-02023", 1_683_504_000_000_000_000),
-            ("February-29-2024", 1_709_164_800_000_000_000),
-            ("Feb-29-2024", 1_709_164_800_000_000_000),
-            ("  fEb - 029 - 002024  ", 1_709_164_800_000_000_000),
-            (
-                "Sept-1-2024",
-                parse_locomo_datetime("1 September 2024").unwrap(),
-            ),
+            ("May-8-2023", civil_day(2023, 5, 8)),
+            ("may-08-2023", civil_day(2023, 5, 8)),
+            ("MAY-008-02023", civil_day(2023, 5, 8)),
+            ("February-29-2024", civil_day(2024, 2, 29)),
+            ("Feb-29-2024", civil_day(2024, 2, 29)),
+            ("  fEb - 029 - 002024  ", civil_day(2024, 2, 29)),
+            ("Sept-1-2024", civil_day(2024, 9, 1)),
         ] {
             with_direct_dataset(&anchor_row(anchor).to_string(), |root| {
                 let instances = BeamBenchmark.load(root).unwrap();
                 let turns = &instances[0].sessions[0].turns;
-                assert_eq!(turns[0].occurred_at_unix_nanos, Some(expected), "{anchor}");
-                assert_eq!(turns[1].occurred_at_unix_nanos, Some(expected), "{anchor}");
+                assert_eq!(said_at(&turns[0]), Some(expected), "{anchor}");
+                assert_eq!(said_at(&turns[1]), Some(expected), "{anchor}");
             });
         }
     }

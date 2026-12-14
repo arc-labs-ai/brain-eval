@@ -1,7 +1,7 @@
 //! Phase 1: writing one conversation's sessions, and the result a question
 //! carries when that write never happened.
 
-use tracing::warn;
+use tracing::{debug, warn};
 
 use super::provision::is_missing_llm_credential;
 use crate::bench::core::instance::EvalInstance;
@@ -55,6 +55,21 @@ pub async fn ingest_sessions(
     for session in inst.sessions.iter() {
         match harness.ingest_with_wait(&session.turns, wait).await {
             Ok(out) => {
+                let source_turns = session
+                    .turns
+                    .iter()
+                    .filter(|turn| turn.is_encode_eligible());
+                for (turn, write) in source_turns.zip(&out.memory_lifecycles) {
+                    if let Some(source_turn_id) = turn.source_turn_id() {
+                        debug!(
+                            session = %session.session_id,
+                            source_turn_id,
+                            memory_id = %format_args!("{:032x}", write.memory_id),
+                            write_lsn = write.lsn,
+                            "source turn acknowledged"
+                        );
+                    }
+                }
                 total_latency_ms = total_latency_ms.saturating_add(out.latency_ms);
                 attempted = attempted.saturating_add(out.attempted);
                 declared_stages =

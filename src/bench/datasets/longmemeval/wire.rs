@@ -1,6 +1,7 @@
 //! The `longmemeval_s.json` wire shapes, and the mapping of one row to
 //! an evaluation instance.
 
+use brain_db_sdk::wire::{CivilDateTime, SourceTime, TimePrecision};
 use serde::Deserialize;
 
 use crate::bench::core::instance::EvalInstance;
@@ -43,6 +44,105 @@ impl LmeTurn {
     /// Consume the raw turn's role and content.
     pub fn into_parts(self) -> (String, String) {
         (self.role, self.content)
+    }
+}
+
+#[derive(Clone, Copy)]
+pub struct SessionTimestamp {
+    year: i32,
+    month: u8,
+    day: u8,
+    clock: Option<(u8, u8)>,
+}
+
+impl SessionTimestamp {
+    pub fn parse(input: &str) -> Option<Self> {
+        let mut fields = input.split_whitespace();
+        let mut date = fields.next()?.split('/');
+        let year = date.next()?.parse().ok()?;
+        let mut month = date.next()?.parse().ok()?;
+        let mut day = date.next()?.parse().ok()?;
+        if date.next().is_some() || !(1..=31).contains(&day) {
+            return None;
+        }
+
+        // An in-range day past the end of its month rolls into the next month.
+        let month_days = days_in_month(year, month)?;
+        if day > month_days {
+            day -= month_days;
+            month += 1;
+        }
+
+        let mut clock_field = fields.next();
+        if clock_field.is_some_and(|field| field.starts_with('(') && field.ends_with(')')) {
+            clock_field = fields.next();
+        }
+        if fields.next().is_some() {
+            return None;
+        }
+        let clock = match clock_field {
+            Some(field) => {
+                let (hour, minute) = field.split_once(':')?;
+                let hour = hour.parse().ok()?;
+                let minute = minute.parse().ok()?;
+                if hour > 23 || minute > 59 {
+                    return None;
+                }
+                Some((hour, minute))
+            }
+            None => None,
+        };
+
+        Some(Self {
+            year,
+            month,
+            day,
+            clock,
+        })
+    }
+
+    pub fn date(self) -> (i32, u8, u8) {
+        (self.year, self.month, self.day)
+    }
+
+    pub fn clock(self) -> Option<(u8, u8)> {
+        self.clock
+    }
+
+    pub fn said_at(self) -> SourceTime {
+        let (hour, minute, precision) = match self.clock {
+            Some((hour, minute)) => (hour, minute, TimePrecision::Minute),
+            None => (0, 0, TimePrecision::Day),
+        };
+        SourceTime::Civil {
+            dt: CivilDateTime {
+                year: self.year,
+                month: self.month,
+                day: self.day,
+                hour,
+                minute,
+                second: 0,
+                nanosecond: 0,
+            },
+            precision,
+        }
+    }
+}
+
+/// Parse a session date with an optional parenthesized weekday and `HH:MM`.
+/// A clock is civil at minute precision. A date alone has day precision.
+#[must_use]
+pub fn parse_longmemeval_date(input: &str) -> Option<SourceTime> {
+    SessionTimestamp::parse(input).map(SessionTimestamp::said_at)
+}
+
+fn days_in_month(year: i32, month: u8) -> Option<u8> {
+    match month {
+        2 if year % 400 == 0 || (year % 4 == 0 && year % 100 != 0) => Some(29),
+        2 => Some(28),
+        4 | 6 | 9 | 11 => Some(30),
+        1 | 3 | 5 | 7 | 8 | 10 | 12 => Some(31),
+        _ => None,
     }
 }
 
@@ -170,19 +270,49 @@ mod tests {
         assert_eq!(rows.len(), 2);
     }
 
-    /// Each turn carries its session's date as a structured event time, so the
-    /// server anchors relative references to when the session happened.
+    /// All turns share their session's civil said-at at the recorded precision.
     #[test]
-    fn turns_carry_the_session_date_as_an_event_time() {
-        let inst = instance_of(sample_row());
-        for turn in &inst.sessions[0].turns {
-            assert_eq!(
-                turn.occurred_at_unix_nanos,
-                Some(1_684_549_260_000_000_000),
-                "every turn in a session shares that session's timestamp",
-            );
+    fn turns_carry_the_session_date_as_said_at() {
+        for (date, hour, minute, precision) in [
+            ("2023/05/20 (Sat) 02:21", 2, 21, TimePrecision::Minute),
+            ("2023/05/20 (Sat) 00:00", 0, 0, TimePrecision::Minute),
+            ("2023/05/20 02:21", 2, 21, TimePrecision::Minute),
+            ("2023/05/20", 0, 0, TimePrecision::Day),
+            ("2023/05/20 (Sat)", 0, 0, TimePrecision::Day),
+        ] {
+            let input = sample_row().replace("2023/05/20 (Sat) 02:21", date);
+            let inst = instance_of(&input);
+            let expected = Some(SourceTime::Civil {
+                dt: CivilDateTime {
+                    year: 2023,
+                    month: 5,
+                    day: 20,
+                    hour,
+                    minute,
+                    second: 0,
+                    nanosecond: 0,
+                },
+                precision,
+            });
+            assert_eq!(parse_longmemeval_date(date), expected);
+            for turn in &inst.sessions[0].turns {
+                let context = turn.source_context.as_ref().expect("turn context");
+                assert_eq!(context.said_at, expected);
+                assert_eq!(context.speaker.as_deref(), Some(turn.role.as_str()));
+                assert_eq!(turn.session_id, 1);
+            }
         }
     }
+
+    #[test]
+    fn an_in_range_day_rolls_into_the_next_month() {
+        let expected = parse_longmemeval_date("2023/03/02 (Thu) 12:34").expect("valid date");
+        assert_eq!(
+            parse_longmemeval_date("2023/02/30 (Thu) 12:34"),
+            Some(expected),
+        );
+    }
+
     #[test]
     fn turn_content_defaults_to_empty_but_role_remains_required() {
         let row = r#"{
@@ -202,7 +332,7 @@ mod tests {
         );
         assert!(turns
             .iter()
-            .all(|turn| turn.occurred_at_unix_nanos.is_none()));
+            .all(|turn| turn.source_context.as_ref().unwrap().said_at.is_none()));
         let missing_role = r#"{
             "question_id": "turn-defaults", "question": "q", "answer": "a",
             "haystack_sessions": [[{"content": "fact"}]]

@@ -28,10 +28,8 @@ impl BrainEvalHarness {
     /// [`IngestOutcome`] carries per-turn outcomes plus wall-clock
     /// latency for the entire ingest.
     ///
-    /// Deduplication is not a client knob: Brain's write router decides
-    /// whether a write merges into an existing near-duplicate. We still
-    /// count the server's `was_deduplicated` verdict for write-quality
-    /// reporting.
+    /// Identified source turns are distinct observations even when their
+    /// utterances match. Other turns use Brain's content deduplication.
     pub async fn ingest(&self, turns: &[TurnRecord]) -> Result<IngestOutcome, HarnessError> {
         self.ingest_with_wait(turns, WaitMode::Ack).await
     }
@@ -101,7 +99,7 @@ impl BrainEvalHarness {
             memory_lifecycles.push(lifecycle_from_response(
                 resp.memory_id,
                 resp.lsn,
-                &turn.content,
+                &request.text,
                 issued_at_unix_nanos,
                 returned_at_unix_nanos,
                 resp.pending_stages,
@@ -302,12 +300,11 @@ impl HarnessOptions {
 }
 
 fn encode_request(turn: &TurnRecord, identity: &HarnessIdentity, wait: WaitMode) -> EncodeRequest {
-    let mut builder = EncodeBuilder::new(turn.content.as_str()).session(turn.session_id);
-    if let Some(speaker) = &turn.speaker {
-        builder = builder.speaker(speaker);
-    }
-    if let Some(timestamp) = turn.occurred_at_unix_nanos {
-        builder = builder.occurred_at(timestamp);
+    let mut builder = EncodeBuilder::new(turn.content.as_str())
+        .session(turn.session_id)
+        .allow_duplicates(turn.source_turn_id().is_some());
+    if let Some(source_context) = &turn.source_context {
+        builder = builder.source_context(source_context.clone());
     }
     identity.delegate_encode(builder).wait(wait).build()
 }
@@ -393,19 +390,52 @@ fn log_ingest_progress(
 
 #[cfg(test)]
 mod observation_tests {
-    use brain_db_sdk::wire::types::{EncodeTraceArtifacts, EncodeTraceDedup};
+    use brain_db_sdk::wire::types::{
+        EncodeTraceArtifacts, EncodeTraceDedup, SourceContext, SourceDocument, SourceTime,
+        TimePrecision,
+    };
 
     use super::*;
     use crate::client::harness::{ConversationIdentity, ENV_STAGE_SUBSCRIBE};
 
     fn user_turn() -> TurnRecord {
         TurnRecord {
-            speaker: None,
             session_id: 0,
             role: "user".into(),
             content: "benchmark turn".into(),
-            occurred_at_unix_nanos: Some(42),
+            source_context: Some(SourceContext {
+                said_at: Some(SourceTime::Instant {
+                    nanos: 42,
+                    precision: TimePrecision::Nanos,
+                    zone: None,
+                }),
+                ..SourceContext::default()
+            }),
         }
+    }
+
+    #[test]
+    fn locomo_source_context_allows_equal_utterances_with_distinct_turn_ids() {
+        let identity = HarnessIdentity::Direct([0; 16]);
+        let requests = ["D29:6", "D29:7"].map(|id| {
+            let turn = TurnRecord {
+                source_context: Some(SourceContext {
+                    document: Some(SourceDocument {
+                        id: Some(id.into()),
+                        title: None,
+                    }),
+                    ..SourceContext::default()
+                }),
+                ..user_turn()
+            };
+            let request = encode_request(&turn, &identity, WaitMode::Ack);
+            assert!(request.allow_duplicates);
+            assert_eq!(request.text, turn.content);
+            assert_eq!(request.source_context, turn.source_context);
+            request
+        });
+        assert_eq!(requests[0].text, requests[1].text);
+        assert_ne!(requests[0].source_context, requests[1].source_context);
     }
 
     #[test]
@@ -435,10 +465,12 @@ mod observation_tests {
             let options =
                 identity.ingest_options(|| panic!("delegated ingest read legacy settings"));
             assert_eq!(options.captured_trace(Some(&trace)).is_some(), write_trace);
-            let encode = encode_request(&user_turn(), &identity, WaitMode::Ack);
+            let turn = user_turn();
+            let encode = encode_request(&turn, &identity, WaitMode::Ack);
             assert_eq!(encode.wait, WaitMode::Ack);
             assert!(serde_json::to_value(&encode).unwrap().get("wait").is_none());
-            assert_eq!(encode.occurred_at_unix_nanos, Some(42));
+            assert_eq!(encode.source_context, turn.source_context);
+            assert!(!encode.allow_duplicates);
             let act_as = encode.act_as.unwrap();
             assert_eq!(act_as.namespace, "eval");
             assert_eq!(act_as.space, "conversation");

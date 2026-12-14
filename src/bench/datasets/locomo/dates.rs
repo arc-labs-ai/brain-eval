@@ -1,59 +1,134 @@
-//! LoCoMo timestamp parsing and the civil-date arithmetic behind it.
+//! Decode LoCoMo source timestamps at their supplied precision.
 
-/// Parse a LoCoMo timestamp string into unix **nanoseconds** at midnight
-/// UTC of the date it names.
-///
-/// LoCoMo dates look like `"1:56 pm on 8 May, 2023"` — a clock time, the
-/// literal `" on "`, then a `"D Month, YYYY"` (or `"D Month YYYY"`) date.
-/// Some rows drop the clock time and carry only the date. We anchor to the
-/// **date** (midnight UTC); the clock time, when present, is ignored — the
-/// date is what the server's temporal extractor needs to resolve relative
-/// references in the utterance.
-///
-/// Returns `None` for anything that doesn't parse. Never panics.
-///
-/// # Examples
-///
-/// ```
-/// # use brain_eval::bench::datasets::locomo::parse_locomo_datetime;
-/// let nanos = parse_locomo_datetime("1:56 pm on 8 May, 2023").unwrap();
-/// assert_eq!(nanos, 1_683_504_000_000_000_000);
-/// ```
+use brain_db_sdk::wire::types::{CivilDateTime, SourceTime, TimePrecision};
+
+/// Read a date or a minute clock followed by ` on ` and a date.
+/// A known offset preserves both the instant and the supplied local offset.
+/// A clock without a known offset remains civil.
 #[must_use]
-pub fn parse_locomo_datetime(s: &str) -> Option<u64> {
-    // Take the date part: everything after the last " on " if present,
-    // otherwise the whole (trimmed) string.
-    let date_part = match s.rfind(" on ") {
-        Some(idx) => &s[idx + 4..],
-        None => s,
-    }
-    .trim();
-
-    // Expect "<day> <month>[,] <year>": split on whitespace, drop a trailing
-    // comma on the month token.
-    let mut it = date_part.split_whitespace();
-    let day: u32 = it.next()?.parse().ok()?;
-    let month_tok = it.next()?.trim_end_matches(',');
-    let month = month_from_name(month_tok)?;
-    let year: i64 = it.next()?.parse().ok()?;
-    // Reject trailing garbage ("8 May 2023 extra").
-    if it.next().is_some() {
-        return None;
-    }
-
+pub fn parse_locomo_datetime(s: &str) -> Option<SourceTime> {
+    let s = s.trim();
+    let (clock, date) = match s.split_once(" on ") {
+        Some((clock, date)) => (Some(clock), date),
+        None => (None, s),
+    };
+    let (year, month, day, date_zone) = parse_date(date)?;
     if !(1..=days_in_month(year, month)?).contains(&day) {
         return None;
     }
 
-    let days = days_from_civil(year, month, day);
-    let secs = days.checked_mul(86_400)?;
-    let nanos = secs.checked_mul(1_000_000_000)?;
-    let nanos = i64::try_from(nanos).ok()?;
-    u64::try_from(nanos).ok()
+    let (hour, minute, precision, offset) = if let Some(clock) = clock {
+        let mut fields = clock.split_whitespace();
+        let (hour, minute) = fields.next()?.split_once(':')?;
+        let hour: u8 = hour.parse().ok()?;
+        let minute: u8 = minute.parse().ok()?;
+        let meridiem = fields.next()?;
+        let clock_zone = fields.next();
+        if !(1..=12).contains(&hour)
+            || minute >= 60
+            || fields.next().is_some()
+            || (date_zone.is_some() && clock_zone.is_some())
+        {
+            return None;
+        }
+        let hour = match meridiem {
+            value if value.eq_ignore_ascii_case("am") => hour % 12,
+            value if value.eq_ignore_ascii_case("pm") => hour % 12 + 12,
+            _ => return None,
+        };
+        let offset = match clock_zone.or(date_zone) {
+            Some(zone) => parse_offset(zone)?,
+            None => None,
+        };
+        (hour, minute, TimePrecision::Minute, offset)
+    } else {
+        if date_zone.is_some() {
+            return None;
+        }
+        (0, 0, TimePrecision::Day, None)
+    };
+
+    if let Some(zone) = offset {
+        let local_seconds = days_from_civil(year, month, day) * 86_400
+            + i64::from(hour) * 3_600
+            + i64::from(minute) * 60;
+        return Some(SourceTime::Instant {
+            nanos: i128::from(local_seconds - i64::from(zone)) * 1_000_000_000,
+            precision,
+            zone: Some(zone),
+        });
+    }
+    Some(SourceTime::Civil {
+        dt: CivilDateTime {
+            year,
+            month,
+            day,
+            hour,
+            minute,
+            second: 0,
+            nanosecond: 0,
+        },
+        precision,
+    })
+}
+
+fn parse_date(date: &str) -> Option<(i32, u8, u8, Option<&str>)> {
+    let mut fields = date.split_whitespace();
+    let first = fields.next()?;
+    if let Some(month) = fields.next() {
+        let day = first.parse().ok()?;
+        let month = month_from_name(month.trim_end_matches(','))?;
+        let year = fields.next()?.parse().ok()?;
+        let zone = fields.next();
+        return fields.next().is_none().then_some((year, month, day, zone));
+    }
+
+    let (year_month, day) = first.rsplit_once('-')?;
+    let (year, month) = year_month.rsplit_once('-')?;
+    Some((
+        year.parse().ok()?,
+        month.parse().ok()?,
+        day.parse().ok()?,
+        None,
+    ))
+}
+
+/// Named zones and the unknown-offset marker preserve a civil clock.
+fn parse_offset(zone: &str) -> Option<Option<i32>> {
+    if zone == "Z" || zone == "UTC" {
+        return Some(Some(0));
+    }
+    if zone == "-00:00" {
+        return Some(None);
+    }
+    let sign = match zone.as_bytes().first()? {
+        b'+' => 1,
+        b'-' => -1,
+        _ if zone
+            .bytes()
+            .all(|byte| byte.is_ascii_alphabetic() || b"/_".contains(&byte)) =>
+        {
+            return Some(None);
+        }
+        _ => return None,
+    };
+    let (hours, minutes) = zone.get(1..)?.split_once(':')?;
+    if hours.len() != 2
+        || minutes.len() != 2
+        || !hours
+            .bytes()
+            .chain(minutes.bytes())
+            .all(|byte| byte.is_ascii_digit())
+    {
+        return None;
+    }
+    let hours: i32 = hours.parse().ok()?;
+    let minutes: i32 = minutes.parse().ok()?;
+    (hours < 24 && minutes < 60).then_some(Some(sign * (hours * 3_600 + minutes * 60)))
 }
 
 /// Number of days in a Gregorian month for the given year.
-fn days_in_month(year: i64, month: u32) -> Option<u32> {
+fn days_in_month(year: i32, month: u8) -> Option<u8> {
     match month {
         2 => Some(if year % 400 == 0 || (year % 4 == 0 && year % 100 != 0) {
             29
@@ -68,7 +143,7 @@ fn days_in_month(year: i64, month: u32) -> Option<u32> {
 
 /// Month number (1..=12) from a full or 3-letter English month name,
 /// case-insensitive. `None` for anything else.
-fn month_from_name(name: &str) -> Option<u32> {
+fn month_from_name(name: &str) -> Option<u8> {
     let n = name.to_ascii_lowercase();
     let m = match n.as_str() {
         "january" | "jan" => 1,
@@ -91,13 +166,13 @@ fn month_from_name(name: &str) -> Option<u32> {
 /// Days since the unix epoch (1970-01-01) for a proleptic-Gregorian date,
 /// via Howard Hinnant's `days_from_civil` algorithm. Requires a valid date;
 /// returns a negative count for dates before the epoch.
-fn days_from_civil(year: i64, month: u32, day: u32) -> i128 {
-    let year = i128::from(year);
+fn days_from_civil(year: i32, month: u8, day: u8) -> i64 {
+    let year = i64::from(year);
     let y = if month <= 2 { year - 1 } else { year };
     let era = if y >= 0 { y } else { y - 399 } / 400;
     let yoe = y - era * 400; // [0, 399]
-    let m = i128::from(month);
-    let d = i128::from(day);
+    let m = i64::from(month);
+    let d = i64::from(day);
     let doy = (153 * (if m > 2 { m - 3 } else { m + 9 }) + 2) / 5 + d - 1; // [0, 365]
     let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy; // [0, 146096]
     era * 146_097 + doe - 719_468
@@ -107,25 +182,68 @@ fn days_from_civil(year: i64, month: u32, day: u32) -> i128 {
 mod tests {
     use super::*;
 
-    #[test]
-    fn parses_datetime_with_clock_time() {
-        // 2023-05-08 00:00:00 UTC = 1_683_504_000 s.
-        let nanos = parse_locomo_datetime("1:56 pm on 8 May, 2023").expect("parse");
-        assert_eq!(nanos, 1_683_504_000_000_000_000);
+    fn civil(
+        year: i32,
+        month: u8,
+        day: u8,
+        hour: u8,
+        minute: u8,
+        precision: TimePrecision,
+    ) -> SourceTime {
+        SourceTime::Civil {
+            dt: CivilDateTime {
+                year,
+                month,
+                day,
+                hour,
+                minute,
+                second: 0,
+                nanosecond: 0,
+            },
+            precision,
+        }
     }
 
     #[test]
-    fn parses_bare_date_without_time() {
-        // No clock time / no " on " prefix — the date alone must parse to the
-        // same midnight-UTC instant as the timestamped form.
-        let nanos = parse_locomo_datetime("8 May, 2023").expect("parse");
-        assert_eq!(nanos, 1_683_504_000_000_000_000);
+    fn locomo_source_context_clock_precision_and_offset() {
+        assert_eq!(
+            parse_locomo_datetime("12:06 am on 11 November, 2022"),
+            Some(civil(2022, 11, 11, 0, 6, TimePrecision::Minute))
+        );
+        assert_eq!(
+            parse_locomo_datetime("12:06 pm on 11 November, 2022"),
+            Some(civil(2022, 11, 11, 12, 6, TimePrecision::Minute))
+        );
+        assert_eq!(
+            parse_locomo_datetime("1:56 pm on 8 May, 2023"),
+            Some(civil(2023, 5, 8, 13, 56, TimePrecision::Minute))
+        );
+        assert_eq!(
+            parse_locomo_datetime("12:06 am +05:30 on 11 November, 2022"),
+            Some(SourceTime::Instant {
+                nanos: 1_668_105_360_000_000_000,
+                precision: TimePrecision::Minute,
+                zone: Some(19_800),
+            })
+        );
+        assert_eq!(
+            parse_locomo_datetime("12:06 am on 11 November, 2022 -00:00"),
+            Some(civil(2022, 11, 11, 0, 6, TimePrecision::Minute))
+        );
+        assert_eq!(
+            parse_locomo_datetime("12:06 am EST on 11 November, 2022"),
+            Some(civil(2022, 11, 11, 0, 6, TimePrecision::Minute))
+        );
     }
 
     #[test]
-    fn parses_date_without_comma() {
-        let nanos = parse_locomo_datetime("8 May 2023").expect("parse");
-        assert_eq!(nanos, 1_683_504_000_000_000_000);
+    fn parses_bare_dates_at_day_precision() {
+        for date in ["8 May, 2023", "8 May 2023", "2023-05-08"] {
+            assert_eq!(
+                parse_locomo_datetime(date),
+                Some(civil(2023, 5, 8, 0, 0, TimePrecision::Day))
+            );
+        }
     }
 
     #[test]
@@ -142,34 +260,20 @@ mod tests {
     }
 
     #[test]
-    fn gregorian_leap_centuries_and_valid_epochs() {
-        assert_eq!(days_in_month(1900, 2), Some(28));
-        assert_eq!(days_in_month(2000, 2), Some(29));
-        assert_eq!(days_in_month(2024, 2), Some(29));
-        assert_eq!(days_in_month(2100, 2), Some(28));
-        assert_eq!(days_in_month(2024, 0), None);
-        assert_eq!(days_in_month(2024, 13), None);
+    fn gregorian_leap_centuries() {
         assert_eq!(parse_locomo_datetime("29 February 1900"), None);
-        assert_eq!(
-            parse_locomo_datetime("29 February 2000"),
-            Some(951_782_400_000_000_000)
-        );
-        assert_eq!(
-            parse_locomo_datetime("29 February 2024"),
-            Some(1_709_164_800_000_000_000)
-        );
+        assert_eq!(parse_locomo_datetime("29 February 2100"), None);
+        for year in [2000, 2024] {
+            assert_eq!(
+                parse_locomo_datetime(&format!("29 February {year}")),
+                Some(civil(year, 2, 29, 0, 0, TimePrecision::Day))
+            );
+        }
     }
 
     #[test]
     fn extreme_years_are_undated_without_panicking() {
-        for year in [
-            i64::MIN,
-            i64::MIN + 1,
-            i64::MIN + 400,
-            i64::MAX - 400,
-            i64::MAX - 1,
-            i64::MAX,
-        ] {
+        for year in [i64::MIN, i64::MIN + 1, i64::MAX - 1, i64::MAX] {
             for month in ["January", "March", "December"] {
                 let date = format!("1 {month} {year}");
                 assert_eq!(parse_locomo_datetime(&date), None, "{date}");
@@ -184,23 +288,39 @@ mod tests {
     }
 
     #[test]
-    fn timestamp_domain_keeps_epoch_and_signed_midnight_boundary() {
-        assert_eq!(parse_locomo_datetime("1 January 1970"), Some(0));
-        assert_eq!(parse_locomo_datetime("31 December 1969"), None);
-        assert_eq!(
-            parse_locomo_datetime("11 April 2262"),
-            Some(9_223_286_400_000_000_000)
-        );
-        assert_eq!(parse_locomo_datetime("12 April 2262"), None);
-        assert_eq!(parse_locomo_datetime("1 January 2500"), None);
+    fn civil_dates_span_the_unix_epoch_without_instant_bounds() {
+        for (date, year, month, day) in [
+            ("31 December 1969", 1969, 12, 31),
+            ("1 January 1970", 1970, 1, 1),
+            ("11 April 2262", 2262, 4, 11),
+            ("12 April 2262", 2262, 4, 12),
+            ("1 January 2500", 2500, 1, 1),
+        ] {
+            assert_eq!(
+                parse_locomo_datetime(date),
+                Some(civil(year, month, day, 0, 0, TimePrecision::Day))
+            );
+        }
     }
 
     #[test]
-    fn malformed_datetime_returns_none() {
-        assert_eq!(parse_locomo_datetime("not a date"), None);
-        assert_eq!(parse_locomo_datetime(""), None);
-        assert_eq!(parse_locomo_datetime("8 Smarch, 2023"), None);
-        assert_eq!(parse_locomo_datetime("32 May, 2023"), None);
-        assert_eq!(parse_locomo_datetime("8 May, 2023 extra"), None);
+    fn locomo_source_context_malformed_time_is_undated() {
+        for date in [
+            "not a date",
+            "",
+            "8 Smarch, 2023",
+            "32 May, 2023",
+            "8 May, 2023 extra",
+            "00:06 am on 11 November, 2022",
+            "13:06 pm on 11 November, 2022",
+            "12:60 am on 11 November, 2022",
+            "12:06 am +24:00 on 11 November, 2022",
+            "12:06 am +05:60 on 11 November, 2022",
+            "12:06 am +05:3 on 11 November, 2022",
+            "12:06 am +05:+3 on 11 November, 2022",
+            "12:06 am +05:30 on 11 November, 2022 Z",
+        ] {
+            assert_eq!(parse_locomo_datetime(date), None, "{date}");
+        }
     }
 }

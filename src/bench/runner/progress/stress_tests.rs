@@ -430,6 +430,8 @@ async fn inventory_and_drill_down_have_bounded_transition_work() {
             exchange: Vec::new(),
             memory_id: "42".into(),
             text: "Alice works at Acme".into(),
+            said_at: None,
+            event_time: None,
             similarity_score: 0.75,
             fused_score: 0.5,
             rerank_score: Some(0.25),

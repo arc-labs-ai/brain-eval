@@ -316,11 +316,10 @@ mod tests {
     #[test]
     fn ingest_estimate_counts_eligible_turns_once_per_conversation() {
         let turn = |role: &str, content: &str| TurnRecord {
-            speaker: None,
             session_id: 0,
             role: role.to_owned(),
             content: content.to_owned(),
-            occurred_at_unix_nanos: None,
+            source_context: None,
         };
         let first = EvalInstance {
             question_id: "q1".to_owned(),

@@ -179,12 +179,16 @@ impl GraphCollector {
                 left.to_id,
                 left.kind as u8,
                 left.label.as_str(),
+                left.polarity.map(|value| value as u8),
+                left.modality.map(|value| value as u8),
             )
                 .cmp(&(
                     right.from_id,
                     right.to_id,
                     right.kind as u8,
                     right.label.as_str(),
+                    right.polarity.map(|value| value as u8),
+                    right.modality.map(|value| value as u8),
                 ))
         });
         self.capture.complete = self.pages != 0 && self.last_cursor_empty && !self.stopped;
@@ -277,6 +281,8 @@ fn memory_graph_from_fetch(capture: &GraphCapture) -> MemoryGraph {
                 object: labels
                     .get(&(GraphNodeKindWire::Entity as u8, edge.to_id))?
                     .to_string(),
+                polarity: edge.polarity?,
+                modality: edge.modality?,
             })
         })
         .collect();
@@ -289,6 +295,8 @@ fn memory_graph_from_fetch(capture: &GraphCapture) -> MemoryGraph {
 
 #[cfg(test)]
 mod graph_capture_tests {
+    use brain_db_sdk::wire::types::{Modality, Polarity};
+
     use super::{
         collect_graph_pages, graph_fetch_request, GraphFetchResponseFrame, GraphNode,
         GRAPH_FETCH_MAX_PAGES,
@@ -313,6 +321,8 @@ mod graph_capture_tests {
             to_id: to.to_le_bytes(),
             kind,
             label: label.to_owned(),
+            polarity: (kind == GraphEdgeKindWire::Relation).then_some(Polarity::Affirmed),
+            modality: (kind == GraphEdgeKindWire::Relation).then_some(Modality::Actual),
         }
     }
 

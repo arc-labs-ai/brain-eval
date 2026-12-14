@@ -11,7 +11,9 @@
 
 use std::fmt::Write as _;
 
-use brain_db_sdk::wire::types::MemoryResult;
+use brain_db_sdk::wire::types::{MemoryResult, SourceTime};
+
+use super::{write_source_time, write_statement_date};
 
 /// Bumped whenever the synthesis prompt's wording changes. Reports carry it
 /// so a change to how answers are composed is never silent. v1 is the rule
@@ -33,19 +35,13 @@ pub fn memory_block(results: &[MemoryResult], cap: usize) -> String {
         }
         out.push('\n');
         if m.exchange.is_empty() {
-            write_turn(
-                &mut out,
-                &m.text,
-                m.occurred_at_unix_nanos,
-                m.speaker.as_deref(),
-                true,
-            );
+            write_turn(&mut out, &m.text, m.said_at, m.speaker.as_deref(), true);
         } else {
             for turn in &m.exchange {
                 write_turn(
                     &mut out,
                     &turn.text,
-                    turn.occurred_at_unix_nanos,
+                    turn.said_at,
                     turn.speaker.as_deref(),
                     turn.matched,
                 );
@@ -54,7 +50,7 @@ pub fn memory_block(results: &[MemoryResult], cap: usize) -> String {
         for statement in &m.matched_statements {
             out.push_str("   ");
             if let Some(event_at) = statement.event_at_unix_nanos {
-                write!(out, "[{}] ", event_date(event_at)).expect("writing to String");
+                write_statement_date(&mut out, event_at).expect("writing to String");
             }
             writeln!(out, "{}", statement.text).expect("writing to String");
         }
@@ -65,13 +61,15 @@ pub fn memory_block(results: &[MemoryResult], cap: usize) -> String {
 fn write_turn(
     out: &mut String,
     text: &str,
-    occurred_at: Option<u64>,
+    said_at: Option<SourceTime>,
     speaker: Option<&str>,
     matched: bool,
 ) {
     out.push_str("   ");
-    if let Some(event_at) = occurred_at {
-        write!(out, "[{}] ", event_date(event_at)).expect("writing to String");
+    if let Some(said_at) = said_at {
+        out.push('[');
+        write_source_time(out, said_at).expect("writing to String");
+        out.push_str("] ");
     }
     if matched {
         out.push_str("[matched] ");
@@ -80,40 +78,6 @@ fn write_turn(
         write!(out, "{speaker}: ").expect("writing to String");
     }
     writeln!(out, "{text}").expect("writing to String");
-}
-
-fn event_date(unix_nanos: u64) -> String {
-    let mut day = unix_nanos / 86_400_000_000_000;
-    let mut year = 1970;
-    loop {
-        let leap = year % 4 == 0 && (year % 100 != 0 || year % 400 == 0);
-        let year_days = 365 + u64::from(leap);
-        if day < year_days {
-            let months = [
-                31,
-                28 + u64::from(leap),
-                31,
-                30,
-                31,
-                30,
-                31,
-                31,
-                30,
-                31,
-                30,
-                31,
-            ];
-            for (month, days) in (1..=12).zip(months) {
-                if day < days {
-                    return format!("{year}-{month:02}-{:02}", day + 1);
-                }
-                day -= days;
-            }
-            unreachable!("day is within its year");
-        }
-        day -= year_days;
-        year += 1;
-    }
 }
 
 /// Hex sha256 over [`SYNTHESIS_PROMPT_TEMPLATE`]. The report records it so a
@@ -273,26 +237,44 @@ mod tests {
 
     #[test]
     fn recall_context_preserves_exchange_order_and_marks_the_match() {
+        use brain_db_sdk::wire::types::{CivilDateTime, ExchangeMember, TimePrecision};
+
         let mut memory = mem("matched turn");
+        memory.exchange[0].created_at_unix_nanos = 1;
         memory.exchange.insert(
             0,
-            brain_db_sdk::wire::types::ExchangeMember {
+            ExchangeMember {
                 memory_id: 2,
                 text: "preceding turn".to_owned(),
-                occurred_at_unix_nanos: Some(86_400_000_000_000),
+                said_at: Some(SourceTime::Civil {
+                    dt: CivilDateTime {
+                        year: 2022,
+                        month: 11,
+                        day: 11,
+                        hour: 0,
+                        minute: 6,
+                        second: 0,
+                        nanosecond: 0,
+                    },
+                    precision: TimePrecision::Minute,
+                }),
+                event_time: None,
                 created_at_unix_nanos: 1,
                 speaker: Some("Ana".to_owned()),
                 matched: false,
             },
         );
         let rendered = synthesis_prompt("q", &[memory], 1);
-        let exchange = "1.\n   [1970-01-02] Ana: preceding turn\n   [matched] matched turn\n";
+        let exchange = "1.\n   [2022-11-11T00:06] Ana: preceding turn\n   [matched] matched turn\n";
         assert!(rendered.contains(exchange));
     }
 
     #[test]
     fn reader_block_feeds_context_judge() {
-        use brain_db_sdk::wire::types::{ExchangeMember, MatchedStatement};
+        use brain_db_sdk::wire::types::{
+            AssertionId, Bound, ExchangeMember, MatchedStatement, PromotedEventTime, Span,
+            TimeAnchor, TimeInterval, TimePoint, TimePrecision,
+        };
 
         let mut hydrated = mem("I moved it this morning.");
         hydrated.memory_id = hydrated.exchange[0].memory_id;
@@ -301,7 +283,8 @@ mod tests {
             ExchangeMember {
                 memory_id: 2,
                 text: "The relay is in the workshop.".into(),
-                occurred_at_unix_nanos: None,
+                said_at: None,
+                event_time: None,
                 created_at_unix_nanos: 0,
                 speaker: None,
                 matched: false,
@@ -310,7 +293,8 @@ mod tests {
         hydrated.exchange.push(ExchangeMember {
             memory_id: 3,
             text: "It is beside the spare cable.".into(),
-            occurred_at_unix_nanos: None,
+            said_at: None,
+            event_time: None,
             created_at_unix_nanos: 0,
             speaker: None,
             matched: false,
@@ -324,6 +308,28 @@ mod tests {
         let mut anchor = mem("The cabinet is locked.");
         anchor.memory_id = 4;
         anchor.exchange.clear();
+        anchor.said_at = Some(SourceTime::Instant {
+            nanos: 1_749_721_200_000_000_000,
+            precision: TimePrecision::Minute,
+            zone: Some(0),
+        });
+        anchor.event_time = Some(PromotedEventTime {
+            assertion_id: AssertionId {
+                memory_id: anchor.memory_id,
+                generation: 1,
+                ordinal: 0,
+            },
+            interval: TimeInterval {
+                start: Bound::Closed(TimePoint::Instant(1_749_694_200_000_000_000)),
+                end: Bound::Closed(TimePoint::Instant(1_749_694_260_000_000_000)),
+            },
+            precision: TimePrecision::Minute,
+            approximate: false,
+            quote_span: Span { start: 0, end: 11 },
+            anchor: TimeAnchor::Absolute,
+            quote: None,
+        });
+        hydrated.exchange[0].event_time = anchor.event_time.clone();
         let memories = [hydrated, anchor, mem("The switch is off.")];
         let expected = concat!(
             "1.\n",
@@ -332,7 +338,7 @@ mod tests {
             "   It is beside the spare cable.\n",
             "   The relay belongs to the test bench.\n",
             "2.\n",
-            "   [matched] The cabinet is locked.\n",
+            "   [2025-06-12T09:40Z] [matched] The cabinet is locked.\n",
         );
         assert_eq!(memory_block(&memories, 2), expected);
         let prompt = synthesis_prompt("Where is the relay?", &memories, 2);

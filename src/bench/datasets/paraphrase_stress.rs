@@ -296,19 +296,17 @@ impl ParaphraseStressBenchmark {
         let mut turns: Vec<TurnRecord> = triples
             .iter()
             .map(|t| TurnRecord {
-                speaker: None,
                 session_id: 0,
                 role: "user".to_owned(),
                 content: t.memory.clone(),
-                occurred_at_unix_nanos: None,
+                source_context: None,
             })
             .collect();
         turns.extend(distractors.iter().map(|d| TurnRecord {
-            speaker: None,
             session_id: 0,
             role: "user".to_owned(),
             content: d.clone(),
-            occurred_at_unix_nanos: None,
+            source_context: None,
         }));
         Session {
             session_id: "paraphrase-stress-session-0".to_owned(),
