@@ -22,7 +22,8 @@ pub struct TurnRecord {
     pub role: String,
     /// The utterance text.
     pub content: String,
-    /// Source metadata carried separately from the utterance.
+    /// Source creation time, actors, record identity, attachments, language,
+    /// region and quoted-segment provenance. Segment spans address `content`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub source_context: Option<SourceContext>,
 }
@@ -32,15 +33,10 @@ fn session_is_unset(session_id: &u64) -> bool {
 }
 
 impl TurnRecord {
-    /// When a dataset identifies individual turns, the source document ID is the turn ID.
+    /// When a dataset identifies individual turns, the source record ID is the turn ID.
     #[must_use]
     pub fn source_turn_id(&self) -> Option<&str> {
-        self.source_context
-            .as_ref()?
-            .document
-            .as_ref()?
-            .id
-            .as_deref()
+        self.source_context.as_ref()?.source.as_ref()?.id.as_deref()
     }
 
     /// Whether the harness issues an ENCODE for this turn.

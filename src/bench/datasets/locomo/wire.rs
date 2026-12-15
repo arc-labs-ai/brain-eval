@@ -4,14 +4,11 @@
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
-use brain_db_sdk::wire::types::{SourceAttachment, SourceContext, SourceDocument, SourceTime};
 use serde::Deserialize;
 
 use crate::bench::core::instance::{EvalInstance, QuestionType, Session};
-use crate::client::turn::TurnRecord;
 
 use super::category::{map_category, ADVERSARIAL_REFUSAL};
-use super::dates::parse_locomo_datetime;
 use super::sessions::build_sessions;
 
 #[derive(Debug, Deserialize)]
@@ -30,67 +27,17 @@ pub struct LocomoSample {
 
 #[derive(Debug, Deserialize)]
 pub struct LocomoTurn {
-    speaker: String,
-    text: String,
-    dia_id: Option<String>,
-    date_time: Option<LocomoTimestamp>,
-    blip_caption: Option<String>,
-    locale: Option<String>,
-}
-
-#[derive(Debug, Deserialize)]
-#[serde(from = "String")]
-struct LocomoTimestamp(Option<SourceTime>);
-
-impl From<String> for LocomoTimestamp {
-    fn from(value: String) -> Self {
-        Self(parse_locomo_datetime(&value))
-    }
-}
-
-impl LocomoTurn {
-    pub fn speaker(&self) -> &str {
-        &self.speaker
-    }
-
-    pub fn into_record(
-        self,
-        session_id: u64,
-        session_date: Option<SourceTime>,
-        listener: Option<&str>,
-        session_locale: Option<&str>,
-    ) -> TurnRecord {
-        // An omitted turn clock inherits the session clock.
-        let said_at = match self.date_time {
-            Some(LocomoTimestamp(said_at)) => said_at,
-            None => session_date,
-        };
-        let document = self.dia_id.map(|id| SourceDocument {
-            id: Some(id),
-            title: None,
-        });
-        let attachments = self
-            .blip_caption
-            .map(|caption| SourceAttachment {
-                kind: "image".to_owned(),
-                caption: Some(caption),
-            })
-            .into_iter()
-            .collect();
-        TurnRecord {
-            session_id,
-            role: "user".to_owned(),
-            content: self.text,
-            source_context: Some(SourceContext {
-                said_at,
-                locale: self.locale.or_else(|| session_locale.map(str::to_owned)),
-                speaker: Some(self.speaker),
-                listener: listener.map(str::to_owned),
-                document,
-                attachments,
-            }),
-        }
-    }
+    #[serde(rename = "speaker")]
+    pub creator: String,
+    pub text: String,
+    #[serde(rename = "dia_id")]
+    pub id: Option<String>,
+    pub title: Option<String>,
+    #[serde(rename = "date_time")]
+    pub created_at: Option<String>,
+    #[serde(rename = "blip_caption")]
+    pub attachment_text: Option<String>,
+    pub locale: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -187,6 +134,7 @@ impl LocomoSample {
 
 #[cfg(test)]
 mod tests {
+    use super::super::dates::parse_locomo_datetime;
     use super::*;
 
     #[test]
@@ -343,21 +291,26 @@ mod tests {
             .iter()
             .map(|turn| turn.source_context.as_ref().unwrap())
             .collect();
-        assert_eq!(contexts[0].said_at, parse_locomo_datetime("1 January 2024"));
-        assert_eq!(contexts[0].locale.as_deref(), Some("fr-CA"));
         assert_eq!(
-            contexts[1].said_at,
+            contexts[0].created_at,
+            parse_locomo_datetime("1 January 2024")
+        );
+        assert_eq!(contexts[0].lang.as_deref(), Some("fr-CA"));
+        assert_eq!(contexts[0].region.as_deref(), Some("CA"));
+        assert_eq!(
+            contexts[1].created_at,
             parse_locomo_datetime("1:56 pm on 8 May, 2023")
         );
-        assert_eq!(contexts[1].locale.as_deref(), Some("en-CA"));
-        assert!(contexts[2].said_at.is_none());
-        assert!(contexts[2].listener.is_none());
+        assert_eq!(contexts[1].lang.as_deref(), Some("en-CA"));
+        assert_eq!(contexts[1].region.as_deref(), Some("CA"));
+        assert!(contexts[2].created_at.is_none());
+        assert!(contexts[2].audience.is_empty());
     }
 
     #[test]
     fn locomo_source_context() {
         use brain_db_sdk::wire::types::{
-            CivilDateTime, MemoryKindWire, MemoryResult, TimePrecision,
+            CivilDateTime, CreatedAt, MemoryKindWire, MemoryResult, TimePoint, TimePrecision,
         };
 
         use crate::bench::synthesize::prompt::memory_block;
@@ -374,12 +327,19 @@ mod tests {
                     "speaker": "Nate",
                     "text": utterance,
                     "dia_id": "D29:6",
+                    "title": "Beach photo",
                     "blip_caption": caption
                 }],
                 "session_30": [{
                     "speaker": "Joanna",
                     "text": utterance,
                     "dia_id": "D30:1"
+                }, {
+                    "speaker": "Joanna",
+                    "text": utterance
+                }, {
+                    "speaker": "Joanna",
+                    "text": utterance
                 }]
             },
             "qa": [{"question": "q", "answer": "a", "category": 2}]
@@ -397,22 +357,39 @@ mod tests {
         assert_eq!(dated.session_id, 29);
         assert_eq!(dated.source_turn_id(), Some("D29:6"));
         assert_eq!(undated.source_turn_id(), Some("D30:1"));
-
-        let context = dated.source_context.as_ref().expect("dated source context");
-        assert_eq!(context.speaker.as_deref(), Some("Nate"));
-        assert_eq!(context.listener.as_deref(), Some("Joanna"));
-        assert_eq!(context.locale, None);
         assert_eq!(
-            context.attachments,
-            vec![SourceAttachment {
-                kind: "image".to_owned(),
-                caption: Some(caption.to_owned()),
-            }]
+            instances[0].sessions[1].turns[1].source_turn_id(),
+            Some("session_30:2")
         );
         assert_eq!(
-            context.said_at,
-            Some(SourceTime::Civil {
-                dt: CivilDateTime {
+            instances[0].sessions[1].turns[2].source_turn_id(),
+            Some("session_30:3")
+        );
+
+        let context = dated.source_context.as_ref().expect("dated source context");
+        assert_eq!(context.creator.as_deref(), Some("Nate"));
+        let [primary] = context.audience.as_slice() else {
+            panic!("expected one primary audience member");
+        };
+        assert!(primary.primary);
+        assert_eq!(primary.agent, "Joanna");
+        assert_eq!(context.lang, None);
+        assert_eq!(context.region, None);
+        let source = context.source.as_ref().expect("source");
+        assert_eq!(source.title.as_deref(), Some("Beach photo"));
+        assert_eq!(source.part_of.as_deref(), Some("session_29"));
+        let [attachment] = context.attachments.as_slice() else {
+            panic!("expected one attachment");
+        };
+        assert_eq!(attachment.text.as_ref() as &str, caption);
+        assert_eq!(
+            attachment.media_type.as_ref() as &str,
+            "application/octet-stream"
+        );
+        assert_eq!(
+            context.created_at,
+            Some(CreatedAt {
+                value: TimePoint::Civil(CivilDateTime {
                     year: 2022,
                     month: 11,
                     day: 11,
@@ -420,8 +397,9 @@ mod tests {
                     minute: 6,
                     second: 0,
                     nanosecond: 0,
-                },
+                }),
                 precision: TimePrecision::Minute,
+                zone: None,
             })
         );
 
@@ -429,12 +407,13 @@ mod tests {
             .source_context
             .as_ref()
             .expect("undated source context");
-        assert!(undated_context.said_at.is_none());
+        assert!(undated_context.created_at.is_none());
         assert!(undated_context.attachments.is_empty());
-        assert_eq!(undated_context.listener.as_deref(), Some("Nate"));
+        assert!(undated_context.audience[0].primary);
+        assert_eq!(undated_context.audience[0].agent, "Nate");
 
         let hit = MemoryResult {
-            speaker: context.speaker.clone(),
+            speaker: Some("Nate".to_owned()),
             memory_id: 1,
             text: dated.content.clone(),
             matched_statements: Vec::new(),
@@ -445,7 +424,7 @@ mod tests {
             kind: MemoryKindWire::Episodic,
             space_id: [0; 16],
             session_id: dated.session_id,
-            created_at_unix_nanos: 0,
+            ingested_at: 0,
             last_accessed_at_unix_nanos: 0,
             edges: None,
             contributing_retrievers: Vec::new(),
@@ -456,24 +435,24 @@ mod tests {
             lsn: 0,
             flags: 0,
             consolidated_at_unix_nanos: None,
-            said_at: context.said_at,
-            event_time: None,
+            created_at: context.created_at.clone(),
+            promoted_assertion: None,
             edges_out_count: 0,
             edges_in_count: 0,
             graph: None,
         };
         let undated_hit = MemoryResult {
-            speaker: undated_context.speaker.clone(),
+            speaker: Some("Joanna".to_owned()),
             memory_id: 2,
             text: undated.content.clone(),
             session_id: undated.session_id,
-            said_at: undated_context.said_at,
+            created_at: undated_context.created_at.clone(),
             ..hit.clone()
         };
         let rendered = memory_block(&[hit, undated_hit], 2);
         assert_eq!(
             rendered,
-            format!("1. Nate\n   [2022-11-11T00:06] [matched] Nate: {utterance}\n2. Joanna\n   [matched] Joanna: {utterance}\n")
+            format!("1. Nate\n   [created_at=2022-11-11T00:06] [matched] Nate: {utterance}\n2. Joanna\n   [matched] Joanna: {utterance}\n")
         );
     }
 }

@@ -62,7 +62,7 @@
 
 use std::{collections::HashMap, path::Path, sync::Arc};
 
-use brain_db_sdk::wire::{SourceContext, SourceTime};
+use brain_db_sdk::wire::types::{CreatedAt, SourceContext};
 use serde::Deserialize;
 
 use crate::bench::core::benchmark::{Benchmark, EvalError};
@@ -210,8 +210,8 @@ impl BeamRow {
                                 .filter(|anchor| !anchor.trim().is_empty())
                                 .or(session_anchor.as_deref())
                                 .and_then(parse_beam_time_anchor)
-                                .map(|said_at| SourceContext {
-                                    said_at: Some(said_at),
+                                .map(|created_at| SourceContext {
+                                    created_at: Some(created_at),
                                     ..SourceContext::default()
                                 }),
                         })
@@ -264,7 +264,7 @@ fn map_category(category: &str) -> QuestionType {
 }
 
 /// BEAM anchors contain an English month token and decimal day and year.
-fn parse_beam_time_anchor(anchor: &str) -> Option<SourceTime> {
+fn parse_beam_time_anchor(anchor: &str) -> Option<CreatedAt> {
     let mut parts = anchor.split('-');
     let month = parts.next()?.trim();
     let day = parts.next()?.trim();
@@ -287,7 +287,7 @@ fn parse_beam_time_anchor(anchor: &str) -> Option<SourceTime> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use brain_db_sdk::wire::{CivilDateTime, TimePrecision};
+    use brain_db_sdk::wire::types::{CivilDateTime, TimePoint, TimePrecision};
     use std::collections::BTreeMap;
     use std::collections::HashSet;
 
@@ -409,18 +409,18 @@ mod tests {
         );
         assert!(instances[0].sessions[0].turns[0].source_context.is_none());
         assert_eq!(
-            said_at(&instances[0].sessions[0].turns[1]),
+            created_at(&instances[0].sessions[0].turns[1]),
             Some(MARCH_15_2024)
         );
     }
 
-    const MARCH_15_2024: SourceTime = civil_day(2024, 3, 15);
-    const APRIL_5_2024: SourceTime = civil_day(2024, 4, 5);
-    const MAY_2_2024: SourceTime = civil_day(2024, 5, 2);
+    const MARCH_15_2024: CreatedAt = civil_day(2024, 3, 15);
+    const APRIL_5_2024: CreatedAt = civil_day(2024, 4, 5);
+    const MAY_2_2024: CreatedAt = civil_day(2024, 5, 2);
 
-    const fn civil_day(year: i32, month: u8, day: u8) -> SourceTime {
-        SourceTime::Civil {
-            dt: CivilDateTime {
+    const fn civil_day(year: i32, month: u8, day: u8) -> CreatedAt {
+        CreatedAt {
+            value: TimePoint::Civil(CivilDateTime {
                 year,
                 month,
                 day,
@@ -428,15 +428,16 @@ mod tests {
                 minute: 0,
                 second: 0,
                 nanosecond: 0,
-            },
+            }),
             precision: TimePrecision::Day,
+            zone: None,
         }
     }
 
-    fn said_at(turn: &TurnRecord) -> Option<SourceTime> {
+    fn created_at(turn: &TurnRecord) -> Option<CreatedAt> {
         turn.source_context
             .as_ref()
-            .and_then(|source| source.said_at)
+            .and_then(|source| source.created_at.clone())
     }
 
     /// Every turn of a session carries that session's date, and a turn's own
@@ -464,7 +465,7 @@ mod tests {
         .to_string();
         let instances = expand_all(&text).expect("a dated BEAM conversation loads");
         let source_times =
-            |session: &Session| session.turns.iter().map(said_at).collect::<Vec<_>>();
+            |session: &Session| session.turns.iter().map(created_at).collect::<Vec<_>>();
         assert_eq!(
             source_times(&instances[0].sessions[0]),
             vec![Some(MARCH_15_2024); 3],
@@ -515,7 +516,7 @@ mod tests {
             instances[0].sessions[1]
                 .turns
                 .iter()
-                .map(said_at)
+                .map(created_at)
                 .collect::<Vec<_>>(),
             vec![Some(MARCH_15_2024); 3],
             "a blank `time_anchor` counts as absent: it must not become the \
@@ -570,11 +571,11 @@ mod tests {
             let source_times = instances[0].sessions[0]
                 .turns
                 .iter()
-                .map(said_at)
+                .map(created_at)
                 .collect::<Vec<_>>();
             assert_eq!(
                 source_times,
-                vec![Some(expected), None, Some(expected)],
+                vec![Some(expected.clone()), None, Some(expected)],
                 "{anchor}"
             );
         }
@@ -913,8 +914,8 @@ mod tests {
             with_direct_dataset(&anchor_row(anchor).to_string(), |root| {
                 let instances = BeamBenchmark.load(root).unwrap();
                 let turns = &instances[0].sessions[0].turns;
-                assert_eq!(said_at(&turns[0]), Some(expected), "{anchor}");
-                assert_eq!(said_at(&turns[1]), Some(expected), "{anchor}");
+                assert_eq!(created_at(&turns[0]), Some(expected.clone()), "{anchor}");
+                assert_eq!(created_at(&turns[1]), Some(expected), "{anchor}");
             });
         }
     }

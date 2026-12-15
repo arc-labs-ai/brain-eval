@@ -1,10 +1,9 @@
 //! Deferred §19/06 scenario scaffolds, run live for observation.
 //!
-//! These are the items Wave 3/4 deferred because gating them without a live
-//! server would bake in an unverified behavioural assumption (schema
-//! transitions, contradiction detection, fuzzy/embedding resolution tiers,
+//! A live server is needed to observe schema transitions, contradiction
+//! detection, fuzzy/embedding resolution tiers,
 //! confidence aggregation / schema-version stamping, extraction tiers, and
-//! extraction guardrails). Each scaffold hard-asserts the *safe* invariants it
+//! extraction guardrails. Each scaffold hard-asserts the *safe* invariants it
 //! is confident about and records the flagged, behaviour-dependent part as an
 //! **advisory** outcome.
 //!

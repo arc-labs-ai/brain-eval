@@ -8,7 +8,7 @@ use brain_db_sdk::wire::types::{
 };
 use brain_db_sdk::CallOptions;
 use brain_db_sdk::EncodeBuilder;
-use tracing::info;
+use tracing::{debug, info};
 
 use crate::client::drain::DeclaredStageLedger;
 use crate::client::turn::TurnRecord;
@@ -39,6 +39,24 @@ impl BrainEvalHarness {
         &self,
         turns: &[TurnRecord],
         wait: WaitMode,
+    ) -> Result<IngestOutcome, HarnessError> {
+        self.write_turns(turns, wait, false).await
+    }
+
+    /// Replay distinct source observations in input order, including repeated text.
+    pub async fn replay_with_wait(
+        &self,
+        turns: &[TurnRecord],
+        wait: WaitMode,
+    ) -> Result<IngestOutcome, HarnessError> {
+        self.write_turns(turns, wait, true).await
+    }
+
+    async fn write_turns(
+        &self,
+        turns: &[TurnRecord],
+        wait: WaitMode,
+        preserve_unidentified_turns: bool,
     ) -> Result<IngestOutcome, HarnessError> {
         if wait != WaitMode::Ack {
             return Err(HarnessError::UnsupportedIngestWait);
@@ -79,7 +97,7 @@ impl BrainEvalHarness {
         for turn in eligible_turns {
             attempted += 1;
             let issued_at_unix_nanos = wall_clock_nanos();
-            let request = encode_request(turn, &self.identity, wait);
+            let request = encode_request(turn, &self.identity, wait, preserve_unidentified_turns);
             if attempted == 1 || attempted.is_multiple_of(PROGRESS_EVERY) {
                 log_ingest_progress(
                     attempted,
@@ -96,6 +114,14 @@ impl BrainEvalHarness {
                 .await?
                 .value;
             let returned_at_unix_nanos = wall_clock_nanos();
+            debug!(
+                session_id = turn.session_id,
+                source_turn_id = turn.source_turn_id(),
+                memory_id = %format_args!("{:032x}", resp.memory_id),
+                write_lsn = resp.lsn,
+                ingested_at = resp.ingested_at,
+                "turn acknowledged"
+            );
             memory_lifecycles.push(lifecycle_from_response(
                 resp.memory_id,
                 resp.lsn,
@@ -299,10 +325,15 @@ impl HarnessOptions {
     }
 }
 
-fn encode_request(turn: &TurnRecord, identity: &HarnessIdentity, wait: WaitMode) -> EncodeRequest {
+fn encode_request(
+    turn: &TurnRecord,
+    identity: &HarnessIdentity,
+    wait: WaitMode,
+    preserve_unidentified_turns: bool,
+) -> EncodeRequest {
     let mut builder = EncodeBuilder::new(turn.content.as_str())
         .session(turn.session_id)
-        .allow_duplicates(turn.source_turn_id().is_some());
+        .allow_duplicates(preserve_unidentified_turns || turn.source_turn_id().is_some());
     if let Some(source_context) = &turn.source_context {
         builder = builder.source_context(source_context.clone());
     }
@@ -390,10 +421,7 @@ fn log_ingest_progress(
 
 #[cfg(test)]
 mod observation_tests {
-    use brain_db_sdk::wire::types::{
-        EncodeTraceArtifacts, EncodeTraceDedup, SourceContext, SourceDocument, SourceTime,
-        TimePrecision,
-    };
+    use brain_db_sdk::wire::types::{EncodeTraceArtifacts, EncodeTraceDedup, SourceContext};
 
     use super::*;
     use crate::client::harness::{ConversationIdentity, ENV_STAGE_SUBSCRIBE};
@@ -403,39 +431,47 @@ mod observation_tests {
             session_id: 0,
             role: "user".into(),
             content: "benchmark turn".into(),
-            source_context: Some(SourceContext {
-                said_at: Some(SourceTime::Instant {
-                    nanos: 42,
-                    precision: TimePrecision::Nanos,
-                    zone: None,
-                }),
-                ..SourceContext::default()
-            }),
+            source_context: Some(SourceContext::default()),
         }
     }
 
     #[test]
-    fn locomo_source_context_allows_equal_utterances_with_distinct_turn_ids() {
+    fn source_context_preserves_identified_repeats_and_absent_creation_time() {
         let identity = HarnessIdentity::Direct([0; 16]);
-        let requests = ["D29:6", "D29:7"].map(|id| {
+        let requests = ["record-6", "record-7"].map(|id| {
             let turn = TurnRecord {
-                source_context: Some(SourceContext {
-                    document: Some(SourceDocument {
-                        id: Some(id.into()),
-                        title: None,
-                    }),
-                    ..SourceContext::default()
-                }),
+                source_context: Some(
+                    serde_json::from_value(serde_json::json!({
+                        "creator": "Nate",
+                        "audience": [],
+                        "source": { "id": id, "title": "Observations", "part_of": "journal-7" },
+                        "attachments": [],
+                        "segments": []
+                    }))
+                    .unwrap(),
+                ),
                 ..user_turn()
             };
-            let request = encode_request(&turn, &identity, WaitMode::Ack);
+            let request = encode_request(&turn, &identity, WaitMode::Ack, false);
             assert!(request.allow_duplicates);
             assert_eq!(request.text, turn.content);
             assert_eq!(request.source_context, turn.source_context);
+            assert!(request
+                .source_context
+                .as_ref()
+                .unwrap()
+                .created_at
+                .is_none());
+            assert_eq!(turn.source_turn_id(), Some(id));
             request
         });
         assert_eq!(requests[0].text, requests[1].text);
         assert_ne!(requests[0].source_context, requests[1].source_context);
+
+        let turn = user_turn();
+        let replay = encode_request(&turn, &identity, WaitMode::Ack, true);
+        assert!(replay.allow_duplicates);
+        assert_eq!(replay.source_context, turn.source_context);
     }
 
     #[test]
@@ -466,7 +502,7 @@ mod observation_tests {
                 identity.ingest_options(|| panic!("delegated ingest read legacy settings"));
             assert_eq!(options.captured_trace(Some(&trace)).is_some(), write_trace);
             let turn = user_turn();
-            let encode = encode_request(&turn, &identity, WaitMode::Ack);
+            let encode = encode_request(&turn, &identity, WaitMode::Ack, false);
             assert_eq!(encode.wait, WaitMode::Ack);
             assert!(serde_json::to_value(&encode).unwrap().get("wait").is_none());
             assert_eq!(encode.source_context, turn.source_context);
@@ -508,7 +544,7 @@ mod observation_tests {
                 });
                 assert_eq!(options.write_trace, disabled_key == ENV_STAGE_SUBSCRIBE);
                 for configured in [WaitMode::Ack, WaitMode::Derived] {
-                    let encode = encode_request(&user_turn(), &identity, configured);
+                    let encode = encode_request(&user_turn(), &identity, configured, false);
                     assert_eq!(encode.wait, configured);
                     assert!(encode.act_as.is_none());
                 }

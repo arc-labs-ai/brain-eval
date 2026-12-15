@@ -19,7 +19,9 @@ pub mod prompt;
 
 use std::fmt::Write as _;
 
-use brain_db_sdk::wire::types::{CivilDateTime, MemoryResult, SourceTime, TimePrecision};
+use brain_db_sdk::wire::types::{
+    CivilDateTime, CreatedAt, MemoryResult, TimePoint, TimePrecision, Zone,
+};
 
 use crate::bench::core::instance::QuestionType;
 use crate::client::harness::RecallOutcome;
@@ -48,8 +50,8 @@ pub struct SynthOutput {
 
 /// Build a candidate answer from a RECALL outcome (heuristic path).
 ///
-/// Abstention (no memories) → "I don't know."; otherwise the top-`cap`
-/// memory texts as a numbered list.
+/// Render the top-`cap` memories and their matched assertion evidence, or
+/// abstain when no memories were returned.
 #[must_use]
 pub fn synthesize_answer(
     question: &str,
@@ -65,7 +67,6 @@ pub fn synthesize_answer(
     numbered_block(&outcome.memories, episodic_cap)
 }
 
-/// Top-`cap` memory texts as a `1. … 2. …` numbered list.
 fn numbered_block(results: &[MemoryResult], cap: usize) -> String {
     let n = results.len().min(cap.max(1));
     let mut out = String::new();
@@ -73,23 +74,32 @@ fn numbered_block(results: &[MemoryResult], cap: usize) -> String {
         if i > 0 {
             out.push('\n');
         }
-        out.push_str(&format!("{}. {}", i + 1, m.text));
+        write!(out, "{}. {}", i + 1, m.text).expect("writing to String");
+        for text in matched_texts(m) {
+            write!(out, "\n   {text}").expect("writing to String");
+        }
     }
     out
 }
 
-const NANOS_PER_SECOND: i128 = 1_000_000_000;
-const SECONDS_PER_DAY: i128 = 86_400;
-const NANOS_PER_DAY: i128 = NANOS_PER_SECOND * SECONDS_PER_DAY;
-
-fn write_statement_date(out: &mut String, event_at: u64) -> std::fmt::Result {
-    let [year, month, day] = civil_date(i128::from(event_at) / NANOS_PER_DAY);
-    write!(out, "[{year:04}-{month:02}-{day:02}] ")
+fn matched_texts(memory: &MemoryResult) -> impl Iterator<Item = &str> {
+    memory
+        .matched_statements
+        .iter()
+        .map(|statement| statement.text.as_str())
+        .filter(|text| !text.trim().is_empty())
 }
 
-fn write_source_time(out: &mut String, said_at: SourceTime) -> std::fmt::Result {
-    let (date, clock, precision, offset) = match said_at {
-        SourceTime::Civil { dt, precision } => {
+const NANOS_PER_SECOND: i128 = 1_000_000_000;
+const SECONDS_PER_DAY: i128 = 86_400;
+
+fn write_created_at(out: &mut String, created_at: &CreatedAt) -> std::fmt::Result {
+    let offset = match &created_at.zone {
+        Some(Zone::Offset(offset)) => Some(offset.seconds_east()),
+        _ => None,
+    };
+    let (date, clock) = match created_at.value {
+        TimePoint::Civil(dt) => {
             let CivilDateTime {
                 year,
                 month,
@@ -107,28 +117,19 @@ fn write_source_time(out: &mut String, said_at: SourceTime) -> std::fmt::Result 
                     i128::from(second),
                     i128::from(nanosecond),
                 ],
-                precision,
-                None,
             )
         }
-        SourceTime::Instant {
-            nanos,
-            precision,
-            zone,
-        } => {
-            let offset = zone.unwrap_or(0);
-            let local_seconds = nanos.div_euclid(NANOS_PER_SECOND) + i128::from(offset);
-            let clock = local_seconds.rem_euclid(SECONDS_PER_DAY);
+        TimePoint::Instant(nanos) => {
+            let seconds = nanos.div_euclid(NANOS_PER_SECOND) + i128::from(offset.unwrap_or(0));
+            let clock = seconds.rem_euclid(SECONDS_PER_DAY);
             (
-                civil_date(local_seconds.div_euclid(SECONDS_PER_DAY)),
+                civil_date(seconds.div_euclid(SECONDS_PER_DAY)),
                 [
                     clock / 3600,
                     clock / 60 % 60,
                     clock % 60,
                     nanos.rem_euclid(NANOS_PER_SECOND),
                 ],
-                precision,
-                Some(offset),
             )
         }
     };
@@ -139,12 +140,12 @@ fn write_source_time(out: &mut String, said_at: SourceTime) -> std::fmt::Result 
     } else {
         write!(out, "{year:+07}")?;
     }
-    match precision {
+    match created_at.precision {
         TimePrecision::Year => {}
         TimePrecision::Season | TimePrecision::Month => write!(out, "-{month:02}")?,
         _ => write!(out, "-{month:02}-{day:02}")?,
     }
-    match precision {
+    match created_at.precision {
         TimePrecision::PartOfDay | TimePrecision::Hour => write!(out, "T{hour:02}")?,
         TimePrecision::Minute => write!(out, "T{hour:02}:{minute:02}")?,
         TimePrecision::Second => write!(out, "T{hour:02}:{minute:02}:{second:02}")?,
@@ -152,7 +153,7 @@ fn write_source_time(out: &mut String, said_at: SourceTime) -> std::fmt::Result 
         _ => {}
     }
     match offset {
-        None => {}
+        None if matches!(created_at.value, TimePoint::Instant(_)) => out.push('Z'),
         Some(0) => out.push('Z'),
         Some(offset) => {
             let sign = if offset < 0 { '-' } else { '+' };
@@ -162,8 +163,12 @@ fn write_source_time(out: &mut String, said_at: SourceTime) -> std::fmt::Result 
                 write!(out, ":{:02}", seconds % 60)?;
             }
         }
+        None => {}
     }
-    match precision {
+    if let Some(Zone::Iana(zone)) = &created_at.zone {
+        write!(out, " ({zone})")?;
+    }
+    match created_at.precision {
         TimePrecision::Season => out.push_str(" (season precision)"),
         TimePrecision::Week => out.push_str(" (week precision)"),
         TimePrecision::PartOfDay => out.push_str(" (part-of-day precision)"),
@@ -314,9 +319,9 @@ mod tests {
             exchange: vec![brain_db_sdk::wire::types::ExchangeMember {
                 memory_id: 1,
                 text: text.into(),
-                said_at: None,
-                event_time: None,
-                created_at_unix_nanos: 0,
+                created_at: None,
+                promoted_assertion: None,
+                ingested_at: 0,
                 speaker: None,
                 matched: true,
             }],
@@ -328,7 +333,7 @@ mod tests {
             kind: MemoryKindWire::Episodic,
             space_id: [0u8; 16],
             session_id: 0,
-            created_at_unix_nanos: 0,
+            ingested_at: 0,
             last_accessed_at_unix_nanos: 0,
             edges: None,
             contributing_retrievers: Vec::new(),
@@ -339,8 +344,8 @@ mod tests {
             lsn: 0,
             flags: 0,
             consolidated_at_unix_nanos: None,
-            said_at: None,
-            event_time: None,
+            created_at: None,
+            promoted_assertion: None,
             edges_out_count: 0,
             edges_in_count: 0,
             graph: None,

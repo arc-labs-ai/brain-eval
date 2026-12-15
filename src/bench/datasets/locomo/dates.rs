@@ -1,12 +1,14 @@
 //! Decode LoCoMo source timestamps at their supplied precision.
 
-use brain_db_sdk::wire::types::{CivilDateTime, SourceTime, TimePrecision};
+use brain_db_sdk::wire::types::{
+    CivilDateTime, CreatedAt, TimePoint, TimePrecision, Zone as SourceZone,
+};
 
 /// Read a date or a minute clock followed by ` on ` and a date.
 /// A known offset preserves both the instant and the supplied local offset.
-/// A clock without a known offset remains civil.
+/// A date or a clock without a known offset remains civil.
 #[must_use]
-pub fn parse_locomo_datetime(s: &str) -> Option<SourceTime> {
+pub fn parse_locomo_datetime(s: &str) -> Option<CreatedAt> {
     let s = s.trim();
     let (clock, date) = match s.split_once(" on ") {
         Some((clock, date)) => (Some(clock), date),
@@ -17,7 +19,7 @@ pub fn parse_locomo_datetime(s: &str) -> Option<SourceTime> {
         return None;
     }
 
-    let (hour, minute, precision, offset) = if let Some(clock) = clock {
+    let (hour, minute, precision, zone) = if let Some(clock) = clock {
         let mut fields = clock.split_whitespace();
         let (hour, minute) = fields.next()?.split_once(':')?;
         let hour: u8 = hour.parse().ok()?;
@@ -36,45 +38,66 @@ pub fn parse_locomo_datetime(s: &str) -> Option<SourceTime> {
             value if value.eq_ignore_ascii_case("pm") => hour % 12 + 12,
             _ => return None,
         };
-        let offset = match clock_zone.or(date_zone) {
-            Some(zone) => parse_offset(zone)?,
-            None => None,
-        };
-        (hour, minute, TimePrecision::Minute, offset)
-    } else {
-        if date_zone.is_some() {
-            return None;
-        }
-        (0, 0, TimePrecision::Day, None)
-    };
-
-    if let Some(zone) = offset {
-        let local_seconds = days_from_civil(year, month, day) * 86_400
-            + i64::from(hour) * 3_600
-            + i64::from(minute) * 60;
-        return Some(SourceTime::Instant {
-            nanos: i128::from(local_seconds - i64::from(zone)) * 1_000_000_000,
-            precision,
-            zone: Some(zone),
-        });
-    }
-    Some(SourceTime::Civil {
-        dt: CivilDateTime {
-            year,
-            month,
-            day,
+        (
             hour,
             minute,
-            second: 0,
-            nanosecond: 0,
+            TimePrecision::Minute,
+            clock_zone.or(date_zone),
+        )
+    } else {
+        (0, 0, TimePrecision::Day, date_zone)
+    };
+
+    let civil = TimePoint::Civil(CivilDateTime {
+        year,
+        month,
+        day,
+        hour,
+        minute,
+        second: 0,
+        nanosecond: 0,
+    });
+    let (value, zone) = match zone {
+        None => (civil, None),
+        Some(zone) => match parse_zone(zone, precision)? {
+            Zone::Floating => (civil, Some(SourceZone::Floating)),
+            Zone::Named(name) => (civil, Some(SourceZone::Iana(name.into()))),
+            Zone::Offset(seconds) => {
+                let value = if precision == TimePrecision::Minute {
+                    let local_seconds = days_from_civil(year, month, day) * 86_400
+                        + i64::from(hour) * 3_600
+                        + i64::from(minute) * 60;
+                    TimePoint::Instant(
+                        i128::from(local_seconds - i64::from(seconds)) * 1_000_000_000,
+                    )
+                } else {
+                    civil
+                };
+                (value, Some(SourceZone::Offset(seconds.try_into().ok()?)))
+            }
         },
+    };
+    Some(CreatedAt {
+        value,
         precision,
+        zone,
     })
 }
 
 fn parse_date(date: &str) -> Option<(i32, u8, u8, Option<&str>)> {
     let mut fields = date.split_whitespace();
     let first = fields.next()?;
+    if let Some((year_month, day)) = first.rsplit_once('-') {
+        let (year, month) = year_month.rsplit_once('-')?;
+        let zone = fields.next();
+        return fields.next().is_none().then_some((
+            year.parse().ok()?,
+            month.parse().ok()?,
+            day.parse().ok()?,
+            zone,
+        ));
+    }
+
     if let Some(month) = fields.next() {
         let day = first.parse().ok()?;
         let month = month_from_name(month.trim_end_matches(','))?;
@@ -83,32 +106,39 @@ fn parse_date(date: &str) -> Option<(i32, u8, u8, Option<&str>)> {
         return fields.next().is_none().then_some((year, month, day, zone));
     }
 
-    let (year_month, day) = first.rsplit_once('-')?;
-    let (year, month) = year_month.rsplit_once('-')?;
-    Some((
-        year.parse().ok()?,
-        month.parse().ok()?,
-        day.parse().ok()?,
-        None,
-    ))
+    None
 }
 
-/// Named zones and the unknown-offset marker preserve a civil clock.
-fn parse_offset(zone: &str) -> Option<Option<i32>> {
+enum Zone<'a> {
+    Floating,
+    Named(&'a str),
+    Offset(i32),
+}
+
+fn parse_zone(zone: &str, precision: TimePrecision) -> Option<Zone<'_>> {
     if zone == "Z" || zone == "UTC" {
-        return Some(Some(0));
+        return Some(Zone::Offset(0));
     }
     if zone == "-00:00" {
-        return Some(None);
+        return Some(Zone::Floating);
+    }
+    if zone.contains('/') {
+        return (zone.len() < 256
+            && zone.split('/').all(|part| {
+                part.as_bytes().first().is_some_and(u8::is_ascii_alphabetic)
+                    && part
+                        .bytes()
+                        .all(|byte| byte.is_ascii_alphanumeric() || b"._+-".contains(&byte))
+            }))
+        .then_some(Zone::Named(zone));
     }
     let sign = match zone.as_bytes().first()? {
         b'+' => 1,
         b'-' => -1,
-        _ if zone
-            .bytes()
-            .all(|byte| byte.is_ascii_alphabetic() || b"/_".contains(&byte)) =>
+        _ if precision == TimePrecision::Minute
+            && zone.bytes().all(|byte| byte.is_ascii_alphabetic()) =>
         {
-            return Some(None);
+            return Some(Zone::Floating);
         }
         _ => return None,
     };
@@ -124,7 +154,7 @@ fn parse_offset(zone: &str) -> Option<Option<i32>> {
     }
     let hours: i32 = hours.parse().ok()?;
     let minutes: i32 = minutes.parse().ok()?;
-    (hours < 24 && minutes < 60).then_some(Some(sign * (hours * 3_600 + minutes * 60)))
+    (hours < 24 && minutes < 60).then_some(Zone::Offset(sign * (hours * 3_600 + minutes * 60)))
 }
 
 /// Number of days in a Gregorian month for the given year.
@@ -189,9 +219,9 @@ mod tests {
         hour: u8,
         minute: u8,
         precision: TimePrecision,
-    ) -> SourceTime {
-        SourceTime::Civil {
-            dt: CivilDateTime {
+    ) -> CreatedAt {
+        CreatedAt {
+            value: TimePoint::Civil(CivilDateTime {
                 year,
                 month,
                 day,
@@ -199,8 +229,9 @@ mod tests {
                 minute,
                 second: 0,
                 nanosecond: 0,
-            },
+            }),
             precision,
+            zone: None,
         }
     }
 
@@ -220,19 +251,39 @@ mod tests {
         );
         assert_eq!(
             parse_locomo_datetime("12:06 am +05:30 on 11 November, 2022"),
-            Some(SourceTime::Instant {
-                nanos: 1_668_105_360_000_000_000,
+            Some(CreatedAt {
+                value: TimePoint::Instant(1_668_105_360_000_000_000),
                 precision: TimePrecision::Minute,
-                zone: Some(19_800),
+                zone: Some(SourceZone::Offset(19_800_i32.try_into().unwrap())),
             })
         );
         assert_eq!(
             parse_locomo_datetime("12:06 am on 11 November, 2022 -00:00"),
-            Some(civil(2022, 11, 11, 0, 6, TimePrecision::Minute))
+            Some(CreatedAt {
+                zone: Some(SourceZone::Floating),
+                ..civil(2022, 11, 11, 0, 6, TimePrecision::Minute)
+            })
         );
         assert_eq!(
             parse_locomo_datetime("12:06 am EST on 11 November, 2022"),
-            Some(civil(2022, 11, 11, 0, 6, TimePrecision::Minute))
+            Some(CreatedAt {
+                zone: Some(SourceZone::Floating),
+                ..civil(2022, 11, 11, 0, 6, TimePrecision::Minute)
+            })
+        );
+        assert_eq!(
+            parse_locomo_datetime("12:06 am America/New_York on 11 November, 2022"),
+            Some(CreatedAt {
+                zone: Some(SourceZone::Iana("America/New_York".into())),
+                ..civil(2022, 11, 11, 0, 6, TimePrecision::Minute)
+            })
+        );
+        assert_eq!(
+            parse_locomo_datetime("2023-05-08 +05:30"),
+            Some(CreatedAt {
+                zone: Some(SourceZone::Offset(19_800_i32.try_into().unwrap())),
+                ..civil(2023, 5, 8, 0, 0, TimePrecision::Day)
+            })
         );
     }
 

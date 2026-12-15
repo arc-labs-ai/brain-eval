@@ -1,7 +1,7 @@
 //! The `longmemeval_s.json` wire shapes, and the mapping of one row to
 //! an evaluation instance.
 
-use brain_db_sdk::wire::{CivilDateTime, SourceTime, TimePrecision};
+use brain_db_sdk::wire::types::{Audience, CivilDateTime, CreatedAt, TimePoint, TimePrecision};
 use serde::Deserialize;
 
 use crate::bench::core::instance::EvalInstance;
@@ -25,10 +25,8 @@ pub struct LmeRow {
     // to order the sessions array — see the module docs.
     #[serde(default)]
     haystack_dates: Vec<String>,
-    // The real LongMemEval release ships each haystack session as a BARE
-    // list of {role, content} turns (not a {session_id, turns} object);
-    // session ids live in the parallel `haystack_session_ids` array. We
-    // index sessions positionally, after ordering them by date.
+    #[serde(default)]
+    haystack_session_ids: Vec<String>,
     #[serde(default)]
     haystack_sessions: Vec<Vec<LmeTurn>>,
 }
@@ -38,12 +36,20 @@ pub struct LmeTurn {
     role: String,
     #[serde(default)]
     content: String,
+    recipient: Option<String>,
 }
 
 impl LmeTurn {
-    /// Consume the raw turn's role and content.
-    pub fn into_parts(self) -> (String, String) {
-        (self.role, self.content)
+    pub fn into_parts(self) -> (String, String, Vec<Audience>) {
+        let audience = self
+            .recipient
+            .into_iter()
+            .map(|agent| Audience {
+                agent,
+                primary: true,
+            })
+            .collect();
+        (self.role, self.content, audience)
     }
 }
 
@@ -109,13 +115,13 @@ impl SessionTimestamp {
         self.clock
     }
 
-    pub fn said_at(self) -> SourceTime {
+    pub fn created_at(self) -> CreatedAt {
         let (hour, minute, precision) = match self.clock {
             Some((hour, minute)) => (hour, minute, TimePrecision::Minute),
             None => (0, 0, TimePrecision::Day),
         };
-        SourceTime::Civil {
-            dt: CivilDateTime {
+        CreatedAt {
+            value: TimePoint::Civil(CivilDateTime {
                 year: self.year,
                 month: self.month,
                 day: self.day,
@@ -123,8 +129,9 @@ impl SessionTimestamp {
                 minute,
                 second: 0,
                 nanosecond: 0,
-            },
+            }),
             precision,
+            zone: None,
         }
     }
 }
@@ -132,8 +139,8 @@ impl SessionTimestamp {
 /// Parse a session date with an optional parenthesized weekday and `HH:MM`.
 /// A clock is civil at minute precision. A date alone has day precision.
 #[must_use]
-pub fn parse_longmemeval_date(input: &str) -> Option<SourceTime> {
-    SessionTimestamp::parse(input).map(SessionTimestamp::said_at)
+pub fn parse_longmemeval_date(input: &str) -> Option<CreatedAt> {
+    SessionTimestamp::parse(input).map(SessionTimestamp::created_at)
 }
 
 fn days_in_month(year: i32, month: u8) -> Option<u8> {
@@ -167,6 +174,12 @@ where
 impl LmeRow {
     pub fn into_eval_instance(self) -> EvalInstance {
         let question_type = map_question_type(&self.question_id, &self.question_type);
+        let sessions = chronological_sessions(
+            &self.question_id,
+            self.haystack_sessions,
+            &self.haystack_dates,
+            &self.haystack_session_ids,
+        );
         EvalInstance {
             question_id: self.question_id,
             question: self.question,
@@ -181,7 +194,7 @@ impl LmeRow {
             // runner ingests fresh sessions per question. No conversation
             // sharing.
             conversation_id: None,
-            sessions: chronological_sessions(self.haystack_sessions, &self.haystack_dates).into(),
+            sessions: sessions.into(),
         }
     }
 }
@@ -270,9 +283,9 @@ mod tests {
         assert_eq!(rows.len(), 2);
     }
 
-    /// All turns share their session's civil said-at at the recorded precision.
+    /// All turns share their session's civil creation time at the recorded precision.
     #[test]
-    fn turns_carry_the_session_date_as_said_at() {
+    fn turns_carry_the_session_date_as_created_at() {
         for (date, hour, minute, precision) in [
             ("2023/05/20 (Sat) 02:21", 2, 21, TimePrecision::Minute),
             ("2023/05/20 (Sat) 00:00", 0, 0, TimePrecision::Minute),
@@ -282,8 +295,8 @@ mod tests {
         ] {
             let input = sample_row().replace("2023/05/20 (Sat) 02:21", date);
             let inst = instance_of(&input);
-            let expected = Some(SourceTime::Civil {
-                dt: CivilDateTime {
+            let expected = Some(CreatedAt {
+                value: TimePoint::Civil(CivilDateTime {
                     year: 2023,
                     month: 5,
                     day: 20,
@@ -291,14 +304,15 @@ mod tests {
                     minute,
                     second: 0,
                     nanosecond: 0,
-                },
+                }),
                 precision,
+                zone: None,
             });
             assert_eq!(parse_longmemeval_date(date), expected);
             for turn in &inst.sessions[0].turns {
                 let context = turn.source_context.as_ref().expect("turn context");
-                assert_eq!(context.said_at, expected);
-                assert_eq!(context.speaker.as_deref(), Some(turn.role.as_str()));
+                assert_eq!(context.created_at, expected);
+                assert_eq!(context.creator.as_deref(), Some(turn.role.as_str()));
                 assert_eq!(turn.session_id, 1);
             }
         }
@@ -330,9 +344,12 @@ mod tests {
             (turns[1].role.as_str(), turns[1].content.as_str()),
             ("user", "fact")
         );
-        assert!(turns
-            .iter()
-            .all(|turn| turn.source_context.as_ref().unwrap().said_at.is_none()));
+        assert!(turns.iter().all(|turn| turn
+            .source_context
+            .as_ref()
+            .unwrap()
+            .created_at
+            .is_none()));
         let missing_role = r#"{
             "question_id": "turn-defaults", "question": "q", "answer": "a",
             "haystack_sessions": [[{"content": "fact"}]]

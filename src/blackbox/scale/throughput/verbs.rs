@@ -235,6 +235,7 @@ pub async fn run_one(client: &BrainClient, plan: &WorkerPlan, seq: u64) -> Resul
             let req = RelationCreateRequest {
                 session_id: 0,
                 relation_type: RELATION_TYPE.to_string(),
+                definition: None,
                 from_entity: *from,
                 to_entity: *to,
                 properties_blob: Vec::new(),

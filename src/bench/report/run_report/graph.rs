@@ -3,7 +3,7 @@
 
 use serde::{Deserialize, Serialize};
 
-use brain_db_sdk::wire::types::{GraphEnrichment, Modality, Polarity};
+use brain_db_sdk::wire::types::{GraphEnrichment, Modality, Polarity, Recurrence};
 
 /// The extracted typed-graph for one memory, flattened to display strings.
 ///
@@ -51,12 +51,16 @@ impl MemoryGraph {
             relations: g
                 .relations
                 .iter()
-                .map(|r| GraphRelationView {
-                    subject: r.from_name.clone().unwrap_or_default(),
-                    predicate: r.predicate.clone(),
-                    object: r.to_name.clone().unwrap_or_default(),
-                    polarity: r.polarity,
-                    modality: r.modality,
+                .map(|r| {
+                    let (modality, recurrence) = r.modality.qualification();
+                    GraphRelationView {
+                        subject: r.from_name.clone().unwrap_or_default(),
+                        predicate: r.predicate.clone(),
+                        object: r.to_name.clone().unwrap_or_default(),
+                        polarity: r.polarity.into(),
+                        modality,
+                        recurrence,
+                    }
                 })
                 .collect(),
         }
@@ -104,6 +108,8 @@ pub struct GraphRelationView {
     pub polarity: Polarity,
     /// The relation's modality.
     pub modality: Modality,
+    /// Whether the relation describes a single or recurring fact.
+    pub recurrence: Recurrence,
 }
 
 /// The extracted graph for one stored memory, keyed by its id — the write-side
@@ -120,7 +126,9 @@ pub struct MemoryExtraction {
 
 #[cfg(test)]
 mod tests {
-    use brain_db_sdk::wire::types::{EnrichedEntity, EnrichedRelation, EnrichedStatement};
+    use brain_db_sdk::wire::types::{
+        EnrichedEntity, EnrichedRelation, EnrichedStatement, TraceModality, TracePolarity,
+    };
 
     use super::*;
 
@@ -152,8 +160,8 @@ mod tests {
                 from_name: Some("Alice".into()),
                 predicate: "employedBy".into(),
                 to_name: None,
-                polarity: Polarity::Denied,
-                modality: Modality::Scheduled,
+                polarity: TracePolarity::Denied,
+                modality: TraceModality::Scheduled,
             }],
         };
         let projected = MemoryGraph::from_wire(&graph);
@@ -168,8 +176,9 @@ mod tests {
         assert_eq!(json["relations"][0]["subject"], "Alice");
         assert_eq!(json["relations"][0]["predicate"], "employedBy");
         assert_eq!(json["relations"][0]["object"], "");
-        assert_eq!(json["relations"][0]["polarity"], "denied");
+        assert_eq!(json["relations"][0]["polarity"], "negative");
         assert_eq!(json["relations"][0]["modality"], "scheduled");
+        assert_eq!(json["relations"][0]["recurrence"], "single");
         let restored: MemoryGraph = serde_json::from_value(json).unwrap();
         assert!(!restored.is_empty());
         assert_eq!(restored.entities.len(), 2);

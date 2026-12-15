@@ -244,6 +244,10 @@ pub const USAGE: &str =
          --verify-memory-list (or BRAIN_EVAL_VERIFY_MEMORY_LIST=1) enables a list-only\n\
          diagnostic that skips per-question retrieval and grading.\n\
          \n\
+         Read evidence uses created_at for source creation, ingested_at for Brain receipt,\n\
+         and assertion.time for fact time. Assertion qualifiers are polarity, modality,\n\
+         and recurrence.\n\
+         \n\
          system commands:\n\
          \x20 probe [bench]   stage-by-stage want-vs-got; connects to an existing server by default\n\
          \x20                 (no bench = one controlled write+read; bench = smoke|locomo|beam|longmemeval-s|dmr)\n\

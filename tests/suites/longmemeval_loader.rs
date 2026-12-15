@@ -22,7 +22,7 @@
 
 use std::path::PathBuf;
 
-use brain_db_sdk::wire::types::{CivilDateTime, SourceTime, TimePrecision};
+use brain_db_sdk::wire::types::{CivilDateTime, CreatedAt, TimePoint, TimePrecision};
 use brain_eval::bench::core::benchmark::Benchmark;
 use brain_eval::bench::core::instance::{EvalInstance, QuestionType};
 use brain_eval::bench::datasets::longmemeval::LongMemEvalS;
@@ -205,8 +205,8 @@ fn turns_carry_their_session_date_as_an_event_time() {
     let instances = LongMemEvalS.load(dir.path()).expect("parse");
     let single = instance(&instances, "smoke-001");
 
-    let expected = SourceTime::Civil {
-        dt: CivilDateTime {
+    let expected = CreatedAt {
+        value: TimePoint::Civil(CivilDateTime {
             year: 2023,
             month: 5,
             day: 20,
@@ -214,15 +214,16 @@ fn turns_carry_their_session_date_as_an_event_time() {
             minute: 21,
             second: 0,
             nanosecond: 0,
-        },
+        }),
         precision: TimePrecision::Minute,
+        zone: None,
     };
     for turn in &single.sessions[0].turns {
         assert_eq!(
             turn.source_context
                 .as_ref()
-                .and_then(|context| context.said_at),
-            Some(expected)
+                .and_then(|context| context.created_at.as_ref()),
+            Some(&expected)
         );
     }
 
@@ -231,13 +232,14 @@ fn turns_carry_their_session_date_as_an_event_time() {
         .sessions
         .iter()
         .map(|session| {
-            let Some(SourceTime::Civil {
-                dt,
+            let Some(CreatedAt {
+                value: TimePoint::Civil(dt),
                 precision: TimePrecision::Minute,
+                ..
             }) = session.turns[0]
                 .source_context
                 .as_ref()
-                .and_then(|context| context.said_at)
+                .and_then(|context| context.created_at.as_ref())
             else {
                 panic!("each session must have a civil minute")
             };
@@ -266,7 +268,7 @@ fn an_undated_row_keeps_its_source_order() {
     assert!(undated.sessions.iter().flat_map(|s| &s.turns).all(|t| t
         .source_context
         .as_ref()
-        .and_then(|context| context.said_at)
+        .and_then(|context| context.created_at.as_ref())
         .is_none()));
 }
 

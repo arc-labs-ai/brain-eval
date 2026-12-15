@@ -181,6 +181,7 @@ impl GraphCollector {
                 left.label.as_str(),
                 left.polarity.map(|value| value as u8),
                 left.modality.map(|value| value as u8),
+                left.recurrence.map(|value| value as u8),
             )
                 .cmp(&(
                     right.from_id,
@@ -189,6 +190,7 @@ impl GraphCollector {
                     right.label.as_str(),
                     right.polarity.map(|value| value as u8),
                     right.modality.map(|value| value as u8),
+                    right.recurrence.map(|value| value as u8),
                 ))
         });
         self.capture.complete = self.pages != 0 && self.last_cursor_empty && !self.stopped;
@@ -283,6 +285,7 @@ fn memory_graph_from_fetch(capture: &GraphCapture) -> MemoryGraph {
                     .to_string(),
                 polarity: edge.polarity?,
                 modality: edge.modality?,
+                recurrence: edge.recurrence?,
             })
         })
         .collect();
@@ -295,7 +298,9 @@ fn memory_graph_from_fetch(capture: &GraphCapture) -> MemoryGraph {
 
 #[cfg(test)]
 mod graph_capture_tests {
-    use brain_db_sdk::wire::types::{Modality, Polarity};
+    use brain_db_sdk::wire::types::{
+        Modality, Polarity, Recurrence, RelationIdentity, TypedRelationIdentity,
+    };
 
     use super::{
         collect_graph_pages, graph_fetch_request, GraphFetchResponseFrame, GraphNode,
@@ -316,13 +321,23 @@ mod graph_capture_tests {
     }
 
     fn edge(from: u128, to: u128, kind: GraphEdgeKindWire, label: &str) -> GraphEdge {
+        let is_relation = kind == GraphEdgeKindWire::Relation;
         GraphEdge {
             from_id: from.to_le_bytes(),
             to_id: to.to_le_bytes(),
             kind,
             label: label.to_owned(),
-            polarity: (kind == GraphEdgeKindWire::Relation).then_some(Polarity::Affirmed),
-            modality: (kind == GraphEdgeKindWire::Relation).then_some(Modality::Actual),
+            relation: is_relation.then(|| {
+                RelationIdentity::Typed(TypedRelationIdentity {
+                    relation_id: [1; 16],
+                    relation_type: label.to_owned(),
+                    assertion_id: None,
+                    open_label: None,
+                })
+            }),
+            polarity: is_relation.then_some(Polarity::Positive),
+            modality: is_relation.then_some(Modality::Actual),
+            recurrence: is_relation.then_some(Recurrence::Single),
         }
     }
 

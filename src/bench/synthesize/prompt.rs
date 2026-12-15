@@ -11,9 +11,9 @@
 
 use std::fmt::Write as _;
 
-use brain_db_sdk::wire::types::{MemoryResult, SourceTime};
+use brain_db_sdk::wire::types::{CreatedAt, MemoryResult, PromotedAssertion};
 
-use super::{write_source_time, write_statement_date};
+use super::{matched_texts, write_created_at};
 
 /// Bumped whenever the synthesis prompt's wording changes. Reports carry it
 /// so a change to how answers are composed is never silent. v1 is the rule
@@ -35,49 +35,62 @@ pub fn memory_block(results: &[MemoryResult], cap: usize) -> String {
         }
         out.push('\n');
         if m.exchange.is_empty() {
-            write_turn(&mut out, &m.text, m.said_at, m.speaker.as_deref(), true);
+            write_segment(
+                &mut out,
+                &m.text,
+                m.created_at.as_ref(),
+                m.speaker.as_deref(),
+                true,
+            );
+            write_assertion_time(&mut out, m.promoted_assertion.as_ref());
         } else {
             for turn in &m.exchange {
-                write_turn(
+                write_segment(
                     &mut out,
                     &turn.text,
-                    turn.said_at,
+                    turn.created_at.as_ref(),
                     turn.speaker.as_deref(),
                     turn.matched,
                 );
+                write_assertion_time(&mut out, turn.promoted_assertion.as_ref());
             }
         }
-        for statement in &m.matched_statements {
-            out.push_str("   ");
-            if let Some(event_at) = statement.event_at_unix_nanos {
-                write_statement_date(&mut out, event_at).expect("writing to String");
-            }
-            writeln!(out, "{}", statement.text).expect("writing to String");
+        for text in matched_texts(m) {
+            writeln!(out, "   [matched statement] {text}").expect("writing to String");
         }
     }
     out
 }
 
-fn write_turn(
+fn write_segment(
     out: &mut String,
     text: &str,
-    said_at: Option<SourceTime>,
-    speaker: Option<&str>,
+    created_at: Option<&CreatedAt>,
+    creator: Option<&str>,
     matched: bool,
 ) {
     out.push_str("   ");
-    if let Some(said_at) = said_at {
-        out.push('[');
-        write_source_time(out, said_at).expect("writing to String");
+    if let Some(created_at) = created_at {
+        out.push_str("[created_at=");
+        write_created_at(out, created_at).expect("rendering source creation time");
         out.push_str("] ");
     }
     if matched {
         out.push_str("[matched] ");
     }
-    if let Some(speaker) = speaker {
-        write!(out, "{speaker}: ").expect("writing to String");
+    if let Some(creator) = creator {
+        write!(out, "{creator}: ").expect("writing to String");
     }
     writeln!(out, "{text}").expect("writing to String");
+}
+
+fn write_assertion_time(out: &mut String, assertion: Option<&PromotedAssertion>) {
+    let Some(time) = assertion.and_then(|assertion| assertion.time.as_ref()) else {
+        return;
+    };
+    if let Ok(time) = serde_json::to_string(time) {
+        writeln!(out, "     assertion.time {time}").expect("writing to String");
+    }
 }
 
 /// Hex sha256 over [`SYNTHESIS_PROMPT_TEMPLATE`]. The report records it so a
@@ -95,8 +108,8 @@ pub fn synthesis_prompt_sha256() -> String {
 /// per-question data poured into them is not.
 pub const SYNTHESIS_PROMPT_TEMPLATE: &str =
     "Answer the question using the retrieved memory snippets below. \
-             Each snippet is prefixed with the date it was said, e.g. \
-             \"[8 May, 2023] Alice: ...\".\n\n\
+             A source segment can have a bracketed created_at and a creator. \
+             Read the segments in order and keep claims attributed to their source.\n\n\
              Rules:\n\
              - Give just the answer, concise and direct — no explanation.\n\
              - USE ALL MEMORIES: the answer may be in any snippet, not just the \
@@ -104,12 +117,14 @@ pub const SYNTHESIS_PROMPT_TEMPLATE: &str =
              necessarily at the top.\n\
              - REASON over the memories. When they clearly imply the answer, give \
              it rather than abstaining. Apply ordinary reasoning:\n\
-             - TIME: resolve relative time expressions (\"yesterday\", \"last \
-             week\", \"this month\", \"last year\", \"the week before X\", \"the \
-             third month\", \"N years/months ago\") against the bracketed date of \
-             the snippet that states them, and answer with the absolute date. \
-             Example: \"this month\" said on [3 July, 2023] means July 2023; \
-             \"4 years ago\" said in 2023 means 2019.\n\
+             - TIME: resolve relative expressions against the created_at of the \
+             source segment that contains them. If assertion.time is supplied, \
+             use it for when that fact holds. Preserve its precision, bounds, \
+             and uncertainty. A missing time stays unknown unless the source \
+             text or other evidence establishes it.\n\
+             - ATTRIBUTION: a claim nested in reported speech, a question, \
+             or a condition carries that context. Treat it as evidence of what \
+             was reported, asked, or conditioned.\n\
              - WORLD KNOWLEDGE: apply common knowledge to interpret the memories. \
              A date cue maps to a date (a season or equinox → a month; a holiday \
              → its date). A place maps to its facts (a city → its country's \
@@ -237,17 +252,17 @@ mod tests {
 
     #[test]
     fn recall_context_preserves_exchange_order_and_marks_the_match() {
-        use brain_db_sdk::wire::types::{CivilDateTime, ExchangeMember, TimePrecision};
+        use brain_db_sdk::wire::types::{CivilDateTime, ExchangeMember, TimePoint, TimePrecision};
 
         let mut memory = mem("matched turn");
-        memory.exchange[0].created_at_unix_nanos = 1;
+        memory.exchange[0].ingested_at = 1;
         memory.exchange.insert(
             0,
             ExchangeMember {
                 memory_id: 2,
                 text: "preceding turn".to_owned(),
-                said_at: Some(SourceTime::Civil {
-                    dt: CivilDateTime {
+                created_at: Some(CreatedAt {
+                    value: TimePoint::Civil(CivilDateTime {
                         year: 2022,
                         month: 11,
                         day: 11,
@@ -255,25 +270,26 @@ mod tests {
                         minute: 6,
                         second: 0,
                         nanosecond: 0,
-                    },
+                    }),
                     precision: TimePrecision::Minute,
+                    zone: None,
                 }),
-                event_time: None,
-                created_at_unix_nanos: 1,
+                promoted_assertion: None,
+                ingested_at: 1,
                 speaker: Some("Ana".to_owned()),
                 matched: false,
             },
         );
         let rendered = synthesis_prompt("q", &[memory], 1);
-        let exchange = "1.\n   [2022-11-11T00:06] Ana: preceding turn\n   [matched] matched turn\n";
+        let exchange =
+            "1.\n   [created_at=2022-11-11T00:06] Ana: preceding turn\n   [matched] matched turn\n";
         assert!(rendered.contains(exchange));
     }
 
     #[test]
     fn reader_block_feeds_context_judge() {
         use brain_db_sdk::wire::types::{
-            AssertionId, Bound, ExchangeMember, MatchedStatement, PromotedEventTime, Span,
-            TimeAnchor, TimeInterval, TimePoint, TimePrecision,
+            ExchangeMember, MatchedStatement, TimePoint, TimePrecision,
         };
 
         let mut hydrated = mem("I moved it this morning.");
@@ -283,9 +299,9 @@ mod tests {
             ExchangeMember {
                 memory_id: 2,
                 text: "The relay is in the workshop.".into(),
-                said_at: None,
-                event_time: None,
-                created_at_unix_nanos: 0,
+                created_at: None,
+                promoted_assertion: None,
+                ingested_at: 0,
                 speaker: None,
                 matched: false,
             },
@@ -293,52 +309,48 @@ mod tests {
         hydrated.exchange.push(ExchangeMember {
             memory_id: 3,
             text: "It is beside the spare cable.".into(),
-            said_at: None,
-            event_time: None,
-            created_at_unix_nanos: 0,
+            created_at: None,
+            promoted_assertion: None,
+            ingested_at: 0,
             speaker: None,
             matched: false,
         });
         hydrated.matched_statements.push(MatchedStatement {
             text: "The relay belongs to the test bench.".into(),
             subject: "relay".into(),
-            event_at_unix_nanos: None,
+            event_at_unix_nanos: Some(1),
         });
 
         let mut anchor = mem("The cabinet is locked.");
         anchor.memory_id = 4;
         anchor.exchange.clear();
-        anchor.said_at = Some(SourceTime::Instant {
-            nanos: 1_749_721_200_000_000_000,
+        anchor.created_at = Some(CreatedAt {
+            value: TimePoint::Instant(1_749_721_200_000_000_000),
             precision: TimePrecision::Minute,
-            zone: Some(0),
+            zone: None,
         });
-        anchor.event_time = Some(PromotedEventTime {
-            assertion_id: AssertionId {
-                memory_id: anchor.memory_id,
-                generation: 1,
-                ordinal: 0,
-            },
-            interval: TimeInterval {
-                start: Bound::Closed(TimePoint::Instant(1_749_694_200_000_000_000)),
-                end: Bound::Closed(TimePoint::Instant(1_749_694_260_000_000_000)),
-            },
-            precision: TimePrecision::Minute,
-            approximate: false,
-            quote_span: Span { start: 0, end: 11 },
-            anchor: TimeAnchor::Absolute,
-            quote: None,
-        });
-        hydrated.exchange[0].event_time = anchor.event_time.clone();
+        let assertion: PromotedAssertion = serde_json::from_str(
+            r#"{
+                "assertion_id": {"memory_id": 4, "generation": 1, "ordinal": 0},
+                "time": {
+                    "start": {"known": {"Instant": 1749694200000000000}},
+                    "end": {"known": {"Instant": 1749694260000000000}},
+                    "precision": "Minute",
+                    "approximate": false,
+                    "span": null,
+                    "anchor": null
+                }
+            }"#,
+        )
+        .unwrap();
+        let time = serde_json::to_string(assertion.time.as_ref().unwrap()).unwrap();
+        anchor.promoted_assertion = Some(assertion);
         let memories = [hydrated, anchor, mem("The switch is off.")];
-        let expected = concat!(
-            "1.\n",
-            "   The relay is in the workshop.\n",
-            "   [matched] I moved it this morning.\n",
-            "   It is beside the spare cable.\n",
-            "   The relay belongs to the test bench.\n",
-            "2.\n",
-            "   [2025-06-12T09:40Z] [matched] The cabinet is locked.\n",
+        let expected = format!(
+            "1.\n   The relay is in the workshop.\n   [matched] I moved it this morning.\n\
+             \x20  It is beside the spare cable.\n   [matched statement] The relay belongs to the test bench.\n\
+             2.\n   [created_at=2025-06-12T09:40Z] [matched] The cabinet is locked.\n\
+             \x20    assertion.time {time}\n"
         );
         assert_eq!(memory_block(&memories, 2), expected);
         let prompt = synthesis_prompt("Where is the relay?", &memories, 2);

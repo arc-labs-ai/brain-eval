@@ -770,9 +770,9 @@ async fn ingest_encodes_session_turns_in_input_order() {
         (2, "apple", Some("Bob")),
         (10, "lemon", None),
     ];
-    let turns = expected.map(|(session_id, content, speaker)| TurnRecord {
-        source_context: speaker.map(|speaker| SourceContext {
-            speaker: Some(speaker.into()),
+    let turns = expected.map(|(session_id, content, creator)| TurnRecord {
+        source_context: creator.map(|creator| SourceContext {
+            creator: Some(creator.into()),
             ..SourceContext::default()
         }),
         session_id,
@@ -793,7 +793,7 @@ async fn ingest_encodes_session_turns_in_input_order() {
                 request
                     .source_context
                     .as_ref()
-                    .and_then(|context| context.speaker.as_deref()),
+                    .and_then(|context| context.creator.as_deref()),
             )
         })
         .collect();
@@ -1054,7 +1054,7 @@ fn assert_dataset_contributors(dataset: &str, file: &str, rows: Vec<Value>) {
 }
 
 #[test]
-fn locomo_304_caption_is_ingested_and_matches_forensic_text() {
+fn locomo_image_caption_is_ingested_and_matches_forensic_text() {
     assert_locomo_turn_text(
         serde_json::json!({
             "dia_id": "D1:1",
@@ -1068,7 +1068,7 @@ fn locomo_304_caption_is_ingested_and_matches_forensic_text() {
 }
 
 #[test]
-fn locomo_304_missing_caption_preserves_turn() {
+fn locomo_missing_image_caption_preserves_turn() {
     assert_locomo_turn_text(
         serde_json::json!({
             "dia_id": "D1:1",

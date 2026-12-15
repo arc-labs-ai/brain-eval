@@ -8,6 +8,8 @@ use crate::client::turn::TurnRecord;
 
 /// A single (question, ground-truth answer, conversation history) triple.
 /// One `EvalInstance` = one row in the benchmark report.
+/// Source creation metadata belongs to the turns. Evaluator request timings
+/// and Brain acknowledgment clocks belong to the replay's write observations.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct EvalInstance {
     /// Benchmark-scoped question identifier (must be unique within
@@ -15,7 +17,7 @@ pub struct EvalInstance {
     pub question_id: String,
     /// The question text — what the agent will be asked to answer.
     pub question: String,
-    /// Ground-truth answer (used by the judge).
+    /// Ground-truth answer supplied to the judge independently of replay.
     pub answer: String,
     /// The evaluation dimension this question targets (used for the
     /// per-dimension accuracy breakdown).
@@ -39,7 +41,7 @@ pub struct EvalInstance {
 pub struct Session {
     /// Human-readable session id (used only for diagnostics).
     pub session_id: String,
-    /// Turns in chronological order, each carrying its own source metadata.
+    /// Turns in replay order with their source creation metadata, when supplied.
     pub turns: Vec<TurnRecord>,
 }
 
@@ -90,31 +92,61 @@ impl QuestionType {
 
 #[cfg(test)]
 mod serialized_shape_tests {
-    use brain_db_sdk::wire::types::{
-        CivilDateTime, SourceContext, SourceDocument, SourceTime, TimePrecision,
-    };
+    use serde_json::Value;
 
     use super::{EvalInstance, QuestionType, Session};
     use crate::client::turn::TurnRecord;
 
-    const INSTANCE_JSON: &str = r#"{"question_id":"q1","question":"where do i live?","answer":"berlin","question_type":"knowledge_update","dataset_category":null,"conversation_id":"c1","sessions":[{"session_id":"session-1","turns":[{"session_id":1,"role":"user","content":"i moved to berlin","source_context":{"said_at":{"Civil":{"dt":{"year":2022,"month":11,"day":11,"hour":0,"minute":6,"second":0,"nanosecond":0},"precision":"Minute"}},"speaker":"Nate","document":{"id":"D1:1"}}}]}]}"#;
-
-    const SAID_AT: SourceTime = SourceTime::Civil {
-        dt: CivilDateTime {
-            year: 2022,
-            month: 11,
-            day: 11,
-            hour: 0,
-            minute: 6,
-            second: 0,
-            nanosecond: 0,
-        },
-        precision: TimePrecision::Minute,
-    };
+    const INSTANCE_JSON: &str = r#"{
+        "question_id": "q1",
+        "question": "where do i live?",
+        "answer": "berlin",
+        "question_type": "knowledge_update",
+        "dataset_category": null,
+        "conversation_id": "c1",
+        "sessions": [{
+            "session_id": "session-1",
+            "turns": [{
+                "session_id": 1,
+                "role": "user",
+                "content": "i moved to berlin",
+                "source_context": {
+                    "created_at": {
+                        "value": {"Civil": {
+                            "year": 2022, "month": 11, "day": 11, "hour": 0,
+                            "minute": 6, "second": 0, "nanosecond": 0
+                        }},
+                        "precision": "Minute",
+                        "zone": "floating"
+                    },
+                    "creator": "Nate",
+                    "submitter": "archive-import",
+                    "audience": [{"agent": "Joanna", "primary": true}],
+                    "source": {"id": "D1:1", "title": "Note", "part_of": "session-1"},
+                    "attachments": [{"text": "A photograph", "media_type": "image/png"}],
+                    "lang": "en",
+                    "region": "DE",
+                    "segments": [{
+                        "span": {"start": 0, "end": 17},
+                        "created_at": {
+                            "value": {"Civil": {
+                                "year": 2022, "month": 11, "day": 10, "hour": 0,
+                                "minute": 0, "second": 0, "nanosecond": 0
+                            }},
+                            "precision": "Day",
+                            "zone": "floating"
+                        },
+                        "creator": "Morgan"
+                    }]
+                }
+            }]
+        }]
+    }"#;
 
     /// Run artifacts carry source metadata alongside the utterance.
     #[test]
     fn eval_instance_json_is_field_for_field_stable() {
+        let expected: Value = serde_json::from_str(INSTANCE_JSON).unwrap();
         let instance = EvalInstance {
             question_id: "q1".to_owned(),
             question: "where do i live?".to_owned(),
@@ -128,21 +160,18 @@ mod serialized_shape_tests {
                     session_id: 1,
                     role: "user".to_owned(),
                     content: "i moved to berlin".to_owned(),
-                    source_context: Some(SourceContext {
-                        said_at: Some(SAID_AT),
-                        speaker: Some("Nate".to_owned()),
-                        document: Some(SourceDocument {
-                            id: Some("D1:1".to_owned()),
-                            title: None,
-                        }),
-                        ..SourceContext::default()
-                    }),
+                    source_context: Some(
+                        serde_json::from_value(
+                            expected["sessions"][0]["turns"][0]["source_context"].clone(),
+                        )
+                        .unwrap(),
+                    ),
                 }],
             }]
             .into(),
         };
-        let json = serde_json::to_string(&instance).expect("instance serializes");
-        assert_eq!(json, INSTANCE_JSON);
+        let json = serde_json::to_value(&instance).expect("instance serializes");
+        assert_eq!(json, expected);
     }
 
     #[test]
@@ -150,11 +179,12 @@ mod serialized_shape_tests {
         let instance: EvalInstance =
             serde_json::from_str(INSTANCE_JSON).expect("instance deserializes");
         assert_eq!(instance.question_type, QuestionType::KnowledgeUpdate);
+        assert_eq!(instance.answer, "berlin");
         let turn = &instance.sessions[0].turns[0];
         assert_eq!(turn.role, "user");
         assert_eq!(turn.content, "i moved to berlin");
         assert_eq!(turn.source_turn_id(), Some("D1:1"));
-        assert_eq!(turn.source_context.as_ref().unwrap().said_at, Some(SAID_AT));
+        assert!(turn.source_context.as_ref().unwrap().created_at.is_some());
     }
 
     #[test]

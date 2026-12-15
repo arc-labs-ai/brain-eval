@@ -83,7 +83,7 @@
 //! sessions by calendar day and left the clock time inside a day alone.
 //!
 //! Ingest order determines the server's `FollowedBy` narrative chain. Each
-//! turn also carries its session's civil `said_at` in source context. A
+//! turn carries its session's civil `created_at` in source context. A
 //! timestamp with a clock has minute precision and a bare date has day
 //! precision. The release supplies no timezone.
 //!
@@ -92,8 +92,8 @@
 //! `haystack_sessions`, every entry parsing). Sixty adjacent pairs in
 //! `longmemeval_s.json` carry identical timestamps; stability keeps those in
 //! release order. If a session has day precision, sessions on that day keep
-//! their release order. A row without usable dates is ingested in source order
-//! with absent `said_at`.
+//! their release order. Rows with incomplete chronology are ingested in
+//! source order. Valid, aligned dates still supply `created_at`.
 //!
 //! ## File layout
 //!
@@ -103,11 +103,13 @@
 //!
 //! ## Wire shape (per the LongMemEval release)
 //!
-//! Each haystack session is a BARE list of `{role, content}` turns — not a
-//! `{session_id, turns}` object. The session ids live in a parallel
-//! `haystack_session_ids` array and the dates in a parallel `haystack_dates`
-//! array; the loader assigns sessions positional ids (`session-0`,
-//! `session-1`, …) *after* ordering them, so `session-0` is the earliest.
+//! A haystack session is a list of `{role, content}` turns. Parallel
+//! `haystack_session_ids` and `haystack_dates` arrays supply source session IDs
+//! and dates. The loader assigns evaluator session numbers after ordering.
+//! Ingest receives the original role as `creator`, the utterance as `content`,
+//! and a source ID based on the question and the original session and turn
+//! positions. `source.part_of` identifies the supplied session or its original
+//! position. An explicit `recipient` supplies a primary audience member.
 //!
 //! ```jsonc
 //! {
@@ -130,9 +132,6 @@
 //!
 //! Fields present in the release but intentionally not parsed:
 //!
-//! - `haystack_session_ids` — sessions are indexed positionally. Thirteen of
-//!   the 500 rows repeat a session id inside one row, so the positional id is
-//!   the one that stays unique.
 //! - `answer_session_ids` — the eval grades on the answer, not on which
 //!   session held it. Present and non-empty on all 500 rows, abstention
 //!   included, and every id in it is also in `haystack_session_ids`.

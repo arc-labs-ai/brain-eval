@@ -142,6 +142,7 @@ async fn link(
             &RelationCreateRequest {
                 session_id: 0,
                 relation_type: RELATION_TYPE.to_string(),
+                definition: None,
                 from_entity: from,
                 to_entity: to,
                 properties_blob: Vec::new(),

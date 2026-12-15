@@ -2,7 +2,10 @@
 
 use std::collections::BTreeMap;
 
+use brain_db_sdk::wire::types::{Attachment, Audience, CreatedAt, Source, SourceContext};
+
 use crate::bench::core::instance::Session;
+use crate::client::turn::TurnRecord;
 
 use super::dates::parse_locomo_datetime;
 use super::wire::LocomoTurn;
@@ -73,23 +76,111 @@ pub fn build_sessions(
         }
         let turns: Vec<LocomoTurn> = serde_json::from_value(value)
             .map_err(|e| format!("session `{label}` is not an array of turns: {e}"))?;
-        let session_date = session_dates.get(&label).copied().flatten();
+        let session_date = session_dates.remove(&label).flatten();
         sessions.push(Session {
             turns: turns
                 .into_iter()
-                .map(|turn| {
-                    let listener = match participants {
-                        Some((a, b)) if turn.speaker() == a => Some(b),
-                        Some((a, b)) if turn.speaker() == b => Some(a),
-                        _ => None,
-                    };
-                    turn.into_record(session_id, session_date, listener, locale.as_deref())
+                .enumerate()
+                .map(|(index, turn)| {
+                    normalize_turn(
+                        turn,
+                        &label,
+                        session_id,
+                        index + 1,
+                        session_date.as_ref(),
+                        participants,
+                        locale.as_deref(),
+                    )
                 })
                 .collect(),
             session_id: label,
         });
     }
     Ok(sessions)
+}
+
+fn normalize_turn(
+    turn: LocomoTurn,
+    session_label: &str,
+    session_id: u64,
+    position: usize,
+    session_date: Option<&CreatedAt>,
+    participants: Option<(&str, &str)>,
+    session_locale: Option<&str>,
+) -> TurnRecord {
+    // Only a turn without a supplied clock inherits the session clock.
+    let created_at = match turn.created_at {
+        Some(date) => parse_locomo_datetime(&date),
+        None => session_date.cloned(),
+    };
+    let primary = match participants {
+        Some((a, b)) if turn.creator == a => Some(b),
+        Some((a, b)) if turn.creator == b => Some(a),
+        _ => None,
+    };
+    let audience = primary
+        .map(|agent| Audience {
+            agent: agent.to_owned(),
+            primary: true,
+        })
+        .into_iter()
+        .collect();
+    // A turn without an explicit ID is identified by its position in the session.
+    let id = turn
+        .id
+        .filter(|id| !id.trim().is_empty())
+        .unwrap_or_else(|| format!("{session_label}:{position}"));
+    let attachments = turn
+        .attachment_text
+        .map(|text| Attachment {
+            text,
+            media_type: "application/octet-stream".into(),
+        })
+        .into_iter()
+        .collect();
+    let locale = turn.locale.as_deref().or(session_locale);
+    TurnRecord {
+        session_id,
+        role: "user".to_owned(),
+        content: turn.text,
+        source_context: Some(SourceContext {
+            created_at,
+            creator: Some(turn.creator),
+            audience,
+            source: Some(Source {
+                id: Some(id.into()),
+                title: turn.title.map(Into::into),
+                part_of: Some(session_label.into()),
+            }),
+            attachments,
+            lang: locale.map(Into::into),
+            region: locale.and_then(locale_region).map(Into::into),
+            ..SourceContext::default()
+        }),
+    }
+}
+
+fn locale_region(locale: &str) -> Option<&str> {
+    let mut subtags = locale.split('-').peekable();
+    let language = subtags.next()?;
+    if !(2..=8).contains(&language.len()) || !language.bytes().all(|b| b.is_ascii_alphabetic()) {
+        return None;
+    }
+    if language.len() <= 3 {
+        for _ in 0..3 {
+            if subtags
+                .next_if(|tag| tag.len() == 3 && tag.bytes().all(|b| b.is_ascii_alphabetic()))
+                .is_none()
+            {
+                break;
+            }
+        }
+    }
+    subtags.next_if(|tag| tag.len() == 4 && tag.bytes().all(|b| b.is_ascii_alphabetic()));
+    subtags.next().filter(|tag| {
+        (tag.len() == 2 && tag.bytes().all(|b| b.is_ascii_alphabetic()))
+            || (tag.len() == 3 && tag.bytes().all(|b| b.is_ascii_digit()))
+    })
 }
 
 #[cfg(test)]
@@ -349,14 +440,14 @@ mod tests {
             .source_context
             .as_ref()
             .unwrap()
-            .said_at
+            .created_at
             .is_none());
         assert_eq!(sessions[1].turns[0].content, "s2");
         assert!(sessions[1].turns[0]
             .source_context
             .as_ref()
             .unwrap()
-            .said_at
+            .created_at
             .is_some());
     }
 

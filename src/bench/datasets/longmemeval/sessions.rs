@@ -1,7 +1,7 @@
 //! Haystack session ordering: `haystack_dates` decides ingest order, and
 //! positional session ids are assigned after the sort.
 
-use brain_db_sdk::wire::SourceContext;
+use brain_db_sdk::wire::types::{Source, SourceContext};
 
 use crate::bench::core::instance::Session;
 use crate::client::turn::TurnRecord;
@@ -15,8 +15,14 @@ use super::wire::{LmeTurn, SessionTimestamp};
 /// A complete set of valid dates orders sessions by civil day. Sessions on
 /// the same day are ordered by clock when every session that day has a clock.
 /// Ties, partial chronologies, and undated rows retain their source order.
-pub fn chronological_sessions(sessions: Vec<Vec<LmeTurn>>, dates: &[String]) -> Vec<Session> {
-    let dates = if dates.len() == sessions.len() {
+pub fn chronological_sessions(
+    question_id: &str,
+    sessions: Vec<Vec<LmeTurn>>,
+    dates: &[String],
+    source_ids: &[String],
+) -> Vec<Session> {
+    let session_count = sessions.len();
+    let dates = if dates.len() == session_count {
         dates
     } else {
         &[]
@@ -28,20 +34,19 @@ pub fn chronological_sessions(sessions: Vec<Vec<LmeTurn>>, dates: &[String]) -> 
             let when = dates
                 .get(index)
                 .and_then(|date| SessionTimestamp::parse(date));
-            (when, turns)
+            (when, index, turns)
         })
         .collect();
-    let all_dated = paired.iter().all(|(when, _)| when.is_some());
-    if all_dated {
-        paired.sort_by_key(|(when, _)| when.map(SessionTimestamp::date));
-        for day in paired.chunk_by_mut(|(left, _), (right, _)| {
+    if paired.iter().all(|(when, _, _)| when.is_some()) {
+        paired.sort_by_key(|(when, _, _)| when.map(SessionTimestamp::date));
+        for day in paired.chunk_by_mut(|(left, _, _), (right, _, _)| {
             left.map(SessionTimestamp::date) == right.map(SessionTimestamp::date)
         }) {
             if day
                 .iter()
-                .all(|(when, _)| when.and_then(SessionTimestamp::clock).is_some())
+                .all(|(when, _, _)| when.and_then(SessionTimestamp::clock).is_some())
             {
-                day.sort_by_key(|(when, _)| when.and_then(SessionTimestamp::clock));
+                day.sort_by_key(|(when, _, _)| when.and_then(SessionTimestamp::clock));
             }
         }
     }
@@ -49,18 +54,31 @@ pub fn chronological_sessions(sessions: Vec<Vec<LmeTurn>>, dates: &[String]) -> 
     paired
         .into_iter()
         .enumerate()
-        .map(|(index, (when, turns))| {
-            let said_at = when.filter(|_| all_dated).map(SessionTimestamp::said_at);
+        .map(|(index, (when, source_index, turns))| {
+            let created_at = when.map(SessionTimestamp::created_at);
+            let session_source = format!("{question_id}/session-{source_index}");
+            let parent = if source_ids.len() == session_count {
+                &source_ids[source_index]
+            } else {
+                &session_source
+            };
             Session {
                 session_id: format!("session-{index}"),
                 turns: turns
                     .into_iter()
-                    .map(|turn| {
-                        let (role, content) = turn.into_parts();
+                    .enumerate()
+                    .map(|(turn_index, turn)| {
+                        let (role, content, audience) = turn.into_parts();
                         TurnRecord {
                             source_context: Some(SourceContext {
-                                said_at,
-                                speaker: Some(role.clone()),
+                                created_at: created_at.clone(),
+                                creator: Some(role.clone()),
+                                audience,
+                                source: Some(Source {
+                                    id: Some(format!("{session_source}/turn-{turn_index}").into()),
+                                    title: None,
+                                    part_of: Some(parent.as_str().into()),
+                                }),
                                 ..SourceContext::default()
                             }),
                             session_id: index as u64 + 1,
@@ -191,6 +209,35 @@ mod tests {
         );
     }
 
+    #[test]
+    fn repeated_session_ids_keep_distinct_turn_sources_in_ingest_order() {
+        let inst = instance_of(
+            r#"{
+                "question_id": "lme-sources", "question": "q", "answer": "a",
+                "haystack_dates": ["2023/05/25", "2023/05/20"],
+                "haystack_session_ids": ["s-1", "s-1"],
+                "haystack_sessions": [
+                    [{"role": "user", "content": "same", "recipient": "Agent A"}],
+                    [{"role": "user", "content": "same"}]
+                ]
+            }"#,
+        );
+        let first = inst.sessions[0].turns[0].source_context.as_ref().unwrap();
+        let second = inst.sessions[1].turns[0].source_context.as_ref().unwrap();
+        for (context, id) in [
+            (first, "lme-sources/session-1/turn-0"),
+            (second, "lme-sources/session-0/turn-0"),
+        ] {
+            let source = context.source.as_ref().unwrap();
+            assert_eq!(source.id.as_deref(), Some(id));
+            assert_eq!(source.part_of.as_deref(), Some("s-1"));
+        }
+        assert!(first.audience.is_empty());
+        assert_eq!(second.audience.len(), 1);
+        assert_eq!(second.audience[0].agent, "Agent A");
+        assert!(second.audience[0].primary);
+    }
+
     /// Same-day sessions keep their release order when clocks tie or are incomplete.
     #[test]
     fn same_day_ties_and_partial_clocks_keep_release_order() {
@@ -221,15 +268,17 @@ mod tests {
         }
     }
 
-    /// A row whose dates are missing, short, or unparseable is ingested in
-    /// source order with absent said-at.
+    /// Partial chronologies keep source order and preserve aligned, valid dates.
     #[test]
     fn a_row_without_usable_dates_keeps_source_order() {
-        for dates in [
-            r#"[]"#,
-            r#"["2023/05/25 (Thu) 03:27"]"#,
-            r#"["not a date", "2023/05/20 (Sat) 02:21"]"#,
-            r#"["2023/05/25 (Thu) 24:00", "2023/05/20 (Sat) 02:21"]"#,
+        for (dates, has_second_date) in [
+            (r#"[]"#, false),
+            (r#"["2023/05/25 (Thu) 03:27"]"#, false),
+            (r#"["not a date", "2023/05/20 (Sat) 02:21"]"#, true),
+            (
+                r#"["2023/05/25 (Thu) 24:00", "2023/05/20 (Sat) 02:21"]"#,
+                true,
+            ),
         ] {
             let inst = instance_of(&format!(
                 r#"{{
@@ -254,11 +303,13 @@ mod tests {
                 vec!["listed-first", "listed-second"],
                 "dates={dates}"
             );
-            assert!(inst
+            let has_created_at: Vec<_> = inst
                 .sessions
                 .iter()
                 .flat_map(|session| &session.turns)
-                .all(|turn| turn.source_context.as_ref().unwrap().said_at.is_none()));
+                .map(|turn| turn.source_context.as_ref().unwrap().created_at.is_some())
+                .collect();
+            assert_eq!(has_created_at, [false, has_second_date], "dates={dates}");
         }
     }
 }

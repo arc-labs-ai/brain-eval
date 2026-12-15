@@ -7,6 +7,7 @@
 
 use brain_db_sdk::wire::types::{
     EvidenceRefWire, RelationCreateRequest, RelationListFromRequest, RelationListToRequest,
+    RelationView,
 };
 use brain_db_sdk::CallOptions;
 
@@ -44,6 +45,7 @@ async fn run(server: &ServerHandle) -> Result<ScenarioOutcome, HarnessError> {
             &RelationCreateRequest {
                 session_id: 0,
                 relation_type: RELATION_TYPE.to_string(),
+                definition: None,
                 from_entity,
                 to_entity,
                 properties_blob: Vec::new(),
@@ -92,9 +94,16 @@ async fn run(server: &ServerHandle) -> Result<ScenarioOutcome, HarnessError> {
         )
         .await?
         .value;
-    let in_from = from_list.iter().any(|r| {
-        r.relation_id == relation_id || (r.from_entity == from_entity && r.to_entity == to_entity)
-    });
+    let is_created_relation = |relation: &RelationView| {
+        matches!(
+            relation,
+            RelationView::Typed(row)
+                if row.identity.relation_id == relation_id
+                    && row.from_entity == from_entity
+                    && row.to_entity == to_entity
+        )
+    };
+    let in_from = from_list.iter().any(is_created_relation);
 
     // --- list TO the object (must include the relation) --------------
     let to_list = h
@@ -115,9 +124,7 @@ async fn run(server: &ServerHandle) -> Result<ScenarioOutcome, HarnessError> {
         )
         .await?
         .value;
-    let in_to = to_list.iter().any(|r| {
-        r.relation_id == relation_id || (r.from_entity == from_entity && r.to_entity == to_entity)
-    });
+    let in_to = to_list.iter().any(is_created_relation);
 
     h.close().await?;
 

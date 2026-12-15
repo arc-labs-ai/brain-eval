@@ -409,14 +409,16 @@ async fn probe_read(harness: &BrainEvalHarness) -> Result<bool, ProbeError> {
 
 fn render_memory_times(memory: &MemoryResult) {
     #[derive(serde::Serialize)]
-    struct Times<'a> {
-        said_at: Option<brain_db_sdk::wire::types::SourceTime>,
-        event_time: &'a Option<brain_db_sdk::wire::types::PromotedEventTime>,
+    struct Times<'a, CreatedAt, PromotedAssertion> {
+        created_at: Option<&'a CreatedAt>,
+        ingested_at: u64,
+        promoted_assertion: Option<&'a PromotedAssertion>,
     }
 
     let times = Times {
-        said_at: memory.said_at,
-        event_time: &memory.event_time,
+        created_at: memory.created_at.as_ref(),
+        ingested_at: memory.ingested_at,
+        promoted_assertion: memory.promoted_assertion.as_ref(),
     };
     match serde_json::to_string(&times) {
         Ok(times) => println!("  memory_id = {}  {times}", memory.memory_id),
@@ -610,7 +612,8 @@ mod stage_completion_tests {
 #[cfg(test)]
 mod tests {
     use brain_db_sdk::wire::types::{
-        AnswerShapeWire, EnrichedEntity, EnrichedRelation, EnrichedStatement, Modality, Polarity,
+        AnswerShapeWire, EnrichedEntity, EnrichedRelation, EnrichedStatement, TraceModality,
+        TracePolarity,
     };
 
     use super::*;
@@ -636,8 +639,8 @@ mod tests {
                 from_name: from.map(str::to_owned),
                 predicate: "employedBy".to_owned(),
                 to_name: to.map(str::to_owned),
-                polarity: Polarity::Affirmed,
-                modality: Modality::Actual,
+                polarity: TracePolarity::Affirmed,
+                modality: TraceModality::Actual,
             }],
         })
     }
