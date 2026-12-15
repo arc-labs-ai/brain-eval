@@ -3,7 +3,6 @@
 
 use std::collections::HashMap;
 use std::fmt::Write as FmtWrite;
-use std::fs::File;
 use std::io::Write;
 
 use super::values::{missing_repetitions, spread_basis, stability_verdict};
@@ -12,7 +11,7 @@ use crate::bench::report::shape::BenchmarkReport;
 use crate::bench::score::metrics::DimensionMetrics;
 use crate::bench::score::stats::StabilityReport;
 
-pub fn breakdown_block(f: &mut File, report: &BenchmarkReport) -> std::io::Result<()> {
+pub fn breakdown_block(f: &mut impl Write, report: &BenchmarkReport) -> std::io::Result<()> {
     let m = &report.metrics;
     write!(
         f,

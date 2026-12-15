@@ -97,7 +97,7 @@ pub struct JudgeResult {
 ///
 /// This used to be a `(Option<bool>, String)` tuple, which dropped the cost on
 /// the floor and left grading spend reportable only as a run-level total.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 pub struct SupportGrade {
     /// Whether the retrieved memories fully support the gold answer. `None`
     /// when nothing graded it — no LLM judge was configured, the call failed,

@@ -142,6 +142,34 @@ pub async fn observe_write_path_with_limits(
     .await
 }
 
+/// Bounded Prometheus scrapes against a resolved endpoint.
+pub struct ResolvedMetrics<'a> {
+    client: Client,
+    url: &'a Url,
+}
+
+impl<'a> ResolvedMetrics<'a> {
+    /// Build the run's metrics sampler with redirect and proxy forwarding disabled.
+    pub fn new(url: &'a Url) -> Option<Self> {
+        let client = Client::builder()
+            .no_proxy()
+            .redirect(reqwest::redirect::Policy::none())
+            .build()
+            .ok()?;
+        Some(Self { client, url })
+    }
+
+    /// Fetch and parse one bounded scrape.
+    pub async fn scrape(&self, remaining: Duration) -> Option<PrometheusMetrics> {
+        MetricsSource::Resolved {
+            client: self.client.clone(),
+            url: self.url,
+        }
+        .scrape(remaining)
+        .await
+    }
+}
+
 enum MetricsSource<'a> {
     Socket(SocketAddr),
     Resolved { client: Client, url: &'a Url },

@@ -46,7 +46,7 @@ brain-db-sdk = { path = "../brain-sdk/rust" }
 [dependencies]
 brain-db-sdk = "0.4"
 
-tokio = { version = "1", features = ["rt-multi-thread", "net", "io-util", "macros", "signal", "time", "sync", "process"] }
+tokio = { version = "1", features = ["rt-multi-thread", "net", "io-util", "macros", "signal", "time", "sync", "process", "fs"] }
 serde = { version = "1", features = ["derive", "rc"] }
 serde_json = "1"
 toml = "0.8"
@@ -66,6 +66,7 @@ tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 # masquerade as the same eval. Unconditional (the meta block is not
 # behind live-llm) and tiny.
 sha2 = "0.10"
+httpdate = "1"
 
 # Bounded concurrency for the runner. Conversations and their questions are
 # independent (each conversation owns a `SpaceId`), and the work is

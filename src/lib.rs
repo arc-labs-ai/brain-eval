@@ -63,3 +63,10 @@ pub mod client;
 /// Shared LLM configuration and HTTP client backing credential provisioning,
 /// the `live-llm` judge, and answer synthesis paths.
 pub mod llm;
+
+/// Offline run inspection commands.
+pub mod cli;
+/// Layered configuration for the evaluator CLI.
+pub mod config;
+/// Durable evaluation run identity, journal, and snapshots.
+pub mod run;

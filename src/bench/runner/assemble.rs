@@ -2,8 +2,9 @@
 //! per-arm metrics and capability brackets, the write lifecycle the report
 //! publishes, derivation completeness, and the files a run leaves behind.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 use std::fs::File;
+use std::io::{BufWriter, Write};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
@@ -15,7 +16,8 @@ use crate::bench::core::instance::EvalInstance;
 use crate::bench::core::outcome::QuestionResult;
 use crate::bench::datasets::ContentDigest;
 use crate::bench::report::format::{
-    html::HtmlReporter, json::JsonReporter, run_json::JsonRunReporter, text::TextReporter, Reporter,
+    html::write_complete_page,
+    text::{write_text_report, TextReporter},
 };
 use crate::bench::report::run_report::{
     ConversationWrite, MemoryLifecycle, MemoryLifecycleStage, RunReport,
@@ -24,22 +26,55 @@ use crate::bench::report::shape::{
     BenchmarkReport, CapabilityBracketMetric, DatasetBundle, QuestionCounts,
 };
 use crate::bench::score::metrics::{compute_full_metrics, ConversationWriteCounts};
+use crate::config::{OutputEncoding, Redactor};
+use crate::run::Journal;
 use brain_db_sdk::wire::types::{StageKind, StageOutcome};
 
 pub async fn publish_reports(
     config: &RunConfig,
     report: BenchmarkReport,
     run_report: RunReport,
+    observed: Option<(&Journal, &[EvalInstance])>,
 ) -> Result<BenchmarkReport, EvalError> {
     let output_dir = config.output_dir.clone();
     let reporters = config.reporters.clone();
+    let publication = observed.map(|(journal, instances)| {
+        let spaces = instances
+            .iter()
+            .map(|instance| {
+                let space = instance
+                    .conversation_id
+                    .as_ref()
+                    .unwrap_or(&instance.question_id);
+                (instance.question_id.clone(), space.clone())
+            })
+            .collect::<HashMap<_, _>>();
+        (journal.clone(), spaces)
+    });
+    let redactor = publication
+        .as_ref()
+        .map(|(journal, _)| journal.redactor().clone())
+        .unwrap_or_default();
     let report = Arc::new(report);
     let worker_report = Arc::clone(&report);
     let span = tracing::Span::current();
     let capability_block = tokio::task::spawn_blocking(move || {
         span.in_scope(|| {
-            write_reports(&output_dir, &reporters, &worker_report, &run_report)?;
-            Ok::<_, std::io::Error>(TextReporter::capability_block(&worker_report))
+            write_reports(
+                &output_dir,
+                &reporters,
+                &worker_report,
+                &run_report,
+                &redactor,
+            )?;
+            if let Some((journal, spaces)) = &publication {
+                journal.publish_items(run_report.read.per_question.iter().map(|record| {
+                    let question = &record.result.question_id;
+                    let space = spaces.get(question).unwrap_or(question);
+                    (space.as_str(), record)
+                }))?;
+            }
+            Ok::<_, std::io::Error>(redactor.text(&TextReporter::capability_block(&worker_report)))
         })
     })
     .await
@@ -54,6 +89,7 @@ fn write_reports(
     reporters: &[ReporterKind],
     report: &BenchmarkReport,
     run_report: &RunReport,
+    redactor: &Redactor,
 ) -> std::io::Result<()> {
     std::fs::create_dir_all(output_dir)?;
     let stem = format!(
@@ -68,11 +104,22 @@ fn write_reports(
             ReporterKind::Html => "html",
         };
         let path = output_dir.join(format!("{stem}.{extension}"));
-        let result = match kind {
-            ReporterKind::Json => JsonReporter.write(report, &path),
-            ReporterKind::Text => TextReporter.write(report, &path),
-            ReporterKind::Html => HtmlReporter.write_complete(report, run_report, &path),
+        let write = || -> std::io::Result<()> {
+            let file = BufWriter::new(File::create(&path)?);
+            let encoding = match kind {
+                ReporterKind::Json => OutputEncoding::Json,
+                ReporterKind::Text => OutputEncoding::Text,
+                ReporterKind::Html => OutputEncoding::Html,
+            };
+            let mut output = redactor.writer(file, encoding);
+            match kind {
+                ReporterKind::Json => serde_json::to_writer_pretty(&mut output, report)?,
+                ReporterKind::Text => write_text_report(&mut output, report)?,
+                ReporterKind::Html => write_complete_page(report, run_report, &mut output)?,
+            }
+            output.flush()
         };
+        let result = write();
         if let Err(error) = result {
             warn!(format = extension, %error, "summary report write failed");
             first_error.get_or_insert(error);
@@ -82,7 +129,13 @@ fn write_reports(
     // The exhaustive run report is always written (independent of the
     // configured summary reporters) — it is the lossless artifact.
     let run_path = output_dir.join(format!("{stem}.run.json"));
-    if let Err(error) = JsonRunReporter.write(run_report, &run_path) {
+    let write_detailed = || -> std::io::Result<()> {
+        let file = BufWriter::new(File::create(run_path)?);
+        let mut output = redactor.writer(file, OutputEncoding::Json);
+        serde_json::to_writer_pretty(&mut output, run_report)?;
+        output.flush()
+    };
+    if let Err(error) = write_detailed() {
         warn!(%error, "run-report write failed");
         first_error.get_or_insert(error);
     }
@@ -143,7 +196,7 @@ mod report_write_tests {
 
         let expected =
             serde_json::to_value(&run_report).expect("serialize the expected run report");
-        let result = publish_reports(&config, report, run_report).await;
+        let result = publish_reports(&config, report, run_report, None).await;
         let sidecar = std::fs::read(output.join(format!("{stem}.run.json")));
         let text = std::fs::read(output.join(format!("{stem}.txt")));
         let html_is_blocked = blocked_destination.is_dir();

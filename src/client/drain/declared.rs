@@ -28,7 +28,7 @@
 ///   unreported declared stage means the work was dropped, not done.
 /// - neither — nothing was declared and nothing was missed, so there is no
 ///   event evidence either way and the barrier reads the metrics alone.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct DeclaredStageLedger {
     /// Writes accounted for here, including those that declared no stage.
     pub writes: u64,

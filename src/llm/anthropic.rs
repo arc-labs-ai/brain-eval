@@ -47,14 +47,16 @@ pub async fn call_anthropic(
         }]);
         body["tool_choice"] = serde_json::json!({ "type": "tool", "name": JSON_TOOL });
     }
+    if client.limiter.is_some() {
+        body["stream"] = serde_json::Value::Bool(true);
+    }
     let request = client
         .client
         .post(client.binding.endpoint.clone())
         .header("x-api-key", client.binding.credential.clone())
         .header("anthropic-version", "2023-06-01")
         .json(&body);
-    let text = client.response_text(request).await?;
-    parse_anthropic_body(&text)
+    client.response(request, parse_anthropic_body).await
 }
 
 /// Parse an Anthropic `/v1/messages` success body into reply text + cost.
@@ -98,7 +100,7 @@ pub fn parse_anthropic_body(body: &str) -> Result<(String, AttemptCost), CallErr
     Ok((parsed.content.into_iter().map(|b| b.text).collect(), cost))
 }
 /// Anthropic Messages: `usage: {input_tokens, output_tokens, …}`.
-fn anthropic_usage(usage: &serde_json::Value) -> Option<TokenUsage> {
+pub fn anthropic_usage(usage: &serde_json::Value) -> Option<TokenUsage> {
     Some(TokenUsage {
         input_tokens: usage.get("input_tokens")?.as_u64()?,
         output_tokens: usage.get("output_tokens")?.as_u64()?,

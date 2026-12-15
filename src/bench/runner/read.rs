@@ -1,26 +1,32 @@
 //! Phase 2: one question's retrieval, synthesis and judging, and what grading
 //! it billed.
 
+use std::collections::HashSet;
+
 use tracing::warn;
 
 use super::EvalRunner;
 use crate::bench::config::EvalArm;
+use crate::bench::core::benchmark::EvalError;
 use crate::bench::core::instance::EvalInstance;
 use crate::bench::core::outcome::{AnswerKind, JudgeResult, QuestionResult, SupportGrade, Verdict};
 use crate::bench::report::run_report::{FailStage, PlanTrace, QuestionRecord, RetrievedMemory};
 use crate::bench::synthesize::prompt::memory_block;
 use crate::bench::synthesize::SynthOutput;
 use crate::client::harness::{BrainEvalHarness, RecallOutcome};
+use crate::config::Redactor;
+use crate::run::{Event, Failure, SpaceJournal, Unit};
 use brain_db_sdk::wire::types::{
-    permissions, AnswerShapeWire, MemoryListDirWire, MemoryListRequest, MemoryListSortWire,
-    MemoryListTimeAxisWire, RecallTrace,
+    permissions, AnswerShapeWire, MemoryKindWire, MemoryListDirWire, MemoryListRequest,
+    MemoryListSortWire, MemoryListTimeAxisWire, RecallTrace, WireMemoryId,
 };
 use brain_db_sdk::CallOptions;
 
 #[allow(clippy::too_many_arguments)]
 pub async fn run_question(
     runner: &EvalRunner,
-    harness: &BrainEvalHarness,
+    space: &super::scheduler::SettledSpace<'_>,
+    scheduler: &super::scheduler::Scheduler,
     instance: &EvalInstance,
     arm: EvalArm,
     shuffled_instance: Option<&EvalInstance>,
@@ -30,33 +36,83 @@ pub async fn run_question(
     write_deduplicated: u64,
     ingestion_failed: bool,
     full_trace: bool,
-) -> QuestionRun {
-    let recall = match arm {
-        EvalArm::None => Ok((
-            RecallOutcome {
-                shape: AnswerShapeWire::Empty,
-                memories: Vec::new(),
-                latency_ms: 0,
-            },
-            None,
-        )),
-        EvalArm::Measured => {
-            harness
-                .recall_with_trace(&instance.question, runner.config.max_results, full_trace)
-                .await
+    evidence: Option<(&SpaceJournal, usize)>,
+    observe: bool,
+) -> Result<QuestionRun, EvalError> {
+    let observed = evidence.filter(|_| observe);
+    let harness = space.harness();
+    let checkpoint = |stage: &str, question: usize| format!("{stage}-{}-{question}.json", arm.id());
+    if let Some((journal, question)) = evidence {
+        if let Some(run) = journal.find(checkpoint("question", question)).await? {
+            return Ok(run);
         }
-        EvalArm::Oracle => harness
-            .recall(oracle_cue(instance), runner.config.max_results)
-            .await
-            .map(|outcome| (outcome, None)),
-        EvalArm::Shuffled => harness
-            .recall(
-                shuffled_instance.map_or(instance.question.as_str(), oracle_cue),
-                runner.config.max_results,
-            )
-            .await
-            .map(|outcome| (outcome, None)),
+    }
+    let recovered = match evidence {
+        Some((journal, question)) => journal.find(checkpoint("recall", question)).await?,
+        None => None,
     };
+    let recall = if let Some(recalled) = recovered {
+        Ok(recalled)
+    } else {
+        if let Some((journal, question)) = observed {
+            journal
+                .record(|space| Event::UnitStarted {
+                    space,
+                    unit: Unit::Read(question),
+                })
+                .await?;
+        }
+        let slot = scheduler.read().await;
+        let recall = match arm {
+            EvalArm::None => Ok((
+                RecallOutcome {
+                    shape: AnswerShapeWire::Empty,
+                    memories: Vec::new(),
+                    latency_ms: 0,
+                },
+                None,
+            )),
+            EvalArm::Measured => {
+                harness
+                    .recall_with_trace(&instance.question, runner.config.max_results, full_trace)
+                    .await
+            }
+            EvalArm::Oracle => harness
+                .recall(oracle_cue(instance), runner.config.max_results)
+                .await
+                .map(|outcome| (outcome, None)),
+            EvalArm::Shuffled => harness
+                .recall(
+                    shuffled_instance.map_or(instance.question.as_str(), oracle_cue),
+                    runner.config.max_results,
+                )
+                .await
+                .map(|outcome| (outcome, None)),
+        };
+
+        drop(slot);
+        let recall = match (recall, evidence) {
+            (Ok(recall), Some((journal, question))) => Ok(journal
+                .save_evidence(checkpoint("recall", question), recall)
+                .await?),
+            (recall, _) => recall,
+        };
+        recall
+    };
+    if let Some((journal, question)) = observed {
+        match &recall {
+            Ok((outcome, _)) => {
+                journal
+                    .record(|space| Event::RecallDone {
+                        space,
+                        question,
+                        latency_ms: outcome.latency_ms,
+                    })
+                    .await?;
+            }
+            Err(_) => journal.fail(Unit::Read(question), Failure::Recall).await?,
+        }
+    }
 
     // Keep the FULL retrieved memories, not just their text — the run
     // report captures every scored field the SDK returned.
@@ -90,7 +146,26 @@ pub async fn run_question(
                     reader_context_tokens: 0,
                 }
             } else {
-                runner.synth_answer(instance, &outcome).await
+                if let Some((journal, question)) = evidence {
+                    let name = checkpoint("answer", question);
+                    let output = if let Some(answer) = journal.find(name.clone()).await? {
+                        answer
+                    } else {
+                        let output = runner.synth_answer(instance, &outcome).await;
+                        journal.save_evidence(name, output).await?
+                    };
+                    if observe {
+                        journal
+                            .record(|space| Event::UnitDone {
+                                space,
+                                unit: Unit::Answer(question),
+                            })
+                            .await?;
+                    }
+                    output
+                } else {
+                    runner.synth_answer(instance, &outcome).await
+                }
             };
             let reader_context = (!runner.config.retrieval_only && !outcome.memories.is_empty())
                 .then(|| memory_block(&outcome.memories, runner.config.max_results as usize));
@@ -135,28 +210,76 @@ pub async fn run_question(
     // verdict would be worse than none: `Incorrect` would read as "the
     // system got it wrong" in every report that aggregates accuracy.
     // `NotJudged` keeps that population out of the accuracy denominator.
-    let judged = if runner.config.retrieval_only {
-        JudgeResult {
-            question_id: instance.question_id.clone(),
-            verdict: Verdict::NotJudged,
-            score: Verdict::NotJudged.score(),
-            reasoning: "retrieval-only run: no answer synthesised, nothing judged".to_owned(),
-            // No judge ran, so grading cost a known nothing — not an
-            // unmeasured amount. A retrieval-only run's grading total is
-            // legitimately zero.
-            grading_tokens: Some(0),
-        }
-    } else {
-        runner.judge_answer(instance, &system_answer).await
+    let answer_judge = async {
+        Ok::<_, EvalError>(if runner.config.retrieval_only || retrieval_failed {
+            let verdict = if runner.config.retrieval_only {
+                Verdict::NotJudged
+            } else {
+                Verdict::Incorrect
+            };
+            (
+                JudgeResult {
+                    question_id: instance.question_id.clone(),
+                    verdict,
+                    score: verdict.score(),
+                    reasoning: if retrieval_failed {
+                        "recall failed before answer grading"
+                    } else {
+                        "retrieval-only run: no answer synthesised, nothing judged"
+                    }
+                    .to_owned(),
+                    // No judge ran, so grading cost a known nothing — not an
+                    // unmeasured amount. A retrieval-only run's grading total is
+                    // legitimately zero.
+                    grading_tokens: Some(0),
+                },
+                false,
+            )
+        } else {
+            if let Some((journal, question)) = observed.filter(|_| !retrieval_failed) {
+                journal
+                    .record(|space| Event::UnitStarted {
+                        space,
+                        unit: Unit::Judge(question),
+                    })
+                    .await?;
+            }
+            if let Some((journal, question)) = evidence.filter(|_| !retrieval_failed) {
+                let name = checkpoint("verdict", question);
+                if let Some(verdict) = journal.find(name.clone()).await? {
+                    verdict
+                } else {
+                    let verdict = runner.judge_answer(instance, &system_answer).await;
+                    journal.save_evidence(name, verdict).await?
+                }
+            } else {
+                runner.judge_answer(instance, &system_answer).await
+            }
+        })
     };
     // Grade whether the reader's evidence supports the gold answer.
-    let support = if retrieval_failed || runner.config.retrieval_only {
-        SupportGrade::not_graded()
-    } else {
-        runner
-            .judge_support(instance, reader_context.as_slice())
-            .await
+    let context_judge = async {
+        Ok::<_, EvalError>(if retrieval_failed || runner.config.retrieval_only {
+            SupportGrade::not_graded()
+        } else {
+            if let Some((journal, question)) = evidence {
+                let name = checkpoint("support", question);
+                if let Some(grade) = journal.find(name.clone()).await? {
+                    grade
+                } else {
+                    let grade = runner
+                        .judge_support(instance, reader_context.as_slice())
+                        .await;
+                    journal.save_evidence(name, grade).await?
+                }
+            } else {
+                runner
+                    .judge_support(instance, reader_context.as_slice())
+                    .await
+            }
+        })
     };
+    let ((judged, heuristic_fallback), support) = tokio::try_join!(answer_judge, context_judge)?;
     let context_supported = support.supported;
     // What this question cost to grade: both judge calls, since both are
     // LLM calls made for this question alone.
@@ -207,19 +330,28 @@ pub async fn run_question(
         write_stored,
         write_deduplicated,
     };
-    QuestionRun {
+    let run = QuestionRun {
         result,
         retrieved,
         fail_stage,
         plan_trace: None,
         recall_trace,
         judge_tokens,
+        heuristic_fallback,
         reader_context_tokens,
+    };
+    match evidence {
+        Some((journal, question)) if !retrieval_failed => journal
+            .save_evidence(checkpoint("question", question), run)
+            .await
+            .map_err(Into::into),
+        _ => Ok(run),
     }
 }
 
 /// The full output of [`run_question`]: the summary result plus
 /// the run-report extras (full retrieved memories + attributed fail stage).
+#[derive(serde::Serialize, serde::Deserialize)]
 pub struct QuestionRun {
     result: QuestionResult,
     retrieved: Vec<RetrievedMemory>,
@@ -235,6 +367,7 @@ pub struct QuestionRun {
     /// currently surfaces. Publishing it per question needs a field on
     /// `QuestionResult`, whose construction sites span ten files.
     judge_tokens: Option<u64>,
+    heuristic_fallback: bool,
     reader_context_tokens: u64,
 }
 
@@ -258,6 +391,7 @@ impl QuestionRun {
             plan_trace,
             recall_trace,
             judge_tokens: _,
+            heuristic_fallback: _,
             reader_context_tokens,
         } = self;
         let record = QuestionRecord {
@@ -295,10 +429,16 @@ pub struct GradingSpend {
     /// publishing the floor as one — the rule `UsageTally::total` applies one
     /// level down.
     unmeasured: bool,
+    heuristic_fallbacks: usize,
 }
 
 impl GradingSpend {
     /// Fold one question's grading cost in.
+    pub fn question(&mut self, question: &QuestionRun) {
+        self.heuristic_fallbacks += usize::from(question.heuristic_fallback);
+        self.push(question.judge_tokens());
+    }
+
     pub fn push(&mut self, question: Option<u64>) {
         match question {
             Some(n) => self.tokens = self.tokens.saturating_add(n),
@@ -310,6 +450,11 @@ impl GradingSpend {
     pub fn merge(&mut self, other: Self) {
         self.tokens = self.tokens.saturating_add(other.tokens);
         self.unmeasured |= other.unmeasured;
+        self.heuristic_fallbacks += other.heuristic_fallbacks;
+    }
+
+    pub fn heuristic_fallbacks(self) -> usize {
+        self.heuristic_fallbacks
     }
 
     /// Tokens this report's grading billed, or `None` when the figure would be
@@ -348,20 +493,31 @@ pub fn shuffled_index(index: usize, instance_count: usize) -> Option<usize> {
 /// Enumerate the calling space's memories via MEMORY_LIST, paginating with
 /// the opaque keyset cursor until exhausted, and print a verification
 /// summary. Best-effort: a failed page is logged and stops the walk, never
-/// aborts the run. `stored` is what ingest reported writing for this
-/// conversation, used for a MATCH/MISMATCH cross-check.
-pub async fn verify_memory_list(harness: &BrainEvalHarness, conv_key: &str, stored: u64) {
+/// aborts the run. Delegated ingest checks the exact acknowledged source IDs.
+pub async fn verify_memory_list(
+    harness: &BrainEvalHarness,
+    conv_key: &str,
+    stored: u64,
+    expected_ids: Option<&[WireMemoryId]>,
+    redactor: &Redactor,
+) {
     const PAGE: u32 = 100;
     let mut cursor: Vec<u8> = Vec::new();
     let mut texts: Vec<String> = Vec::new();
     let mut listed: u64 = 0;
+    let mut remaining = expected_ids.map(|ids| ids.iter().copied().collect::<HashSet<_>>());
+    let mut unexpected = false;
     loop {
         let request = MemoryListRequest {
             sort: MemoryListSortWire::Created,
             dir: MemoryListDirWire::Asc,
             limit: PAGE,
             cursor: cursor.clone(),
-            kinds: Vec::new(),
+            kinds: if expected_ids.is_some() {
+                vec![MemoryKindWire::Episodic, MemoryKindWire::Semantic]
+            } else {
+                Vec::new()
+            },
             include_tombstoned: false,
             time_axis: MemoryListTimeAxisWire::Created,
             from_unix_nanos: 0,
@@ -393,8 +549,13 @@ pub async fn verify_memory_list(harness: &BrainEvalHarness, conv_key: &str, stor
                 listed = listed.saturating_add(frame.items.len() as u64);
             }
             for item in frame.items {
+                if let Some(remaining) = &mut remaining {
+                    unexpected |= (item.kind != MemoryKindWire::Episodic as u8
+                        && item.kind != MemoryKindWire::Semantic as u8)
+                        || !remaining.remove(&item.memory_id);
+                }
                 if texts.len() < 5 {
-                    texts.push(item.text);
+                    texts.push(redactor.text(&item.text));
                 }
             }
             if !frame.next_cursor.is_empty() {
@@ -407,6 +568,7 @@ pub async fn verify_memory_list(harness: &BrainEvalHarness, conv_key: &str, stor
         cursor = next_cursor;
     }
 
+    let conv_key = redactor.text(conv_key);
     println!("MEMORY_LIST verify :: conversation {conv_key}: {listed} memories listed");
     for (i, t) in texts.iter().enumerate() {
         let trimmed: String = t.chars().take(80).collect();
@@ -414,11 +576,12 @@ pub async fn verify_memory_list(harness: &BrainEvalHarness, conv_key: &str, stor
         println!("MEMORY_LIST verify ::   [{i}] {trimmed}{ellipsis}");
     }
     if stored > 0 {
-        let verdict = if listed == stored {
-            "MATCH"
-        } else {
-            "MISMATCH"
-        };
+        let verdict =
+            if listed == stored && !unexpected && remaining.is_none_or(|ids| ids.is_empty()) {
+                "MATCH"
+            } else {
+                "MISMATCH"
+            };
         println!("MEMORY_LIST verify :: listed {listed} vs ingest-stored {stored} => {verdict}");
     }
     assert!(
@@ -553,6 +716,7 @@ mod question_run_tests {
                 total_latency_ms: 1.5,
             }),
             judge_tokens,
+            heuristic_fallback: false,
             reader_context_tokens: 0,
         }
     }

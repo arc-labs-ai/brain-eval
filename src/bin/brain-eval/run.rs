@@ -6,45 +6,175 @@ use std::sync::Arc;
 use brain_eval::bench::core::benchmark::{Benchmark, EvalError};
 use brain_eval::bench::report::shape::RepetitionBlockReason;
 use brain_eval::bench::report::BenchmarkReport;
-use brain_eval::bench::runner::PreparedDataset;
+use brain_eval::bench::runner::{PoolLimits, PreparedDataset};
 use brain_eval::bench::{EvalRunner, RunConfig};
 use brain_eval::client::drain::DrainVerdict;
 use brain_eval::client::harness::{CheckedService, HarnessOptions};
 
 use super::console::print_summary;
-use super::run_config::ResolvedRunPlan;
+use brain_eval::config::ResolvedConfig;
+use brain_eval::run::{
+    BuildIdentity, Event, Failure, Journal, Phase, RunFolder, RunSpec, RunWriter,
+};
 
-pub async fn run_command(plan: ResolvedRunPlan) -> ExitCode {
-    let result = tokio::select! {
-        biased;
-        signal = tokio::signal::ctrl_c() => {
-            match signal {
-                Ok(()) => {
-                    eprintln!("eval interrupted");
-                    return ExitCode::from(130);
-                }
-                Err(error) => Err(format!("could not listen for interrupts: {error}")),
-            }
-        }
-        result = execute(&plan) => result,
+pub async fn run_command(plan: ResolvedConfig, resume: Option<RunFolder>) -> ExitCode {
+    let result = match resume {
+        Some(folder) => resume_durable(&plan, folder).await,
+        None => run_durable(&plan).await,
     };
     match result {
-        Ok(()) => ExitCode::SUCCESS,
+        Ok(exit) => exit,
         Err(error) => {
-            eprintln!("error: {error}");
+            eprintln!("error: {}", plan.redactor().diagnostic(&error));
             ExitCode::from(1)
         }
     }
 }
 
-async fn execute(plan: &ResolvedRunPlan) -> Result<(), String> {
-    let config = plan.runner_config();
-    let mode = if plan.read_only_spaces().is_some() {
-        ExecutionMode::ExternalReplay
-    } else {
-        ExecutionMode::Ingest
+async fn run_durable(plan: &ResolvedConfig) -> Result<ExitCode, String> {
+    let prepared = tokio::select! {
+        biased;
+        signal = tokio::signal::ctrl_c() => {
+            signal.map(|()| None).map_err(|error| format!("could not listen for interrupts: {error}"))
+        }
+        prepared = preflight(plan) => prepared.map(Some),
     };
+    let mut datasets = prepared
+        .as_ref()
+        .ok()
+        .and_then(Option::as_ref)
+        .map_or_else(Vec::new, |(_, dataset, _)| dataset.bundles().to_vec());
+    for bundle in &mut datasets {
+        bundle.path = plan.redactor().text(&bundle.path);
+    }
+    let builds = tokio::task::spawn_blocking(BuildIdentity::from_env)
+        .await
+        .map_err(|error| error.to_string())?
+        .map_err(|error| error.to_string())?;
+    let writer = RunWriter::start(
+        plan.runs_dir().to_owned(),
+        RunSpec {
+            suite: plan.benchmark().id().into(),
+            profile_sha256: plan.profile_hash(),
+            tenant: (
+                plan.redactor().text(plan.namespace()),
+                plan.service_space_id(),
+            ),
+            datasets,
+            builds,
+        },
+        plan.resolved_toml()?,
+        plan.redactor().clone(),
+    )
+    .await
+    .map_err(|error| format!("could not create run folder: {error}"))?;
+    println!(
+        "  run        {}",
+        plan.redactor().text(&writer.path().display().to_string())
+    );
 
+    let result = match prepared {
+        Ok(Some((service, dataset, pools))) => {
+            execute_prepared(plan, &writer, service, &dataset, pools).await
+        }
+        Ok(None) => Ok(ExitCode::from(130)),
+        Err(error) => Err(error),
+    };
+    finish_run(writer, result).await
+}
+
+async fn resume_durable(plan: &ResolvedConfig, folder: RunFolder) -> Result<ExitCode, String> {
+    let dataset = prepare_dataset(plan.benchmark(), plan.runner_config().as_run_config())
+        .await
+        .map_err(|error| format!("dataset selection failed: {error}"))?;
+    if !folder.identity().matches_dataset(dataset.bundles()) {
+        return Err("dataset bytes differ from the original run".into());
+    }
+    plan.check_dataset(dataset.bundles())?;
+    let writer = RunWriter::resume(folder, plan.redactor().clone())
+        .await
+        .map_err(|error| error.to_string())?;
+    let result = tokio::select! {
+        biased;
+        signal = interruption(&writer) => signal,
+        service = checked_service(plan) => match service {
+            Ok((service, pools)) => execute_prepared(plan, &writer, service, &dataset, pools).await,
+            Err(error) => Err(error),
+        },
+    };
+    finish_run(writer, result).await
+}
+
+async fn interruption(writer: &RunWriter) -> Result<ExitCode, String> {
+    tokio::select! {
+        signal = tokio::signal::ctrl_c() => signal,
+        signal = writer.cancelled() => signal,
+    }
+    .map(|()| ExitCode::from(130))
+    .map_err(|error| format!("could not observe cancellation: {error}"))
+}
+
+async fn finish_run(
+    writer: RunWriter,
+    result: Result<ExitCode, String>,
+) -> Result<ExitCode, String> {
+    let terminal = match &result {
+        Ok(exit) if *exit == ExitCode::SUCCESS => Event::PhaseChanged {
+            phase: Phase::Completed,
+        },
+        Ok(_) => Event::PhaseChanged {
+            phase: Phase::Interrupted,
+        },
+        Err(_) => Event::RunFailed {
+            unit: None,
+            cause: Failure::Run,
+        },
+    };
+    writer
+        .finish(terminal)
+        .await
+        .map_err(|error| format!("could not checkpoint the run: {error}"))?;
+    if result
+        .as_ref()
+        .is_ok_and(|exit| *exit == ExitCode::from(130))
+    {
+        eprintln!("eval interrupted");
+    }
+    result
+}
+
+async fn execute_prepared(
+    plan: &ResolvedConfig,
+    writer: &RunWriter,
+    service: CheckedService,
+    dataset: &PreparedDataset,
+    pools: PoolLimits,
+) -> Result<ExitCode, String> {
+    plan.check_dataset(dataset.bundles())?;
+    let result = tokio::select! {
+        biased;
+        signal = interruption(writer) => return signal,
+        result = execute(plan, service, dataset, writer.journal(), pools) => result,
+    };
+    let report = writer
+        .publish_report(result?)
+        .await
+        .map_err(|error| error.to_string())?;
+    verify_report(plan, dataset, &report)?;
+    Ok(ExitCode::SUCCESS)
+}
+
+async fn preflight(
+    plan: &ResolvedConfig,
+) -> Result<(CheckedService, PreparedDataset, PoolLimits), String> {
+    let (service, pools) = checked_service(plan).await?;
+    let dataset = prepare_dataset(plan.benchmark(), plan.runner_config().as_run_config())
+        .await
+        .map_err(|error| format!("dataset selection failed: {error}"))?;
+    Ok((service, dataset, pools))
+}
+
+async fn checked_service(plan: &ResolvedConfig) -> Result<(CheckedService, PoolLimits), String> {
     let service = CheckedService::connect(
         plan.endpoint(),
         plan.namespace().to_owned(),
@@ -53,16 +183,24 @@ async fn execute(plan: &ResolvedRunPlan) -> Result<(), String> {
         plan.require_namespace_schema(),
     )
     .await
-    .map_err(|error| format!("Brain service preflight failed: {error}"))?
-    .with_harness_options(HarnessOptions::new(
-        plan.write_trace(),
-        plan.stage_subscribe(),
-    ));
+    .map_err(|error| format!("Brain service preflight failed: {error}"))?;
+    let (ingest, pools) = plan.execution_policies().await;
+    let service = service.with_harness_options(
+        HarnessOptions::new(plan.write_trace(), plan.stage_subscribe()).with_ingest_policy(ingest),
+    );
 
+    Ok((service, pools))
+}
+
+async fn execute(
+    plan: &ResolvedConfig,
+    service: CheckedService,
+    dataset: &PreparedDataset,
+    journal: Journal,
+    pools: PoolLimits,
+) -> Result<BenchmarkReport, String> {
+    let config = plan.runner_config();
     let benchmark = plan.benchmark();
-    let dataset = prepare_dataset(benchmark, config.as_run_config())
-        .await
-        .map_err(|error| format!("dataset selection failed: {error}"))?;
     println!(
         "brain-eval {} ({})",
         benchmark.display_name(),
@@ -70,11 +208,28 @@ async fn execute(plan: &ResolvedRunPlan) -> Result<(), String> {
     );
     println!("  server     {}", plan.endpoint());
     if let Some(path) = dataset.datasets_path() {
-        println!("  datasets   {}", path.display());
+        println!(
+            "  datasets   {}",
+            plan.redactor().text(&path.display().to_string())
+        );
     }
-    println!("  reports    {}", plan.output_dir().display());
+    println!(
+        "  reports    {}",
+        plan.redactor()
+            .text(&plan.output_dir().display().to_string())
+    );
 
-    let runner = EvalRunner::new_delegated(
+    let product = plan.product_namespace()?;
+    if let Some(product) = &product {
+        product
+            .verify_namespace(&service)
+            .await
+            .map_err(|error| error.to_string())?;
+        if plan.read_only_spaces().is_none() {
+            product.ensure_provider().await?;
+        }
+    }
+    let mut runner = EvalRunner::new_delegated(
         config.clone(),
         plan.competitors(),
         service,
@@ -82,14 +237,39 @@ async fn execute(plan: &ResolvedRunPlan) -> Result<(), String> {
         plan.synth_binding(),
         plan.metrics_url().cloned(),
     )
-    .map_err(|error| format!("could not configure eval runner: {error}"))?;
-    let report = runner
-        .run_prepared(benchmark.as_ref(), &dataset)
+    .map_err(|error| format!("could not configure eval runner: {error}"))?
+    .with_journal(journal)
+    .with_pools(pools);
+    if let Some(product) = product {
+        runner = runner.with_product_namespace(product);
+    }
+    runner
+        .run_prepared(benchmark.as_ref(), dataset)
         .await
-        .map_err(|error| format!("eval run failed: {error}"))?;
-    print_summary(&report);
+        .map_err(|error| format!("eval run failed: {error}"))
+}
+
+fn verify_report(
+    plan: &ResolvedConfig,
+    dataset: &PreparedDataset,
+    report: &BenchmarkReport,
+) -> Result<(), String> {
+    print_summary(report);
+    let mode = if plan.read_only_spaces().is_some() {
+        ExecutionMode::ExternalReplay
+    } else {
+        ExecutionMode::Ingest
+    };
+    let list_only = plan.runner_config().as_run_config().verify_memory_list;
+    if list_only {
+        return if report.per_question.is_empty() {
+            Ok(())
+        } else {
+            Err("list-only ingest produced question rows".into())
+        };
+    }
     verify_run(
-        &report,
+        report,
         dataset.instances().len(),
         plan.retrieval_only(),
         mode,
@@ -134,6 +314,11 @@ fn verify_run(
     {
         return Err("the run did not complete every selected question; see the report".into());
     }
+    verify_write_evidence(report, mode)
+}
+
+fn verify_write_evidence(report: &BenchmarkReport, mode: ExecutionMode) -> Result<(), String> {
+    let completion = &report.meta.task_completeness;
     if matches!(mode, ExecutionMode::Ingest)
         && !report
             .drain

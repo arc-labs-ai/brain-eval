@@ -42,6 +42,7 @@ pub enum Scenario {
     SchemaMissing,
     CredentialMissing,
     Normal,
+    FirstRecallRefused,
     Direct,
     PendingThenSettled,
     SettlementDeadline,
@@ -52,6 +53,7 @@ pub enum Scenario {
     StageAck,
     StageAckLagged,
     StageAckFailed,
+    SlidingWindow { stuck: bool },
     AckWithoutPending,
 }
 
@@ -59,7 +61,10 @@ impl Scenario {
     fn streams_lifecycle(self) -> bool {
         matches!(
             self,
-            Self::StageAck | Self::StageAckLagged | Self::StageAckFailed
+            Self::StageAck
+                | Self::StageAckLagged
+                | Self::StageAckFailed
+                | Self::SlidingWindow { .. }
         )
     }
 }
@@ -441,6 +446,8 @@ fn serve(
     let mut refused = false;
     let mut subscription = None;
     let mut status_polls = 0;
+    let mut writes = 0;
+    let mut journal_position = 0;
     let mut settled_through_lsn = None;
     const ALLOWED: [Opcode; 13] = [
         Opcode::Hello,
@@ -457,7 +464,12 @@ fn serve(
         Opcode::LlmCredentialGetReq,
         Opcode::LlmCredentialVerifyReq,
     ];
-    let frame_budget = MAX_FRAMES + 2 * usize::from(matches!(scenario, Scenario::StageAckLagged));
+    let frame_budget = MAX_FRAMES
+        + match scenario {
+            Scenario::StageAckLagged => 2,
+            Scenario::SlidingWindow { .. } => 5,
+            _ => 0,
+        };
     for _ in 0..frame_budget {
         let Some(frame) = read_frame(&mut stream, deadline) else {
             assert!(
@@ -630,12 +642,21 @@ fn serve(
                 ErrorCategoryWire::Conflict,
             ),
             Opcode::EncodeReq
-                if matches!(scenario, Scenario::Normal | Scenario::Direct) || encode.is_some() =>
+                if matches!(
+                    scenario,
+                    Scenario::Normal | Scenario::FirstRecallRefused | Scenario::Direct
+                ) || encode.is_some() =>
             {
                 let mut response: EncodeResponse = decode(response_body(include_bytes!(
                     "../../../../brain-sdk/conformance/corpus/resp_encode.bin"
                 )));
-                response.lsn = WRITE_LSN;
+                writes += 1;
+                response.lsn = if matches!(scenario, Scenario::SlidingWindow { .. }) {
+                    response.memory_id = u128::from(writes);
+                    writes
+                } else {
+                    WRITE_LSN
+                };
                 response.pending_stages.clear();
                 if matches!(scenario, Scenario::FailedPendingAck) || scenario.streams_lifecycle() {
                     response.pending_stages.push(StageKind::Extractor);
@@ -666,14 +687,21 @@ fn serve(
                     cause,
                 });
                 let pending = match scenario {
-                    Scenario::PendingThenSettled | Scenario::FailedPendingAck => status_polls <= 2,
+                    Scenario::PendingThenSettled
+                    | Scenario::FailedPendingAck
+                    | Scenario::SlidingWindow { stuck: false } => status_polls <= 2,
                     Scenario::SettlementDeadline => true,
                     _ => false,
                 };
                 let settled = !pending && failure.is_none();
+                let accepted = if matches!(scenario, Scenario::SlidingWindow { .. }) {
+                    4
+                } else {
+                    WRITE_LSN
+                };
                 let response = SpaceStatusResponse {
-                    accepted_write_lsn: WRITE_LSN,
-                    settled_through_lsn: if settled { WRITE_LSN } else { 0 },
+                    accepted_write_lsn: accepted,
+                    settled_through_lsn: if settled { accepted } else { 0 },
                     settled,
                     extraction_pending: 0,
                     entity_resolution_pending: 0,
@@ -701,16 +729,25 @@ fn serve(
                 (Opcode::SpaceStatusResp, FLAG_EOS, to_cbor_bytes(&response))
             }
             Opcode::RecallReq
-                if matches!(scenario, Scenario::Normal | Scenario::Direct)
-                    || matches!(
-                        scenario,
-                        Scenario::PendingThenSettled
-                            | Scenario::SettlementDeadline
-                            | Scenario::SettlementDenied
-                            | Scenario::AckWithoutPending
-                            | Scenario::FailedPendingAck
-                            | Scenario::FailedAckWithoutPending
-                    ) =>
+                if matches!(scenario, Scenario::FirstRecallRefused)
+                    && recalls.load(Ordering::Acquire) == 0 =>
+            {
+                refusal(ErrorCodeWire::Internal, ErrorCategoryWire::Internal)
+            }
+            Opcode::RecallReq
+                if matches!(
+                    scenario,
+                    Scenario::Normal | Scenario::FirstRecallRefused | Scenario::Direct
+                ) || matches!(
+                    scenario,
+                    Scenario::PendingThenSettled
+                        | Scenario::SettlementDeadline
+                        | Scenario::SettlementDenied
+                        | Scenario::AckWithoutPending
+                        | Scenario::FailedPendingAck
+                        | Scenario::FailedAckWithoutPending
+                        | Scenario::SlidingWindow { .. }
+                ) =>
             {
                 let empty = response_body(
                     include_bytes!("../../../../brain-sdk/conformance/corpus/frame_recall_eos.bin")
@@ -774,6 +811,36 @@ fn serve(
         stream
             .write_all(&reply.encode().expect("encode fixture frame"))
             .expect("send fixture response");
+        if let Scenario::SlidingWindow { stuck } = scenario {
+            if response_opcode == Opcode::EncodeResp {
+                let terminals: &[u64] = match writes {
+                    1 => &[],
+                    2 => &[2],
+                    3 => &[3],
+                    4 if stuck => &[4],
+                    4 => &[1, 4],
+                    _ => panic!("unexpected write outside sliding-window fixture"),
+                };
+                for &write_lsn in terminals {
+                    if !stuck && matches!(write_lsn, 2 | 4) {
+                        assert_no_request_before_terminal(&stream);
+                    }
+                    journal_position += 1;
+                    send_journal(
+                        &mut stream,
+                        subscription.expect("subscribe before encode"),
+                        SubscriptionJournalEvent::Lifecycle(LifecycleEvent {
+                            cursor: fixture_cursor(journal_position),
+                            write_lsn,
+                            member: 0,
+                            attempt: 0,
+                            state: LifecycleState::Settled,
+                        }),
+                    );
+                }
+            }
+            continue;
+        }
         if scenario.streams_lifecycle() && (response_opcode == Opcode::EncodeResp || resumed) {
             let stream_id = subscription.expect("subscribe before encode");
             if matches!(scenario, Scenario::StageAckLagged) && !resumed {
@@ -829,6 +896,20 @@ fn serve(
         }
     }
     panic!("peer connection exceeded its frame budget");
+}
+
+fn assert_no_request_before_terminal(stream: &TcpStream) {
+    stream
+        .set_read_timeout(Some(Duration::from_millis(150)))
+        .unwrap();
+    let result = stream.peek(&mut [0]);
+    assert!(
+        result.is_err_and(|error| matches!(
+            error.kind(),
+            io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut
+        )),
+        "client sent another request before a window slot or final settlement became available"
+    );
 }
 
 fn fixture_cursor(position: u64) -> SubscriptionCursor {

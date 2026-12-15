@@ -100,14 +100,31 @@ mod grading {
             ground_truth: &str,
             system_answer: &str,
         ) -> JudgeResult {
+            self.grade_with_fallback(question_id, qtype, question, ground_truth, system_answer)
+                .await
+                .0
+        }
+
+        /// Grade the answer and carry fallback provenance into the run journal.
+        pub async fn grade_with_fallback(
+            &self,
+            question_id: &str,
+            qtype: QuestionType,
+            question: &str,
+            ground_truth: &str,
+            system_answer: &str,
+        ) -> (JudgeResult, bool) {
             match self {
                 Self::Heuristic => {
                     let _ = question; // the heuristic scores against gold alone
-                    judge_answer_heuristic(question_id, qtype, ground_truth, system_answer)
+                    (
+                        judge_answer_heuristic(question_id, qtype, ground_truth, system_answer),
+                        false,
+                    )
                 }
                 #[cfg(feature = "live-llm")]
                 Self::Llm(j) => {
-                    j.judge(question_id, qtype, question, ground_truth, system_answer)
+                    j.judge_with_fallback(question_id, qtype, question, ground_truth, system_answer)
                         .await
                 }
             }
@@ -139,16 +156,6 @@ mod grading {
                 }
                 #[cfg(feature = "live-llm")]
                 Self::Llm(j) => j.judge_support(question, ground_truth, retrieved).await,
-            }
-        }
-
-        /// How many `grade` calls the LLM judge fell back to the heuristic for.
-        /// Always 0 for the heuristic (it is the fallback).
-        pub fn heuristic_fallback_count(&self) -> usize {
-            match self {
-                Self::Heuristic => 0,
-                #[cfg(feature = "live-llm")]
-                Self::Llm(j) => j.heuristic_fallback_count(),
             }
         }
     }

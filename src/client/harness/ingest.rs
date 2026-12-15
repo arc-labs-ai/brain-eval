@@ -1,10 +1,15 @@
 //! One ENCODE per user turn, and what the whole ingest reports.
 
+use std::collections::{BTreeSet, HashMap};
+use std::num::{NonZeroU32, NonZeroUsize};
 use std::time::{Duration, Instant};
 
+use futures::FutureExt;
+use tokio::time::Instant as Deadline;
+
 use brain_db_sdk::wire::types::{
-    permissions, EncodeRequest, EncodeTrace, SubscribeRequest, SubscriptionFilter, WaitMode,
-    WireMemoryId,
+    permissions, EncodeRequest, EncodeTrace, LifecycleState, SubscribeRequest, SubscriptionCursor,
+    SubscriptionFilter, WaitMode, WireMemoryId,
 };
 use brain_db_sdk::CallOptions;
 use brain_db_sdk::EncodeBuilder;
@@ -14,22 +19,254 @@ use crate::client::drain::DeclaredStageLedger;
 use crate::client::turn::TurnRecord;
 
 use super::stages::{
-    drain_stage_events, lifecycle_from_response, pending_in_flight, JournalDrain,
+    lifecycle_from_response, next_stage_event, record_stage_event, JournalEvent,
     MemoryWriteLifecycle,
 };
 use super::{
     elapsed_ms, wall_clock_nanos, BrainEvalHarness, HarnessError, HarnessIdentity, HarnessOptions,
 };
 
+type StageSubscription = brain_db_sdk::Subscription<brain_db_sdk::transport::BrainStream>;
+type SessionRefusals = Vec<(usize, HarnessError)>;
+
+/// Per-space admission bound and deadline measured from each write's ACK.
+#[derive(Clone, Copy)]
+pub struct IngestPolicy {
+    window: NonZeroUsize,
+    terminal_timeout: Duration,
+}
+
+impl IngestPolicy {
+    /// Build from a positive window and timeout in seconds.
+    pub const fn new(window: NonZeroUsize, terminal_timeout_secs: NonZeroU32) -> Self {
+        Self {
+            window,
+            terminal_timeout: Duration::from_secs(terminal_timeout_secs.get() as u64),
+        }
+    }
+
+    /// CPU-derived admission bound when Brain's sizing is unavailable.
+    pub fn machine_window() -> NonZeroUsize {
+        std::thread::available_parallelism().unwrap_or(NonZeroUsize::MIN)
+    }
+
+    /// Default time to observe a terminal after an ACK, in seconds.
+    pub const DEFAULT_TERMINAL_TIMEOUT_SECS: NonZeroU32 = NonZeroU32::new(300).unwrap();
+}
+
+impl Default for IngestPolicy {
+    fn default() -> Self {
+        Self::new(Self::machine_window(), Self::DEFAULT_TERMINAL_TIMEOUT_SECS)
+    }
+}
+
+/// Write observations identify the original session and turn ordinals.
+pub enum WriteObservation<'a> {
+    /// The space opened a subscribed ingest window.
+    WindowOpened(usize),
+    /// Brain acknowledged a write. A zero LSN denotes a deduplicated ACK.
+    Ack(usize, usize, &'a MemoryWriteLifecycle),
+    /// ENCODE failed before the client received a receipt.
+    Failed(usize, usize),
+    /// The subscription observed a terminal lifecycle.
+    Terminal(usize, usize, &'a MemoryWriteLifecycle),
+    /// A write released its slot after the observation deadline.
+    TimedOut(usize, usize, &'a MemoryWriteLifecycle),
+}
+
+/// Receives write evidence as the space is ingested.
+pub trait WriteObserver: Sync {
+    /// Publish an observation before continuing ingest.
+    fn observe(
+        &self,
+        observation: WriteObservation<'_>,
+    ) -> impl std::future::Future<Output = std::io::Result<()>> + Send;
+
+    /// A stable operation key survives ambiguous acknowledgements and restarts.
+    fn key(&self, _session: usize, _turn: usize) -> Option<[u8; 16]> {
+        None
+    }
+
+    /// Recover an acknowledged turn before sending another ENCODE.
+    fn recover(
+        &self,
+        _session: usize,
+        _turn: usize,
+    ) -> impl std::future::Future<Output = std::io::Result<Option<MemoryWriteLifecycle>>> + Send
+    {
+        std::future::ready(Ok(None))
+    }
+
+    /// Report the transport's final overload and retry window to the space scheduler.
+    fn overloaded(&self, _delay: Option<Duration>) {}
+
+    /// Release write admission and account for the pending lifecycle tail.
+    fn writes_sent(&self, _pending: bool) -> impl std::future::Future<Output = ()> + Send {
+        std::future::ready(())
+    }
+
+    /// Whether this caller owns the native settlement status check.
+    fn confirms_status_in_ingest(&self) -> bool {
+        true
+    }
+
+    /// Bounded historical lifecycle replay for outstanding ACKs on resume.
+    fn history_capacity(&self) -> usize {
+        0
+    }
+}
+
+struct SilentObserver;
+
+impl WriteObserver for SilentObserver {
+    async fn observe(&self, _: WriteObservation<'_>) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+#[derive(Clone, Copy)]
+struct PendingWrite {
+    session: usize,
+    turn: usize,
+    evidence: usize,
+    deadline: Option<Deadline>,
+}
+
+struct WriteWindow {
+    capacity: NonZeroUsize,
+    // Expiry releases admission while retaining the LSN for a late terminal.
+    pending: HashMap<u64, PendingWrite>,
+    active: BTreeSet<(Deadline, u64)>,
+    historical: HashMap<u64, brain_db_sdk::wire::types::LifecycleEvent>,
+    replay_capacity: usize,
+}
+
+impl WriteWindow {
+    fn new(capacity: NonZeroUsize, replay_capacity: usize) -> Self {
+        Self {
+            capacity,
+            pending: HashMap::new(),
+            active: BTreeSet::new(),
+            historical: HashMap::new(),
+            replay_capacity,
+        }
+    }
+
+    fn has_room(&self) -> bool {
+        self.active.len() < self.capacity.get()
+    }
+
+    fn outstanding(&self) -> usize {
+        self.pending.len()
+    }
+
+    fn admit(&mut self, lsn: u64, write: PendingWrite) {
+        debug_assert!(self.has_room());
+        self.active
+            .insert((write.deadline.expect("new write deadline"), lsn));
+        self.pending.insert(lsn, write);
+    }
+
+    fn next_deadline(&self) -> Option<Deadline> {
+        self.active.first().map(|&(deadline, _)| deadline)
+    }
+
+    fn expire(&mut self, now: Deadline) -> Option<PendingWrite> {
+        let &(deadline, lsn) = self
+            .active
+            .first()
+            .filter(|&&(deadline, _)| deadline <= now)?;
+        self.active.remove(&(deadline, lsn));
+        let write = self.pending.get_mut(&lsn).expect("active write is pending");
+        write.deadline = None;
+        Some(*write)
+    }
+
+    async fn record(
+        &mut self,
+        event: brain_db_sdk::wire::types::LifecycleEvent,
+        evidence: &mut [MemoryWriteLifecycle],
+        observer: &impl WriteObserver,
+    ) -> std::io::Result<()> {
+        let Some(&write) = self.pending.get(&event.write_lsn) else {
+            if self.historical.len() < self.replay_capacity
+                && matches!(
+                    event.state,
+                    LifecycleState::Settled | LifecycleState::Failed { .. }
+                )
+            {
+                self.historical.insert(event.write_lsn, event);
+            }
+            return Ok(());
+        };
+        let lsn = event.write_lsn;
+        let lifecycle = &mut evidence[write.evidence];
+        if record_stage_event(lifecycle, event) {
+            self.pending.remove(&lsn);
+            if let Some(deadline) = write.deadline {
+                self.active.remove(&(deadline, lsn));
+            }
+            observer
+                .observe(WriteObservation::Terminal(
+                    write.session,
+                    write.turn,
+                    lifecycle,
+                ))
+                .await?;
+        }
+        Ok(())
+    }
+}
+
+struct StageFeed {
+    request: Option<SubscribeRequest>,
+    subscription: Option<StageSubscription>,
+}
+
+impl StageFeed {
+    async fn next(&mut self) -> JournalEvent {
+        match &mut self.subscription {
+            Some(stream) => next_stage_event(stream).await,
+            None => std::future::pending().await,
+        }
+    }
+
+    async fn resume(
+        &mut self,
+        client: &brain_db_sdk::BrainClient,
+        cursor: SubscriptionCursor,
+        deadline: Deadline,
+    ) {
+        let Some(mut stream) = self.subscription.take() else {
+            return;
+        };
+        tracing::warn!(
+            position = cursor.position,
+            "resuming lagged write lifecycle subscription"
+        );
+        let request = self
+            .request
+            .as_mut()
+            .expect("open subscription has a request");
+        request.from_cursor = Some(cursor);
+        let options = CallOptions::default();
+        let resumed = tokio::time::timeout_at(deadline, async {
+            if let Err(error) = stream.unsubscribe(&options).await {
+                tracing::warn!(%error, "lagged subscription unsubscribe failed");
+            }
+            client.subscribe(request, &options).await
+        })
+        .await;
+        match resumed {
+            Ok(Ok(answer)) => self.subscription = Some(answer.value),
+            Ok(Err(error)) => tracing::warn!(%error, "write lifecycle resume failed"),
+            Err(error) => tracing::warn!(%error, "write lifecycle resume deadline reached"),
+        }
+    }
+}
+
 impl BrainEvalHarness {
-    /// Ingest a session's turns. Each nonempty user turn becomes one ENCODE;
-    /// assistant turns are dropped because the dataset's ground truth
-    /// was authored against user utterances. The returned
-    /// [`IngestOutcome`] carries per-turn outcomes plus wall-clock
-    /// latency for the entire ingest.
-    ///
-    /// Identified source turns are distinct observations even when their
-    /// utterances match. Other turns use Brain's content deduplication.
+    /// Ingest each eligible turn in order, deduplicating unidentified source turns.
     pub async fn ingest(&self, turns: &[TurnRecord]) -> Result<IngestOutcome, HarnessError> {
         self.ingest_with_wait(turns, WaitMode::Ack).await
     }
@@ -40,7 +277,8 @@ impl BrainEvalHarness {
         turns: &[TurnRecord],
         wait: WaitMode,
     ) -> Result<IngestOutcome, HarnessError> {
-        self.write_turns(turns, wait, false).await
+        self.write_session(turns, wait, false, &SilentObserver)
+            .await
     }
 
     /// Replay distinct source observations in input order, including repeated text.
@@ -49,39 +287,111 @@ impl BrainEvalHarness {
         turns: &[TurnRecord],
         wait: WaitMode,
     ) -> Result<IngestOutcome, HarnessError> {
-        self.write_turns(turns, wait, true).await
+        self.write_session(turns, wait, true, &SilentObserver).await
     }
 
-    async fn write_turns(
+    /// Replay source turns with an observation sink.
+    pub async fn replay_observed(
+        &self,
+        turns: &[TurnRecord],
+        wait: WaitMode,
+        observer: &impl WriteObserver,
+    ) -> Result<IngestOutcome, HarnessError> {
+        self.write_session(turns, wait, true, observer).await
+    }
+
+    async fn write_session(
         &self,
         turns: &[TurnRecord],
         wait: WaitMode,
         preserve_unidentified_turns: bool,
+        observer: &impl WriteObserver,
     ) -> Result<IngestOutcome, HarnessError> {
+        let (outcome, errors) = self
+            .write_turns(
+                turns
+                    .iter()
+                    .enumerate()
+                    .map(|(turn, record)| (0, turn, record)),
+                wait,
+                preserve_unidentified_turns,
+                observer,
+            )
+            .await?;
+        if let Some((_, error)) = errors.into_iter().next() {
+            return Err(error);
+        }
+        Ok(outcome)
+    }
+
+    /// Replay one conversation with one subscription and a window spanning its sessions.
+    /// ENCODE refusals stop their session and return alongside the accepted-write evidence.
+    pub async fn replay_conversation<'a>(
+        &self,
+        sessions: impl IntoIterator<Item = &'a [TurnRecord]>,
+        wait: WaitMode,
+        observer: &impl WriteObserver,
+    ) -> Result<(IngestOutcome, SessionRefusals), HarnessError> {
+        let turns = sessions
+            .into_iter()
+            .enumerate()
+            .flat_map(|(session, turns)| {
+                turns
+                    .iter()
+                    .enumerate()
+                    .map(move |(turn, record)| (session, turn, record))
+            });
+        self.write_turns(turns, wait, true, observer).await
+    }
+
+    async fn write_turns<'a>(
+        &self,
+        turns: impl Iterator<Item = (usize, usize, &'a TurnRecord)>,
+        wait: WaitMode,
+        preserve_unidentified_turns: bool,
+        observer: &impl WriteObserver,
+    ) -> Result<(IngestOutcome, SessionRefusals), HarnessError> {
         if wait != WaitMode::Ack {
             return Err(HarnessError::UnsupportedIngestWait);
         }
         let start = Instant::now();
-        let mut stored_ids: Vec<WireMemoryId> = Vec::new();
-        let mut memory_lifecycles = Vec::new();
-        let mut attempted = 0u64;
-        let mut deduplicated = 0u64;
-        let mut completion_incomplete = false;
+        let mut out = IngestOutcome {
+            stored_ids: Vec::new(),
+            attempted: 0,
+            deduplicated: 0,
+            latency_ms: 0,
+            memory_lifecycles: Vec::new(),
+            completion_incomplete: false,
+            stage_events_subscribed: false,
+        };
+        let mut errors = Vec::new();
+        let mut eligible = turns
+            .filter(|(_, _, turn)| turn.is_encode_eligible())
+            .peekable();
+        if eligible.peek().is_none() {
+            return Ok((out, errors));
+        }
+
         let delegated = matches!(&self.identity, HarnessIdentity::Delegated(..));
         let options = self.identity.ingest_options(|| {
             HarnessOptions::from_legacy_environment(|name| std::env::var(name).ok())
         });
-        let mut subscription_request = options.stage_subscription_request(&self.identity);
-        let mut subscription = if let Some(request) = subscription_request.as_ref() {
+        let policy = options.ingest_policy.unwrap_or_default();
+        let mut request = options.stage_subscription_request(&self.identity);
+        let replay_capacity = observer.history_capacity();
+        if let Some(request) = &mut request {
+            request.include_history = replay_capacity > 0;
+        }
+        let subscription = if let Some(request) = request.as_ref() {
             match self
                 .client
                 .subscribe(request, &CallOptions::default())
                 .await
             {
-                Ok(subscription) => Some(subscription.value),
+                Ok(answer) => Some(answer.value),
                 Err(error) if delegated => return Err(error.into()),
                 Err(error) => {
-                    completion_incomplete = true;
+                    out.completion_incomplete = true;
                     tracing::warn!(%error, "stage completion subscription unavailable");
                     None
                 }
@@ -89,217 +399,251 @@ impl BrainEvalHarness {
         } else {
             None
         };
-        let stage_events_subscribed = subscription.is_some();
-        let progress_start = Instant::now();
-        let eligible_turns = turns.iter().filter(|turn| turn.is_encode_eligible());
-        let total = eligible_turns.clone().count() as u64;
+        let mut feed = StageFeed {
+            request,
+            subscription,
+        };
+        out.stage_events_subscribed = feed.subscription.is_some();
+        if out.stage_events_subscribed {
+            observer
+                .observe(WriteObservation::WindowOpened(policy.window.get()))
+                .await?;
+        }
 
-        for turn in eligible_turns {
-            attempted += 1;
-            let issued_at_unix_nanos = wall_clock_nanos();
-            let request = encode_request(turn, &self.identity, wait, preserve_unidentified_turns);
-            if attempted == 1 || attempted.is_multiple_of(PROGRESS_EVERY) {
-                log_ingest_progress(
-                    attempted,
-                    attempted - 1,
-                    pending_in_flight(&memory_lifecycles),
-                    total,
-                    progress_start,
-                    wait,
-                );
+        let mut window = WriteWindow::new(policy.window, replay_capacity);
+        let mut target = 0;
+        let mut stop_sending = false;
+        let mut released = false;
+        loop {
+            if !released && (stop_sending || eligible.peek().is_none()) {
+                observer.writes_sent(window.outstanding() > 0).await;
+                released = true;
             }
-            let resp = self
-                .client
-                .encode(&request, &CallOptions::default())
-                .await?
-                .value;
-            let returned_at_unix_nanos = wall_clock_nanos();
-            debug!(
-                session_id = turn.session_id,
-                source_turn_id = turn.source_turn_id(),
-                memory_id = %format_args!("{:032x}", resp.memory_id),
-                write_lsn = resp.lsn,
-                ingested_at = resp.ingested_at,
-                "turn acknowledged"
-            );
-            memory_lifecycles.push(lifecycle_from_response(
-                resp.memory_id,
-                resp.lsn,
-                &request.text,
-                issued_at_unix_nanos,
-                returned_at_unix_nanos,
-                resp.pending_stages,
-                options.captured_trace(resp.trace.as_ref()),
-            ));
-            if let Some(stream) = subscription.as_mut() {
-                let drain = drain_stage_events(
-                    stream,
-                    &mut memory_lifecycles,
-                    tokio::time::Instant::now(),
-                    false,
+            let now = Deadline::now();
+            if let Some(event) = feed.next().now_or_never() {
+                let deadline = window
+                    .next_deadline()
+                    .unwrap_or(now + policy.terminal_timeout);
+                self.apply_stage_event(
+                    event,
+                    &mut feed,
+                    &mut window,
+                    &mut out.memory_lifecycles,
+                    observer,
+                    deadline,
                 )
-                .await;
-                match drain {
-                    JournalDrain::Ready => {}
-                    JournalDrain::Lagged(cursor) => {
-                        if let Some(request) = subscription_request.as_mut() {
-                            request.from_cursor = Some(cursor);
-                        }
-                        close_lagged_subscription(
-                            stream,
-                            tokio::time::Instant::now() + STAGE_SETTLE_WAIT,
-                        )
-                        .await;
-                        subscription = None;
-                    }
-                    JournalDrain::Closed => subscription = None,
-                }
+                .await?;
+                continue;
             }
-            if resp.was_deduplicated {
-                deduplicated += 1;
-            } else {
-                stored_ids.push(resp.memory_id);
-            }
-            if attempted.is_multiple_of(PROGRESS_EVERY) {
-                log_ingest_progress(
-                    attempted,
-                    attempted,
-                    pending_in_flight(&memory_lifecycles),
-                    total,
-                    progress_start,
-                    wait,
+            if let Some(write) = window.expire(now) {
+                let lifecycle = &out.memory_lifecycles[write.evidence];
+                tracing::warn!(
+                    memory_id = %format_args!("{:032x}", lifecycle.memory_id),
+                    write_lsn = lifecycle.lsn,
+                    "write lifecycle terminal deadline expired"
                 );
+                observer
+                    .observe(WriteObservation::TimedOut(
+                        write.session,
+                        write.turn,
+                        lifecycle,
+                    ))
+                    .await?;
+                continue;
             }
-        }
-        if attempted > 0 && !attempted.is_multiple_of(PROGRESS_EVERY) {
-            log_ingest_progress(
-                attempted,
-                attempted,
-                pending_in_flight(&memory_lifecycles),
-                total,
-                progress_start,
-                wait,
-            );
+            if !stop_sending && window.has_room() {
+                if let Some((session, ordinal, turn)) = eligible.next() {
+                    out.attempted += 1;
+                    let ack = match observer.recover(session, ordinal).await? {
+                        Some(write) => Ok(write),
+                        None => {
+                            let issued = wall_clock_nanos();
+                            let encode = encode_request(
+                                turn,
+                                &self.identity,
+                                wait,
+                                preserve_unidentified_turns,
+                            );
+                            let call = CallOptions {
+                                idempotency_key: observer.key(session, ordinal),
+                                ..CallOptions::default()
+                            };
+                            self.client.encode(&encode, &call).await.map(|answer| {
+                                let resp = answer.value;
+                                debug!(
+                                    session_id = turn.session_id,
+                                    source_turn_id = turn.source_turn_id(),
+                                    memory_id = %format_args!("{:032x}", resp.memory_id),
+                                    write_lsn = resp.lsn,
+                                    ingested_at = resp.ingested_at,
+                                    "turn acknowledged"
+                                );
+                                lifecycle_from_response(
+                                    resp.memory_id,
+                                    resp.lsn,
+                                    &encode.text,
+                                    issued,
+                                    wall_clock_nanos(),
+                                    resp.pending_stages,
+                                    options.captured_trace(resp.trace.as_ref()),
+                                )
+                            })
+                        }
+                    };
+                    match ack {
+                        Ok(write) => {
+                            let lsn = write.lsn;
+                            observer
+                                .observe(WriteObservation::Ack(session, ordinal, &write))
+                                .await?;
+                            if lsn == 0 {
+                                out.deduplicated += 1;
+                            } else {
+                                out.stored_ids.push(write.memory_id);
+                            }
+                            target = target.max(lsn);
+                            let evidence = out.memory_lifecycles.len();
+                            let terminal = write.terminal().is_some();
+                            out.memory_lifecycles.push(write);
+                            if out.stage_events_subscribed && lsn != 0 {
+                                if terminal {
+                                    observer
+                                        .observe(WriteObservation::Terminal(
+                                            session,
+                                            ordinal,
+                                            &out.memory_lifecycles[evidence],
+                                        ))
+                                        .await?;
+                                    window.historical.remove(&lsn);
+                                } else {
+                                    window.admit(
+                                        lsn,
+                                        PendingWrite {
+                                            session,
+                                            turn: ordinal,
+                                            evidence,
+                                            deadline: Some(
+                                                Deadline::now() + policy.terminal_timeout,
+                                            ),
+                                        },
+                                    );
+                                    if let Some(event) = window.historical.remove(&lsn) {
+                                        window
+                                            .record(event, &mut out.memory_lifecycles, observer)
+                                            .await?;
+                                    }
+                                }
+                            }
+                        }
+                        Err(error) => {
+                            if error.is_overloaded() {
+                                observer.overloaded(error.retry_after());
+                            }
+                            stop_sending = error.is_llm_credential_missing();
+                            errors.push((session, error.into()));
+                            observer
+                                .observe(WriteObservation::Failed(session, ordinal))
+                                .await?;
+                            while eligible.next_if(|(next, _, _)| *next == session).is_some() {}
+                        }
+                    }
+                    continue;
+                }
+                stop_sending = true;
+            }
+            let Some(deadline) = window.next_deadline() else {
+                break;
+            };
+            if let Ok(event) = tokio::time::timeout_at(deadline, feed.next()).await {
+                self.apply_stage_event(
+                    event,
+                    &mut feed,
+                    &mut window,
+                    &mut out.memory_lifecycles,
+                    observer,
+                    deadline,
+                )
+                .await?;
+            }
         }
 
-        let deadline = tokio::time::Instant::now() + STAGE_SETTLE_WAIT;
-        if stage_events_subscribed {
-            let request = subscription_request
-                .as_mut()
-                .expect("open subscription has a request");
-            let target = memory_lifecycles
-                .iter()
-                .map(|write| write.lsn)
-                .max()
-                .filter(|lsn| *lsn != 0);
-            if let Some(target) = target {
-                let outstanding = pending_in_flight(&memory_lifecycles);
-                if outstanding > 0 {
-                    info!(
-                        writes_outstanding = outstanding,
-                        "waiting for write lifecycle terminals"
-                    );
-                }
-                let ((), settlement) = tokio::join!(
-                    self.finish_lifecycle_subscription(
-                        &mut subscription,
-                        request,
-                        &mut memory_lifecycles,
+        if out.stage_events_subscribed && target != 0 {
+            let deadline = Deadline::now() + policy.terminal_timeout;
+            let catch_up = async {
+                while window.outstanding() > 0 && feed.subscription.is_some() {
+                    let Ok(event) = tokio::time::timeout_at(deadline, feed.next()).await else {
+                        break;
+                    };
+                    self.apply_stage_event(
+                        event,
+                        &mut feed,
+                        &mut window,
+                        &mut out.memory_lifecycles,
+                        observer,
                         deadline,
-                    ),
-                    self.wait_settled(Some(target), STAGE_SETTLE_WAIT),
+                    )
+                    .await?;
+                }
+                Ok::<_, HarnessError>(())
+            };
+            let failed = if observer.confirms_status_in_ingest() {
+                let (caught_up, settlement) = tokio::join!(
+                    catch_up,
+                    self.wait_settled(Some(target), policy.terminal_timeout),
                 );
+                caught_up?;
                 if let Err(error) = &settlement {
                     tracing::warn!(%error, "space settlement could not confirm ingest");
                 }
-                completion_incomplete = settlement.is_err()
-                    || memory_lifecycles.iter().any(|write| !write.is_settled());
-            }
+                settlement.is_err()
+            } else {
+                catch_up.await?;
+                false
+            };
+            out.completion_incomplete = failed
+                || out
+                    .memory_lifecycles
+                    .iter()
+                    .any(|write| !write.is_settled());
         }
-        if let Some(mut subscription) = subscription {
-            if let Err(error) = subscription.unsubscribe(&CallOptions::default()).await {
+
+        if let Some(mut stream) = feed.subscription {
+            if let Err(error) = stream.unsubscribe(&CallOptions::default()).await {
                 if delegated {
                     return Err(error.into());
                 }
                 tracing::warn!(%error, "write lifecycle unsubscribe failed");
             }
         }
-        let in_flight = pending_in_flight(&memory_lifecycles);
-        if stage_events_subscribed && in_flight > 0 {
-            tracing::warn!(
-                writes_outstanding = in_flight,
-                "write lifecycle terminal observations incomplete"
-            );
-        }
-        log_ingest_progress(attempted, attempted, in_flight, total, progress_start, wait);
-
-        let latency_ms = elapsed_ms(start);
-        Ok(IngestOutcome {
-            stored_ids,
-            attempted,
-            deduplicated,
-            latency_ms,
-            memory_lifecycles,
-            completion_incomplete,
-            stage_events_subscribed,
-        })
+        out.latency_ms = elapsed_ms(start);
+        info!(
+            attempted = out.attempted,
+            writes_outstanding = window.outstanding(),
+            window = policy.window.get(),
+            elapsed_ms = out.latency_ms,
+            "space ingest finished"
+        );
+        Ok((out, errors))
     }
 
-    async fn finish_lifecycle_subscription(
+    async fn apply_stage_event(
         &self,
-        subscription: &mut Option<brain_db_sdk::Subscription<brain_db_sdk::transport::BrainStream>>,
-        request: &mut SubscribeRequest,
+        event: JournalEvent,
+        feed: &mut StageFeed,
+        window: &mut WriteWindow,
         writes: &mut [MemoryWriteLifecycle],
-        deadline: tokio::time::Instant,
-    ) {
-        while pending_in_flight(writes) > 0 && tokio::time::Instant::now() < deadline {
-            if subscription.is_none() {
-                if request.from_cursor.is_none() {
-                    break;
-                }
-                match tokio::time::timeout_at(
-                    deadline,
-                    self.client.subscribe(request, &CallOptions::default()),
-                )
-                .await
-                {
-                    Ok(Ok(resumed)) => *subscription = Some(resumed.value),
-                    Ok(Err(error)) => {
-                        tracing::warn!(%error, "write lifecycle resume failed");
-                        break;
-                    }
-                    Err(error) => {
-                        tracing::warn!(%error, "write lifecycle resume deadline reached");
-                        break;
-                    }
-                }
+        observer: &impl WriteObserver,
+        deadline: Deadline,
+    ) -> Result<(), HarnessError> {
+        match event {
+            JournalEvent::Lifecycle(event) => window.record(event, writes, observer).await?,
+            JournalEvent::Lagged(cursor) => {
+                feed.resume(&self.client, cursor, deadline).await;
             }
-            let stream = subscription.as_mut().expect("subscription opened");
-            match drain_stage_events(stream, writes, deadline, true).await {
-                JournalDrain::Ready => break,
-                JournalDrain::Lagged(cursor) => {
-                    tracing::warn!(
-                        position = cursor.position,
-                        "resuming lagged write lifecycle subscription"
-                    );
-                    request.from_cursor = Some(cursor);
-                    close_lagged_subscription(stream, deadline).await;
-                    *subscription = None;
-                }
-                JournalDrain::Closed => break,
-            }
+            JournalEvent::Closed => feed.subscription = None,
+            JournalEvent::Other => {}
         }
-    }
-}
-
-async fn close_lagged_subscription(
-    stream: &mut brain_db_sdk::Subscription<brain_db_sdk::transport::BrainStream>,
-    deadline: tokio::time::Instant,
-) {
-    match tokio::time::timeout_at(deadline, stream.unsubscribe(&CallOptions::default())).await {
-        Ok(Ok(_)) => {}
-        Ok(Err(error)) => tracing::warn!(%error, "lagged subscription unsubscribe failed"),
-        Err(error) => tracing::warn!(%error, "lagged subscription unsubscribe timed out"),
+        Ok(())
     }
 }
 
@@ -382,41 +726,6 @@ impl IngestOutcome {
         }
         ledger
     }
-}
-
-const PROGRESS_EVERY: u64 = 10;
-const STAGE_SETTLE_WAIT: Duration = Duration::from_secs(300);
-
-fn log_ingest_progress(
-    attempted: u64,
-    completed: u64,
-    in_flight: u64,
-    total: u64,
-    started: Instant,
-    wait: WaitMode,
-) {
-    let elapsed = started.elapsed().as_secs_f64();
-    let rate = if elapsed > 0.0 {
-        completed as f64 / elapsed
-    } else {
-        0.0
-    };
-    let eta_secs = if rate > 0.0 {
-        (total.saturating_sub(completed) as f64) / rate
-    } else {
-        0.0
-    };
-    info!(
-        attempted,
-        completed,
-        total,
-        in_flight,
-        wait = wait as u8,
-        rate_per_sec = rate,
-        elapsed_secs = elapsed,
-        eta_secs,
-        "ingest progress"
-    );
 }
 
 #[cfg(test)]

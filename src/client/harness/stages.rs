@@ -10,7 +10,7 @@ use sha2::{Digest, Sha256};
 use super::wall_clock_nanos;
 
 /// Client-visible lifecycle for one encode, including the server's ordered stage timeline.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 pub struct MemoryWriteLifecycle {
     /// Memory id returned by ENCODE, including a deduplication hit's existing id.
     pub memory_id: WireMemoryId,
@@ -44,7 +44,7 @@ pub struct ObservedLifecycleEvent {
 }
 
 /// A background stage completion observed on the subscription stream.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 pub struct MemoryStageCompletion {
     /// Stage reported by the server.
     pub stage_kind: StageKind,
@@ -55,7 +55,7 @@ pub struct MemoryStageCompletion {
 }
 
 /// One ordered stage from an encode trace.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 pub struct MemoryWriteStage {
     /// Server stage name.
     pub name: String,
@@ -174,66 +174,32 @@ impl MemoryWriteLifecycle {
 /// that is not told otherwise observes its own writes.
 pub const ENV_STAGE_SUBSCRIBE: &str = "BRAIN_EVAL_STAGE_SUBSCRIBE";
 
-pub fn pending_in_flight(lifecycles: &[MemoryWriteLifecycle]) -> u64 {
-    lifecycles
-        .iter()
-        .filter(|write| write.lsn != 0 && write.terminal().is_none())
-        .count() as u64
-}
-
-pub enum JournalDrain {
-    Ready,
+pub enum JournalEvent {
+    Lifecycle(LifecycleEvent),
     Lagged(SubscriptionCursor),
+    Other,
     Closed,
 }
 
-pub async fn drain_stage_events(
+pub async fn next_stage_event(
     subscription: &mut brain_db_sdk::Subscription<BrainStream>,
-    lifecycles: &mut [MemoryWriteLifecycle],
-    deadline: tokio::time::Instant,
-    wait: bool,
-) -> JournalDrain {
-    let mut outstanding = pending_in_flight(lifecycles);
-    let outstanding_at_entry = outstanding;
-    while !wait || outstanding > 0 {
-        let next = tokio::time::timeout_at(deadline, subscription.next()).await;
-        match next {
-            Ok(Some(Ok(event))) => match event.journal.map(|journal| *journal) {
-                Some(SubscriptionJournalEvent::Lifecycle(event)) => {
-                    if record_stage_event(lifecycles, event) {
-                        outstanding -= 1;
-                        if wait && (outstanding_at_entry - outstanding).is_multiple_of(10) {
-                            tracing::info!(
-                                writes_outstanding = outstanding,
-                                "write lifecycle progress"
-                            );
-                        }
-                    }
-                }
-                Some(SubscriptionJournalEvent::Lagged(lag)) => {
-                    return JournalDrain::Lagged(lag.cursor);
-                }
-                None => {}
-            },
-            Ok(Some(Err(error))) => {
-                tracing::warn!(%error, "write lifecycle subscription failed");
-                return JournalDrain::Closed;
-            }
-            Ok(None) => return JournalDrain::Closed,
-            Err(_) => break,
+) -> JournalEvent {
+    match subscription.next().await {
+        Some(Ok(event)) => match event.journal.map(|journal| *journal) {
+            Some(SubscriptionJournalEvent::Lifecycle(event)) => JournalEvent::Lifecycle(event),
+            Some(SubscriptionJournalEvent::Lagged(lag)) => JournalEvent::Lagged(lag.cursor),
+            None => JournalEvent::Other,
+        },
+        Some(Err(error)) => {
+            tracing::warn!(%error, "write lifecycle subscription failed");
+            JournalEvent::Closed
         }
+        None => JournalEvent::Closed,
     }
-    JournalDrain::Ready
 }
 
-/// Returns true when this event resolves one outstanding write.
-fn record_stage_event(lifecycles: &mut [MemoryWriteLifecycle], event: LifecycleEvent) -> bool {
-    let Some(write) = lifecycles
-        .iter_mut()
-        .find(|write| write.lsn != 0 && write.lsn == event.write_lsn)
-    else {
-        return false;
-    };
+/// Returns true when this event resolves the write.
+pub fn record_stage_event(write: &mut MemoryWriteLifecycle, event: LifecycleEvent) -> bool {
     if write.terminal().is_some()
         || write
             .journal
@@ -309,7 +275,7 @@ mod tests {
             token: 1,
         };
         assert!(!record_stage_event(
-            &mut writes,
+            &mut writes[1],
             event(41, 2, LifecycleState::Started { obligation })
         ));
         let completed = event(
@@ -320,32 +286,29 @@ mod tests {
                 count: 1,
             },
         );
-        assert!(!record_stage_event(&mut writes, completed));
-        assert!(!record_stage_event(&mut writes, completed));
+        assert!(!record_stage_event(&mut writes[1], completed));
+        assert!(!record_stage_event(&mut writes[1], completed));
         assert_eq!(writes[1].observed_completions.len(), 1);
-        assert_eq!(pending_in_flight(&writes), 2);
         assert!(record_stage_event(
-            &mut writes,
+            &mut writes[0],
             event(40, 4, LifecycleState::Settled)
         ));
         assert!(record_stage_event(
-            &mut writes,
+            &mut writes[1],
             event(41, 5, LifecycleState::Settled)
         ));
         assert!(writes.iter().all(MemoryWriteLifecycle::is_settled));
-        assert_eq!(pending_in_flight(&writes), 0);
     }
 
     #[test]
     fn failed_terminal_keeps_stage_and_cause() {
-        let mut writes = [write(42)];
+        let mut write = write(42);
         let failed = LifecycleState::Failed {
             stage: LifecycleStage::LexicalPublication,
             cause: LifecycleFailureCause::PublicationFailed,
         };
-        assert!(record_stage_event(&mut writes, event(42, 1, failed)));
-        assert_eq!(writes[0].terminal().unwrap().event.state, failed);
-        assert!(!writes[0].is_settled());
-        assert_eq!(pending_in_flight(&writes), 0);
+        assert!(record_stage_event(&mut write, event(42, 1, failed)));
+        assert_eq!(write.terminal().unwrap().event.state, failed);
+        assert!(!write.is_settled());
     }
 }

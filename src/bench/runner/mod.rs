@@ -17,18 +17,27 @@ mod assemble;
 mod capture;
 mod guards;
 mod ingest;
+mod latency;
+pub use latency::LatencyPass;
 mod manifest_publication;
 mod measured;
+mod observed;
+mod pressure;
+mod product;
 mod progress;
+pub use product::ProductNamespace;
 mod provision;
 mod selection;
 
 use manifest_publication::ManifestPublisher;
 mod read;
+mod scheduler;
+pub use scheduler::{PoolConfig, PoolLimits};
 
 use std::collections::BTreeMap;
+use std::num::NonZeroUsize;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -82,6 +91,7 @@ use brain_db_sdk::wire::types::WaitMode;
 
 use crate::bench::Judge;
 use crate::llm::{LlmClientConfigError, ProviderBinding};
+use crate::run::{Event, Failure, Journal, Phase, Unit, UnitState};
 
 /// Validated dataset section shared by preflight and every repetition.
 pub struct PreparedDataset {
@@ -126,6 +136,11 @@ impl PreparedDataset {
     /// Resolved directory for file-backed datasets.
     pub fn datasets_path(&self) -> Option<&Path> {
         self.datasets_path.as_deref()
+    }
+
+    /// Byte digests captured while preparing the inputs.
+    pub fn bundles(&self) -> &[DatasetBundle] {
+        &self.bundles
     }
 
     /// Total questions in the complete dataset.
@@ -420,6 +435,7 @@ enum RunAccess {
     },
 }
 
+#[derive(Clone)]
 enum ConversationAccess<'a> {
     Direct {
         space_id: [u8; 16],
@@ -429,6 +445,11 @@ enum ConversationAccess<'a> {
         service: &'a CheckedService,
         selector: String,
     },
+    Product {
+        service: &'a CheckedService,
+        namespace: &'a ProductNamespace,
+        slug: String,
+    },
 }
 
 impl ConversationAccess<'_> {
@@ -437,6 +458,7 @@ impl ConversationAccess<'_> {
         endpoint: std::net::SocketAddr,
     ) -> Result<BrainEvalHarness, HarnessError> {
         match self {
+            Self::Product { .. } => unreachable!("product space resolves before native connection"),
             Self::Direct { space_id, token } => {
                 BrainEvalHarness::connect_with_token(endpoint, *space_id, token.clone()).await
             }
@@ -454,6 +476,9 @@ pub struct EvalRunner {
     scoring: Result<Scoring, Arc<LlmClientConfigError>>,
     manifest_publisher: ManifestPublisher,
     access: RunAccess,
+    journal: Option<Journal>,
+    pools: Option<PoolLimits>,
+    product: Option<ProductNamespace>,
 }
 
 impl EvalRunner {
@@ -473,6 +498,9 @@ impl EvalRunner {
             competitor_fn,
             scoring,
             access: RunAccess::Direct,
+            journal: None,
+            pools: None,
+            product: None,
             manifest_publisher: ManifestPublisher::new(),
         }
     }
@@ -499,11 +527,61 @@ impl EvalRunner {
             competitor_fn,
             scoring: Ok(scoring),
             manifest_publisher: ManifestPublisher::new(),
+            journal: None,
+            pools: None,
+            product: None,
             access: RunAccess::Delegated {
                 service,
                 metrics_url,
             },
         })
+    }
+
+    /// Attach the durable observation channel to this run and each repetition.
+    #[must_use]
+    pub fn with_journal(mut self, journal: Journal) -> Self {
+        #[cfg(feature = "live-llm")]
+        if let Ok(scoring) = &mut self.scoring {
+            if let Judge::Llm(judge) = &mut scoring.judge {
+                judge.observe_retries(journal.clone());
+            }
+            if let Some(synth) = &mut scoring.synth.synth {
+                synth.observe_retries(journal.clone());
+            }
+        }
+        self.journal = Some(journal);
+        self
+    }
+
+    /// Use the product gateway to provision spaces in the checked namespace.
+    #[must_use]
+    pub fn with_product_namespace(mut self, namespace: ProductNamespace) -> Self {
+        self.product = Some(namespace);
+        self
+    }
+
+    /// Configure the independent admission pools for the delegated run.
+    #[must_use]
+    pub fn with_pools(mut self, pools: PoolLimits) -> Self {
+        #[cfg(feature = "live-llm")]
+        if let Ok(scoring) = &mut self.scoring {
+            let limiter = crate::llm::ProviderLimiter::new(pools.provider());
+            if let Judge::Llm(judge) = &mut scoring.judge {
+                judge.limit_provider(limiter.clone());
+            }
+            if let Some(synth) = &mut scoring.synth.synth {
+                synth.limit_provider(limiter);
+            }
+        }
+        self.pools = Some(pools);
+        self
+    }
+
+    async fn phase(&self, phase: Phase) -> Result<(), EvalError> {
+        if let Some(journal) = &self.journal {
+            journal.record(Event::PhaseChanged { phase }).await?;
+        }
+        Ok(())
     }
 
     fn for_pass(&self, config: RunConfig, scoring: &Scoring) -> Self {
@@ -513,6 +591,9 @@ impl EvalRunner {
             scoring: Ok(scoring.for_pass()),
             manifest_publisher: self.manifest_publisher.clone(),
             access: self.access.clone(),
+            journal: self.journal.clone(),
+            pools: self.pools,
+            product: self.product.clone(),
         }
     }
 
@@ -544,10 +625,14 @@ impl EvalRunner {
     }
 
     /// Score one answer.
-    async fn judge_answer(&self, instance: &EvalInstance, system_answer: &str) -> JudgeResult {
+    async fn judge_answer(
+        &self,
+        instance: &EvalInstance,
+        system_answer: &str,
+    ) -> (JudgeResult, bool) {
         self.active_scoring()
             .judge
-            .grade(
+            .grade_with_fallback(
                 &instance.question_id,
                 instance.question_type,
                 &instance.question,
@@ -628,7 +713,16 @@ impl EvalRunner {
             let (report, run_report) = self
                 .run_once(benchmark, dataset, ingest_wait, 1, self.config.repetitions)
                 .await?;
-            return publish_reports(&self.config, report, run_report).await;
+            self.phase(Phase::Publishing).await?;
+            return publish_reports(
+                &self.config,
+                report,
+                run_report,
+                self.journal
+                    .as_ref()
+                    .map(|journal| (journal, dataset.instances())),
+            )
+            .await;
         }
 
         let mut reports = BenchmarkSeries::default();
@@ -653,13 +747,15 @@ impl EvalRunner {
                 //     before.
                 let reuse = self.config.read_only_spaces.clone();
                 let manifest_path = reuse.clone().or_else(|| self.config.persist_spaces.clone());
-                let manifest_path = manifest_path.unwrap_or_else(|| {
-                    self.config.output_dir.join(format!(
-                        ".{}-stability-spaces-{}.json",
-                        benchmark.id(),
-                        uuid::Uuid::now_v7(),
-                    ))
-                });
+                let manifest_path = manifest_path
+                    .or_else(|| self.journal.as_ref().map(Journal::repetition_manifest))
+                    .unwrap_or_else(|| {
+                        self.config.output_dir.join(format!(
+                            ".{}-stability-spaces-{}.json",
+                            benchmark.id(),
+                            uuid::Uuid::now_v7(),
+                        ))
+                    });
 
                 // The published report and `*.run.json` come from the first
                 // sub-run, whichever kind that is: with a caller-supplied
@@ -726,11 +822,20 @@ impl EvalRunner {
         let report = reports
             .finish(self.config.stability_tolerance, self.config.repeat_scope)
             .map_err(|error| EvalError::Pipeline(format!("repeated report refused: {error}")))?;
-        publish_reports(&self.config, report, run_report).await
+        self.phase(Phase::Publishing).await?;
+        publish_reports(
+            &self.config,
+            report,
+            run_report,
+            self.journal
+                .as_ref()
+                .map(|journal| (journal, dataset.instances())),
+        )
+        .await
     }
 
-    async fn run_once(
-        &self,
+    async fn run_once<'run>(
+        &'run self,
         benchmark: &dyn Benchmark,
         dataset: &PreparedDataset,
         ingest_wait: IngestWaitMode,
@@ -815,8 +920,8 @@ impl EvalRunner {
             idxs: Vec<usize>,
             access: ConversationAccess<'a>,
             cw: ConvWrite,
+            settlement: tokio::sync::OwnedSemaphorePermit,
         }
-        let mut prepared: Vec<Prepared<'_>> = Vec::with_capacity(groups.len());
         // Whether any conversation actually wrote. A read-only run ingests
         // nothing, so it has no write-side extraction health to scrape.
         let mut ingested_any = false;
@@ -853,10 +958,15 @@ impl EvalRunner {
                     }
                     m
                 };
+                let redactor = self
+                    .journal
+                    .as_ref()
+                    .map(|journal| journal.redactor().clone())
+                    .unwrap_or_default();
+                let path_display = redactor.text(&path.display().to_string());
                 println!(
-                    "eval: read-only mode — reusing {} spaces from {} (no ingest)",
-                    m.len(),
-                    path.display()
+                    "eval: read-only mode — reusing {} spaces from {path_display} (no ingest)",
+                    m.len()
                 );
                 // A read-only run has no write phase, so its own report
                 // records `write.drain = null` and `write` counts of zero.
@@ -864,7 +974,7 @@ impl EvalRunner {
                 // this run's reader through the manifest.
                 let caveats = m.reuse_caveats();
                 for caveat in &caveats {
-                    println!("eval: reused-corpus caveat — {caveat}");
+                    println!("eval: reused-corpus caveat — {}", redactor.text(caveat));
                     if !delegated {
                         warn!(manifest = %path.display(), caveat = %caveat, "reused corpus caveat");
                     }
@@ -893,6 +1003,35 @@ impl EvalRunner {
         };
 
         let is_read_only = read_only.is_some();
+        self.phase(Phase::Provisioning).await?;
+        let pass = NonZeroUsize::new(repetition).expect("repetitions start at one");
+        if let Some(journal) = &self.journal {
+            for (name, indexes) in groups {
+                let writes = if is_read_only {
+                    0
+                } else {
+                    instances[indexes[0]]
+                        .sessions
+                        .iter()
+                        .flat_map(|session| &session.turns)
+                        .filter(|turn| turn.is_encode_eligible())
+                        .count()
+                };
+                let questions = if self.config.verify_memory_list {
+                    0
+                } else {
+                    indexes.len()
+                };
+                journal
+                    .space(pass, name)
+                    .record(|space| Event::SpaceSelected {
+                        space,
+                        questions,
+                        writes,
+                    })
+                    .await?;
+            }
+        }
         let progress_arm = self
             .config
             .arms
@@ -900,13 +1039,19 @@ impl EvalRunner {
             .copied()
             .find(|&arm| arm == EvalArm::Measured)
             .or_else(|| self.config.arms.first().copied());
-        let progress = LiveProgress::start(
+        let progress = LiveProgress::start_redacted(
             &self.config.output_dir,
             &meta,
             (repetition, repetitions),
             is_read_only,
             self.config.verify_memory_list,
-            progress_arm,
+            (
+                progress_arm,
+                self.journal
+                    .as_ref()
+                    .map(|journal| journal.redactor().clone())
+                    .unwrap_or_default(),
+            ),
             instances
                 .iter()
                 .map(|instance| instance.question_id.clone())
@@ -929,32 +1074,41 @@ impl EvalRunner {
         let mut planned = Vec::with_capacity(groups.len());
         match &self.access {
             RunAccess::Delegated { service, .. } => {
-                let corpus_id = uuid::Uuid::new_v4();
+                let corpus_id = self.journal.as_ref().map(|journal| journal.run_id());
+                let fallback = uuid::Uuid::new_v4();
+                let mut product_slugs = std::collections::BTreeSet::new();
                 for (ordinal, (conv_key, idxs)) in groups.iter().enumerate() {
-                    let selector = if let Some(manifest) = &read_only {
-                        manifest
-                            .selector_for(conv_key)
-                            .ok_or_else(|| {
-                                EvalError::Pipeline(format!(
+                    let access = if let Some(manifest) = &read_only {
+                        let selector = manifest.selector_for(conv_key).ok_or_else(|| {
+                            EvalError::Pipeline(format!(
                                 "read-only manifest has no selector for conversation '{conv_key}'"
                             ))
-                            })?
-                            .to_owned()
-                    } else {
-                        let selector = format!("eval:{corpus_id}:{ordinal}");
-                        if let Some(manifest) = &mut persist {
-                            manifest
-                                .record_delegated(conv_key, selector.clone())
-                                .map_err(|error| {
-                                    std::io::Error::new(std::io::ErrorKind::InvalidData, error)
-                                })?;
+                        })?;
+                        ConversationAccess::Delegated {
+                            service,
+                            selector: selector.to_owned(),
                         }
-                        selector
+                    } else if let (Some(namespace), Some(run_id)) = (&self.product, corpus_id) {
+                        let slug =
+                            product::space_slug(benchmark.id(), conv_key, pass.get(), run_id);
+                        if slug.len() > 63 || !product_slugs.insert(slug.clone()) {
+                            return Err(EvalError::Pipeline(format!("conversation {conv_key} cannot be assigned a unique product space slug")));
+                        }
+                        ConversationAccess::Product {
+                            service,
+                            namespace,
+                            slug,
+                        }
+                    } else {
+                        let id =
+                            corpus_id.map_or_else(|| fallback.to_string(), |id| id.to_string());
+                        let selector = format!("eval:{id}:{pass}:{ordinal}");
+                        ConversationAccess::Delegated { service, selector }
                     };
                     planned.push(Planned {
                         conv_key: conv_key.clone(),
                         idxs: idxs.clone(),
-                        access: Ok(ConversationAccess::Delegated { service, selector }),
+                        access: Ok(access),
                     });
                 }
             }
@@ -1019,6 +1173,10 @@ impl EvalRunner {
             }
         }
 
+        if !is_read_only {
+            self.phase(Phase::Writing).await?;
+        }
+
         // ---- phase 1: connect + ingest, bounded-concurrently ----
         //
         // Each conversation writes into its own `SpaceId`, so no ingest can
@@ -1036,8 +1194,27 @@ impl EvalRunner {
             failure: Option<String>,
             server_version: Option<String>,
             failed_records: Vec<QuestionRecord>,
+            settlement: Option<tokio::sync::OwnedSemaphorePermit>,
         }
 
+        let limits = self.pools.unwrap_or_else(|| {
+            PoolConfig::default().resolve(
+                NonZeroUsize::new(concurrency).unwrap_or(NonZeroUsize::MIN),
+                None,
+            )
+        });
+        let scheduler =
+            scheduler::Scheduler::new(limits, self.config.question_error_limit.is_some());
+        let scheduler = &scheduler;
+        let admission = pressure::WriteAdmission::new(scheduler.writes());
+        let admission = &admission;
+        let latency_targets = if self.journal.is_some() && !self.config.verify_memory_list {
+            latency::sample_questions(instances.len(), limits.latency_samples())
+                .collect::<std::collections::BTreeSet<_>>()
+        } else {
+            Default::default()
+        };
+        let latency_targets = &latency_targets;
         let progress_ref = &progress;
         let question_errors = AtomicUsize::new(0);
         let record_question_error = |record: &QuestionRecord| -> Result<(), EvalError> {
@@ -1052,22 +1229,100 @@ impl EvalRunner {
             }
             Ok(())
         };
-        let ingest_conversation = |Planned {
-                                       conv_key,
-                                       idxs,
-                                       access,
-                                   }| async move {
+        let first_ack = tokio::sync::Semaphore::new(0);
+        if !delegated || is_read_only {
+            first_ack.close();
+        }
+        let first_ack = &first_ack;
+        let ingest_conversation = |(
+            ordinal,
+            Planned {
+                conv_key,
+                idxs,
+                access,
+            },
+        )| async move {
+            if ordinal != 0 {
+                let _ = first_ack.acquire().await;
+            }
+            let slots =
+                scheduler::ConversationSlots::new(scheduler, admission, admission.enter().await);
             let phase = if is_read_only {
                 ProgressState::CheckingAccess
             } else {
                 ProgressState::Ingesting
             };
             progress_ref.advance(&idxs, phase).await;
+            let journal = self
+                .journal
+                .as_ref()
+                .map(|journal| journal.space(pass, &conv_key));
+            if let Some(journal) = &journal {
+                journal
+                    .record(|space| Event::UnitStarted {
+                        space,
+                        unit: Unit::Provision,
+                    })
+                    .await?;
+            }
 
+            let provisioned = journal
+                .as_ref()
+                .is_some_and(|journal| journal.previous(Unit::Provision) == Some(UnitState::Done));
+            let (access, product_created) = match access {
+                Ok(ConversationAccess::Product {
+                    service,
+                    namespace,
+                    slug,
+                }) => {
+                    let selector = if let Some(journal) = &journal {
+                        if let Some(selector) = journal.find("product-space.json".into()).await? {
+                            selector
+                        } else {
+                            let selector = namespace
+                                .create_space(&slug)
+                                .await
+                                .map_err(EvalError::Pipeline)?;
+                            journal
+                                .save_evidence("product-space.json".into(), selector)
+                                .await?
+                        }
+                    } else {
+                        namespace
+                            .create_space(&slug)
+                            .await
+                            .map_err(EvalError::Pipeline)?
+                    };
+                    (
+                        Ok(ConversationAccess::Delegated { service, selector }),
+                        true,
+                    )
+                }
+                access => (access, false),
+            };
+            if let (Some(journal), Ok(ConversationAccess::Delegated { selector, .. })) =
+                (&journal, &access)
+            {
+                let name = "native-selector.json".to_owned();
+                if let Some(previous) = journal.find::<String>(name.clone()).await? {
+                    if previous != *selector {
+                        return Err(EvalError::Pipeline(format!(
+                            "conversation {conv_key} selector differs from the original attempt"
+                        )));
+                    }
+                } else {
+                    journal.save(name, selector.clone()).await?;
+                }
+            }
             let (access, cw, failure, server_version) = match access {
                 Err(reason) => (None, ConvWrite::skipped(), Some(reason.to_owned()), None),
                 Ok(access) => match access.connect(self.config.endpoint).await {
-                    Err(error) if delegated => return Err(EvalError::Harness(error)),
+                    Err(error) if delegated => {
+                        if let Some(journal) = &journal {
+                            journal.fail(Unit::Provision, Failure::Provision).await?;
+                        }
+                        return Err(EvalError::Harness(error));
+                    }
                     Err(error) => {
                         warn!(conversation = %conv_key, %error, "harness connect failed");
                         (
@@ -1078,7 +1333,7 @@ impl EvalRunner {
                         )
                     }
                     Ok(harness) => {
-                        let creation = if is_read_only {
+                        let creation = if is_read_only || product_created || provisioned {
                             Ok(false)
                         } else {
                             harness.create_space().await
@@ -1086,18 +1341,59 @@ impl EvalRunner {
                         let cw = if is_read_only || creation.is_err() {
                             ConvWrite::skipped()
                         } else {
-                            let ingest =
-                                ingest_sessions(&harness, &instances[idxs[0]], encode_wait).await;
-                            if ingest.missing_llm_credential() {
-                                return Err(if delegated {
-                                    delegated_credential_refusal(&self.config.namespace)
-                                } else {
-                                    EvalError::NotAResult(missing_llm_credential_message(
-                                        &self.config.namespace,
-                                    ))
-                                });
+                            if let Some(journal) = &journal {
+                                journal
+                                    .record(|space| Event::UnitDone {
+                                        space,
+                                        unit: Unit::Provision,
+                                    })
+                                    .await?;
                             }
-                            ConvWrite::from_ingest(ingest)
+                            let cached = match &journal {
+                                Some(journal) if journal.resuming() => {
+                                    journal.find("ingest.json".into()).await?
+                                }
+                                _ => None,
+                            };
+                            if let Some(cached) = cached {
+                                cached
+                            } else {
+                                let ingest = ingest_sessions(
+                                    &harness,
+                                    &instances[idxs[0]],
+                                    encode_wait,
+                                    journal.as_ref(),
+                                    (ordinal == 0).then_some(first_ack),
+                                    &slots,
+                                )
+                                .await;
+                                if ingest.missing_llm_credential() {
+                                    return Err(if delegated {
+                                        delegated_credential_refusal(&self.config.namespace)
+                                    } else {
+                                        EvalError::NotAResult(missing_llm_credential_message(
+                                            &self.config.namespace,
+                                        ))
+                                    });
+                                }
+                                let writes = ConvWrite::from_ingest(ingest);
+                                if let Some(journal) = journal.as_ref().filter(|_| {
+                                    !writes.ingest_failed()
+                                        && !writes.completion_observation_incomplete()
+                                }) {
+                                    let writes =
+                                        journal.save_evidence("ingest.json".into(), writes).await?;
+                                    journal
+                                        .record(|space| Event::UnitDone {
+                                            space,
+                                            unit: Unit::Ingest,
+                                        })
+                                        .await?;
+                                    writes
+                                } else {
+                                    writes
+                                }
+                            }
                         };
                         let server_version = Some(harness.server_id().to_owned());
                         if let Err(error) = harness.close().await {
@@ -1109,6 +1405,11 @@ impl EvalRunner {
                         match creation {
                             Ok(_) => (Some(access), cw, None, server_version),
                             Err(error) => {
+                                if let HarnessError::SpaceCreate(source) = &error {
+                                    if source.is_overloaded() {
+                                        admission.overload(source.retry_after());
+                                    }
+                                }
                                 warn!(conversation = %conv_key, %error, "space creation failed");
                                 (None, cw, Some(error.to_string()), server_version)
                             }
@@ -1116,6 +1417,18 @@ impl EvalRunner {
                     }
                 },
             };
+            if let Some(journal) = &journal {
+                if access.is_none() || failure.is_some() {
+                    journal.fail(Unit::Provision, Failure::Provision).await?;
+                } else if is_read_only {
+                    journal
+                        .record(|space| Event::UnitDone {
+                            space,
+                            unit: Unit::Provision,
+                        })
+                        .await?;
+                }
+            }
             let failed_records = if access.is_none() || failure.is_some() {
                 let reason = failure.as_deref().unwrap_or("conversation unavailable");
                 let mut records = Vec::with_capacity(idxs.len());
@@ -1125,6 +1438,13 @@ impl EvalRunner {
                         reason.to_owned(),
                         true,
                     ));
+                    observed::question_finished(
+                        journal.as_ref(),
+                        idx,
+                        &record.result,
+                        Some(Failure::Provision),
+                    )
+                    .await?;
                     let record = progress_ref.finish(idx, record).await;
                     record_question_error(&record)?;
                     records.push(record);
@@ -1136,6 +1456,14 @@ impl EvalRunner {
                     .await;
                 Vec::new()
             };
+            if ordinal == 0 {
+                first_ack.close();
+            }
+            let settlement = if access.is_some() && failure.is_none() {
+                Some(slots.into_settlement().await)
+            } else {
+                None
+            };
             Ok(IngestOutcome {
                 conv_key,
                 idxs,
@@ -1144,38 +1472,22 @@ impl EvalRunner {
                 failure,
                 server_version,
                 failed_records,
+                settlement,
             })
         };
 
-        use futures::StreamExt as _;
-        let mut ingest_futures = planned.into_iter().map(ingest_conversation);
-        let mut ingest_outcomes = Vec::new();
-        // A namespace-wide ENCODE refusal stops before opening concurrent writes.
-        if delegated && !is_read_only {
-            for future in ingest_futures.by_ref() {
-                let outcome = future.await?;
-                let accepted_encode = outcome.cw.attempted() > 0;
-                ingest_outcomes.push(outcome);
-                if accepted_encode {
-                    break;
-                }
+        use futures::{stream::FuturesUnordered, StreamExt as _};
+        let mut remaining = planned.into_iter().enumerate().map(ingest_conversation);
+        let ingesting_run = read_only.is_none();
+        let mut discovered_version = None;
+        let mut lifecycle_observed = None;
+        let mut prepare = |outcome: Result<IngestOutcome<'run>, EvalError>| -> Result<Option<Prepared<'run>>, EvalError> {
+            let mut o = outcome?;
+            if !is_read_only && o.cw.attempted() > 0 {
+                lifecycle_observed = Some(lifecycle_observed.unwrap_or(true) && o.cw.stage_events_subscribed());
             }
-        }
-        let mut ingest_stream = futures::stream::iter(ingest_futures).buffer_unordered(concurrency);
-        while let Some(outcome) = ingest_stream.next().await {
-            ingest_outcomes.push(outcome?);
-        }
-
-        // Merge in group order so a failure's questions land where the
-        // benchmark put them, not where the scheduler finished them.
-        ingest_outcomes.sort_by(|a, b| a.conv_key.cmp(&b.conv_key));
-        for mut o in ingest_outcomes {
-            if meta.server_version.starts_with("unknown") {
-                meta = meta
-                    .with_server_version(o.server_version.clone())
-                    .map_err(|error| {
-                        EvalError::Pipeline(format!("raw report assembly refused: {error}"))
-                    })?;
+            if discovered_version.is_none() {
+                discovered_version = o.server_version.take();
             }
             // A space id is recorded BEFORE the first write, so on its own it
             // says only "a space was minted for this key": a conversation
@@ -1188,6 +1500,12 @@ impl EvalRunner {
             // a conversation whose data-plane mint failed never got one.
             if !is_read_only {
                 if let Some(pp) = persist.as_mut() {
+                    if let Some(ConversationAccess::Delegated { selector, .. }) = &o.access {
+                        pp.record_delegated(&o.conv_key, selector.clone())
+                            .map_err(|error| {
+                                std::io::Error::new(std::io::ErrorKind::InvalidData, error)
+                            })?;
+                    }
                     if pp.space_for(&o.conv_key).is_some() {
                         pp.record_ingest(
                             &o.conv_key,
@@ -1200,18 +1518,20 @@ impl EvalRunner {
                     }
                 }
             }
-            declared_stages = merge_declared_stages(declared_stages, o.cw.take_declared_stages());
+            declared_stages =
+                merge_declared_stages(declared_stages.take(), o.cw.take_declared_stages());
             match (o.access, o.failure) {
                 (Some(access), None) => {
                     if !is_read_only {
                         ingested_any = true;
                     }
-                    prepared.push(Prepared {
+                    Ok(Some(Prepared {
                         conv_key: o.conv_key,
                         idxs: o.idxs,
                         access,
                         cw: o.cw,
-                    });
+                        settlement: o.settlement.expect("accepted ingest owns its settlement permit"),
+                    }))
                 }
                 (_, failure) => {
                     if !is_read_only {
@@ -1224,30 +1544,18 @@ impl EvalRunner {
                         question_results.push(record.result.clone());
                         question_records.push(record);
                     }
+                    Ok(None)
                 }
             }
-        }
+        };
 
-        // ---- phase 2: read back and judge, bounded-concurrently ----
-        //
-        // Conversations are independent by construction — each owns a
-        // `SpaceId`, so no read can observe another's data — and every unit
-        // of work here is network-bound: a RECALL round-trip and, under
-        // `live-llm`, a judge call. Run sequentially, a benchmark cost the
-        // SUM of those latencies; overlapped, it costs roughly their
-        // maximum divided by the concurrency.
-        //
-        // `buffer_unordered` caps in-flight work at one number, which is
-        // simultaneously the connection cap, the server-load cap, and the
-        // LLM rate limit. Set `BRAIN_EVAL_CONCURRENCY=1` for strict
-        // sequence.
-        //
-        // Results are returned OWNED and merged by the caller in instance
-        // order, never appended from inside a task: a report whose question
-        // order depended on which recall happened to finish first would
-        // differ run to run, and two runs of the same benchmark have to be
-        // diffable.
-        struct GroupOutcome {
+        let settling_started = AtomicBool::new(false);
+        let settling_started = &settling_started;
+        let reading_started = AtomicBool::new(false);
+        let reading_started = &reading_started;
+
+        struct GroupOutcome<'run> {
+            latency: Vec<(usize, ConversationAccess<'run>)>,
             conversation_write: Option<ConversationWrite>,
             write_counts: ConversationWriteCounts,
             measured: MeasuredRows,
@@ -1261,83 +1569,170 @@ impl EvalRunner {
             grading: GradingSpend,
         }
 
-        // Only the predicate is needed inside the tasks; capturing the
-        // manifest itself would move it out of the enclosing scope.
-        let ingesting_run = read_only.is_none();
+        let evaluate = |pre: Prepared<'run>| async move {
+            let conv_key = pre.conv_key.as_str();
+            let journal = self
+                .journal
+                .as_ref()
+                .map(|journal| journal.space(pass, conv_key));
+            let idxs = pre.idxs.as_slice();
+            let cw = pre.cw;
+            let mut out = GroupOutcome {
+                latency: Vec::new(),
+                conversation_write: None,
+                write_counts: ConversationWriteCounts {
+                    latency_ms: cw.latency_ms(),
+                    attempted: cw.attempted(),
+                    stored: cw.stored(),
+                    deduplicated: cw.deduplicated(),
+                },
+                measured: MeasuredRows::default(),
+                skipped_records: Vec::new(),
+                arm_results: BTreeMap::new(),
+                grading: GradingSpend::default(),
+            };
 
-        let group_futures = prepared.into_iter().map(|pre| {
-            async move {
-                let conv_key = pre.conv_key.as_str();
-                let idxs = pre.idxs.as_slice();
-                let cw = pre.cw;
-                let mut out = GroupOutcome {
-                    conversation_write: None,
-                    write_counts: ConversationWriteCounts {
-                        latency_ms: cw.latency_ms(),
-                        attempted: cw.attempted(),
-                        stored: cw.stored(),
-                        deduplicated: cw.deduplicated(),
-                    },
-                    measured: MeasuredRows::default(),
-                    skipped_records: Vec::new(),
-                    arm_results: BTreeMap::new(),
-                    grading: GradingSpend::default(),
-                };
-
-                let harness = match pre.access.connect(self.config.endpoint).await {
-                    Ok(h) => h,
-                    Err(error) if delegated => return Err(EvalError::Harness(error)),
-                    Err(e) => {
-                        warn!(
-                            conversation = %conv_key,
-                            error = %e,
-                            "read-back reconnect failed; recording every question in this group as failed",
-                        );
-                        for &idx in idxs {
-                            let r = failed_question_result(
-                                &instances[idx],
-                                format!("read-back reconnect failed: {e}"),
-                                false,
-                            );
-                            progress_ref.advance(&[idx], ProgressState::Reading).await;
-                            let record = progress_ref.finish(idx, failed_record(r)).await;
-                            record_question_error(&record)?;
-                            out.skipped_records.push((idx, record));
-                        }
-                        return Ok(out);
-                    }
-                };
-
-                // ---- MEMORY_LIST verification (opt-in) ----
-                if self.config.verify_memory_list {
-                    verify_memory_list(&harness, conv_key, cw.stored()).await;
-                }
-
-                // ---- per-question retrieval + judging ----
-                // `--verify-memory-list` is a list-only diagnostic: it
-                // proves the tenant timeline is enumerable and skips the
-                // (LLM-judged, paid) per-question pass entirely.
-                if !self.config.verify_memory_list {
-                    let write_settlement = if !cw.ingest_failed() {
-                        let target = cw
-                            .memory_lifecycles()
-                            .iter()
-                            .map(|write| write.lsn)
-                            .filter(|&lsn| lsn != 0)
-                            .max();
-                        let status = harness
-                            .wait_for_question_context(target, DRAIN_MAX_WAIT)
-                            .await
-                            .map_err(|source| EvalError::Settlement {
-                                conversation: conv_key.to_owned(),
-                                source,
-                            })?;
-                        (status.failed_writes != 0).then_some(status)
-                    } else {
-                        None
-                    };
-
+            let harness = match pre.access.connect(self.config.endpoint).await {
+                Ok(h) => h,
+                Err(error) if delegated => return Err(EvalError::Harness(error)),
+                Err(e) => {
+                    warn!(
+                        conversation = %conv_key,
+                        error = %e,
+                        "read-back reconnect failed; recording every question in this group as failed",
+                    );
                     for &idx in idxs {
+                        let r = failed_question_result(
+                            &instances[idx],
+                            format!("read-back reconnect failed: {e}"),
+                            false,
+                        );
+                        progress_ref.advance(&[idx], ProgressState::Reading).await;
+                        let record = progress_ref.finish(idx, failed_record(r)).await;
+                        record_question_error(&record)?;
+                        out.skipped_records.push((idx, record));
+                    }
+                    return Ok::<_, EvalError>(out);
+                }
+            };
+
+            if !settling_started.swap(true, Ordering::Relaxed) {
+                self.phase(Phase::Settling).await?;
+            }
+            let already_settled = journal
+                .as_ref()
+                .is_some_and(|journal| journal.previous(Unit::Settle) == Some(UnitState::Done));
+            let status_only_diagnostic =
+                self.config.retrieval_only && !is_read_only && !cw.stage_events_subscribed();
+            let write_settlement = if !cw.ingest_failed() && !already_settled {
+                let target = cw
+                    .memory_lifecycles()
+                    .iter()
+                    .map(|write| write.lsn)
+                    .max()
+                    .filter(|&lsn| lsn != 0);
+                let all_terminals_observed = cw
+                    .memory_lifecycles()
+                    .iter()
+                    .all(|write| write.lsn == 0 || write.terminal().is_some());
+                if let Some(journal) = &journal {
+                    journal
+                        .record(|space| Event::UnitStarted {
+                            space,
+                            unit: Unit::Settle,
+                        })
+                        .await?;
+                }
+                let wait = harness
+                    .wait_for_question_context(target, DRAIN_MAX_WAIT)
+                    .await;
+                if cw.completion_observation_incomplete() && !all_terminals_observed {
+                    if let Some(journal) = &journal {
+                        journal.fail(Unit::Settle, Failure::Settlement).await?;
+                    }
+                    return Err(EvalError::Pipeline(format!(
+                        "conversation {conv_key} has writes without terminal lifecycle evidence",
+                    )));
+                }
+                if let Some(journal) = &journal {
+                    match &wait {
+                        Ok(status) if status_only_diagnostic => {
+                            if status.failed_writes != 0 {
+                                journal
+                                    .save("diagnostic-status.json".into(), status.clone())
+                                    .await?;
+                            }
+                            journal
+                                .record(|space| Event::DiagnosticSpaceDrained { space })
+                                .await?;
+                        }
+                        Ok(status)
+                            if status.failed_writes == 0
+                                && status.settled_through_lsn
+                                    >= target.unwrap_or(status.accepted_write_lsn) =>
+                        {
+                            journal
+                                .record(|space| Event::SpaceSettled { space })
+                                .await?;
+                        }
+                        _ => journal.fail(Unit::Settle, Failure::Settlement).await?,
+                    }
+                }
+                let status = wait.map_err(|source| EvalError::Settlement {
+                    conversation: conv_key.to_owned(),
+                    source,
+                })?;
+                (status.failed_writes != 0).then_some(status)
+            } else if let Some(journal) = journal
+                .as_ref()
+                .filter(|_| already_settled && status_only_diagnostic)
+            {
+                journal.find("diagnostic-status.json".into()).await?
+            } else {
+                None
+            };
+
+            drop(pre.settlement);
+            if delegated && !status_only_diagnostic && write_settlement.is_some() {
+                return Err(EvalError::Pipeline(format!(
+                    "conversation {conv_key} has failed writes at the settlement barrier",
+                )));
+            }
+
+            let settled = (!cw.ingest_failed()).then(|| scheduler::SettledSpace::new(&harness));
+            // ---- MEMORY_LIST verification (opt-in) ----
+            if self.config.verify_memory_list && !cw.ingest_failed() {
+                let redactor = self
+                    .journal
+                    .as_ref()
+                    .map(|journal| journal.redactor().clone())
+                    .unwrap_or_default();
+                verify_memory_list(
+                    &harness,
+                    conv_key,
+                    cw.stored(),
+                    delegated.then_some(cw.stored_ids()),
+                    &redactor,
+                )
+                .await;
+            }
+
+            // ---- per-question retrieval + judging ----
+            if !self.config.verify_memory_list {
+                if journal.is_some() && !reading_started.swap(true, Ordering::Relaxed) {
+                    self.phase(Phase::Reading).await?;
+                }
+                let question = |&idx: &usize| {
+                    let cw = &cw;
+                    let settled = settled.as_ref();
+                    let journal = journal.as_ref();
+                    let write_settlement = &write_settlement;
+                    async move {
+                        let _chain = scheduler.question().await;
+                        let mut measured = None;
+
+                        let mut arms = Vec::new();
+                        let mut grading = GradingSpend::default();
                         progress_ref.advance(&[idx], ProgressState::Reading).await;
                         if cw.ingest_failed() {
                             let mut result = failed_question_result(
@@ -1349,16 +1744,23 @@ impl EvalRunner {
                             result.write_attempted = cw.attempted();
                             result.write_stored = cw.stored();
                             result.write_deduplicated = cw.deduplicated();
+                            observed::question_finished(
+                                journal,
+                                idx,
+                                &result,
+                                Some(Failure::Write),
+                            )
+                            .await?;
                             let record = progress_ref.finish(idx, failed_record(result)).await;
                             record_question_error(&record)?;
-                            out.skipped_records.push((idx, record));
-                            continue;
+                            return Ok((idx, measured, Some(record), arms, grading));
                         }
                         let mut control_evidence = None;
                         for &arm in &self.config.arms {
                             let run = read::run_question(
                                 self,
-                                &harness,
+                                settled.expect("ingest and settlement precede questions"),
+                                scheduler,
                                 &instances[idx],
                                 arm,
                                 shuffled_index(idx, instances.len()).and_then(|i| instances.get(i)),
@@ -1368,131 +1770,212 @@ impl EvalRunner {
                                 cw.deduplicated(),
                                 cw.ingest_failed(),
                                 full_trace,
+                                journal.map(|journal| (journal, idx)),
+                                progress_arm == Some(arm),
                             )
-                            .await;
+                            .await?;
                             // Every arm is graded, so every arm's grading is
                             // billed: counting only the measured arm would
                             // report a fraction of what the run actually spent.
-                            out.grading.push(run.judge_tokens());
+                            grading.question(&run);
                             if arm == EvalArm::Measured {
                                 let (mut record, result) = run.into_record_and_result();
                                 record.write_settlement = write_settlement.clone();
+                                observed::question_finished(
+                                    journal,
+                                    idx,
+                                    &record.result,
+                                    record.result.retrieval_failed.then_some(Failure::Recall),
+                                )
+                                .await?;
                                 let record = progress_ref.finish_arm(idx, record, arm).await;
                                 record_question_error(&record)?;
-                                out.measured.push(idx, record, result);
+                                measured = Some((record, result));
                             } else {
                                 let result = if Some(arm) == progress_arm {
                                     let (mut record, result) = run.into_record_and_result();
-                                record.write_settlement = write_settlement.clone();
+                                    record.write_settlement = write_settlement.clone();
                                     control_evidence = Some((record, arm));
                                     result
                                 } else {
                                     run.into_result()
                                 };
-                                out.arm_results.entry(arm).or_default().push(result);
+                                arms.push((arm, result));
                             }
                         }
                         if let Some((record, arm)) = control_evidence {
+                            observed::question_finished(
+                                journal,
+                                idx,
+                                &record.result,
+                                record.result.retrieval_failed.then_some(Failure::Recall),
+                            )
+                            .await?;
                             let record = progress_ref.finish_arm(idx, record, arm).await;
                             record_question_error(&record)?;
                         }
+                        Ok::<_, EvalError>((idx, measured, None, arms, grading))
+                    }
+                };
+                let mut questions = futures::stream::iter(idxs.iter().map(question))
+                    .buffer_unordered(scheduler.question_window());
+                while let Some(question) = questions.next().await {
+                    let (idx, measured, skipped, arms, grading) = question?;
+                    out.grading.merge(grading);
+                    if let Some((record, result)) = measured {
+                        if latency_targets.contains(&idx) && !result.retrieval_failed {
+                            out.latency.push((idx, pre.access.clone()));
+                        }
+                        out.measured.push(idx, record, result);
+                    }
+                    if let Some(record) = skipped {
+                        out.skipped_records.push((idx, record));
+                    }
+                    for (arm, result) in arms {
+                        out.arm_results.entry(arm).or_default().push(result);
                     }
                 }
-
-                // Ledger the conversation's write after retrieval has
-                // completed. The graph export is one conversation-wide read,
-                // so it runs after the measured ranking and never adds a
-                // per-memory round trip.
-                if ingesting_run {
-                    debug_assert_eq!(
-                        READ_PHASE_ORDER,
-                        [ReadPhase::MeasuredRetrieval, ReadPhase::GraphCapture]
-                    );
-                    let graph_capture = if full_trace
-                        && !cw.ingest_failed()
-                        && (!self.config.verify_memory_list
-                            || (!cw.completion_observation_incomplete()
-                                && cw.memory_lifecycles().iter().all(|write| write.is_settled())))
-                    {
-                        Some(capture_conversation_graph(&harness).await)
-                    } else {
-                        None
-                    };
-                    let (memory_extractions, extraction_capture_complete, extraction_capture_error) =
-                        match graph_capture {
-                            Some(capture) => {
-                                let complete = capture.is_complete();
-                                let (graph, error) = capture.into_graph_and_error();
-                                (
-                                    vec![MemoryExtraction {
-                                        // The export is conversation-wide, not one stored memory.
-                                        memory_id: format!("conversation:{conv_key}"), graph,
-                                    }], complete, error,
-                                )
-                            }
-                            None => (Vec::new(), false, None),
-                        };
-                    out.conversation_write = Some(ConversationWrite {
-                        conversation_id: conv_key.to_owned(),
-                        space_id: uuid::Uuid::from_bytes(harness.space_id())
-                            .hyphenated()
-                            .to_string(),
-                        write_latency_ms: cw.latency_ms(),
-                        attempted: cw.attempted(),
-                        stored: cw.stored(),
-                        deduplicated: cw.deduplicated(),
-                        stored_memory_ids: cw
-                            .stored_ids()
-                            .iter()
-                            .map(ToString::to_string)
-                            .collect(),
-                        memory_extractions,
-                        memory_lifecycles: cw
-                            .memory_lifecycles()
-                            .iter()
-                            .map(memory_lifecycle_report)
-                            .collect(),
-                        completion_observation_incomplete: cw.completion_observation_incomplete(),
-                        pending_stage_count: cw
-                            .memory_lifecycles()
-                            .iter()
-                            .map(|lifecycle| lifecycle.pending_stages.len())
-                            .sum(),
-                        unobserved_pending_stage_count: cw
-                            .memory_lifecycles()
-                            .iter()
-                            .map(|lifecycle| {
-                                lifecycle.unobserved_pending_stage_count()
-                            })
-                            .sum(),
-                        ingest_failed: cw.ingest_failed(),
-                        extraction_capture_complete,
-                        extraction_capture_error,
-                    });
-                }
-
-                if let Err(error) = harness.close().await {
-                    if delegated {
-                        return Err(EvalError::Harness(error));
-                    }
-                    warn!(%error, "harness close failed");
-                }
-                Ok(out)
             }
-        });
 
-        let mut outcomes = futures::stream::iter(group_futures).buffer_unordered(concurrency);
+            // Ledger the conversation's write after retrieval has
+            // completed. The graph export is one conversation-wide read,
+            // so it runs after the measured ranking and never adds a
+            // per-memory round trip.
+            if ingesting_run {
+                debug_assert_eq!(
+                    READ_PHASE_ORDER,
+                    [ReadPhase::MeasuredRetrieval, ReadPhase::GraphCapture]
+                );
+                let graph_capture = if full_trace
+                    && !cw.ingest_failed()
+                    && (!self.config.verify_memory_list
+                        || (!cw.completion_observation_incomplete()
+                            && cw
+                                .memory_lifecycles()
+                                .iter()
+                                .all(|write| write.is_settled())))
+                {
+                    Some(capture_conversation_graph(&harness).await)
+                } else {
+                    None
+                };
+                let (memory_extractions, extraction_capture_complete, extraction_capture_error) =
+                    match graph_capture {
+                        Some(capture) => {
+                            let complete = capture.is_complete();
+                            let (graph, error) = capture.into_graph_and_error();
+                            (
+                                vec![MemoryExtraction {
+                                    // The export is conversation-wide, not one stored memory.
+                                    memory_id: format!("conversation:{conv_key}"),
+                                    graph,
+                                }],
+                                complete,
+                                error,
+                            )
+                        }
+                        None => (Vec::new(), false, None),
+                    };
+                out.conversation_write = Some(ConversationWrite {
+                    conversation_id: conv_key.to_owned(),
+                    space_id: uuid::Uuid::from_bytes(harness.space_id())
+                        .hyphenated()
+                        .to_string(),
+                    write_latency_ms: cw.latency_ms(),
+                    attempted: cw.attempted(),
+                    stored: cw.stored(),
+                    deduplicated: cw.deduplicated(),
+                    stored_memory_ids: cw.stored_ids().iter().map(ToString::to_string).collect(),
+                    memory_extractions,
+                    memory_lifecycles: cw
+                        .memory_lifecycles()
+                        .iter()
+                        .map(memory_lifecycle_report)
+                        .collect(),
+                    completion_observation_incomplete: cw.completion_observation_incomplete(),
+                    pending_stage_count: cw
+                        .memory_lifecycles()
+                        .iter()
+                        .map(|lifecycle| lifecycle.pending_stages.len())
+                        .sum(),
+                    unobserved_pending_stage_count: cw
+                        .memory_lifecycles()
+                        .iter()
+                        .map(|lifecycle| lifecycle.unobserved_pending_stage_count())
+                        .sum(),
+                    ingest_failed: cw.ingest_failed(),
+                    extraction_capture_complete,
+                    extraction_capture_error,
+                });
+            }
+
+            if let Err(error) = harness.close().await {
+                if delegated {
+                    return Err(EvalError::Harness(error));
+                }
+                warn!(%error, "harness close failed");
+            }
+            if let Some(journal) = &journal {
+                journal
+                    .record(|space| Event::UnitDone {
+                        space,
+                        unit: Unit::Score,
+                    })
+                    .await?;
+            }
+            Ok(out)
+        };
+
+        let mut writes = FuturesUnordered::new();
+        let mut ready = std::collections::VecDeque::new();
+        let mut outcomes = FuturesUnordered::new();
         // Merge as each group finishes, then restore stable conversation and
         // question order before publishing.
+        let mut serial_samples = Vec::new();
         let mut measured = MeasuredRows::default();
         let mut skipped_records = Vec::new();
         let mut arm_results: BTreeMap<EvalArm, Vec<QuestionResult>> = BTreeMap::new();
         let mut grading = GradingSpend::default();
-        while let Some(outcome) = outcomes.next().await {
-            let o = outcome?;
+        let metrics = match &self.access {
+            RunAccess::Delegated {
+                metrics_url: Some(url),
+                ..
+            } if !is_read_only => crate::client::drain::ResolvedMetrics::new(url),
+            _ => None,
+        };
+        let mut pressure = std::pin::pin!(admission.watch(metrics, self.journal.as_ref()));
+        loop {
+            while outcomes.len() < scheduler.conversations() {
+                let Some(conversation) = ready.pop_front() else {
+                    break;
+                };
+                outcomes.push(evaluate(conversation));
+            }
+            while scheduler.can_admit_ingest(writes.len(), ready.len(), outcomes.len()) {
+                let Some(conversation) = remaining.next() else {
+                    break;
+                };
+                writes.push(conversation);
+            }
+            if writes.is_empty() && outcomes.is_empty() {
+                break;
+            }
+            let o = tokio::select! {
+                result = writes.next(), if !writes.is_empty() => {
+                    let result = result.expect("active ingest stream");
+                    if let Some(conversation) = prepare(result)? {
+                        ready.push_back(conversation);
+                    }
+                    continue;
+                }
+                outcome = outcomes.next(), if !outcomes.is_empty() =>
+                    outcome.expect("active question streams")?,
+                result = &mut pressure => { result?; unreachable!("pressure sampler runs until dropped") }
+            };
             if let Some(cwrite) = o.conversation_write {
                 conversation_writes.push(cwrite);
             }
+            serial_samples.extend(o.latency);
             grading.merge(o.grading);
             conversation_write_counts.push(o.write_counts);
             measured.append(o.measured);
@@ -1501,7 +1984,38 @@ impl EvalRunner {
                 arm_results.entry(arm).or_default().extend(results);
             }
         }
+        if meta.server_version.starts_with("unknown") {
+            meta = meta
+                .with_server_version(discovered_version)
+                .map_err(|error| {
+                    EvalError::Pipeline(format!("raw report assembly refused: {error}"))
+                })?;
+        }
+        let serial_latency =
+            if let Some(journal) = self.journal.as_ref().filter(|_| !serial_samples.is_empty()) {
+                self.phase(Phase::MeasuringLatency).await?;
+                serial_samples.sort_by_key(|(idx, _)| *idx);
+                let mut latency = LatencyPass::new(scheduler.read_concurrency());
+                for (idx, access) in serial_samples {
+                    let instance = &instances[idx];
+                    let harness = access.connect(self.config.endpoint).await?;
+                    let recall = harness
+                        .recall_with_trace(&instance.question, self.config.max_results, full_trace)
+                        .await;
+                    harness.close().await?;
+                    latency.record(
+                        instance.question_id.clone(),
+                        recall.ok().map(|(outcome, _)| outcome.latency_ms),
+                    );
+                }
+                let latency = latency.summarize();
+                journal.publish_latency(pass, latency.clone()).await?;
+                Some(latency)
+            } else {
+                None
+            };
         progress.finish_publication().await;
+        self.phase(Phase::Scoring).await?;
         conversation_writes.sort_by(|a, b| a.conversation_id.cmp(&b.conversation_id));
         let mut measured_metrics = (!measured.is_empty())
             .then(|| metrics_for_arm(measured.results(), &conversation_write_counts));
@@ -1521,7 +2035,7 @@ impl EvalRunner {
         // Record how many questions the LLM judge graded with its heuristic
         // fallback, so a run where the judge died partway can never look
         // fully LLM-judged in the saved report.
-        meta.judge_heuristic_fallbacks = scoring.judge.heuristic_fallback_count();
+        meta.judge_heuristic_fallbacks = grading.heuristic_fallbacks();
         // What grading this report's questions cost, summed from the questions
         // themselves rather than read off the grader.
         //
@@ -1721,6 +2235,12 @@ impl EvalRunner {
             competitors,
         );
 
+        let report = report
+            .with_recall_measurement(
+                self.journal.as_ref().map(|_| scheduler.read_concurrency()),
+                serial_latency,
+            )
+            .with_lifecycle_attestation(lifecycle_observed);
         if let (Some(manifest), Some(path)) = (persist, self.config.persist_spaces.as_ref()) {
             let receipt =
                 save_space_manifest(&self.manifest_publisher, manifest, path.clone()).await?;

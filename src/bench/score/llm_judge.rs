@@ -119,6 +119,16 @@ impl LlmJudge {
             .map(|client| Self::with_client(Arc::new(client))))
     }
 
+    /// Enable retry observations for the configured provider client.
+    pub fn observe_retries(&mut self, journal: crate::run::Journal) {
+        self.client = Arc::new(self.client.observing_retries(journal));
+    }
+
+    /// Share the run's provider limiter.
+    pub fn limit_provider(&mut self, limiter: crate::llm::ProviderLimiter) {
+        self.client = Arc::new(self.client.limited(limiter));
+    }
+
     /// Share the configured client with a fresh set of grading counters.
     pub fn for_pass(&self) -> Self {
         Self::with_client(Arc::clone(&self.client))
@@ -159,6 +169,20 @@ impl LlmJudge {
         ground_truth: &str,
         system_answer: &str,
     ) -> JudgeResult {
+        self.judge_with_fallback(question_id, qtype, question, ground_truth, system_answer)
+            .await
+            .0
+    }
+
+    /// Grade one answer and identify whether its verdict came from fallback.
+    pub async fn judge_with_fallback(
+        &self,
+        question_id: &str,
+        qtype: QuestionType,
+        question: &str,
+        ground_truth: &str,
+        system_answer: &str,
+    ) -> (JudgeResult, bool) {
         let prompt = render_verdict_prompt(qtype, question, ground_truth, system_answer);
         match self
             .client
@@ -176,18 +200,28 @@ impl LlmJudge {
                 // exactly the spend worth seeing.
                 let tokens = out.usage.total();
                 self.record_spend(tokens);
-                parse_verdict(question_id, &out.text, tokens).unwrap_or_else(|| {
+                if let Some(verdict) = parse_verdict(question_id, &out.text, tokens) {
+                    (verdict, false)
+                } else {
                     self.heuristic_fallbacks.fetch_add(1, Ordering::Relaxed);
                     self.warn_once("unparseable verdict reply");
                     // The grade is the heuristic's, but the COST is this call's:
                     // the model generated and billed a reply we could not read.
                     // Leaving the heuristic's `Some(0)` would report the
                     // question as free and lose the spend from the run total.
-                    JudgeResult {
-                        grading_tokens: tokens,
-                        ..judge_answer_heuristic(question_id, qtype, ground_truth, system_answer)
-                    }
-                })
+                    (
+                        JudgeResult {
+                            grading_tokens: tokens,
+                            ..judge_answer_heuristic(
+                                question_id,
+                                qtype,
+                                ground_truth,
+                                system_answer,
+                            )
+                        },
+                        true,
+                    )
+                }
             }
             Err(e) => {
                 self.record_spend(None);
@@ -196,10 +230,13 @@ impl LlmJudge {
                 // A failed call may still have been billed for a reply that
                 // never arrived, so its cost is unknown — not the heuristic's
                 // known zero.
-                JudgeResult {
-                    grading_tokens: None,
-                    ..judge_answer_heuristic(question_id, qtype, ground_truth, system_answer)
-                }
+                (
+                    JudgeResult {
+                        grading_tokens: None,
+                        ..judge_answer_heuristic(question_id, qtype, ground_truth, system_answer)
+                    },
+                    true,
+                )
             }
         }
     }

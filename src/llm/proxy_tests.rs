@@ -300,3 +300,100 @@ async fn disconnected_provider_retries_and_redacts_the_endpoint() {
     .unwrap();
     assert_eq!(result.unwrap_err(), "Eval LLM transport failed");
 }
+
+#[tokio::test]
+async fn shared_budget_clients_stream_openai_usage_and_anthropic_tool_arguments() {
+    use std::num::NonZeroUsize;
+    let limiter =
+        super::ProviderLimiter::new(super::ProviderBudget::new(NonZeroUsize::MIN, None, None));
+    let cases = [
+        (OPENAI_MODEL, concat!(
+            "data: {\"choices\":[{\"delta\":{\"content\":\"é\"}}]}\r\n\r\n",
+            "data: {\"choices\":[],\"usage\":{\"prompt_tokens\":7,\"completion_tokens\":4}}\n\n",
+            "data: [DONE]\n\n",
+        ), "é"),
+        (ANTHROPIC_MODEL, concat!(
+            "data: {\"type\":\"message_start\",\"message\":{\"usage\":{\"input_tokens\":7}}}\n\n",
+            "data: {\"type\":\"content_block_start\",\"content_block\":{\"type\":\"tool_use\"}}\n\n",
+            "data: {\"type\":\"content_block_delta\",\"delta\":{\"partial_json\":\"{\\\"ok\\\":\"}}\n\n",
+            "data: {\"type\":\"content_block_delta\",\"delta\":{\"partial_json\":\"true}\"}}\n\n",
+            "data: {\"type\":\"message_delta\",\"usage\":{\"output_tokens\":4}}\n\n",
+            "data: {\"type\":\"message_stop\"}\n\n",
+        ), "{\"ok\":true}"),
+    ];
+    for (model, body, expected) in cases {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let reply = response("200 OK", "", body).replace("application/json", "text/event-stream");
+        let client =
+            client(&listener, "/v1", model, "synthetic-stream-key").limited(limiter.clone());
+        let (request, result) = timeout(TEST_TIMEOUT, async {
+            tokio::join!(
+                exchange(&listener, &reply),
+                client.complete_json("prompt", 32, json!({"type":"object"}))
+            )
+        })
+        .await
+        .unwrap();
+        let result = result.unwrap();
+        assert_eq!(request.body["stream"], true);
+        assert_eq!(result.text, expected);
+        assert_eq!(result.usage.total(), Some(11));
+    }
+}
+
+#[tokio::test]
+async fn shared_budget_client_times_out_if_provider_stalls_response_headers() {
+    use std::num::NonZeroUsize;
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let client = client(&listener, "/v1", OPENAI_MODEL, "synthetic-stream-key").limited(
+        super::ProviderLimiter::new(super::ProviderBudget::new(NonZeroUsize::MIN, None, None)),
+    );
+    let request = client.client.post(client.binding.endpoint.clone());
+    let peer = async {
+        let (socket, _) = timeout(TEST_TIMEOUT, listener.accept())
+            .await
+            .unwrap()
+            .unwrap();
+        let mut stream = BufReader::new(socket);
+        let mut line = String::new();
+        assert_ne!(
+            timeout(TEST_TIMEOUT, stream.read_line(&mut line))
+                .await
+                .unwrap()
+                .unwrap(),
+            0
+        );
+        tokio::time::pause();
+        tokio::time::advance(super::STREAM_ATTEMPT_DEADLINE + Duration::from_millis(1)).await;
+        stream
+    };
+    let (outcome, _peer) = tokio::join!(
+        client.response(request, super::openai::parse_openai_body),
+        peer,
+    );
+    assert!(matches!(
+        outcome.unwrap_err().kind,
+        super::CallErrorKind::Timeout
+    ));
+}
+
+#[tokio::test]
+async fn shared_budget_client_refuses_an_oversized_nonstreaming_reply() {
+    use std::num::NonZeroUsize;
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let client = client(&listener, "/v1", OPENAI_MODEL, "synthetic-stream-key").limited(
+        super::ProviderLimiter::new(super::ProviderBudget::new(NonZeroUsize::MIN, None, None)),
+    );
+    let reply = response(
+        "200 OK",
+        "",
+        &" ".repeat(super::MAX_JSON_RESPONSE_BYTES + 1),
+    );
+    let (request, result) = timeout(TEST_TIMEOUT, async {
+        tokio::join!(exchange(&listener, &reply), client.complete("prompt", 32))
+    })
+    .await
+    .unwrap();
+    assert_eq!(request.body["stream"], true);
+    assert_eq!(result.unwrap_err(), "malformed Eval LLM response JSON");
+}

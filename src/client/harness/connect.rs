@@ -73,6 +73,25 @@ impl CheckedService {
         &self.namespace
     }
 
+    /// Check that a product bearer names the same namespace as this worker binding.
+    pub async fn verify_namespace_key(&self, token: &Secret) -> Result<(), HarnessError> {
+        let client = tokio::time::timeout(
+            PREFLIGHT_TIMEOUT,
+            connect_data_plane(self.addr, token.expose_secret().as_bytes().to_vec()),
+        )
+        .await?
+        .map_err(HarnessError::ServiceConnection)?;
+        let matches = client.connection().namespace == self.namespace;
+        client
+            .close()
+            .await
+            .map_err(HarnessError::ServiceConnection)?;
+        if !matches {
+            return Err(HarnessError::ProductNamespaceMismatch);
+        }
+        Ok(())
+    }
+
     /// Open a worker connection and bind its requests to a conversation selector.
     pub async fn connect_conversation(
         &self,

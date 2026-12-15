@@ -31,7 +31,7 @@ mod recall;
 mod stages;
 
 pub use connect::CheckedService;
-pub use ingest::IngestOutcome;
+pub use ingest::{IngestOutcome, IngestPolicy, WriteObservation, WriteObserver};
 pub use recall::{answer_kind, AnswerKind, RecallOutcome};
 pub use stages::{
     MemoryStageCompletion, MemoryWriteLifecycle, MemoryWriteStage, ObservedLifecycleEvent,
@@ -54,6 +54,9 @@ pub enum HarnessError {
     /// The authenticated identity did not match the planned service identity.
     #[error("Brain service identity mismatch; provision a data token for the configured namespace and service space")]
     ServiceIdentityMismatch,
+    /// The dashboard key names a different namespace from the native worker.
+    #[error("dashboard namespace key does not match the native worker namespace")]
+    ProductNamespaceMismatch,
     /// The principal cannot be used as the Eval data-plane service.
     #[error("provision a Brain service token with ACT_AS, ENCODE, and RECALL and without ADMIN")]
     ServicePermissions,
@@ -72,6 +75,9 @@ pub enum HarnessError {
     /// The startup deadline elapsed.
     #[error("Brain service preflight timed out")]
     PreflightTimeout(#[from] tokio::time::error::Elapsed),
+    /// Reading or persisting a write checkpoint failed.
+    #[error("write checkpoint failed: {0}")]
+    WriteCheckpoint(#[from] std::io::Error),
     /// Exact-space ingestion requires durable acknowledgements.
     #[error("exact-space ingest requires ACK")]
     UnsupportedIngestWait,
@@ -88,6 +94,7 @@ pub enum HarnessError {
 pub struct HarnessOptions {
     write_trace: bool,
     stage_subscribe: bool,
+    ingest_policy: Option<IngestPolicy>,
 }
 
 impl HarnessOptions {
@@ -97,7 +104,15 @@ impl HarnessOptions {
         Self {
             write_trace,
             stage_subscribe,
+            ingest_policy: None,
         }
+    }
+
+    /// Set the resolved per-space ingest policy.
+    #[must_use]
+    pub const fn with_ingest_policy(mut self, policy: IngestPolicy) -> Self {
+        self.ingest_policy = Some(policy);
+        self
     }
 
     fn from_legacy_environment(mut read: impl FnMut(&str) -> Option<String>) -> Self {

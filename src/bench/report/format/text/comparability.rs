@@ -1,13 +1,12 @@
 //! The comparability block: the protocol this run used, the write-path
 //! caveats that bound its figures, and the verdict.
 
-use std::fs::File;
 use std::io::Write;
 
 use crate::bench::report::format::honesty::{drain_caveat, publication_bar_refusal};
 use crate::bench::report::shape::BenchmarkReport;
 
-pub fn comparability_block(f: &mut File, report: &BenchmarkReport) -> std::io::Result<()> {
+pub fn comparability_block(f: &mut impl Write, report: &BenchmarkReport) -> std::io::Result<()> {
     writeln!(f, "Comparability")?;
     writeln!(f, "-------------")?;
     writeln!(f, "dataset     : {}", report.comparability.dataset_id)?;

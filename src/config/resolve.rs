@@ -6,24 +6,32 @@ use std::ffi::OsString;
 use std::fs::File;
 use std::io::Read;
 use std::net::SocketAddr;
+use std::num::{NonZeroU32, NonZeroUsize};
 use std::path::{Path, PathBuf};
 use std::str::FromStr;
 use std::sync::Arc;
+use std::time::Duration;
 
-use brain_eval::bench::config::{
+use super::profile::PromptPins;
+use crate::bench::config::{
     DelegatedRunConfig, DelegatedRunSettings, DelegatedRunSettingsError, IngestWaitMode,
     RepeatScope,
 };
-use brain_eval::bench::core::{benchmark::Benchmark, instance::QuestionType};
-use brain_eval::bench::report::CompetitorBaselines;
-use brain_eval::bench::space_manifest::validate_delegated_namespace;
-use brain_eval::client::{ProviderDialect, Secret};
-use brain_eval::llm::{ProviderBaseUrl, ProviderBinding, ValidatedModel, DEFAULT_OPENAI_MODEL};
+use crate::bench::core::{benchmark::Benchmark, instance::QuestionType};
+use crate::bench::datasets::ContentDigest;
+use crate::bench::report::shape::DatasetBundle;
+use crate::bench::report::CompetitorBaselines;
+use crate::bench::runner::{PoolConfig, PoolLimits, ProductNamespace};
+use crate::bench::space_manifest::validate_delegated_namespace;
+use crate::client::auth::DEFAULT_ADMIN_PORT;
+use crate::client::harness::IngestPolicy;
+use crate::client::{ProviderDialect, Secret};
+use crate::llm::{ProviderBaseUrl, ProviderBinding, ValidatedModel, DEFAULT_OPENAI_MODEL};
 use reqwest::Url;
 use serde::{de::DeserializeOwned, Deserialize};
 use uuid::Uuid;
 
-use super::{resolve_benchmark, run_args::RunArgs};
+use super::{args::RunArgs, resolve_benchmark, Profile, Redactor};
 
 type ConfigResult<T> = Result<T, String>;
 
@@ -48,10 +56,18 @@ macro_rules! toml_fields {
 
 toml_fields!(
     endpoint,
+    profile,
+    runs_dir,
+    verify_memory_list,
     namespace,
     service_space_id,
+    provisioning,
+    gateway_url,
     data_token_env,
     metrics_url,
+    ingest,
+    scheduler,
+    latency_samples,
     require_namespace_schema,
     write_trace,
     question_error_limit,
@@ -103,6 +119,8 @@ struct Inputs<'a, F> {
     args: RunArgs<'a>,
     env: Environment<F>,
     file: TomlInput,
+    profile: Option<Profile>,
+    credentials: RefCell<Vec<Secret>>,
 }
 
 impl<F: Fn(&str) -> Option<OsString>> Inputs<'_, F> {
@@ -141,6 +159,7 @@ impl<F: Fn(&str) -> Option<OsString>> Inputs<'_, F> {
     fn file_field<T: DeserializeOwned>(&self, field: &str) -> ConfigResult<Option<T>> {
         self.file
             .get(field)
+            .or_else(|| self.profile.as_ref()?.field(field))
             .cloned()
             .map(|value| {
                 value
@@ -215,13 +234,22 @@ impl<F: Fn(&str) -> Option<OsString>> Inputs<'_, F> {
     }
 
     fn credential(&self, name: &KeyReference) -> ConfigResult<String> {
-        self.env
+        let value = self
+            .env
             .get(&name.name)
             .ok_or_else(|| invalid(name.field, "references an unset credential variable"))?
             .into_string()
             .ok()
-            .filter(|value| !value.is_empty() && value.bytes().all(|byte| byte.is_ascii_graphic()))
-            .ok_or_else(|| invalid(name.field, "references an invalid credential"))
+            .filter(|value| {
+                !value.is_empty()
+                    && value.len() <= 16 * 1024
+                    && value.bytes().all(|byte| byte.is_ascii_graphic())
+            })
+            .ok_or_else(|| invalid(name.field, "references an invalid credential"))?;
+        self.credentials
+            .borrow_mut()
+            .push(Secret::new(value.clone()));
+        Ok(value)
     }
 }
 
@@ -319,10 +347,10 @@ impl ProviderInput {
     }
 }
 
-fn parse_metrics_url(value: &str) -> ConfigResult<Url> {
+fn parse_http_url(field: &str, value: &str) -> ConfigResult<Url> {
     let error = || {
         invalid(
-            "metrics_url",
+            field,
             "requires an HTTP(S) URL without userinfo, query, or fragment",
         )
     };
@@ -347,6 +375,125 @@ fn parse_metrics_url(value: &str) -> ConfigResult<Url> {
         return Err(error());
     }
     Ok(url)
+}
+
+#[derive(Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct IngestInput {
+    window: Option<NonZeroUsize>,
+    terminal_timeout_secs: Option<NonZeroU32>,
+    bounds_url: Option<String>,
+    bounds_token_env: Option<String>,
+}
+
+struct IngestSettings {
+    window: Option<NonZeroUsize>,
+    terminal_timeout_secs: NonZeroU32,
+    bounds_url: Option<Url>,
+    bounds_token_env: Option<String>,
+    bounds_token: Option<Secret>,
+}
+
+#[derive(Deserialize)]
+struct AdvertisedBounds {
+    tenant_llm_calls: Option<usize>,
+    inflight_memories: Option<usize>,
+}
+
+impl AdvertisedBounds {
+    fn window(self) -> Option<NonZeroUsize> {
+        [self.tenant_llm_calls, self.inflight_memories]
+            .into_iter()
+            .flatten()
+            .filter_map(NonZeroUsize::new)
+            .min()
+    }
+}
+
+impl IngestSettings {
+    fn read(
+        inputs: &Inputs<'_, impl Fn(&str) -> Option<OsString>>,
+        endpoint: SocketAddr,
+    ) -> ConfigResult<Self> {
+        let file = inputs
+            .file_field::<IngestInput>("ingest")?
+            .unwrap_or_default();
+        let window = parse_optional(
+            "ingest.window",
+            inputs.text_override("ingest_window")?.as_deref(),
+        )?
+        .or(file.window);
+        let terminal_timeout_secs = parse_optional(
+            "ingest.terminal_timeout_secs",
+            inputs
+                .text_override("ingest_terminal_timeout_secs")?
+                .as_deref(),
+        )?
+        .or(file.terminal_timeout_secs)
+        .unwrap_or(IngestPolicy::DEFAULT_TERMINAL_TIMEOUT_SECS);
+        let bounds_key = inputs
+            .text_override("ingest_bounds_token_env")?
+            .or(file.bounds_token_env)
+            .map(|name| KeyReference::parse("ingest.bounds_token_env", name))
+            .transpose()?;
+        let bounds_url = inputs
+            .text_override("ingest_bounds_url")?
+            .or(file.bounds_url)
+            .map(|url| parse_http_url("ingest.bounds_url", &url))
+            .transpose()?
+            .or_else(|| {
+                bounds_key.as_ref().map(|_| {
+                    let admin = SocketAddr::new(endpoint.ip(), DEFAULT_ADMIN_PORT);
+                    Url::parse(&format!("http://{admin}/v1/bounds")).expect("socket address URL")
+                })
+            });
+        let bounds_token = bounds_key
+            .as_ref()
+            .map(|key| inputs.credential(key).map(Secret::new))
+            .transpose()?;
+        Ok(Self {
+            window,
+            terminal_timeout_secs,
+            bounds_url,
+            bounds_token_env: bounds_key.map(|key| key.name),
+            bounds_token,
+        })
+    }
+
+    async fn advertised_window(&self) -> Option<NonZeroUsize> {
+        let url = self.bounds_url.as_ref()?;
+        let client = reqwest::Client::builder()
+            .redirect(reqwest::redirect::Policy::none())
+            .no_proxy()
+            .timeout(Duration::from_secs(2))
+            .build()
+            .ok()?;
+        let mut request = client.get(url.clone());
+        if let Some(token) = &self.bounds_token {
+            request = request.bearer_auth(token.expose_secret());
+        }
+        let mut response = request.send().await.ok()?.error_for_status().ok()?;
+        const MAX_BOUNDS_BYTES: usize = 64 * 1024;
+        let mut body = Vec::new();
+        while let Some(chunk) = response.chunk().await.ok()? {
+            if chunk.len() > MAX_BOUNDS_BYTES - body.len() {
+                return None;
+            }
+            body.extend_from_slice(&chunk);
+        }
+        serde_json::from_slice::<AdvertisedBounds>(&body)
+            .ok()?
+            .window()
+    }
+
+    fn safe(&self) -> serde_json::Value {
+        serde_json::json!({
+            "window": self.window,
+            "terminal_timeout_secs": self.terminal_timeout_secs,
+            "bounds_url": self.bounds_url.as_ref().map(Url::as_str),
+            "bounds_token_env": self.bounds_token_env,
+        })
+    }
 }
 
 struct ScoringSlot {
@@ -466,9 +613,91 @@ fn settings_error(error: DelegatedRunSettingsError) -> String {
     }
 }
 
+enum Provisioning {
+    Service,
+    Dashboard(Box<DashboardNamespace>),
+}
+
+struct DashboardNamespace {
+    gateway: Url,
+    key: Secret,
+    proxy: Option<(ProviderBaseUrl, Secret)>,
+}
+
+impl Provisioning {
+    fn read(inputs: &Inputs<'_, impl Fn(&str) -> Option<OsString>>) -> ConfigResult<Self> {
+        const NAMESPACE_KEY: &str = "BRAIN_EVAL_NAMESPACE_KEY";
+        let mode = inputs.text("provisioning")?;
+        match mode.as_deref() {
+            Some("service") => return Ok(Self::Service),
+            None if inputs.env.get(NAMESPACE_KEY).is_none() => return Ok(Self::Service),
+            None | Some("dashboard") => {}
+            _ => return Err(invalid("provisioning", "requires dashboard or service")),
+        }
+        let key = Secret::new(
+            inputs.credential(&KeyReference::parse("provisioning", NAMESPACE_KEY.into())?)?,
+        );
+        let gateway = parse_http_url(
+            "gateway_url",
+            &inputs
+                .text("gateway_url")?
+                .unwrap_or_else(|| "http://127.0.0.1:8080".into()),
+        )?;
+        let local = gateway.host_str().is_some_and(|host| {
+            host == "localhost"
+                || host
+                    .trim_matches(['[', ']'])
+                    .parse::<std::net::IpAddr>()
+                    .is_ok_and(|ip| ip.is_loopback())
+        });
+        if gateway.scheme() != "https" && !local {
+            return Err(invalid(
+                "gateway_url",
+                "requires HTTPS or a loopback HTTP endpoint",
+            ));
+        }
+        let proxy = match (
+            inputs.env.get("OPENAI_PROXY_BASE_URL"),
+            inputs.env.get("OPENAI_PROXY_API_KEY"),
+        ) {
+            (None, None) => None,
+            (Some(base), Some(_)) => {
+                let base = base
+                    .into_string()
+                    .ok()
+                    .and_then(|base| ProviderBaseUrl::parse(&base).ok())
+                    .ok_or_else(|| {
+                        invalid("OPENAI_PROXY_BASE_URL", "requires a provider API base URL")
+                    })?;
+                let key = inputs.credential(&KeyReference::parse(
+                    "provisioning",
+                    "OPENAI_PROXY_API_KEY".into(),
+                )?)?;
+                Some((base, Secret::new(key)))
+            }
+            _ => {
+                return Err(invalid(
+                    "provisioning",
+                    "set both OPENAI_PROXY_BASE_URL and OPENAI_PROXY_API_KEY",
+                ))
+            }
+        };
+        Ok(Self::Dashboard(Box::new(DashboardNamespace {
+            gateway,
+            key,
+            proxy,
+        })))
+    }
+}
+
 /// Complete run settings with secret material held outside the printable projection.
-pub struct ResolvedRunPlan {
+pub struct ResolvedConfig {
     offline: bool,
+    profile_name: Option<String>,
+    profile: Option<Profile>,
+    runs_dir: PathBuf,
+    working_dir: PathBuf,
+    redactor: Redactor,
     service_space_id: Uuid,
     data_token_env: String,
     data_token: Secret,
@@ -476,6 +705,9 @@ pub struct ResolvedRunPlan {
     require_namespace_schema: bool,
     write_trace: bool,
     stage_subscribe: bool,
+    ingest: IngestSettings,
+    provisioning: Provisioning,
+    pools: PoolConfig,
     dataset: String,
     benchmark: Arc<dyn Benchmark>,
     competitors: CompetitorBaselines,
@@ -484,65 +716,194 @@ pub struct ResolvedRunPlan {
     synth: ScoringSlot,
 }
 
-impl ResolvedRunPlan {
+impl ResolvedConfig {
+    /// Whether the caller requested offline validation.
     pub fn offline(&self) -> bool {
         self.offline
     }
+    /// The Brain data-plane endpoint.
     pub fn endpoint(&self) -> SocketAddr {
         self.runner_config.as_run_config().endpoint
     }
+    /// The provisioned Brain namespace.
     pub fn namespace(&self) -> &str {
         &self.runner_config.as_run_config().namespace
     }
+    /// The space selector for service preflight.
     pub fn service_space_id(&self) -> Uuid {
         self.service_space_id
     }
+    /// The credential used for Brain data-plane authentication.
     pub fn data_token(&self) -> &Secret {
         &self.data_token
     }
+    /// The configured metrics scrape URL.
     pub fn metrics_url(&self) -> Option<&Url> {
         self.metrics_url.as_ref()
     }
+    /// Whether service preflight requires namespace schema.
     pub fn require_namespace_schema(&self) -> bool {
         self.require_namespace_schema
     }
+    /// Discover Brain's bounds once and use them for both the ingest and worker pools.
+    pub async fn execution_policies(&self) -> (IngestPolicy, PoolLimits) {
+        let brain = if !self.offline
+            && (self.pools.needs_brain_defaults()
+                || (self.read_only_spaces().is_none() && self.ingest.window.is_none()))
+        {
+            self.ingest.advertised_window().await
+        } else {
+            None
+        };
+        let window = self
+            .ingest
+            .window
+            .or(brain)
+            .unwrap_or_else(IngestPolicy::machine_window);
+        let fallback = NonZeroUsize::new(self.runner_config.as_run_config().concurrency)
+            .expect("validated concurrency");
+        (
+            IngestPolicy::new(window, self.ingest.terminal_timeout_secs),
+            self.pools.resolve(fallback, brain),
+        )
+    }
+
+    /// Build the optional product namespace provisioner without sending a request.
+    pub fn product_namespace(&self) -> ConfigResult<Option<ProductNamespace>> {
+        match &self.provisioning {
+            Provisioning::Service => Ok(None),
+            Provisioning::Dashboard(dashboard) => ProductNamespace::new(
+                dashboard.gateway.clone(),
+                dashboard.key.clone(),
+                dashboard.proxy.clone(),
+            )
+            .map(Some),
+        }
+    }
+
+    /// Whether to capture write traces.
     pub fn write_trace(&self) -> bool {
         self.write_trace
     }
+    /// Whether to subscribe to write stage events.
     pub fn stage_subscribe(&self) -> bool {
         self.stage_subscribe
     }
+    /// The resolved benchmark implementation.
     pub fn benchmark(&self) -> &Arc<dyn Benchmark> {
         &self.benchmark
     }
+    /// The benchmark’s comparator baselines.
     pub fn competitors(&self) -> CompetitorBaselines {
         self.competitors
     }
+    /// The validated settings passed to the legacy runner.
     pub fn runner_config(&self) -> &DelegatedRunConfig {
         &self.runner_config
     }
+    /// The legacy report output directory.
     pub fn output_dir(&self) -> &Path {
         &self.runner_config.as_run_config().output_dir
     }
+    /// The external corpus manifest, if requested.
     pub fn read_only_spaces(&self) -> Option<&Path> {
         self.runner_config
             .as_run_config()
             .read_only_spaces
             .as_deref()
     }
+    /// Whether the question pass skips scoring.
     pub fn retrieval_only(&self) -> bool {
         self.runner_config.as_run_config().retrieval_only
     }
+    /// The active evaluator judge provider binding.
     pub fn judge_binding(&self) -> Option<&ProviderBinding> {
         self.judge.binding.as_ref()
     }
+    /// The active answer synthesis provider binding.
     pub fn synth_binding(&self) -> Option<&ProviderBinding> {
         self.synth.binding.as_ref()
     }
 
-    pub fn safe_projection(&self) -> serde_json::Value {
+    /// Directory containing durable run folders.
+    pub fn runs_dir(&self) -> &Path {
+        &self.runs_dir
+    }
+
+    /// Redacts the credentials used by this invocation.
+    pub fn redactor(&self) -> &Redactor {
+        &self.redactor
+    }
+
+    /// Check the pinned digest against the bytes already hashed by dataset preparation.
+    pub fn check_dataset(&self, bundles: &[DatasetBundle]) -> ConfigResult<()> {
+        self.profile.as_ref().map_or(Ok(()), |profile| {
+            profile.check_dataset(self.benchmark.id(), bundles)
+        })
+    }
+
+    fn methodology(&self) -> serde_json::Value {
         let config = self.runner_config.as_run_config();
         serde_json::json!({
+            "profile": self.profile_name,
+            "dataset_sha256": self.profile.as_ref().map(Profile::pins),
+            "top_k": config.max_results,
+            "retrieval_only": config.retrieval_only,
+            "verify_memory_list": config.verify_memory_list,
+            "judge_model": self.judge.model.model(),
+            "judge_enabled": self.judge.binding.is_some(),
+            "synth_model": self.synth.model.model(),
+            "synth_enabled": self.synth.binding.is_some(),
+            "prompts": PromptPins::current(),
+        })
+    }
+
+    /// Hash the effective scoring method, including CLI overrides to profile defaults.
+    pub fn profile_hash(&self) -> String {
+        ContentDigest::from_bytes(self.methodology().to_string().as_bytes()).into_hex()
+    }
+
+    /// Serialize the validated settings without credential values.
+    pub fn resolved_toml(&self) -> ConfigResult<String> {
+        fn to_toml(value: serde_json::Value) -> ConfigResult<toml::Value> {
+            use serde_json::Value as Json;
+            use toml::Value as Toml;
+            Ok(match value {
+                Json::Bool(value) => Toml::Boolean(value),
+                Json::String(value) => Toml::String(value),
+                Json::Number(value) => {
+                    if let Some(integer) = value.as_i64() {
+                        Toml::Integer(integer)
+                    } else if value.is_f64() {
+                        Toml::Float(value.as_f64().expect("finite JSON float"))
+                    } else {
+                        return Err("resolved config integer is outside TOML range".into());
+                    }
+                }
+                Json::Array(values) => Toml::Array(
+                    values
+                        .into_iter()
+                        .map(to_toml)
+                        .collect::<ConfigResult<_>>()?,
+                ),
+                Json::Object(fields) => Toml::Table(
+                    fields
+                        .into_iter()
+                        .filter(|(_, value)| !value.is_null())
+                        .map(|(key, value)| to_toml(value).map(|value| (key, value)))
+                        .collect::<ConfigResult<_>>()?,
+                ),
+                Json::Null => return Err("resolved config contains a null array entry".into()),
+            })
+        }
+        toml::to_string(&to_toml(self.safe_projection())?)
+            .map_err(|_| "could not serialize the resolved config".into())
+    }
+
+    /// Project validated settings for offline display.
+    pub fn safe_projection(&self) -> serde_json::Value {
+        let config = self.runner_config.as_run_config();
+        let mut projection = serde_json::json!({
             "endpoint": self.endpoint().to_string(),
             "namespace": self.namespace(),
             "service_space_id": self.service_space_id,
@@ -551,6 +912,16 @@ impl ResolvedRunPlan {
             "require_namespace_schema": self.require_namespace_schema,
             "write_trace": self.write_trace(),
             "ingest_wait": config.ingest_wait.id(),
+            "ingest": self.ingest.safe(),
+            "provisioning": match &self.provisioning {
+                Provisioning::Service => "service",
+                Provisioning::Dashboard(_) => "dashboard",
+            },
+            "gateway_url": match &self.provisioning {
+                Provisioning::Service => None,
+                Provisioning::Dashboard(dashboard) => Some(dashboard.gateway.as_str()),
+            },
+            "scheduler": self.pools,
             "question_error_limit": config.question_error_limit,
             "stage_subscribe": self.stage_subscribe(),
             "dataset": self.dataset,
@@ -573,12 +944,191 @@ impl ResolvedRunPlan {
             "retrieval_only": self.retrieval_only(),
             "judge": self.judge.safe(),
             "synth": self.synth.safe(),
-        })
+            "runs_dir": self.runs_dir,
+            "working_dir": self.working_dir,
+            "verify_memory_list": config.verify_memory_list,
+            "methodology": self.methodology(),
+            "profile_sha256": self.profile_hash(),
+        });
+        self.redactor.json(&mut projection);
+        projection
     }
 }
 
-pub fn resolve(args: &[String]) -> ConfigResult<ResolvedRunPlan> {
-    resolve_with(args, |name| std::env::var_os(name), read_config)
+/// Resolve project, profile, environment, and flag settings for a delegated run.
+pub fn resolve(args: &[String]) -> ConfigResult<ResolvedConfig> {
+    resolve_with_project(
+        args,
+        |name| std::env::var_os(name),
+        read_config,
+        Some(Path::new("brain-eval.toml")),
+    )
+}
+
+/// Resolve a verified run snapshot, taking only credential values from the environment.
+pub fn resolve_resume(folder: &crate::run::RunFolder) -> ConfigResult<ResolvedConfig> {
+    let frozen = folder
+        .resolved_config()
+        .map_err(|error| error.to_string())?;
+    let mut fields: toml::Table =
+        toml::from_str(&frozen).map_err(|_| invalid("resolved config", "contains invalid TOML"))?;
+    if let Some(profile) = fields
+        .remove("methodology")
+        .and_then(|method| method.get("profile").cloned())
+    {
+        fields.insert("profile".into(), profile);
+    }
+    fields.remove("profile_sha256");
+    if fields
+        .remove("ingest_wait")
+        .as_ref()
+        .and_then(toml::Value::as_str)
+        != Some("ack")
+    {
+        return Err(invalid(
+            "resolved config",
+            "journal recovery requires ACK ingest",
+        ));
+    }
+    let mut credentials = HashSet::new();
+    if let Some(name) = fields.get("data_token_env").and_then(toml::Value::as_str) {
+        credentials.insert(name.to_owned());
+    }
+    if let Some(name) = fields
+        .get("ingest")
+        .and_then(|value| value.get("bounds_token_env"))
+        .and_then(toml::Value::as_str)
+    {
+        credentials.insert(name.to_owned());
+    }
+    if fields.get("provisioning").and_then(toml::Value::as_str) == Some("dashboard") {
+        credentials.extend(
+            [
+                "BRAIN_EVAL_NAMESPACE_KEY",
+                "OPENAI_PROXY_BASE_URL",
+                "OPENAI_PROXY_API_KEY",
+            ]
+            .into_iter()
+            .map(str::to_owned),
+        );
+    }
+    let profile = fields.contains_key("profile");
+    let unscored = ["retrieval_only", "verify_memory_list"]
+        .iter()
+        .any(|key| fields.get(*key).and_then(toml::Value::as_bool) == Some(true));
+    for slot in ["judge", "synth"] {
+        let saved = fields
+            .remove(slot)
+            .ok_or_else(|| invalid("resolved config", "missing scoring slot"))?;
+        let enabled = saved.get("enabled").and_then(toml::Value::as_bool) == Some(true);
+        if enabled || profile || unscored {
+            let value = saved
+                .get("model")
+                .ok_or_else(|| invalid("resolved config", "missing model"))?;
+            fields.insert(format!("{slot}_model"), value.clone());
+        }
+        if enabled || unscored {
+            let provider = saved
+                .get("provider")
+                .and_then(toml::Value::as_str)
+                .filter(|name| matches!(*name, "openai" | "anthropic"))
+                .ok_or_else(|| invalid("resolved config", "invalid provider"))?;
+            if let Some(base) = saved.get("base_url") {
+                fields.insert(format!("{provider}_base_url"), base.clone());
+            }
+            if let Some(name) = saved.get("key_env").and_then(toml::Value::as_str) {
+                credentials.insert(name.to_owned());
+                fields.insert(
+                    format!("{provider}_key_env"),
+                    toml::Value::String(name.to_owned()),
+                );
+            }
+        }
+    }
+    if let Some(value) = fields.remove("working_dir") {
+        let working_dir = value
+            .as_str()
+            .map(Path::new)
+            .filter(|path| path.is_absolute())
+            .ok_or_else(|| invalid("resolved config", "invalid original working directory"))?;
+        for key in [
+            "datasets_dir",
+            "output_dir",
+            "persist_spaces",
+            "read_only_spaces",
+        ] {
+            if let Some(value) = fields.get_mut(key) {
+                let path = value
+                    .as_str()
+                    .map(Path::new)
+                    .ok_or_else(|| invalid("resolved config", "invalid stored path"))?;
+                if path.is_relative() {
+                    *value =
+                        toml::Value::String(working_dir.join(path).to_string_lossy().into_owned());
+                }
+            }
+        }
+    }
+    let config = toml::to_string(&fields)
+        .map_err(|_| invalid("resolved config", "cannot reconstruct run"))?;
+    let plan = resolve_with_project(
+        &["--config=resolved".to_owned()],
+        |name| {
+            credentials
+                .contains(name)
+                .then(|| std::env::var_os(name))
+                .flatten()
+        },
+        |_| Ok(config),
+        None,
+    )?;
+    if plan.profile_hash() != folder.identity().profile_hash()
+        || plan.benchmark().id() != folder.identity().suite()
+    {
+        return Err(invalid(
+            "resolved config",
+            "the recorded scoring method or benchmark changed",
+        ));
+    }
+    Ok(plan)
+}
+
+fn project_exists(path: &Path) -> ConfigResult<bool> {
+    match path.symlink_metadata() {
+        Ok(_) => Ok(true),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(false),
+        Err(_) => Err(invalid("config", "could not inspect the project config")),
+    }
+}
+
+/// Locate the durable run root for commands that never resolve credentials.
+pub fn inspection_root(override_path: Option<PathBuf>) -> ConfigResult<PathBuf> {
+    if let Some(path) = override_path {
+        return Ok(path);
+    }
+    if let Some(path) = std::env::var_os("BRAIN_EVAL_RUNS_DIR") {
+        if path.is_empty() {
+            return Err(invalid("runs_dir", "is empty"));
+        }
+        return Ok(path.into());
+    }
+    let selected = std::env::var_os("BRAIN_EVAL_CONFIG").map(PathBuf::from);
+    let default = Path::new("brain-eval.toml");
+    let project = match selected.as_deref() {
+        Some(path) => Some(path),
+        None => project_exists(default)?.then_some(default),
+    };
+    if let Some(project) = project {
+        let config: TomlInput = toml::from_str(&read_config(project)?)
+            .map_err(|_| invalid("config", "contains malformed TOML or an unknown Eval field"))?;
+        if let Some(value) = config.get("runs_dir") {
+            let text = value
+                .as_str()
+                .ok_or_else(|| invalid("runs_dir", "requires a path"))?;
+            return checked_text("runs_dir", text.into()).map(PathBuf::from);
+        }
+    }
+    Ok(PathBuf::from("runs"))
 }
 
 fn read_config(path: &Path) -> ConfigResult<String> {
@@ -616,11 +1166,21 @@ fn read_config(path: &Path) -> ConfigResult<String> {
     String::from_utf8(bytes).map_err(|_| error())
 }
 
+#[cfg(test)]
 fn resolve_with(
     args: &[String],
     read_env: impl Fn(&str) -> Option<OsString>,
     read_file: impl FnOnce(&Path) -> ConfigResult<String>,
-) -> ConfigResult<ResolvedRunPlan> {
+) -> ConfigResult<ResolvedConfig> {
+    resolve_with_project(args, read_env, read_file, None)
+}
+
+fn resolve_with_project(
+    args: &[String],
+    read_env: impl Fn(&str) -> Option<OsString>,
+    read_file: impl FnOnce(&Path) -> ConfigResult<String>,
+    project: Option<&Path>,
+) -> ConfigResult<ResolvedConfig> {
     let args = RunArgs::parse(args)?;
     let mut inputs = Inputs {
         args,
@@ -629,11 +1189,25 @@ fn resolve_with(
             values: RefCell::new(BTreeMap::new()),
         },
         file: TomlInput::default(),
+        profile: None,
+        credentials: RefCell::default(),
     };
-    if let Some(path) = inputs.text("config")? {
-        inputs.file = toml::from_str(&read_file(Path::new(&path))?)
+    let override_path = inputs.text("config")?.map(PathBuf::from);
+    let config_path = match (override_path.as_deref(), project) {
+        (Some(path), _) => Some(path),
+        (None, Some(project)) => project_exists(project)?.then_some(project),
+        (None, None) => None,
+    };
+    if let Some(path) = config_path {
+        inputs.file = toml::from_str(&read_file(path)?)
             .map_err(|_| invalid("config", "contains malformed TOML or an unknown Eval field"))?;
     }
+
+    let profile_name = inputs.text("profile")?;
+    inputs.profile = profile_name.as_deref().map(Profile::named).transpose()?;
+    let runs_dir = inputs
+        .text("runs_dir")?
+        .map_or_else(|| PathBuf::from("runs"), PathBuf::from);
 
     let endpoint = inputs
         .required("endpoint")?
@@ -660,11 +1234,13 @@ fn resolve_with(
     let metrics_url = inputs
         .text("metrics_url")?
         .as_deref()
-        .map(parse_metrics_url)
+        .map(|url| parse_http_url("metrics_url", url))
         .transpose()?;
     let require_namespace_schema = inputs.field("require_namespace_schema")?.unwrap_or(false);
     let write_trace = inputs.field("write_trace")?.unwrap_or(true);
     let stage_subscribe = inputs.field("stage_subscribe")?.unwrap_or(true);
+    let ingest = IngestSettings::read(&inputs, endpoint)?;
+    let provisioning = Provisioning::read(&inputs)?;
 
     let dataset = inputs
         .text("dataset")?
@@ -711,7 +1287,19 @@ fn resolve_with(
     let offset = inputs.field("offset")?.unwrap_or(0);
     let max_questions = inputs.max_questions()?;
     let top_k = inputs.field("top_k")?.unwrap_or(10);
-    let concurrency = inputs.field("concurrency")?.unwrap_or(1);
+    let concurrency = inputs
+        .field("concurrency")?
+        .unwrap_or_else(|| IngestPolicy::machine_window().get());
+    let pools = inputs
+        .file_field::<PoolConfig>("scheduler")?
+        .unwrap_or_default()
+        .with_latency_samples(inputs.field("latency_samples")?);
+    if !pools.valid_capacity(concurrency) {
+        return Err(invalid(
+            "scheduler",
+            "pool capacity exceeds the executor limit",
+        ));
+    }
     let repetitions = inputs.field("repetitions")?.unwrap_or(1);
     let repeat_scope = inputs
         .text("repeat_scope")?
@@ -732,8 +1320,10 @@ fn resolve_with(
     )
     .map_err(settings_error)?;
     let retrieval_only = inputs.field("retrieval_only")?.unwrap_or(false);
+    let verify_memory_list = inputs.field("verify_memory_list")?.unwrap_or(false);
     let runner_config = DelegatedRunConfig::new(endpoint, namespace, settings)
         .with_ingest_wait(IngestWaitMode::Ack)
+        .with_memory_list_verification(verify_memory_list)
         .with_question_error_limit(inputs.field("question_error_limit")?)
         .with_selection(
             only_conversation,
@@ -746,6 +1336,28 @@ fn resolve_with(
         .map_err(|error| error.to_string())?
         .with_paths(datasets_dir, output_dir);
 
+    let run_config = runner_config.as_run_config();
+    if !stage_subscribe
+        && !retrieval_only
+        && !verify_memory_list
+        && run_config.read_only_spaces.is_none()
+    {
+        return Err(invalid(
+            "stage_subscribe",
+            "scored fresh runs require terminal stage evidence",
+        ));
+    }
+    if verify_memory_list
+        && (run_config.persist_spaces.is_none()
+            || run_config.read_only_spaces.is_some()
+            || repetitions != 1)
+    {
+        return Err(invalid(
+            "verify_memory_list",
+            "requires one fresh ingest with persist_spaces",
+        ));
+    }
+
     let shared = ProviderInput::read(&inputs, "proxy_base_url", "proxy_key_env")?;
     let openai = ProviderInput::read(&inputs, "openai_base_url", "openai_key_env")?;
     let anthropic = ProviderInput::read(&inputs, "anthropic_base_url", "anthropic_key_env")?;
@@ -755,7 +1367,7 @@ fn resolve_with(
         &shared,
         &openai,
         &anthropic,
-        retrieval_only,
+        retrieval_only || verify_memory_list,
     )?;
     let synth = ScoringSelection::resolve(
         &inputs,
@@ -763,14 +1375,20 @@ fn resolve_with(
         &shared,
         &openai,
         &anthropic,
-        retrieval_only,
+        retrieval_only || verify_memory_list,
     )?;
     let data_token = Secret::new(inputs.credential(&data_token_env)?);
     let judge = judge.bind(&inputs)?;
     let synth = synth.bind(&inputs)?;
 
-    Ok(ResolvedRunPlan {
+    Ok(ResolvedConfig {
         offline: inputs.args.offline(),
+        profile_name,
+        profile: inputs.profile,
+        runs_dir,
+        working_dir: std::env::current_dir()
+            .map_err(|_| invalid("working directory", "cannot be resolved"))?,
+        redactor: Redactor::new(inputs.credentials.into_inner()),
         service_space_id,
         data_token_env: data_token_env.name,
         data_token,
@@ -778,6 +1396,9 @@ fn resolve_with(
         require_namespace_schema,
         write_trace,
         stage_subscribe,
+        ingest,
+        provisioning,
+        pools,
         dataset,
         benchmark: Arc::from(benchmark),
         competitors,
@@ -806,7 +1427,7 @@ data_token_env = "TEST_BRAIN_TOKEN"
         cli: &[&str],
         fields: &str,
         env: &[(&str, &str)],
-    ) -> ConfigResult<ResolvedRunPlan> {
+    ) -> ConfigResult<ResolvedConfig> {
         let args = ["--config=eval.toml"]
             .into_iter()
             .chain(cli.iter().copied())
@@ -825,6 +1446,201 @@ data_token_env = "TEST_BRAIN_TOKEN"
                 Ok(format!("{SERVICE}\n{fields}"))
             },
         )
+    }
+
+    #[test]
+    fn ingest_settings_resolve_per_field_and_validate_positive_bounds() {
+        let plan = resolve_case(
+            &["--ingest-window=9"],
+            "[ingest]\nwindow = 3\nterminal_timeout_secs = 11\nbounds_token_env = 'FIXTURE_BOUNDS_TOKEN'",
+            &[("BRAIN_EVAL_INGEST_WINDOW", "5"), ("FIXTURE_BOUNDS_TOKEN", "synthetic-bounds-bearer")],
+        ).unwrap();
+        let safe = plan.safe_projection();
+        assert_eq!(safe["ingest"]["window"], 9);
+        assert_eq!(safe["ingest"]["terminal_timeout_secs"], 11);
+        assert_eq!(
+            safe["ingest"]["bounds_url"],
+            "http://127.0.0.1:9092/v1/bounds"
+        );
+        assert!(!plan
+            .resolved_toml()
+            .unwrap()
+            .contains("synthetic-bounds-bearer"));
+
+        let plan = resolve_case(
+            &[],
+            "[ingest]\nwindow = 3",
+            &[("BRAIN_EVAL_INGEST_WINDOW", "5")],
+        )
+        .unwrap();
+        assert_eq!(plan.safe_projection()["ingest"]["window"], 5);
+        for (cli, fields) in [
+            (&["--ingest-window=0"][..], ""),
+            (&["--ingest-terminal-timeout-secs=0"][..], ""),
+            (&[][..], "[ingest]\nwindow = 0"),
+        ] {
+            assert!(resolve_case(cli, fields, &[]).is_err());
+        }
+    }
+
+    #[tokio::test]
+    async fn ingest_advertised_window_uses_the_tightest_available_limit() {
+        use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}/v1/bounds", listener.local_addr().unwrap());
+        let server = tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.unwrap();
+            let mut stream = BufReader::new(stream);
+            let mut line = String::new();
+            stream.read_line(&mut line).await.unwrap();
+            assert_eq!(line, "GET /v1/bounds HTTP/1.1\r\n");
+            let mut authorized = false;
+            loop {
+                line.clear();
+                assert_ne!(stream.read_line(&mut line).await.unwrap(), 0);
+                if line == "\r\n" {
+                    break;
+                }
+                authorized |= line.split_once(':').is_some_and(|(name, value)| {
+                    name.eq_ignore_ascii_case("authorization")
+                        && value.trim() == "Bearer fixture-operator-token"
+                });
+            }
+            assert!(authorized);
+            let body = r#"{"tenant_llm_calls":8,"inflight_memories":13}"#;
+            stream.get_mut().write_all(format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}",
+                body.len(),
+            ).as_bytes()).await.unwrap();
+        });
+        let plan = resolve_case(
+            &[
+                &format!("--ingest-bounds-url={url}"),
+                "--ingest-bounds-token-env=FIXTURE_TOKEN",
+            ],
+            "",
+            &[("FIXTURE_TOKEN", "fixture-operator-token")],
+        )
+        .unwrap();
+        assert_eq!(
+            plan.ingest.advertised_window().await.map(NonZeroUsize::get),
+            Some(8)
+        );
+        server.await.unwrap();
+        assert!(plan.ingest.advertised_window().await.is_none());
+        let only_memories: AdvertisedBounds =
+            serde_json::from_str(r#"{"inflight_memories":13}"#).unwrap();
+        assert_eq!(only_memories.window().map(NonZeroUsize::get), Some(13));
+    }
+
+    #[test]
+    fn layered_settings_take_defaults_profile_project_environment_and_flags_in_order() {
+        let project = crate::run::test_fixture::Scratch::new();
+        let path = project.path().join("brain-eval.toml");
+        let resolve = |flags: &[&str], contents: &str, env_k: Option<&str>| {
+            std::fs::write(&path, format!("{SERVICE}\n{contents}")).unwrap();
+            let args: Vec<String> = flags.iter().map(|flag| (*flag).to_owned()).collect();
+            resolve_with_project(
+                &args,
+                |name| match name {
+                    "BRAIN_EVAL_TOP_K" => env_k.map(OsString::from),
+                    "TEST_BRAIN_TOKEN" => Some(TOKEN.into()),
+                    _ => None,
+                },
+                read_config,
+                Some(&path),
+            )
+            .unwrap()
+        };
+        let defaults = resolve(&[], "", None);
+        assert_eq!(defaults.runner_config().as_run_config().max_results, 10);
+        assert!(defaults.safe_projection()["methodology"]["profile"].is_null());
+        let profile_args = ["--profile=round11", "--retrieval-only"];
+        let pinned = resolve(&profile_args, "", None);
+        assert_eq!(pinned.runner_config().as_run_config().max_results, 10);
+        assert!(pinned.safe_projection()["methodology"]["dataset_sha256"]["locomo"].is_string());
+        assert_ne!(pinned.profile_hash(), defaults.profile_hash());
+        let project = resolve(&profile_args, "top_k = 11", None);
+        assert_eq!(project.runner_config().as_run_config().max_results, 11);
+        let env = resolve(&profile_args, "top_k = 11", Some("12"));
+        assert_eq!(env.runner_config().as_run_config().max_results, 12);
+        let cli = resolve(
+            &["--profile=round11", "--retrieval-only", "--top-k=13"],
+            "top_k = 11",
+            Some("12"),
+        );
+        assert_eq!(cli.runner_config().as_run_config().max_results, 13);
+        assert_ne!(cli.profile_hash(), pinned.profile_hash());
+    }
+
+    #[test]
+    fn resolved_toml_redacts_values_and_preserves_credential_references() {
+        let plan = resolve_case(
+            &["--retrieval-only"],
+            &format!("output_dir = '/reports/{TOKEN}'"),
+            &[],
+        )
+        .unwrap();
+        let rendered = plan.resolved_toml().unwrap();
+        let parsed: toml::Value = toml::from_str(&rendered).unwrap();
+        assert!(!rendered.contains(TOKEN));
+        assert_eq!(parsed["data_token_env"].as_str(), Some("TEST_BRAIN_TOKEN"));
+        assert_eq!(parsed["output_dir"].as_str(), Some("/reports/[REDACTED]"));
+    }
+
+    #[test]
+    fn pinned_dataset_refuses_a_digest_other_than_the_bytes_consumed() {
+        let plan = resolve_case(
+            &[
+                "--profile=round11",
+                "--dataset=locomo",
+                "--datasets-dir=dataset-fixture",
+                "--retrieval-only",
+            ],
+            "",
+            &[],
+        )
+        .unwrap();
+        let bundle = DatasetBundle {
+            path: "locomo10.json".into(),
+            sha256: "a".repeat(64),
+            size_bytes: 100,
+        };
+        assert!(plan
+            .check_dataset(&[bundle])
+            .unwrap_err()
+            .contains("profile SHA-256"));
+    }
+
+    #[test]
+    fn shell_runner_flags_configure_a_fresh_memory_list_diagnostic() {
+        let plan = resolve_case(
+            &[
+                "--dataset=locomo",
+                "--datasets-dir=datasets",
+                "--all-questions",
+                "--top-k=10",
+                "--persist-spaces=spaces.json",
+                "--output-dir=reports/ingest",
+                "--verify-memory-list",
+                "--validate-config",
+            ],
+            "judge_model = 'gpt-6.2-sol'\nsynth_model = 'gpt-6.2-sol'",
+            &[],
+        )
+        .unwrap();
+        assert!(plan.offline());
+        assert!(plan.runner_config().as_run_config().verify_memory_list);
+        assert!(plan.judge_binding().is_none() && plan.synth_binding().is_none());
+        let error = resolve_case(
+            &["--verify-memory-list", "--read-only-spaces=spaces.json"],
+            "",
+            &[],
+        )
+        .err()
+        .unwrap();
+        assert!(error.contains("requires one fresh ingest with persist_spaces"));
     }
 
     #[test]
@@ -993,7 +1809,7 @@ stability_tolerance = 0.25
 
     #[test]
     fn repetition_limits_apply_to_normal_and_offline_resolution() {
-        use brain_eval::bench::config::MAX_DELEGATED_REPETITIONS;
+        use crate::bench::config::MAX_DELEGATED_REPETITIONS;
 
         for mode in [None, Some("--validate-config"), Some("--dry-run")] {
             for count in [
@@ -1113,12 +1929,24 @@ stability_tolerance = 0.25
                 (true, true),
             ),
         ] {
-            let plan = resolve_case(cli, fields, env).unwrap();
+            let fields = format!("retrieval_only = true\n{fields}");
+            let plan = resolve_case(cli, &fields, env).unwrap();
             assert_eq!((plan.write_trace(), plan.stage_subscribe()), expected);
             let safe = plan.safe_projection();
             assert_eq!(safe["write_trace"].as_bool(), Some(expected.0));
             assert_eq!(safe["stage_subscribe"].as_bool(), Some(expected.1));
         }
+    }
+
+    #[test]
+    fn scored_fresh_ingest_requires_terminal_stage_evidence() {
+        let error = resolve_case(&["--stage-subscribe=false"], "", &[])
+            .err()
+            .unwrap();
+        assert!(error.contains("scored fresh runs require terminal stage evidence"));
+        let diagnostic =
+            resolve_case(&["--stage-subscribe=false", "--retrieval-only"], "", &[]).unwrap();
+        assert!(!diagnostic.stage_subscribe());
     }
 
     #[test]
@@ -1196,11 +2024,11 @@ question_type = ["single_hop"]
         assert_eq!(config.max_results, 12);
         assert_eq!(config.question_offset(), 2);
         assert_eq!(config.max_questions, None);
-        assert_eq!(config.concurrency, 1);
+        assert_eq!(config.concurrency, IngestPolicy::machine_window().get());
         assert_eq!(config.repetitions, 1);
         assert_eq!(config.question_ids().unwrap(), ["one", "two"]);
         assert_eq!(config.question_types.as_deref().unwrap(), ["single_hop"]);
-        assert_eq!(config.arms, [brain_eval::bench::config::EvalArm::Measured]);
+        assert_eq!(config.arms, [crate::bench::config::EvalArm::Measured]);
         assert_eq!(safe["top_k"], config.max_results);
         assert_eq!(safe["offset"], config.question_offset());
         assert_eq!(safe["concurrency"], config.concurrency);

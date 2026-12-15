@@ -3,12 +3,14 @@
 
 use tracing::warn;
 
+use super::observed::ConversationObserver;
 use super::provision::is_missing_llm_credential;
 use crate::bench::core::instance::EvalInstance;
 use crate::bench::core::outcome::{AnswerKind, QuestionResult, Verdict};
 use crate::bench::report::run_report::QuestionRecord;
-use crate::client::drain::{merge_declared_stages, DeclaredStageLedger};
+use crate::client::drain::DeclaredStageLedger;
 use crate::client::harness::BrainEvalHarness;
+use crate::run::SpaceJournal;
 use brain_db_sdk::wire::types::{WaitMode, WireMemoryId};
 
 /// The aggregate outcome of ingesting one conversation's sessions.
@@ -28,6 +30,7 @@ pub struct IngestAggregate {
     /// Brain refuses all writes in this namespace until its LLM credential is
     /// registered, so the benchmark cannot produce a meaningful result.
     missing_llm_credential: bool,
+    stage_events_subscribed: bool,
 }
 
 impl IngestAggregate {
@@ -37,70 +40,79 @@ impl IngestAggregate {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 pub async fn ingest_sessions(
     harness: &BrainEvalHarness,
     inst: &EvalInstance,
     wait: WaitMode,
+    journal: Option<&SpaceJournal>,
+    first_ack: Option<&tokio::sync::Semaphore>,
+    slots: &super::scheduler::ConversationSlots<'_>,
 ) -> IngestAggregate {
-    let mut total_latency_ms = 0u64;
-    let mut attempted = 0u64;
-    let mut deduplicated = 0u64;
-    let mut failed = false;
-    let mut stored_ids: Vec<WireMemoryId> = Vec::new();
-    let mut memory_lifecycles = Vec::new();
-    let mut completion_observation_incomplete = false;
-    let mut declared_stages = Some(DeclaredStageLedger::default());
-    let mut missing_llm_credential = false;
-
-    for session in inst.sessions.iter() {
-        match harness.replay_with_wait(&session.turns, wait).await {
-            Ok(out) => {
-                total_latency_ms = total_latency_ms.saturating_add(out.latency_ms);
-                attempted = attempted.saturating_add(out.attempted);
-                declared_stages =
-                    merge_declared_stages(declared_stages, Some(out.declared_stage_ledger()));
-                stored_ids.extend(out.stored_ids);
-                memory_lifecycles.extend(out.memory_lifecycles);
-                completion_observation_incomplete |= out.completion_incomplete;
-                deduplicated = deduplicated.saturating_add(out.deduplicated);
-            }
-            Err(e) => {
-                warn!(
-                    session = %session.session_id,
-                    error = %e,
-                    "session ingest failed",
-                );
-                failed = true;
-                if is_missing_llm_credential(&e) {
-                    missing_llm_credential = true;
-                    break;
-                }
-            }
+    let (out, errors) = match harness
+        .replay_conversation(
+            inst.sessions.iter().map(|session| session.turns.as_slice()),
+            wait,
+            &ConversationObserver::new(
+                journal,
+                inst.sessions
+                    .iter()
+                    .map(|session| session.turns.len())
+                    .sum(),
+                first_ack,
+                slots,
+            ),
+        )
+        .await
+    {
+        Ok(result) => result,
+        Err(error) => {
+            warn!(%error, "conversation ingest failed");
+            return IngestAggregate {
+                latency_ms: 0,
+                attempted: 0,
+                deduplicated: 0,
+                failed: true,
+                stored_ids: Vec::new(),
+                memory_lifecycles: Vec::new(),
+                completion_observation_incomplete: true,
+                declared_stages: None,
+                missing_llm_credential: is_missing_llm_credential(&error),
+                stage_events_subscribed: false,
+            };
         }
+    };
+    let mut missing_llm_credential = false;
+    for (session, error) in &errors {
+        warn!(session = %inst.sessions[*session].session_id, %error, "session ingest failed");
+        missing_llm_credential |= is_missing_llm_credential(error);
     }
+    let declared_stages = Some(out.declared_stage_ledger());
 
     IngestAggregate {
-        latency_ms: total_latency_ms,
-        attempted,
-        deduplicated,
-        failed,
-        stored_ids,
-        memory_lifecycles,
-        completion_observation_incomplete,
+        latency_ms: out.latency_ms,
+        attempted: out.attempted,
+        deduplicated: out.deduplicated,
+        failed: !errors.is_empty(),
+        stored_ids: out.stored_ids,
+        memory_lifecycles: out.memory_lifecycles,
+        completion_observation_incomplete: out.completion_incomplete,
         declared_stages,
         missing_llm_credential,
+        stage_events_subscribed: out.stage_events_subscribed,
     }
 }
 
 /// Per-conversation write state threaded from ingest through to the
 /// conversation ledger.
-#[derive(Clone)]
+#[derive(Clone, serde::Serialize, serde::Deserialize)]
 pub struct ConvWrite {
     latency_ms: u64,
     attempted: u64,
     stored: u64,
     deduplicated: u64,
     ingest_failed: bool,
+    stage_events_subscribed: bool,
     stored_ids: Vec<WireMemoryId>,
     memory_lifecycles: Vec<crate::client::harness::MemoryWriteLifecycle>,
     completion_observation_incomplete: bool,
@@ -126,6 +138,10 @@ impl ConvWrite {
     pub fn deduplicated(&self) -> u64 {
         self.deduplicated
     }
+    pub fn stage_events_subscribed(&self) -> bool {
+        self.stage_events_subscribed
+    }
+
     /// Whether any session failed to ingest.
     pub fn ingest_failed(&self) -> bool {
         self.ingest_failed
@@ -159,6 +175,7 @@ impl ConvWrite {
             stored: 0,
             deduplicated: 0,
             ingest_failed: false,
+            stage_events_subscribed: false,
             stored_ids: Vec::new(),
             memory_lifecycles: Vec::new(),
             completion_observation_incomplete: false,
@@ -181,6 +198,7 @@ impl ConvWrite {
             stored,
             deduplicated: ingest.deduplicated,
             ingest_failed: ingest.failed,
+            stage_events_subscribed: ingest.stage_events_subscribed,
             stored_ids: ingest.stored_ids,
             memory_lifecycles: ingest.memory_lifecycles,
             completion_observation_incomplete: ingest.completion_observation_incomplete,
@@ -248,6 +266,7 @@ mod tests {
             attempted: 4,
             deduplicated: 2,
             failed: true,
+            stage_events_subscribed: declared_stages.is_some(),
             stored_ids: vec![42, 43],
             memory_lifecycles: vec![MemoryWriteLifecycle {
                 memory_id: 42,

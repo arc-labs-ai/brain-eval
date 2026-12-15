@@ -486,6 +486,7 @@ fn online_run_with_command(
                 .to_string(),
         )
         .env("BRAIN_EVAL_ADMIN_SECRET", ADMIN_TOKEN)
+        .env("BRAIN_EVAL_LATENCY_SAMPLES", "0")
         .args([
             "--endpoint",
             &peer.endpoint().to_string(),
@@ -505,9 +506,11 @@ fn online_run_with_command(
             } else {
                 "--write-trace=false"
             },
-            "--stage-subscribe=false",
-        ])
-        .args(extra);
+        ]);
+    if !extra.iter().any(|arg| arg.starts_with("--stage-subscribe")) {
+        command.arg("--stage-subscribe=false");
+    }
+    command.args(extra);
     let output = if observer.is_some() {
         execute_observed(command, Duration::from_secs(20), observer)
     } else {
@@ -880,6 +883,161 @@ async fn assert_ingest_lifecycle(scenario: Scenario, failed: bool, subscriptions
     assert_eq!(creates[0].identity(), creates[1].identity());
 }
 
+fn run_sliding_ingest(stuck: bool) -> (Output, Vec<Event>, Vec<Value>) {
+    let sandbox = Sandbox::new();
+    fs::create_dir_all(sandbox.0.join("datasets/dmr")).unwrap();
+    let row = serde_json::json!({
+        "id": "q1",
+        "conversation_id": "c1",
+        "question": "Color?",
+        "answer": "blue",
+        "sessions": [
+            {"turns": [{"role": "user", "content": "first"}]},
+            {"turns": [
+                {"role": "assistant", "content": "ignored"},
+                {"role": "user", "content": "second"},
+                {"role": "user", "content": "third"}
+            ]},
+            {"turns": [{"role": "user", "content": "fourth"}]}
+        ]
+    });
+    fs::write(sandbox.0.join("datasets/dmr/dmr.jsonl"), format!("{row}\n")).unwrap();
+    let (output, events) = online_run(
+        &sandbox,
+        Scenario::SlidingWindow { stuck },
+        "reports",
+        &[
+            "--stage-subscribe",
+            if stuck {
+                "--ingest-window=1"
+            } else {
+                "--ingest-window=2"
+            },
+            if stuck {
+                "--ingest-terminal-timeout-secs=1"
+            } else {
+                "--ingest-terminal-timeout-secs=4"
+            },
+        ],
+    );
+    let directory = fs::read_dir(sandbox.0.join("runs/dmr"))
+        .unwrap()
+        .next()
+        .unwrap()
+        .unwrap()
+        .path();
+    let records = fs::read_to_string(directory.join("events.jsonl"))
+        .unwrap()
+        .lines()
+        .map(|line| serde_json::from_str(line).unwrap())
+        .collect();
+    (output, events, records)
+}
+
+#[test]
+fn sliding_ingest_refills_in_order_across_sessions_and_settles_before_reads() {
+    let (output, ops, records) = run_sliding_ingest(false);
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let writes: Vec<_> = ops
+        .iter()
+        .filter_map(Event::encode)
+        .map(|encode| encode.text.as_str())
+        .collect();
+    assert_eq!(writes, ["first", "second", "third", "fourth"]);
+    assert_eq!(
+        ops.iter()
+            .filter(|op| op.opcode() == Opcode::SubscribeReq)
+            .count(),
+        1
+    );
+    let evidence: Vec<_> = records
+        .iter()
+        .filter_map(|record| {
+            let event = record["event"].as_str()?;
+            matches!(event, "write_acked" | "memory_settled").then(|| {
+                (
+                    event,
+                    record["session"].as_u64().unwrap(),
+                    record["turn"].as_u64().unwrap(),
+                )
+            })
+        })
+        .collect();
+    assert_eq!(
+        evidence,
+        [
+            ("write_acked", 0, 0),
+            ("write_acked", 1, 1),
+            ("memory_settled", 1, 1),
+            ("write_acked", 1, 2),
+            ("memory_settled", 1, 2),
+            ("write_acked", 2, 0),
+            ("memory_settled", 0, 0),
+            ("memory_settled", 2, 0),
+        ]
+    );
+    let settled = records
+        .iter()
+        .position(|record| record["event"] == "space_settled")
+        .unwrap();
+    let last_terminal = records
+        .iter()
+        .rposition(|record| record["event"] == "memory_settled")
+        .unwrap();
+    let recall = records
+        .iter()
+        .position(|record| record["event"] == "recall_done")
+        .unwrap();
+    assert!(last_terminal < settled && settled < recall);
+    let first_recall = ops
+        .iter()
+        .position(|op| op.opcode() == Opcode::RecallReq)
+        .unwrap();
+    assert_eq!(
+        ops[..first_recall]
+            .iter()
+            .filter_map(Event::settled_through_lsn)
+            .collect::<Vec<_>>(),
+        [0, 0, 4]
+    );
+}
+
+#[test]
+fn sliding_ingest_reports_stuck_memory_and_reuses_its_slot_without_settling() {
+    let (output, ops, records) = run_sliding_ingest(true);
+    assert_eq!(output.status.code(), Some(1));
+    assert_eq!(ops.iter().filter(|op| op.accepted_write()).count(), 4);
+    assert!(ops.iter().any(|op| op.settled_through_lsn() == Some(4)));
+    assert!(!ops.iter().any(|op| op.opcode() == Opcode::RecallReq));
+    let timeout = records
+        .iter()
+        .position(|record| record["event"] == "write_timed_out")
+        .unwrap();
+    let second_ack = records
+        .iter()
+        .position(|record| record["event"] == "write_acked" && record["lsn"] == 2)
+        .unwrap();
+    assert!(timeout < second_ack);
+    assert_eq!(
+        records[timeout]["memory_id"],
+        "00000000000000000000000000000001"
+    );
+    assert_eq!(
+        records
+            .iter()
+            .filter(|record| record["event"] == "memory_settled")
+            .count(),
+        3
+    );
+    assert!(!records
+        .iter()
+        .any(|record| record["event"] == "space_settled"));
+}
+
 fn benchmark_events(events: &[Event]) -> Vec<&Event> {
     assert_eq!(
         events.iter().take(3).map(Event::opcode).collect::<Vec<_>>(),
@@ -944,21 +1102,18 @@ fn online_ingest_and_external_replay_reuse_conversation_selectors() {
     assert_selector_pair(&creates, selectors);
 
     let data_ops = benchmark_events(&events);
-    assert_eq!(
-        data_ops
+    assert_eq!(data_ops.len(), 4);
+    for selector in selectors {
+        let calls = data_ops
             .iter()
-            .map(|event| event.opcode())
-            .collect::<Vec<_>>(),
-        [
-            Opcode::EncodeReq,
-            Opcode::EncodeReq,
-            Opcode::RecallReq,
-            Opcode::RecallReq
-        ]
-    );
-    assert!(data_ops[..2].iter().all(|event| event.accepted_write()));
-    assert_selector_pair(&data_ops[..2], selectors);
-    assert_selector_pair(&data_ops[2..], selectors);
+            .filter(|event| event.identity().space == selector)
+            .collect::<Vec<_>>();
+        assert_eq!(
+            calls.iter().map(|event| event.opcode()).collect::<Vec<_>>(),
+            [Opcode::EncodeReq, Opcode::RecallReq]
+        );
+        assert!(calls[0].accepted_write());
+    }
 
     for (reports, repetitions) in [("replay", "1"), ("repeat", "2")] {
         let (output, events) = online_run(
@@ -2111,5 +2266,239 @@ fn independent_server_smoke() {
                 .to_string_lossy()
                 .ends_with(".run.json")),
         "staging run did not publish a report"
+    );
+}
+
+#[test]
+fn wave_two_latency_pass_runs_after_accuracy_at_one_read_permit() {
+    let sandbox = Sandbox::new();
+    write_online_dataset(&sandbox);
+    let (output, events) = online_run(
+        &sandbox,
+        Scenario::Normal,
+        "reports",
+        &["--all-questions", "--latency-samples", "2"],
+    );
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let recalls = events
+        .iter()
+        .filter(|event| event.opcode() == Opcode::RecallReq)
+        .collect::<Vec<_>>();
+    assert_eq!(recalls.len(), 4);
+    let folder = brain_eval::run::RunFolder::find(&sandbox.0.join("runs"), None).unwrap();
+    let evidence = read_json(&folder.path().join("latency-1.json"));
+    assert_eq!(evidence["concurrency"], 1);
+    assert_eq!(evidence["accuracy_read_concurrency"], 2);
+    assert_eq!(evidence["samples"][0]["question_id"], "q1");
+    assert_eq!(evidence["samples"][1]["question_id"], "q2");
+    let accuracy = recalls[..2]
+        .iter()
+        .map(|event| event.identity().space.as_str())
+        .collect::<std::collections::BTreeSet<_>>();
+    let serial = recalls[2..]
+        .iter()
+        .map(|event| event.identity().space.as_str())
+        .collect::<std::collections::BTreeSet<_>>();
+    assert_eq!(accuracy, serial);
+    assert_eq!(serial.len(), 2);
+}
+
+#[test]
+fn wave_two_resume_reuses_the_ingest_and_completed_question_after_cancel() {
+    use brain_eval::run::{Phase, RunFolder};
+
+    let sandbox = Sandbox::new();
+    write_online_dataset(&sandbox);
+    let root = sandbox.0.join("runs");
+    let (peer, gate) = Peer::start_with_recall_gate(Scenario::Normal, "Color 2?");
+    let mut command = sandbox.command();
+    command.env("BRAIN_EVAL_FIXTURE_TOKEN", TOKEN).args([
+        "--dataset",
+        "dmr",
+        "--endpoint",
+        &peer.endpoint().to_string(),
+        "--namespace",
+        "acme",
+        "--service-space-id",
+        "22222222-2222-2222-2222-222222222222",
+        "--data-token-env",
+        "BRAIN_EVAL_FIXTURE_TOKEN",
+        "--datasets-dir",
+        "datasets",
+        "--output-dir",
+        "reports",
+        "--all-questions",
+        "--stage-subscribe=false",
+        "--retrieval-only",
+        "--latency-samples",
+        "0",
+    ]);
+    let mut cancelled = false;
+    let mut observe = || {
+        if cancelled {
+            return Ok(());
+        }
+        let Ok(folder) = RunFolder::find(&root, None) else {
+            return Ok(());
+        };
+        let events =
+            fs::read_to_string(folder.journal_path()).map_err(|error| error.to_string())?;
+        if !events.contains("\"event\":\"question_judged\"") {
+            return Ok(());
+        }
+        cancelled = gate.release_if_entered(|| {
+            let cancel = execute(
+                sandbox
+                    .base_command()
+                    .arg("cancel")
+                    .arg(folder.identity().id().to_string()),
+                Duration::from_secs(2),
+            );
+            assert!(
+                cancel.status.success(),
+                "{}",
+                String::from_utf8_lossy(&cancel.stderr)
+            );
+            thread::sleep(Duration::from_millis(400));
+            Ok(())
+        })?;
+        Ok(())
+    };
+    let first = execute_observed(&mut command, Duration::from_secs(15), Some(&mut observe));
+    assert!(cancelled);
+    assert_eq!(
+        first.status.code(),
+        Some(130),
+        "{}",
+        String::from_utf8_lossy(&first.stderr)
+    );
+    let folder = RunFolder::find(&root, None).unwrap();
+    assert_eq!(folder.snapshot().unwrap().phase(), Phase::Interrupted);
+    let journal = folder.journal_path();
+    use std::io::Write as _;
+    fs::OpenOptions::new()
+        .append(true)
+        .open(&journal)
+        .unwrap()
+        .write_all(b"{\"torn\"")
+        .unwrap();
+    let resumed = execute(
+        sandbox
+            .base_command()
+            .env("BRAIN_EVAL_FIXTURE_TOKEN", TOKEN)
+            .env("BRAIN_EVAL_TOP_K", "0")
+            .arg("resume")
+            .arg(folder.identity().id().to_string()),
+        Duration::from_secs(15),
+    );
+    assert!(
+        resumed.status.success(),
+        "{}",
+        String::from_utf8_lossy(&resumed.stderr)
+    );
+    assert_eq!(folder.snapshot().unwrap().phase(), Phase::Completed);
+    let (state, tail) = brain_eval::run::replay(&journal).unwrap();
+    assert_eq!(state.phase(), Phase::Completed);
+    assert_eq!(tail, None);
+    assert_eq!(
+        read_json(&folder.path().join("report.json"))["per_question"]
+            .as_array()
+            .unwrap()
+            .len(),
+        2
+    );
+    let events = peer.finish();
+    assert_eq!(
+        events.iter().filter(|event| event.accepted_write()).count(),
+        2
+    );
+    assert_eq!(
+        events
+            .iter()
+            .filter(|event| event.opcode() == Opcode::RecallReq)
+            .count(),
+        3
+    );
+}
+
+#[test]
+fn wave_two_resume_retries_a_failed_recall_and_replaces_its_journal_outcome() {
+    use brain_eval::run::{Phase, RunFolder, SpaceKey, Unit, UnitState};
+    let sandbox = Sandbox::new();
+    write_online_dataset(&sandbox);
+    let root = sandbox.0.join("runs");
+    let peer = Peer::start(Scenario::FirstRecallRefused);
+    let output = execute(
+        sandbox
+            .command()
+            .env("BRAIN_EVAL_FIXTURE_TOKEN", TOKEN)
+            .args([
+                "--dataset",
+                "dmr",
+                "--endpoint",
+                &peer.endpoint().to_string(),
+                "--namespace",
+                "acme",
+                "--service-space-id",
+                "22222222-2222-2222-2222-222222222222",
+                "--data-token-env",
+                "BRAIN_EVAL_FIXTURE_TOKEN",
+                "--datasets-dir",
+                "datasets",
+                "--output-dir",
+                "reports",
+                "--max-questions",
+                "1",
+                "--stage-subscribe=false",
+                "--retrieval-only",
+                "--latency-samples",
+                "0",
+            ]),
+        Duration::from_secs(15),
+    );
+    assert_eq!(output.status.code(), Some(1));
+    let folder = RunFolder::find(&root, None).unwrap();
+    assert_eq!(folder.snapshot().unwrap().phase(), Phase::Failed);
+    let resumed = execute(
+        sandbox
+            .base_command()
+            .env("BRAIN_EVAL_FIXTURE_TOKEN", TOKEN)
+            .arg("resume")
+            .arg(folder.identity().id().to_string()),
+        Duration::from_secs(15),
+    );
+    assert!(
+        resumed.status.success(),
+        "{}",
+        String::from_utf8_lossy(&resumed.stderr)
+    );
+    let (state, tail) = brain_eval::run::replay(&folder.journal_path()).unwrap();
+    let space = SpaceKey::new(std::num::NonZeroUsize::MIN, "c1".into());
+    assert_eq!(tail, None);
+    assert_eq!(state.phase(), Phase::Completed);
+    assert_eq!(state.unit(&space, Unit::Read(0)), Some(UnitState::Done));
+    assert_eq!(
+        state.unit(&space, Unit::FinishQuestion(0)),
+        Some(UnitState::Done)
+    );
+    assert_eq!(
+        read_json(&folder.path().join("report.json"))["per_question"][0]["retrieval_failed"],
+        false
+    );
+    let events = peer.finish();
+    assert_eq!(
+        events.iter().filter(|event| event.accepted_write()).count(),
+        1
+    );
+    assert_eq!(
+        events
+            .iter()
+            .filter(|event| event.opcode() == Opcode::RecallReq)
+            .count(),
+        2
     );
 }

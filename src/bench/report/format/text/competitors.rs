@@ -1,7 +1,6 @@
 //! The competitor table, and the caveats that have to sit above it.
 
 use std::fmt::Write as FmtWrite;
-use std::fs::File;
 use std::io::Write;
 
 use crate::bench::report::format::honesty::{
@@ -10,7 +9,7 @@ use crate::bench::report::format::honesty::{
 use crate::bench::report::shape::BenchmarkReport;
 use crate::bench::score::stats::ConfidenceInterval;
 
-pub fn competitor_block(f: &mut File, report: &BenchmarkReport) -> std::io::Result<()> {
+pub fn competitor_block(f: &mut impl Write, report: &BenchmarkReport) -> std::io::Result<()> {
     let m = &report.metrics;
     if !report.competitors.is_empty() {
         writeln!(f, "Competitor comparison")?;

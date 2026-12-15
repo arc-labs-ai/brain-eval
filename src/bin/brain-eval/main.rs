@@ -19,27 +19,14 @@ mod console;
 mod lanes;
 mod meta_judge;
 mod run;
-mod run_args;
-mod run_config;
 
 use std::net::SocketAddr;
 use std::process::ExitCode;
 use std::sync::Arc;
 
 use brain_eval::bench::core::benchmark::{Benchmark, EvalError};
-use brain_eval::bench::datasets::{
-    beam::BeamBenchmark, dmr::DmrBenchmark, lexical_stress::LexicalStressBenchmark,
-    locomo::LocomoBenchmark, longmemeval::LongMemEvalS,
-    paraphrase_stress::ParaphraseStressBenchmark, rule_execution::RuleExecutionBenchmark,
-    smoke::SmokeBenchmark, supersession_stress::SupersessionStressBenchmark,
-};
-use brain_eval::bench::report::{
-    beam_competitor_baselines, dmr_competitor_baselines, lexical_stress_competitor_baselines,
-    locomo_competitor_baselines, longmemeval_s_competitor_baselines,
-    paraphrase_stress_competitor_baselines, rule_execution_competitor_baselines,
-    smoke_competitor_baselines, supersession_stress_competitor_baselines, CompetitorBaselines,
-};
 use brain_eval::bench::{EvalRunner, RunConfig};
+use brain_eval::config::{resolve, resolve_benchmark, Redactor, RUN_USAGE};
 
 use crate::args::{
     parse_bool_flag, parse_endpoint_flag, parse_only_conversation_flag, resolve_endpoint,
@@ -58,28 +45,58 @@ fn main() -> ExitCode {
 }
 
 fn dispatch(args: &[String]) -> ExitCode {
+    if let [command, input @ ..] = args {
+        if let Some(result) = brain_eval::cli::inspect(command, input) {
+            return match result {
+                Ok(()) => ExitCode::SUCCESS,
+                Err(error) => {
+                    eprintln!("error: {error}");
+                    ExitCode::from(1)
+                }
+            };
+        }
+    }
     let plan = match args {
         [command, input @ ..] if command == "run" => {
             if matches!(input, [flag] if matches!(flag.as_str(), "--help" | "-h")) {
-                print!("{}", run_args::RUN_USAGE);
+                print!("{}", RUN_USAGE);
                 return ExitCode::SUCCESS;
             }
-            match run_config::resolve(input) {
+            match resolve(input) {
                 Ok(plan) if plan.offline() => {
                     println!("{}", plan.safe_projection());
                     return ExitCode::SUCCESS;
                 }
-                Ok(plan) => Some(plan),
+                Ok(plan) => Some((plan, None)),
                 Err(error) => {
                     eprintln!("error: {error}\nSee brain-eval run --help.");
                     return ExitCode::from(2);
                 }
             }
         }
+        [command, input @ ..] if command == "resume" => {
+            if matches!(input, [flag] if matches!(flag.as_str(), "--help" | "-h")) {
+                println!("Usage: brain-eval resume RUN-ID [--runs-dir DIR]");
+                return ExitCode::SUCCESS;
+            }
+            let resume = brain_eval::cli::resume_folder(input)
+                .map_err(|error| error.to_string())
+                .and_then(|folder| {
+                    brain_eval::config::resolve_resume(&folder).map(|plan| (plan, Some(folder)))
+                });
+            match resume {
+                Ok(plan) => Some(plan),
+                Err(error) => return not_a_result_exit(&error),
+            }
+        }
         _ => None,
     };
 
-    init_tracing();
+    init_tracing(
+        plan.as_ref()
+            .map(|(plan, _)| plan.redactor().clone())
+            .unwrap_or_default(),
+    );
 
     let rt = match tokio::runtime::Builder::new_multi_thread()
         .enable_all()
@@ -92,7 +109,7 @@ fn dispatch(args: &[String]) -> ExitCode {
         }
     };
     let status = match plan {
-        Some(plan) => rt.block_on(run::run_command(plan)),
+        Some((plan, resume)) => rt.block_on(run::run_command(plan, resume)),
         None => rt.block_on(dispatch_async(args)),
     };
     if status == ExitCode::from(130) {
@@ -107,13 +124,36 @@ fn dispatch(args: &[String]) -> ExitCode {
 /// calls into actual diagnostics. Writes to stderr so it never interleaves
 /// with the report output on stdout. `RUST_LOG` controls verbosity
 /// (defaults to `info` when unset or invalid).
-fn init_tracing() {
+fn init_tracing(redactor: Redactor) {
+    struct DiagnosticWriter<'a>(&'a Redactor);
+
+    impl std::io::Write for DiagnosticWriter<'_> {
+        fn write(&mut self, buffer: &[u8]) -> std::io::Result<usize> {
+            let message = self.0.diagnostic(&String::from_utf8_lossy(buffer));
+            std::io::Write::write_all(&mut std::io::stderr().lock(), message.as_bytes())?;
+            Ok(buffer.len())
+        }
+
+        fn flush(&mut self) -> std::io::Result<()> {
+            std::io::Write::flush(&mut std::io::stderr().lock())
+        }
+    }
+
+    struct DiagnosticOutput(Redactor);
+    impl<'a> tracing_subscriber::fmt::MakeWriter<'a> for DiagnosticOutput {
+        type Writer = DiagnosticWriter<'a>;
+
+        fn make_writer(&'a self) -> Self::Writer {
+            DiagnosticWriter(&self.0)
+        }
+    }
+
     use tracing_subscriber::{fmt, EnvFilter};
 
     let filter = EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("info"));
     fmt()
         .with_env_filter(filter)
-        .with_writer(std::io::stderr)
+        .with_writer(DiagnosticOutput(redactor))
         .init();
 }
 
@@ -155,44 +195,6 @@ fn system_command(name: &str) -> Option<SystemCommand> {
         "summary" | "report" => SystemCommand::Summary,
         "meta-judge" | "judge-meta" => SystemCommand::MetaJudge,
         "lanes" => SystemCommand::Lanes,
-        _ => return None,
-    })
-}
-
-/// Resolve a benchmark name to its implementation and its competitor table.
-/// `None` ⇒ no such benchmark.
-///
-/// Split out of [`dispatch_async`]'s dispatch for the same reason
-/// [`system_command`] was: every name [`print_usage`] advertises has to
-/// resolve here, and a cross-check can only assert that against a function.
-fn resolve_benchmark(name: &str) -> Option<(Box<dyn Benchmark>, CompetitorBaselines)> {
-    Some(match name {
-        "smoke" => (Box::new(SmokeBenchmark), smoke_competitor_baselines),
-        "lexical-stress" => (
-            Box::new(LexicalStressBenchmark),
-            lexical_stress_competitor_baselines,
-        ),
-        "paraphrase-stress" => (
-            Box::new(ParaphraseStressBenchmark),
-            paraphrase_stress_competitor_baselines,
-        ),
-        "supersession-stress" => (
-            Box::new(SupersessionStressBenchmark),
-            supersession_stress_competitor_baselines,
-        ),
-        "rule-execution" => (
-            Box::new(RuleExecutionBenchmark),
-            rule_execution_competitor_baselines,
-        ),
-        "dmr" => (Box::new(DmrBenchmark), dmr_competitor_baselines),
-        "longmemeval-s" | "longmemeval" | "lme" => {
-            (Box::new(LongMemEvalS), longmemeval_s_competitor_baselines)
-        }
-        "locomo" => (Box::new(LocomoBenchmark), locomo_competitor_baselines),
-        // `beam/beam-100K.jsonl` is produced by `scripts/convert-beam.py` and
-        // not by `scripts/fetch-datasets.sh`, so `load` fails naming that
-        // path wherever nobody has run the converter.
-        "beam" => (Box::new(BeamBenchmark), beam_competitor_baselines),
         _ => return None,
     })
 }
@@ -366,6 +368,10 @@ pub fn not_a_result_exit(message: &str) -> ExitCode {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use brain_eval::bench::report::{
+        beam_competitor_baselines, rule_execution_competitor_baselines, smoke_competitor_baselines,
+        CompetitorBaselines,
+    };
 
     #[test]
     fn bare_benchmark_non_scoring_modes_ignore_model_environment() {

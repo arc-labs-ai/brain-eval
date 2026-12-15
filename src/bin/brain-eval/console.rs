@@ -227,6 +227,14 @@ pub const USAGE: &str =
          \x20      brain-eval --version\n\
          \x20      brain-eval run --help\n\
          \n\
+         run inspection:\n\
+         \x20 status [RUN-ID]       Last durable state snapshot\n\
+         \x20 watch [RUN-ID]       Follow the run journal (--json for JSON Lines)\n\
+         \x20 resume RUN-ID         Continue an interrupted journal-backed run\n\
+         \x20 cancel RUN-ID         Request a durable stop of an active run\n\
+         \x20 runs [--suite SUITE] List recorded runs\n\
+         \x20 compare RUN BASELINE Check profile compatibility and show headline accuracy\n\
+         \n\
          benchmarks:\n\
          \x20 smoke           compiled-in Aurora corpus (zero config; Recall@1 canary)\n\
          \x20 lexical-stress  compiled-in no-overlap set (proves semantic, not substring, retrieval)\n\

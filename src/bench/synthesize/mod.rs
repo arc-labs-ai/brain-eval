@@ -36,7 +36,7 @@ const DONT_KNOW: &str = "I don't know.";
 /// The cost travels with the answer rather than accumulating on the
 /// synthesizer because the runner answers questions concurrently: a shared
 /// counter read after the fact cannot say which question spent what.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 pub struct SynthOutput {
     /// The candidate answer the judge will grade.
     pub answer: String,
@@ -218,6 +218,16 @@ impl LlmSynthesizer {
             .map(LlmClient::from_binding)
             .transpose()?
             .map(|client| Self::with_client(std::sync::Arc::new(client))))
+    }
+
+    /// Enable retry observations for the configured provider client.
+    pub fn observe_retries(&mut self, journal: crate::run::Journal) {
+        self.client = std::sync::Arc::new(self.client.observing_retries(journal));
+    }
+
+    /// Share the run's provider limiter.
+    pub fn limit_provider(&mut self, limiter: crate::llm::ProviderLimiter) {
+        self.client = std::sync::Arc::new(self.client.limited(limiter));
     }
 
     /// Share the configured client with fresh warning state.

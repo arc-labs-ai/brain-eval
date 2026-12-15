@@ -96,7 +96,7 @@ impl std::fmt::Display for AnswerKind {
 }
 
 /// Outcome of one [`BrainEvalHarness::recall`] call.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 pub struct RecallOutcome {
     /// The shape of the answer the router returned.
     pub shape: AnswerShapeWire,

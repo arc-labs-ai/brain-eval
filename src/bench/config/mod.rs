@@ -321,6 +321,13 @@ impl DelegatedRunConfig {
         Ok(Self(self.0.with_full_trace(full_trace)))
     }
 
+    /// Switch to memory-list verification without grading questions.
+    #[must_use]
+    pub fn with_memory_list_verification(mut self, enabled: bool) -> Self {
+        self.0.verify_memory_list = enabled;
+        self
+    }
+
     /// Apply resolved dataset and report paths.
     #[must_use]
     pub fn with_paths(mut self, datasets_dir: Option<PathBuf>, output_dir: PathBuf) -> Self {

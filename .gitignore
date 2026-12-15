@@ -35,6 +35,7 @@ Thumbs.db
 
 # Eval-side outputs
 /eval-reports/
+/runs/
 /target/eval-reports/
 /.brain-eval-datasets/
 # Downloaded benchmark datasets (fetched by scripts/fetch-datasets.sh).

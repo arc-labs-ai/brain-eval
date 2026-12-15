@@ -63,8 +63,17 @@ pub struct BenchmarkReport {
     /// Per-encode server stage timing and terminal health.
     #[serde(default)]
     pub write_stage_latency: Vec<StageLatencyStats>,
+    /// Whether every fresh ingest space observed exact-space terminal lifecycle events.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub terminal_lifecycle_observed: Option<bool>,
     /// The protocol fields needed to judge whether this run is comparable.
     pub comparability: Comparability,
+    /// RECALL admission limit during accuracy scoring.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub accuracy_read_concurrency: Option<usize>,
+    /// Separate serial RECALL measurement over settled, scored spaces.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub latency_pass: Option<crate::bench::runner::LatencyPass>,
     /// Whether the write path was proven settled before any read ran.
     ///
     /// Promoted here from [`crate::bench::report::run_report::WriteReport`]
@@ -100,6 +109,23 @@ pub struct BenchmarkReport {
 }
 
 impl BenchmarkReport {
+    /// Record the concurrency used for accuracy reads and the serial sample.
+    pub fn with_recall_measurement(
+        mut self,
+        concurrency: Option<usize>,
+        latency: Option<crate::bench::runner::LatencyPass>,
+    ) -> Self {
+        self.accuracy_read_concurrency = concurrency;
+        self.latency_pass = latency;
+        self
+    }
+
+    /// Carry the kind of settlement evidence available for fresh writes.
+    pub fn with_lifecycle_attestation(mut self, observed: Option<bool>) -> Self {
+        self.terminal_lifecycle_observed = observed;
+        self
+    }
+
     /// Bundle raw pieces into a report. No I/O.
     ///
     /// Finalized metadata is refused intact and recoverable from the error.
@@ -134,6 +160,9 @@ impl BenchmarkReport {
             arms,
             stability: None,
             write_stage_latency: Vec::new(),
+            accuracy_read_concurrency: None,
+            latency_pass: None,
+            terminal_lifecycle_observed: None,
             comparability,
             // Both are filled by the runner after `build`, from the values it
             // already collected for the run-report sidecar.

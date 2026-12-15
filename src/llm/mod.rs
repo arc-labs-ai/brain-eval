@@ -5,6 +5,9 @@
 //! redacted reason when the provider call fails.
 
 mod anthropic;
+mod limit;
+mod stream;
+pub use limit::{ProviderBudget, ProviderLimiter};
 mod openai;
 mod provider;
 mod usage;
@@ -15,6 +18,7 @@ mod proxy_tests;
 pub use provider::{configured_model, ModelPolicyError, ValidatedModel, DEFAULT_OPENAI_MODEL};
 
 use crate::client::ProviderDialect;
+use crate::run::{Event, Journal};
 pub use usage::{TokenUsage, UsageTally};
 
 use reqwest::{header::HeaderValue, Url};
@@ -24,6 +28,8 @@ use usage::{cost_of, record_attempt};
 
 const MAX_RETRIES: u32 = 3;
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(60);
+const STREAM_ATTEMPT_DEADLINE: Duration = Duration::from_secs(15 * 60);
+const MAX_JSON_RESPONSE_BYTES: usize = 16 * 1024 * 1024;
 
 /// Validate an Eval model slot using its override, then `BRAIN__LLM__MODEL`,
 /// then the OpenAI default. A present blank or non-Unicode value is rejected.
@@ -155,6 +161,8 @@ impl ProviderBaseUrl {
 pub struct LlmClient {
     client: reqwest::Client,
     binding: ProviderBinding,
+    journal: Option<Journal>,
+    limiter: Option<ProviderLimiter>,
 }
 
 /// A single API call's failure, with whether retrying could help.
@@ -162,12 +170,15 @@ pub struct LlmClient {
 struct CallError {
     kind: CallErrorKind,
     retryable: bool,
+    retry_after: Option<Duration>,
     /// The cost of the failed attempt, including billed replies that could not be decoded.
     cost: AttemptCost,
 }
 
 #[derive(Debug, thiserror::Error)]
 enum CallErrorKind {
+    #[error("Eval LLM request exceeds the configured tokens-per-minute budget")]
+    Budget,
     #[error("Eval LLM request timed out")]
     Timeout,
     #[error("Eval LLM connection failed")]
@@ -229,12 +240,37 @@ impl LlmClient {
     /// Construct the executable transport for a validated binding.
     pub fn from_binding(binding: ProviderBinding) -> Result<Self, LlmClientConfigError> {
         let client = reqwest::Client::builder()
-            .timeout(REQUEST_TIMEOUT)
+            .connect_timeout(REQUEST_TIMEOUT)
             .no_proxy()
             .redirect(reqwest::redirect::Policy::none())
             .build()
             .map_err(LlmClientConfigError::HttpClient)?;
-        Ok(Self { client, binding })
+        Ok(Self {
+            client,
+            binding,
+            journal: None,
+            limiter: None,
+        })
+    }
+
+    /// Share the configured provider transport and observe retried requests.
+    pub fn observing_retries(&self, journal: Journal) -> Self {
+        Self {
+            client: self.client.clone(),
+            binding: self.binding.clone(),
+            journal: Some(journal),
+            limiter: self.limiter.clone(),
+        }
+    }
+
+    /// Share the transport and apply the run-wide provider budget.
+    pub fn limited(&self, limiter: ProviderLimiter) -> Self {
+        Self {
+            client: self.client.clone(),
+            binding: self.binding.clone(),
+            journal: self.journal.clone(),
+            limiter: Some(limiter),
+        }
     }
 
     /// `<provider>:<model>` identity for report headers.
@@ -253,13 +289,44 @@ impl LlmClient {
         }
     }
 
-    async fn response_text(&self, request: reqwest::RequestBuilder) -> Result<String, CallError> {
-        let response = request.send().await.map_err(net_err)?;
+    async fn response(
+        &self,
+        request: reqwest::RequestBuilder,
+        parse: fn(&str) -> Result<(String, AttemptCost), CallError>,
+    ) -> Result<(String, AttemptCost), CallError> {
+        let request = if self.limiter.is_some() {
+            request.timeout(STREAM_ATTEMPT_DEADLINE)
+        } else {
+            request.timeout(REQUEST_TIMEOUT)
+        };
+        let mut response = request.send().await.map_err(net_err)?;
         let status = response.status();
         if !status.is_success() {
-            return Err(http_err(self.binding.model.provider(), status));
+            let mut error = http_err(self.binding.model.provider(), status);
+            error.retry_after = response
+                .headers()
+                .get(reqwest::header::RETRY_AFTER)
+                .and_then(|header| header.to_str().ok())
+                .and_then(retry_after);
+            return Err(error);
         }
-        response.text().await.map_err(net_err)
+        if response
+            .headers()
+            .get(reqwest::header::CONTENT_TYPE)
+            .and_then(|header| header.to_str().ok())
+            .is_some_and(|content_type| content_type.starts_with("text/event-stream"))
+        {
+            stream::read(response, self.binding.model.provider()).await
+        } else {
+            let mut body = Vec::new();
+            while let Some(chunk) = response.chunk().await.map_err(net_err)? {
+                if chunk.len() > MAX_JSON_RESPONSE_BYTES - body.len() {
+                    return Err(parse_err(None));
+                }
+                body.extend_from_slice(&chunk);
+            }
+            parse(std::str::from_utf8(&body).map_err(|_| parse_err(None))?)
+        }
     }
 
     /// Send `prompt`, returning the model's text reply and what it cost.
@@ -300,7 +367,34 @@ impl LlmClient {
         max_tokens: u32,
         json_mode: Option<serde_json::Value>,
     ) -> Result<CompletionOutput, String> {
-        with_retries(|| self.call(prompt, max_tokens, json_mode.as_ref())).await
+        with_retries(self.journal.as_ref(), || async {
+            let _permit = match &self.limiter {
+                Some(limiter) => Some(
+                    limiter
+                        .acquire(prompt.len().saturating_add(max_tokens as usize))
+                        .await
+                        .ok_or(CallError {
+                            kind: CallErrorKind::Budget,
+                            retryable: false,
+                            retry_after: None,
+                            cost: AttemptCost::NotBilled,
+                        })?,
+                ),
+                None => None,
+            };
+            let result = self.call(prompt, max_tokens, json_mode.as_ref()).await;
+            if let (Some(limiter), Err(error)) = (&self.limiter, &result) {
+                if error.retryable {
+                    if let Some(delay) = error.retry_after {
+                        limiter.delay(delay);
+                    } else if matches!(error.kind, CallErrorKind::HttpStatus { status: 429, .. }) {
+                        limiter.delay(Duration::from_millis(500));
+                    }
+                }
+            }
+            result
+        })
+        .await
     }
 
     async fn call(
@@ -326,17 +420,21 @@ impl LlmClient {
 /// Factored out of the HTTP call so the retry-and-accounting rule — the part
 /// that decides whether a run's reported cost is the bill or a floor — is
 /// testable without a provider.
-async fn with_retries<F, Fut>(mut attempt: F) -> Result<CompletionOutput, String>
+async fn with_retries<F, Fut>(
+    journal: Option<&Journal>,
+    mut attempt: F,
+) -> Result<CompletionOutput, String>
 where
     F: FnMut() -> Fut,
     Fut: std::future::Future<Output = Result<(String, AttemptCost), CallError>>,
 {
     let mut usage = UsageTally::default();
     let mut last_err = String::from("no attempt made");
+    let mut retry_delay = Duration::ZERO;
     for n in 0..MAX_RETRIES {
         if n > 0 {
             // 0.5s, 1s, 2s backoff.
-            tokio::time::sleep(Duration::from_millis(500u64 << (n - 1))).await;
+            tokio::time::sleep(retry_delay.max(Duration::from_millis(500u64 << (n - 1)))).await;
         }
         match attempt().await {
             Ok((text, cost)) => {
@@ -346,15 +444,34 @@ where
             Err(e) => {
                 record_attempt(&mut usage, e.cost);
                 let retryable = e.retryable;
+                retry_delay = e.retry_after.unwrap_or_default();
                 last_err = e.kind.to_string();
                 if !retryable {
                     break;
+                }
+                if let Some(journal) = journal.filter(|_| n + 1 < MAX_RETRIES) {
+                    let event = if matches!(e.kind, CallErrorKind::HttpStatus { status: 429, .. }) {
+                        Event::ProviderThrottled
+                    } else {
+                        Event::ProviderRetried
+                    };
+                    let _ = journal.record(event).await;
                 }
             }
         }
     }
     Err(last_err)
 }
+fn retry_after(value: &str) -> Option<Duration> {
+    value.parse().ok().map(Duration::from_secs).or_else(|| {
+        let date = httpdate::parse_http_date(value).ok()?;
+        Some(
+            date.duration_since(std::time::SystemTime::now())
+                .unwrap_or_default(),
+        )
+    })
+}
+
 /// Network/transport error — worth a retry. Cost is `Unknown`, not zero: a
 /// timeout is the one failure that can still bill, because the provider may
 /// have generated the whole reply before we gave up on reading it.
@@ -368,6 +485,7 @@ fn net_err(e: reqwest::Error) -> CallError {
             CallErrorKind::Transport
         },
         retryable: true,
+        retry_after: None,
         cost: AttemptCost::Unknown,
     }
 }
@@ -383,6 +501,7 @@ fn http_err(provider: ProviderDialect, status: reqwest::StatusCode) -> CallError
             status: status.as_u16(),
         },
         retryable: status.is_server_error() || status.as_u16() == 429,
+        retry_after: None,
         cost: AttemptCost::NotBilled,
     }
 }
@@ -394,6 +513,7 @@ fn parse_err(usage: Option<TokenUsage>) -> CallError {
     CallError {
         kind: CallErrorKind::MalformedResponse,
         retryable: false,
+        retry_after: None,
         cost: cost_of(usage),
     }
 }
@@ -465,6 +585,7 @@ mod tests {
         CallError {
             kind: CallErrorKind::Transport,
             retryable: true,
+            retry_after: None,
             cost,
         }
     }
@@ -546,7 +667,7 @@ mod tests {
     #[tokio::test(start_paused = true)]
     async fn a_retry_bills_every_attempt_that_generated() {
         let attempts = std::cell::Cell::new(0_u32);
-        let out = with_retries(|| {
+        let out = with_retries(None, || {
             let n = attempts.get();
             attempts.set(n + 1);
             async move {
@@ -579,7 +700,7 @@ mod tests {
         // A retried 429 generated nothing, so the completion's cost is still
         // exactly what the successful attempt reported.
         let attempts = std::cell::Cell::new(0_u32);
-        let out = with_retries(|| {
+        let out = with_retries(None, || {
             let n = attempts.get();
             attempts.set(n + 1);
             async move {
@@ -606,7 +727,7 @@ mod tests {
         // floor, and publishing a floor as the bill is the under-report this
         // accounting exists to prevent.
         let attempts = std::cell::Cell::new(0_u32);
-        let out = with_retries(|| {
+        let out = with_retries(None, || {
             let n = attempts.get();
             attempts.set(n + 1);
             async move {

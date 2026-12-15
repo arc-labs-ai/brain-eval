@@ -29,22 +29,25 @@ impl TextReporter {
 
 impl Reporter for TextReporter {
     fn write(&self, report: &BenchmarkReport, path: &Path) -> std::io::Result<()> {
-        let mut f = File::create(path)?;
-        writeln!(f, "Brain eval report")?;
-        writeln!(f, "=================")?;
-        writeln!(f)?;
-        meta::meta_block(&mut f, report)?;
-        comparability::comparability_block(&mut f, report)?;
-        summary::summary_block(&mut f, report)?;
-        summary::latency_block(&mut f, report)?;
-        summary::tokens_block(&mut f, report)?;
-        retrieval::retrieval_block(&mut f, report)?;
-        capability::capability_section(&mut f, report)?;
-        breakdown::breakdown_block(&mut f, report)?;
-        competitors::competitor_block(&mut f, report)?;
-        f.flush()?;
-        Ok(())
+        write_text_report(&mut File::create(path)?, report)
     }
+}
+
+/// Stream the text report to an output sink.
+pub fn write_text_report(f: &mut impl Write, report: &BenchmarkReport) -> std::io::Result<()> {
+    writeln!(f, "Brain eval report")?;
+    writeln!(f, "=================")?;
+    writeln!(f)?;
+    meta::meta_block(f, report)?;
+    comparability::comparability_block(f, report)?;
+    summary::summary_block(f, report)?;
+    summary::latency_block(f, report)?;
+    summary::tokens_block(f, report)?;
+    retrieval::retrieval_block(f, report)?;
+    capability::capability_section(f, report)?;
+    breakdown::breakdown_block(f, report)?;
+    competitors::competitor_block(f, report)?;
+    f.flush()
 }
 
 #[cfg(test)]

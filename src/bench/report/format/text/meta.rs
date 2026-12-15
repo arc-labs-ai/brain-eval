@@ -1,13 +1,12 @@
 //! The identity and methodology header: which benchmark ran, when, and under
 //! which judge.
 
-use std::fs::File;
 use std::io::Write;
 
 use crate::bench::report::format::format_judge_temperature;
 use crate::bench::report::shape::BenchmarkReport;
 
-pub fn meta_block(f: &mut File, report: &BenchmarkReport) -> std::io::Result<()> {
+pub fn meta_block(f: &mut impl Write, report: &BenchmarkReport) -> std::io::Result<()> {
     writeln!(
         f,
         "benchmark   : {} ({})",

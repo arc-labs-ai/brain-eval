@@ -47,7 +47,8 @@ impl HtmlReporter {
     }
 }
 
-fn write_complete_page(
+/// Stream the complete page to an output sink.
+pub fn write_complete_page(
     report: &BenchmarkReport,
     run_report: &RunReport,
     destination: &mut impl Write,

@@ -7,14 +7,13 @@
 //! run measured it or not.
 
 use std::fmt::Write as FmtWrite;
-use std::fs::File;
 use std::io::Write;
 
 use super::values::{format_ndcg, missing_repetitions, spread_basis, stability_verdict};
 use crate::bench::capability::Capability;
 use crate::bench::report::shape::BenchmarkReport;
 
-pub fn capability_section(f: &mut File, report: &BenchmarkReport) -> std::io::Result<()> {
+pub fn capability_section(f: &mut impl Write, report: &BenchmarkReport) -> std::io::Result<()> {
     let m = &report.metrics;
     writeln!(f, "Per-capability")?;
     writeln!(f, "--------------")?;

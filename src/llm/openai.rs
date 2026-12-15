@@ -22,6 +22,10 @@ pub async fn call_openai(
         // grader never has to salvage a verdict from prose.
         body["response_format"] = serde_json::json!({ "type": "json_object" });
     }
+    if client.limiter.is_some() {
+        body["stream"] = serde_json::Value::Bool(true);
+        body["stream_options"] = serde_json::json!({ "include_usage": true });
+    }
     let request = client
         .client
         .post(client.binding.endpoint.clone())
@@ -30,8 +34,7 @@ pub async fn call_openai(
             client.binding.credential.clone(),
         )
         .json(&body);
-    let text = client.response_text(request).await?;
-    parse_openai_body(&text)
+    client.response(request, parse_openai_body).await
 }
 
 /// Parse an OpenAI `/v1/chat/completions` success body into reply text + cost.
@@ -67,7 +70,7 @@ pub fn parse_openai_body(body: &str) -> Result<(String, AttemptCost), CallError>
 }
 /// OpenAI chat completions: `usage: {prompt_tokens, completion_tokens,
 /// total_tokens}`.
-fn openai_usage(usage: &serde_json::Value) -> Option<TokenUsage> {
+pub fn openai_usage(usage: &serde_json::Value) -> Option<TokenUsage> {
     Some(TokenUsage {
         input_tokens: usage.get("prompt_tokens")?.as_u64()?,
         output_tokens: usage.get("completion_tokens")?.as_u64()?,

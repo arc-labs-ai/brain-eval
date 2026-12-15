@@ -2,11 +2,12 @@
 
 use std::collections::BTreeMap;
 
+/// Options for a delegated benchmark run.
 pub const RUN_USAGE: &str = "\
 Usage: brain-eval run [DATASET | --dataset NAME] [OPTIONS]
 
-Configuration precedence is CLI > BRAIN_EVAL_* environment > Eval TOML > defaults.
-Use --config FILE or BRAIN_EVAL_CONFIG to select the TOML file. Field names
+Configuration precedence is CLI > BRAIN_EVAL_* > project TOML > profile > defaults.
+Use --config FILE or BRAIN_EVAL_CONFIG to replace ./brain-eval.toml. Field names
 use underscores in TOML and uppercase underscores after BRAIN_EVAL_ in the
 environment. Supply token and key references by variable name.
 The operator runs Brain and provisions the data-plane token.
@@ -16,10 +17,14 @@ Existing Brain server:
   --namespace NAME
   --service-space-id UUID
   --data-token-env NAME
+  --provisioning dashboard|service
+  --gateway-url URL
   --metrics-url URL
   --require-namespace-schema[=true|false]
 
 Dataset and output:
+  --profile round11       Pin the round-11 inputs and scoring defaults
+  --runs-dir DIR          Durable runs root (default runs)
   --dataset NAME          Benchmark name (default smoke)
   --datasets-dir DIR
   --output-dir DIR        Report directory (default eval-reports)
@@ -32,7 +37,8 @@ Dataset and output:
   --max-questions N       Maximum selected questions (default 3)
   --all-questions         Select every matching question after the offset
   --top-k N               Maximum results per recall (default 10)
-  --concurrency N         Maximum conversations in flight (default 1)
+  --concurrency N         Fallback pool size (default machine parallelism)
+  --latency-samples N     Serial RECALL sample count (0 disables the pass)
   --repetitions N         Scoring repetitions (default 1)
   --repeat-scope read|full       Repetition scope (default read)
   --stability-tolerance N        Nonnegative finite spread tolerance (default 0)
@@ -40,8 +46,13 @@ Dataset and output:
   --question-error-limit N      Run serially and stop after N terminal question errors
   --write-trace[=true|false]      Enable write tracing (default true)
   --stage-subscribe[=true|false]  Subscribe to stage events (default true)
+  --ingest-window N             Per-space write window (TOML ingest.window)
+  --ingest-terminal-timeout-secs N   Time from ACK to terminal before freeing a slot
+  --ingest-bounds-url URL        Brain admin /v1/bounds URL for automatic sizing
+  --ingest-bounds-token-env NAME Optional admin bearer variable for bounds discovery
 
 Evaluator scoring:
+  --verify-memory-list    Verify memory enumeration without scoring
   --retrieval-only[=true|false]
   --judge-model MODEL
   --synth-model MODEL
@@ -63,11 +74,19 @@ Offline preflight:
 
 const VALUE_OPTIONS: &[&str] = &[
     "config",
+    "profile",
+    "runs-dir",
     "endpoint",
     "namespace",
     "service-space-id",
     "data-token-env",
     "metrics-url",
+    "provisioning",
+    "gateway-url",
+    "ingest-window",
+    "ingest-terminal-timeout-secs",
+    "ingest-bounds-url",
+    "ingest-bounds-token-env",
     "dataset",
     "datasets-dir",
     "output-dir",
@@ -81,6 +100,7 @@ const VALUE_OPTIONS: &[&str] = &[
     "top-k",
     "question-error-limit",
     "concurrency",
+    "latency-samples",
     "repetitions",
     "repeat-scope",
     "stability-tolerance",
@@ -119,6 +139,7 @@ impl<'a> RunArgs<'a> {
                         };
                         (field, "true")
                     }
+                    "verify-memory-list" => ("verify-memory-list", inline.unwrap_or("true")),
                     "retrieval-only" => ("retrieval-only", inline.unwrap_or("true")),
                     "write-trace" => ("write-trace", inline.unwrap_or("true")),
                     "full-trace" => ("full-trace", inline.unwrap_or("true")),

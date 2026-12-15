@@ -18,6 +18,7 @@ use uuid::Uuid;
 use crate::bench::config::EvalArm;
 use crate::bench::report::run_report::QuestionRecord;
 use crate::bench::report::shape::BenchmarkMeta;
+use crate::config::{OutputEncoding, Redactor};
 
 use model::{Counts, Model, TransitionError};
 
@@ -193,7 +194,12 @@ impl Sink {
         Ok(())
     }
 
-    fn append(&mut self, row: &impl Serialize, buffer: &mut Vec<u8>) -> Result<(), PublishError> {
+    fn append(
+        &mut self,
+        row: &impl Serialize,
+        buffer: &mut Vec<u8>,
+        redactor: &Redactor,
+    ) -> Result<(), PublishError> {
         let Some(file) = self.file.as_mut() else {
             return Ok(());
         };
@@ -202,7 +208,7 @@ impl Sink {
             self.append_count += 1;
         }
         buffer.clear();
-        let result = encode_row(row, buffer)
+        let result = encode_row(row, buffer, redactor)
             .and_then(|()| file.write_row(buffer).map_err(PublishError::from));
         if result.is_err() {
             self.file = None;
@@ -221,8 +227,14 @@ impl Sink {
     }
 }
 
-fn encode_row(row: &impl Serialize, buffer: &mut Vec<u8>) -> Result<(), PublishError> {
-    serde_json::to_writer(&mut *buffer, row)?;
+fn encode_row(
+    row: &impl Serialize,
+    buffer: &mut Vec<u8>,
+    redactor: &Redactor,
+) -> Result<(), PublishError> {
+    let mut output = redactor.writer(&mut *buffer, OutputEncoding::Json);
+    serde_json::to_writer(&mut output, row)?;
+    output.flush()?;
     buffer.push(b'\n');
     Ok(())
 }
@@ -252,6 +264,7 @@ struct Owner {
     stdout_available: bool,
     buffer: Vec<u8>,
     integrity_warned: bool,
+    redactor: Redactor,
     warning: Arc<PublicationWarning>,
 }
 
@@ -267,11 +280,12 @@ impl Owner {
         warning: &PublicationWarning,
         row: &ConsoleEvent<'_>,
         buffer: &mut Vec<u8>,
+        redactor: &Redactor,
     ) {
         if *available {
             buffer.clear();
             buffer.extend_from_slice(b"eval progress ");
-            let result = encode_row(row, buffer).and_then(|()| {
+            let result = encode_row(row, buffer, redactor).and_then(|()| {
                 let mut stdout = io::stdout().lock();
                 stdout.write_all(buffer)?;
                 stdout.flush()?;
@@ -326,7 +340,7 @@ impl Owner {
                 question_ids,
             },
         };
-        if let Err(error) = self.events.append(&event, &mut self.buffer) {
+        if let Err(error) = self.events.append(&event, &mut self.buffer, &self.redactor) {
             self.warning.emit(Some(&self.events.path), &error);
         }
         let row = ConsoleEvent {
@@ -350,6 +364,7 @@ impl Owner {
             &self.warning,
             &row,
             &mut self.buffer,
+            &self.redactor,
         );
     }
 
@@ -376,11 +391,14 @@ impl Owner {
             counts: self.model.counts(),
             change,
         };
-        if let Err(error) = self.events.append(&event, &mut self.buffer) {
+        if let Err(error) = self.events.append(&event, &mut self.buffer, &self.redactor) {
             self.warning.emit(Some(&self.events.path), &error);
         }
         if let Some((record, None | Some(EvalArm::Measured))) = record {
-            if let Err(error) = self.partial.append(&record.result, &mut self.buffer) {
+            if let Err(error) =
+                self.partial
+                    .append(&record.result, &mut self.buffer, &self.redactor)
+            {
                 self.warning.emit(Some(&self.partial.path), &error);
             }
         }
@@ -399,6 +417,7 @@ impl Owner {
             &self.warning,
             &row,
             &mut self.buffer,
+            &self.redactor,
         );
     }
 }
@@ -409,6 +428,7 @@ pub struct LiveProgress {
 }
 
 impl LiveProgress {
+    #[cfg(test)]
     pub async fn start(
         output_dir: &Path,
         meta: &BenchmarkMeta,
@@ -416,6 +436,27 @@ impl LiveProgress {
         read_only: bool,
         list_only: bool,
         progress_arm: Option<EvalArm>,
+        question_ids: Vec<String>,
+    ) -> Self {
+        Self::start_redacted(
+            output_dir,
+            meta,
+            (repetition, repetitions),
+            read_only,
+            list_only,
+            (progress_arm, Redactor::default()),
+            question_ids,
+        )
+        .await
+    }
+
+    pub async fn start_redacted(
+        output_dir: &Path,
+        meta: &BenchmarkMeta,
+        (repetition, repetitions): (usize, usize),
+        read_only: bool,
+        list_only: bool,
+        (progress_arm, redactor): (Option<EvalArm>, Redactor),
         question_ids: Vec<String>,
     ) -> Self {
         let output_dir = output_dir.to_owned();
@@ -433,6 +474,7 @@ impl LiveProgress {
             stdout_available: true,
             buffer: Vec::new(),
             integrity_warned: false,
+            redactor,
             warning: Arc::clone(&warning),
         };
         let progress = Self {
