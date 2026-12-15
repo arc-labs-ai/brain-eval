@@ -471,7 +471,7 @@ brain-eval run --config eval.toml --dry-run --max-questions 1
 brain-eval run --config eval.toml
 ```
 
-Settings resolve once in **CLI > environment > TOML > defaults** order.
+Settings resolve once in **CLI > environment > TOML > profile > defaults** order.
 Use `--config` or `BRAIN_EVAL_CONFIG` to pick the file. For example,
 `--top-k 5` takes precedence over `BRAIN_EVAL_TOP_K=8` and `top_k = 10`.
 Unknown TOML keys and command options fail validation. Ingest uses durable
@@ -480,7 +480,34 @@ keys and uppercase underscores after
 `BRAIN_EVAL_` in environment overrides. Put only environment variable
 **names** in token and key bindings. Keep secret values in the process
 environment and out of TOML, command arguments, URLs, logs, and reports.
-[Config resolution](src/bin/brain-eval/run_config.rs#L87).
+[Config resolution](src/config/resolve.rs).
+
+Dashboard provisioning uses `BRAIN_EVAL_NAMESPACE_KEY` with `space:create`
+and provider-credential permissions. Set `gateway_url` if the product gateway
+is away from loopback port 8080. Eval uses that key to create a dashboard space
+per conversation. It registers the namespace provider through the gateway if
+the namespace has no credential, using `OPENAI_PROXY_BASE_URL` and
+`OPENAI_PROXY_API_KEY`. Native ingestion, lifecycle subscriptions, and reads
+still require the configured data-plane token. Set `provisioning = "service"`
+to use the delegated service path for CI.
+
+Configure independent worker limits under `[scheduler]` using
+`spaces_writing`, `settle`, `brain_reads`, and `llm`. Brain-facing defaults
+use the lower of the available machine and advertised Brain bounds. The
+per-space write window uses `[ingest].window`. Supply `provider_rpm` and
+`provider_tpm` under `[scheduler]` when your account has explicit rate
+limits. Synthesis and both judges share these limits. Token admission reserves
+the prompt byte count plus the requested output token limit for each attempt.
+
+Accuracy work overlaps across settled spaces. A separate serial recall
+sample runs after the accuracy pass and records its concurrency and raw
+samples in the report. Set `--latency-samples 0` to omit that pass.
+
+Use `brain-eval status RUN-ID` or `brain-eval watch RUN-ID` to inspect work
+in progress. `brain-eval cancel RUN-ID` requests a stop and terminal
+checkpoint. `brain-eval resume RUN-ID` verifies the saved config and dataset
+digests and reuses durable write and question evidence. Supply the original
+credential environment variables and retain the run directory and spaces.
 
 Both offline flags validate the endpoint, model selections, URLs, active
 credential bindings, run bounds, and dataset selection syntax, then print a
