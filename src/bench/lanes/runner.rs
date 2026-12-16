@@ -5,7 +5,8 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use brain_db_sdk::wire::types::{
     MemoryListDirWire, MemoryListRequest, MemoryListSortWire, MemoryListStateWire,
-    RecallCandidateKind, RecallTrace, RecallTraceRetrieverStatus, RetrieverNameWire, WireUuid,
+    RecallCandidateKind, RecallTrace, RecallTraceLane, RecallTraceRetrieverStatus,
+    RetrieverNameWire, WireUuid,
 };
 use brain_db_sdk::CallOptions;
 use brain_db_sdk::RecallBuilder;
@@ -18,21 +19,26 @@ use crate::client::harness::{BrainEvalHarness, HarnessError};
 
 /// Which ranked list a figure was scored over.
 ///
-/// The retriever lanes are each retriever's own pre-fusion candidate order.
-/// `Fused` is the rank-fusion output; `Returned` is the list RECALL hands
+/// The retriever lanes are each lane's own pre-fusion candidate order; the
+/// statement family runs three lanes (`statement_lexical`, `statement_vector`
+/// and `hype`), each scored on its own. `Fused` is the rank-fusion output; `Returned` is the list RECALL hands
 /// the caller after the filter chain, the answer-shape router and the
 /// `top_k` cap. Scoring both is what separates a ranking change from a
 /// change in what the caller is actually given.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub enum ScoredList {
-    /// The semantic retriever's candidate order.
+    /// The semantic lane's candidate order.
     Semantic,
-    /// The lexical retriever's candidate order.
-    Lexical,
-    /// The graph retriever's candidate order.
-    Graph,
-    /// The statement retriever's candidate order.
-    Statement,
+    /// The memory-lexical lane's candidate order.
+    MemoryLexical,
+    /// The typed-graph lane's candidate order.
+    TypedGraph,
+    /// The statement-lexical lane's candidate order.
+    StatementLexical,
+    /// The statement-vector lane's candidate order.
+    StatementVector,
+    /// The answered-question (HyPE) lane's candidate order.
+    Hype,
     /// The rank-fusion candidate order.
     Fused,
     /// The final list returned by RECALL.
@@ -44,32 +50,82 @@ impl ScoredList {
     pub const fn id(self) -> &'static str {
         match self {
             Self::Semantic => "semantic",
-            Self::Lexical => "lexical",
-            Self::Graph => "graph",
-            Self::Statement => "statement",
+            Self::MemoryLexical => "memory_lexical",
+            Self::TypedGraph => "typed_graph",
+            Self::StatementLexical => "statement_lexical",
+            Self::StatementVector => "statement_vector",
+            Self::Hype => "hype",
             Self::Fused => "fused",
             Self::Returned => "returned",
         }
     }
 
-    fn for_retriever(name: RetrieverNameWire) -> Self {
-        match name {
-            RetrieverNameWire::Semantic => Self::Semantic,
-            RetrieverNameWire::Lexical => Self::Lexical,
-            RetrieverNameWire::Graph => Self::Graph,
-            RetrieverNameWire::Statement => Self::Statement,
+    /// The scored list a retriever lane feeds; `None` for a lane that is not
+    /// a pre-fusion retriever.
+    const fn for_lane(lane: RecallTraceLane) -> Option<Self> {
+        match lane {
+            RecallTraceLane::Semantic => Some(Self::Semantic),
+            RecallTraceLane::MemoryLexical => Some(Self::MemoryLexical),
+            RecallTraceLane::TypedGraph => Some(Self::TypedGraph),
+            RecallTraceLane::StatementLexical => Some(Self::StatementLexical),
+            RecallTraceLane::StatementVector => Some(Self::StatementVector),
+            RecallTraceLane::Hype => Some(Self::Hype),
+            RecallTraceLane::StatementSubject
+            | RecallTraceLane::ReverseIndex
+            | RecallTraceLane::OccurrenceWalk
+            | RecallTraceLane::Coverage
+            | RecallTraceLane::Hydration => None,
         }
     }
 
-    /// Every list whose metrics are reported.
-    pub const ALL: [Self; 6] = [
+    /// The pre-fusion retriever lanes.
+    pub const LANES: [Self; 6] = [
         Self::Semantic,
-        Self::Lexical,
-        Self::Graph,
-        Self::Statement,
+        Self::MemoryLexical,
+        Self::TypedGraph,
+        Self::StatementLexical,
+        Self::StatementVector,
+        Self::Hype,
+    ];
+
+    /// Every list whose metrics are reported.
+    pub const ALL: [Self; 8] = [
+        Self::Semantic,
+        Self::MemoryLexical,
+        Self::TypedGraph,
+        Self::StatementLexical,
+        Self::StatementVector,
+        Self::Hype,
         Self::Fused,
         Self::Returned,
     ];
+}
+
+/// The report name of the lane a trace entry reports.
+const fn lane_name(lane: RecallTraceLane) -> &'static str {
+    match lane {
+        RecallTraceLane::Semantic => "semantic",
+        RecallTraceLane::MemoryLexical => "memory_lexical",
+        RecallTraceLane::TypedGraph => "typed_graph",
+        RecallTraceLane::StatementLexical => "statement_lexical",
+        RecallTraceLane::StatementVector => "statement_vector",
+        RecallTraceLane::Hype => "hype",
+        RecallTraceLane::StatementSubject => "statement_subject",
+        RecallTraceLane::ReverseIndex => "reverse_index",
+        RecallTraceLane::OccurrenceWalk => "occurrence_walk",
+        RecallTraceLane::Coverage => "coverage",
+        RecallTraceLane::Hydration => "hydration",
+    }
+}
+
+/// The report name of a retriever family, the key fusion scores carry.
+const fn retriever_family_name(name: RetrieverNameWire) -> &'static str {
+    match name {
+        RetrieverNameWire::Semantic => "semantic",
+        RetrieverNameWire::Lexical => "lexical",
+        RetrieverNameWire::Graph => "graph",
+        RetrieverNameWire::Statement => "statement",
+    }
 }
 
 /// What one retriever lane did on one query, and what kinds of item it surfaced.
@@ -99,8 +155,9 @@ pub struct LaneTrace {
 pub struct FusedCandidate {
     /// The candidate memory id.
     pub memory_id: u128,
-    /// Raw score per contributing lane, keyed by lane id
-    /// (`"semantic"`, `"lexical"`, `"graph"`, or `"statement"`).
+    /// Raw score per contributing retriever family, keyed by family name
+    /// (`"semantic"`, `"lexical"`, `"graph"`, or `"statement"`); fusion
+    /// scores the statement-family lanes under one `"statement"` key.
     pub lane_scores: BTreeMap<String, f32>,
 }
 
@@ -358,7 +415,7 @@ fn project_trace(trace: &RecallTrace, returned: &[u128]) -> TraceLists {
     let mut lanes = BTreeMap::new();
     let mut lane_candidates: BTreeMap<String, Vec<LaneCandidate>> = BTreeMap::new();
     for entry in &trace.retrievers {
-        let list = ScoredList::for_retriever(entry.name);
+        let lane = lane_name(entry.lane);
         let mut counts = [0_usize; 4];
         let ranked = entry
             .candidates
@@ -374,9 +431,11 @@ fn project_trace(trace: &RecallTrace, returned: &[u128]) -> TraceLists {
                 (candidate.kind == RecallCandidateKind::Memory).then_some(candidate.item_id)
             })
             .collect::<Vec<_>>();
-        lists.insert(list, ranked);
+        if let Some(list) = ScoredList::for_lane(entry.lane) {
+            lists.insert(list, ranked);
+        }
         lanes.insert(
-            list.id().to_owned(),
+            lane.to_owned(),
             LaneTrace {
                 status: status_name(entry.status).to_owned(),
                 status_detail: entry.status_detail.clone(),
@@ -389,7 +448,7 @@ fn project_trace(trace: &RecallTrace, returned: &[u128]) -> TraceLists {
             },
         );
         lane_candidates.insert(
-            list.id().to_owned(),
+            lane.to_owned(),
             entry
                 .candidates
                 .iter()
@@ -413,10 +472,7 @@ fn project_trace(trace: &RecallTrace, returned: &[u128]) -> TraceLists {
                 lane_scores: item
                     .lane_scores
                     .iter()
-                    .map(|(name, score)| {
-                        let list = ScoredList::for_retriever(*name);
-                        (list.id().to_owned(), *score)
-                    })
+                    .map(|(name, score)| (retriever_family_name(*name).to_owned(), *score))
                     .collect(),
             })
             .collect()
@@ -432,15 +488,10 @@ fn project_trace(trace: &RecallTrace, returned: &[u128]) -> TraceLists {
 }
 
 fn gold_in_some_lane(lists: &BTreeMap<ScoredList, Vec<u128>>, gold: &BTreeSet<u128>) -> bool {
-    [
-        ScoredList::Semantic,
-        ScoredList::Lexical,
-        ScoredList::Graph,
-        ScoredList::Statement,
-    ]
-    .iter()
-    .filter_map(|list| lists.get(list))
-    .any(|ids| ids.iter().any(|id| gold.contains(id)))
+    ScoredList::LANES
+        .iter()
+        .filter_map(|list| lists.get(list))
+        .any(|ids| ids.iter().any(|id| gold.contains(id)))
 }
 
 fn score_lists(
@@ -486,7 +537,11 @@ fn dropped_gold(
     gold: &BTreeSet<u128>,
 ) -> BTreeMap<String, Vec<u128>> {
     let fc = &trace.filter_chain;
-    let raw: [(&str, Vec<u128>); 7] = [
+    let raw: [(&str, Vec<u128>); 9] = [
+        (
+            "salience",
+            fc.dropped_by_salience.iter().map(|item| item.id).collect(),
+        ),
         ("type", fc.dropped_by_type.to_vec()),
         ("temporal", fc.dropped_by_temporal.to_vec()),
         ("confidence", fc.dropped_by_confidence.to_vec()),
@@ -501,6 +556,10 @@ fn dropped_gold(
         (
             "as_of",
             fc.dropped_by_as_of.iter().map(|item| item.id).collect(),
+        ),
+        (
+            "summary",
+            fc.dropped_by_summary.iter().map(|item| item.id).collect(),
         ),
         (
             "limit",
@@ -680,19 +739,23 @@ mod tests {
             space_reads: vec![],
             filter_chain: RecallTraceFilterChain {
                 before: 0,
+                after_salience: 0,
                 after_type: 0,
                 after_temporal: 0,
                 after_confidence: 0,
                 after_tombstone: 0,
                 after_supersession: 0,
                 after_as_of: 0,
+                after_summary: 0,
                 after_limit: 0,
+                dropped_by_salience: vec![],
                 dropped_by_type: vec![],
                 dropped_by_temporal: vec![],
                 dropped_by_confidence: vec![],
                 dropped_by_tombstone: vec![],
                 dropped_by_supersession: vec![],
                 dropped_by_as_of: vec![],
+                dropped_by_summary: vec![],
                 dropped_by_limit: vec![],
             },
             rerank: None,
@@ -719,20 +782,29 @@ mod tests {
         }
     }
 
-    fn statement_trace() -> RecallTrace {
-        let mut trace = trace_fixture(vec![RecallTraceRetriever {
+    fn statement_lane(lane: RecallTraceLane, item_id: u128, score: f32) -> RecallTraceRetriever {
+        RecallTraceRetriever {
             name: RetrieverNameWire::Statement,
+            lane,
             status: RecallTraceRetrieverStatus::Success,
             status_detail: String::new(),
             latency_ms: 1.0,
             candidate_count: 1,
             candidates: vec![RecallTraceCandidate {
-                item_id: 42,
+                item_id,
                 kind: RecallCandidateKind::Memory,
                 text: "evidence memory".into(),
-                score: 0.75,
+                score,
             }],
-        }]);
+        }
+    }
+
+    fn statement_trace() -> RecallTrace {
+        let mut trace = trace_fixture(vec![statement_lane(
+            RecallTraceLane::StatementLexical,
+            42,
+            0.75,
+        )]);
         trace.retrievers.extend(empty_retrievers());
         trace.fusion = Some(RecallTraceFusion {
             items: vec![RecallTraceFusionItem {
@@ -750,19 +822,22 @@ mod tests {
         let trace = statement_trace();
         let projected = project_trace(&trace, &[42]);
 
-        assert_eq!(projected.lists.get(&ScoredList::Statement), Some(&vec![42]));
-        assert!(projected.lists[&ScoredList::Graph].is_empty());
+        assert_eq!(
+            projected.lists.get(&ScoredList::StatementLexical),
+            Some(&vec![42])
+        );
+        assert!(projected.lists[&ScoredList::TypedGraph].is_empty());
         let metrics =
             score_lists(&projected.lists, &BTreeSet::from([42]), 10).expect("fixture has gold");
-        assert_eq!(metrics["statement"].recall_at_1, 1.0);
-        for lane in ["semantic", "lexical", "graph"] {
+        assert_eq!(metrics["statement_lexical"].recall_at_1, 1.0);
+        for lane in ["semantic", "memory_lexical", "typed_graph"] {
             assert_eq!(metrics[lane].recall_at_1, 0.0);
         }
-        assert_eq!(projected.lanes["statement"].memory_candidates, 1);
-        let candidates = &projected.lane_candidates["statement"];
+        assert_eq!(projected.lanes["statement_lexical"].memory_candidates, 1);
+        let candidates = &projected.lane_candidates["statement_lexical"];
         assert_eq!(candidates.len(), 1);
         assert_eq!((candidates[0].item_id, candidates[0].score), (42, 0.75));
-        assert!(projected.lane_candidates["graph"].is_empty());
+        assert!(projected.lane_candidates["typed_graph"].is_empty());
         assert_eq!(projected.fused_candidates.len(), 1);
         let fused = &projected.fused_candidates[0];
         assert_eq!(fused.memory_id, 42);
@@ -774,13 +849,14 @@ mod tests {
 
     fn empty_retrievers() -> Vec<RecallTraceRetriever> {
         [
-            RetrieverNameWire::Semantic,
-            RetrieverNameWire::Lexical,
-            RetrieverNameWire::Graph,
+            (RetrieverNameWire::Semantic, RecallTraceLane::Semantic),
+            (RetrieverNameWire::Lexical, RecallTraceLane::MemoryLexical),
+            (RetrieverNameWire::Graph, RecallTraceLane::TypedGraph),
         ]
         .into_iter()
-        .map(|name| RecallTraceRetriever {
+        .map(|(name, lane)| RecallTraceRetriever {
             name,
+            lane,
             status: RecallTraceRetrieverStatus::Success,
             status_detail: String::new(),
             latency_ms: 0.0,
@@ -797,11 +873,75 @@ mod tests {
         let metrics =
             score_lists(&projected.lists, &BTreeSet::from([42]), 10).expect("fixture has gold");
 
-        assert!(!projected.lists.contains_key(&ScoredList::Statement));
-        assert!(!projected.lanes.contains_key("statement"));
-        assert!(!projected.lane_candidates.contains_key("statement"));
-        assert!(!metrics.contains_key("statement"));
+        for (list, id) in [
+            (ScoredList::StatementLexical, "statement_lexical"),
+            (ScoredList::StatementVector, "statement_vector"),
+            (ScoredList::Hype, "hype"),
+        ] {
+            assert!(!projected.lists.contains_key(&list));
+            assert!(!projected.lanes.contains_key(id));
+            assert!(!projected.lane_candidates.contains_key(id));
+            assert!(!metrics.contains_key(id));
+        }
         assert_eq!(metrics.len(), 5);
+    }
+
+    #[test]
+    fn run_report_scores_each_statement_family_lane_on_its_own() {
+        let mut trace = statement_trace();
+        trace
+            .retrievers
+            .push(statement_lane(RecallTraceLane::StatementVector, 7, 0.5));
+        trace
+            .retrievers
+            .push(statement_lane(RecallTraceLane::Hype, 42, 0.9));
+        let projected = project_trace(&trace, &[42]);
+
+        assert_eq!(projected.lists[&ScoredList::StatementLexical], vec![42]);
+        assert_eq!(projected.lists[&ScoredList::StatementVector], vec![7]);
+        assert_eq!(projected.lists[&ScoredList::Hype], vec![42]);
+        let metrics =
+            score_lists(&projected.lists, &BTreeSet::from([42]), 10).expect("fixture has gold");
+        assert_eq!(metrics["hype"].recall_at_1, 1.0);
+        assert_eq!(metrics["statement_vector"].recall_at_1, 0.0);
+        assert_eq!(projected.lane_candidates["hype"][0].score, 0.9);
+        assert_eq!(projected.lanes["statement_vector"].memory_candidates, 1);
+    }
+
+    #[test]
+    fn run_report_records_a_non_retriever_lane_without_scoring_it() {
+        let mut trace = statement_trace();
+        trace
+            .retrievers
+            .push(statement_lane(RecallTraceLane::StatementSubject, 42, 0.4));
+        let projected = project_trace(&trace, &[42]);
+
+        assert_eq!(projected.lanes["statement_subject"].memory_candidates, 1);
+        assert_eq!(projected.lane_candidates["statement_subject"].len(), 1);
+        let metrics =
+            score_lists(&projected.lists, &BTreeSet::from([42]), 10).expect("fixture has gold");
+        assert!(!metrics.contains_key("statement_subject"));
+    }
+
+    #[test]
+    fn run_report_attributes_gold_withheld_by_salience_and_summary() {
+        use brain_db_sdk::wire::types::{RankedItemKindWire, RecallTraceDroppedId};
+        let mut trace = statement_trace();
+        let dropped = |id| RecallTraceDroppedId {
+            kind: RankedItemKindWire::Memory,
+            id,
+        };
+        trace.filter_chain.dropped_by_salience = vec![dropped(42), dropped(9)];
+        trace.filter_chain.dropped_by_summary = vec![dropped(43)];
+        let dropped = dropped_gold(&trace, &BTreeSet::from([42, 43]));
+
+        assert_eq!(
+            dropped,
+            BTreeMap::from([
+                ("salience".to_owned(), vec![42]),
+                ("summary".to_owned(), vec![43]),
+            ])
+        );
     }
 
     #[test]
@@ -809,16 +949,22 @@ mod tests {
         let mut trace = statement_trace();
         trace
             .retrievers
-            .retain(|lane| lane.name != RetrieverNameWire::Graph);
+            .retain(|lane| lane.lane != RecallTraceLane::TypedGraph);
         let projected = project_trace(&trace, &[42]);
         let metrics =
             score_lists(&projected.lists, &BTreeSet::from([42]), 10).expect("fixture has gold");
 
         assert!(
-            !metrics.contains_key("graph"),
-            "absent graph lane has no metric"
+            !metrics.contains_key("typed_graph"),
+            "absent typed-graph lane has no metric"
         );
-        for lane in ["semantic", "lexical", "statement", "fused", "returned"] {
+        for lane in [
+            "semantic",
+            "memory_lexical",
+            "statement_lexical",
+            "fused",
+            "returned",
+        ] {
             assert!(metrics.contains_key(lane), "missing {lane} metric");
         }
     }
@@ -839,13 +985,13 @@ mod tests {
             lane_candidates: BTreeMap::new(),
         }];
         assert!(
-            list_noise_floor(ScoredList::Statement, 2, &observations).is_empty(),
-            "unmeasured statement lane has no noise floor"
+            list_noise_floor(ScoredList::Hype, 2, &observations).is_empty(),
+            "unmeasured hype lane has no noise floor"
         );
 
         let metric = lane_metrics(&[7, 42], &BTreeSet::from([42]), 10).expect("fixture has gold");
-        observations[0].metrics.insert("statement".into(), metric);
-        let noise_floor = list_noise_floor(ScoredList::Statement, 2, &observations);
+        observations[0].metrics.insert("hype".into(), metric);
+        let noise_floor = list_noise_floor(ScoredList::Hype, 2, &observations);
         assert_eq!(noise_floor["mrr"].mean, metric.mrr);
     }
 
@@ -874,6 +1020,22 @@ mod tests {
     }
 
     #[test]
+    fn run_report_retriever_lists_are_named_for_their_lane() {
+        for lane in [
+            RecallTraceLane::Semantic,
+            RecallTraceLane::MemoryLexical,
+            RecallTraceLane::TypedGraph,
+            RecallTraceLane::StatementLexical,
+            RecallTraceLane::StatementVector,
+            RecallTraceLane::Hype,
+        ] {
+            let list = ScoredList::for_lane(lane).expect("retriever lane is scored");
+            assert_eq!(list.id(), lane_name(lane));
+            assert!(ScoredList::LANES.contains(&list));
+        }
+    }
+
+    #[test]
     fn run_report_scored_lists_have_distinct_ids() {
         let ids = ScoredList::ALL
             .iter()
@@ -885,9 +1047,11 @@ mod tests {
     #[test]
     fn run_report_scored_list_ids_are_stable() {
         assert_eq!(ScoredList::Semantic.id(), "semantic");
-        assert_eq!(ScoredList::Lexical.id(), "lexical");
-        assert_eq!(ScoredList::Graph.id(), "graph");
-        assert_eq!(ScoredList::Statement.id(), "statement");
+        assert_eq!(ScoredList::MemoryLexical.id(), "memory_lexical");
+        assert_eq!(ScoredList::TypedGraph.id(), "typed_graph");
+        assert_eq!(ScoredList::StatementLexical.id(), "statement_lexical");
+        assert_eq!(ScoredList::StatementVector.id(), "statement_vector");
+        assert_eq!(ScoredList::Hype.id(), "hype");
         assert_eq!(ScoredList::Fused.id(), "fused");
         assert_eq!(ScoredList::Returned.id(), "returned");
     }

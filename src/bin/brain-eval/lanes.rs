@@ -169,13 +169,13 @@ fn print_report(report: &LanesReport, json_path: &std::path::Path, jsonl_path: &
         report.unmatched_evidence_turns
     );
     println!(
-        "list       recall@1       recall@5       recall@10      mrr@{}",
+        "list              recall@1       recall@5       recall@10      mrr@{}",
         report.top_k
     );
     for list in ScoredList::ALL {
         let row = report.noise_floor.get(list.id());
         println!(
-            "{:<10} {}  {}  {}  {}",
+            "{:<17} {}  {}  {}  {}",
             list.id(),
             display_metric(row, "recall_at_1"),
             display_metric(row, "recall_at_5"),

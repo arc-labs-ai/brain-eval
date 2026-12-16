@@ -8,7 +8,7 @@
 //! - **TRACE** — `trace = true` must return a per-stage [`brain_db_sdk::wire::types::RecallTrace`] on the
 //!   final frame: all three retrievers reported, and a filter chain whose
 //!   counts are a monotonically non-increasing funnel
-//!   (`before >= after_type >= … >= after_limit`). A trace that skips a stage
+//!   (`before >= after_salience >= after_type >= … >= after_summary >= after_limit`). A trace that skips a stage
 //!   or reports a count that grows through the funnel is a read-pipeline bug.
 //! - **Filtered recall** — a `kinds` filter must return only memories of the
 //!   requested kind; a `confidence_threshold` must not return anything below
@@ -44,14 +44,16 @@ pub async fn read_introspection(server: &ServerHandle) -> ScenarioOutcome {
 /// The filter chain must be a non-increasing funnel — each stage can only
 /// remove candidates, never add them. Returns the first violating pair, if any.
 fn funnel_violation(fc: &RecallTraceFilterChain) -> Option<(&'static str, u32, &'static str, u32)> {
-    let stages: [(&str, u32); 8] = [
+    let stages: [(&str, u32); 10] = [
         ("before", fc.before),
+        ("after_salience", fc.after_salience),
         ("after_type", fc.after_type),
         ("after_temporal", fc.after_temporal),
         ("after_confidence", fc.after_confidence),
         ("after_tombstone", fc.after_tombstone),
         ("after_supersession", fc.after_supersession),
         ("after_as_of", fc.after_as_of),
+        ("after_summary", fc.after_summary),
         ("after_limit", fc.after_limit),
     ];
     stages
