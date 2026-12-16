@@ -3,6 +3,7 @@
 Runs are named `<benchmark>-<run_started_unix_nanos>`, so a directory name sorts
 by nothing a reader can see and the enclosing folder names were chosen by hand.
 This index is the chronology. Read it before quoting a number.
+The stats of the December 2026 runs (216, 265 rounds, 316, 317) are kept in [`history.md`](history.md).
 
 Every run below is **one conversation** — LoCoMo `conv-26`, 199 of the
 dataset's 1,986 questions. Nothing here is a full-dataset result.

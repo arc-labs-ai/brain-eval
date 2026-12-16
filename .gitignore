@@ -27,6 +27,7 @@
 # run is which, and what each one's numbers do and do not support, is
 # documentation the root README links to.
 reports/*
+!reports/history.md
 !reports/README.md
 
 # OS noise
