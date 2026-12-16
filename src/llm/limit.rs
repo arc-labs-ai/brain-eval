@@ -165,6 +165,52 @@ mod tests {
         assert_eq!(before.elapsed(), Duration::from_secs(45));
     }
 
+    #[tokio::test(start_paused = true)]
+    async fn the_request_rate_spaces_admissions_once_the_minute_budget_is_spent() {
+        let limiter = ProviderLimiter::new(ProviderBudget::new(
+            NonZeroUsize::new(8).unwrap(),
+            NonZeroUsize::new(2),
+            None,
+        ));
+        let started = Instant::now();
+        let _first = limiter.acquire(1_000_000).await.unwrap();
+        let _second = limiter.acquire(1).await.unwrap();
+        assert_eq!(started.elapsed(), Duration::ZERO);
+        let _third = limiter.acquire(1).await.unwrap();
+        assert_eq!(started.elapsed(), Duration::from_secs(30));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn the_token_budget_holds_a_request_until_its_estimate_refills() {
+        let limiter = ProviderLimiter::new(ProviderBudget::new(
+            NonZeroUsize::new(8).unwrap(),
+            None,
+            NonZeroUsize::new(100),
+        ));
+        let started = Instant::now();
+        let _first = limiter.acquire(100).await.unwrap();
+        let _second = limiter.acquire(50).await.unwrap();
+        assert_eq!(started.elapsed(), Duration::from_secs(30));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_waiting_request_does_not_hold_a_concurrency_slot() {
+        let limiter = ProviderLimiter::new(ProviderBudget::new(
+            NonZeroUsize::MIN,
+            None,
+            NonZeroUsize::new(10),
+        ));
+        drop(limiter.acquire(10).await.unwrap());
+        let mut refilling = std::pin::pin!(limiter.acquire(10));
+        assert!(futures::poll!(refilling.as_mut()).is_pending());
+        let other = limiter.clone();
+        let mut oversized = std::pin::pin!(other.acquire(11));
+        assert!(matches!(
+            futures::poll!(oversized.as_mut()),
+            std::task::Poll::Ready(None)
+        ));
+    }
+
     #[tokio::test]
     async fn cancelling_an_attempt_returns_its_concurrency_slot() {
         let limiter = ProviderLimiter::new(ProviderBudget::new(NonZeroUsize::MIN, None, None));

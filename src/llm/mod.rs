@@ -696,6 +696,49 @@ mod tests {
         assert_eq!(out.usage.total(), Some(225));
     }
     #[tokio::test(start_paused = true)]
+    async fn a_retry_waits_at_least_the_provider_retry_after() {
+        let attempts = std::cell::Cell::new(0_u32);
+        let started = tokio::time::Instant::now();
+        let out = with_retries(None, || {
+            let n = attempts.get();
+            attempts.set(n + 1);
+            async move {
+                if n == 0 {
+                    Err(CallError {
+                        kind: CallErrorKind::HttpStatus {
+                            provider: "openai",
+                            status: 429,
+                        },
+                        retryable: true,
+                        retry_after: Some(std::time::Duration::from_secs(7)),
+                        cost: AttemptCost::NotBilled,
+                    })
+                } else {
+                    Ok(("ok".to_owned(), AttemptCost::NotBilled))
+                }
+            }
+        })
+        .await
+        .expect("the retry after the provider's delay succeeds");
+        assert_eq!(out.text, "ok");
+        assert_eq!(attempts.get(), 2);
+        assert_eq!(started.elapsed(), std::time::Duration::from_secs(7));
+    }
+
+    #[test]
+    fn retry_after_accepts_delay_seconds_and_http_dates() {
+        use std::time::{Duration, SystemTime};
+
+        assert_eq!(super::retry_after("120"), Some(Duration::from_secs(120)));
+        let later = httpdate::fmt_http_date(SystemTime::now() + Duration::from_secs(90));
+        let delay = super::retry_after(&later).expect("an HTTP date is a delay");
+        assert!(delay > Duration::from_secs(80) && delay <= Duration::from_secs(90));
+        let past = httpdate::fmt_http_date(SystemTime::UNIX_EPOCH);
+        assert_eq!(super::retry_after(&past), Some(Duration::ZERO));
+        assert_eq!(super::retry_after("soon"), None);
+    }
+
+    #[tokio::test(start_paused = true)]
     async fn a_free_retry_leaves_the_measurement_intact() {
         // A retried 429 generated nothing, so the completion's cost is still
         // exactly what the successful attempt reported.

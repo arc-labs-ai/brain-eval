@@ -227,7 +227,177 @@ impl Scheduler {
 
 #[cfg(test)]
 mod tests {
+    use super::super::pressure::WriteAdmission;
     use super::*;
+
+    fn size(value: usize) -> NonZeroUsize {
+        NonZeroUsize::new(value).unwrap()
+    }
+
+    fn pools(spaces_writing: usize, settle: usize, brain_reads: usize, llm: usize) -> PoolLimits {
+        PoolConfig {
+            spaces_writing: Some(size(spaces_writing)),
+            settle: Some(size(settle)),
+            brain_reads: Some(size(brain_reads)),
+            llm: Some(size(llm)),
+            ..PoolConfig::default()
+        }
+        .resolve(size(16), None)
+    }
+
+    #[test]
+    fn brain_pools_default_to_the_smaller_of_machine_and_advertised_brain_capacity() {
+        let limits = PoolConfig::default().resolve(size(8), Some(size(3)));
+        let scheduler = Scheduler::new(limits, false);
+        assert_eq!(scheduler.writes(), 3);
+        assert_eq!(scheduler.read_concurrency(), 3);
+        assert_eq!(scheduler.question_window(), 3 + 8);
+        assert_eq!(limits.latency_samples(), 8);
+
+        let roomy = PoolConfig::default().resolve(size(4), Some(size(64)));
+        assert_eq!(roomy.brain_reads(), 4);
+        assert!(PoolConfig::default().needs_brain_defaults());
+    }
+
+    #[test]
+    fn configured_pool_sizes_override_machine_and_brain_defaults() {
+        let config = PoolConfig {
+            spaces_writing: Some(size(2)),
+            settle: Some(size(5)),
+            brain_reads: Some(size(64)),
+            llm: Some(size(7)),
+            latency_samples: Some(0),
+            ..PoolConfig::default()
+        };
+        assert!(!config.needs_brain_defaults());
+        let limits = config.resolve(size(4), Some(size(1)));
+        let scheduler = Scheduler::new(limits, false);
+        assert_eq!(scheduler.writes(), 2);
+        assert_eq!(scheduler.read_concurrency(), 64);
+        assert_eq!(scheduler.question_window(), 64 + 7);
+        assert_eq!(scheduler.conversations(), 5 + 64 + 7);
+        assert_eq!(limits.latency_samples(), 0);
+        let samples = config.with_latency_samples(Some(9)).resolve(size(4), None);
+        assert_eq!(samples.latency_samples(), 9);
+    }
+
+    #[test]
+    fn pool_sizes_beyond_the_executor_permit_range_are_refused() {
+        let reads = PoolConfig {
+            brain_reads: NonZeroUsize::new(Semaphore::MAX_PERMITS),
+            llm: Some(size(1)),
+            ..PoolConfig::default()
+        };
+        assert!(!reads.valid_capacity(1));
+        let settle = PoolConfig {
+            settle: NonZeroUsize::new(Semaphore::MAX_PERMITS + 1),
+            ..PoolConfig::default()
+        };
+        assert!(!settle.valid_capacity(1));
+        assert!(PoolConfig::default().valid_capacity(64));
+    }
+
+    #[tokio::test]
+    async fn the_read_window_bounds_concurrent_recalls() {
+        let scheduler = Scheduler::new(pools(1, 1, 2, 1), false);
+        let first = scheduler.read().await;
+        let _second = scheduler.read().await;
+        let mut third = std::pin::pin!(scheduler.read());
+        assert!(futures::poll!(third.as_mut()).is_pending());
+        drop(first);
+        assert!(futures::poll!(third.as_mut()).is_ready());
+    }
+
+    #[tokio::test]
+    async fn the_question_window_admits_reads_plus_llm_chains() {
+        let scheduler = Scheduler::new(pools(1, 1, 2, 3), false);
+        let mut chains = Vec::new();
+        for _ in 0..scheduler.question_window() {
+            chains.push(scheduler.question().await);
+        }
+        assert_eq!(chains.len(), 5);
+        let mut next = std::pin::pin!(scheduler.question());
+        assert!(futures::poll!(next.as_mut()).is_pending());
+        chains.pop();
+        assert!(futures::poll!(next.as_mut()).is_ready());
+    }
+
+    #[tokio::test]
+    async fn the_settle_window_bounds_spaces_waiting_for_terminals() {
+        let scheduler = Scheduler::new(pools(1, 2, 1, 1), false);
+        let first = scheduler.settle().await;
+        let _second = scheduler.settle().await;
+        let mut third = std::pin::pin!(scheduler.settle());
+        assert!(futures::poll!(third.as_mut()).is_pending());
+        drop(first);
+        assert!(futures::poll!(third.as_mut()).is_ready());
+    }
+
+    #[tokio::test]
+    async fn spaces_write_in_parallel_up_to_the_spaces_writing_window() {
+        let scheduler = Scheduler::new(pools(2, 1, 1, 1), false);
+        let admission = WriteAdmission::new(scheduler.writes());
+        let first = admission.enter().await;
+        let second = futures::poll!(std::pin::pin!(admission.enter()));
+        let std::task::Poll::Ready(_second) = second else {
+            panic!("a second space must start writing without waiting");
+        };
+        let mut third = std::pin::pin!(admission.enter());
+        assert!(futures::poll!(third.as_mut()).is_pending());
+        drop(first);
+        assert!(futures::poll!(third.as_mut()).is_ready());
+    }
+
+    #[tokio::test]
+    async fn a_settled_space_reads_while_another_space_holds_every_write_slot() {
+        let scheduler = Scheduler::new(pools(1, 1, 1, 1), false);
+        let admission = WriteAdmission::new(scheduler.writes());
+        let writing = ConversationSlots::new(&scheduler, &admission, admission.enter().await);
+        let mut waiting_writer = std::pin::pin!(admission.enter());
+        assert!(futures::poll!(waiting_writer.as_mut()).is_pending());
+
+        let question = scheduler.question().await;
+        let read = scheduler.read().await;
+        drop((read, question));
+        assert!(futures::poll!(waiting_writer.as_mut()).is_pending());
+        writing.writes_sent(false).await;
+        assert!(futures::poll!(waiting_writer.as_mut()).is_ready());
+    }
+
+    #[tokio::test]
+    async fn a_space_without_pending_terminals_takes_a_settle_slot_only_at_settlement() {
+        let scheduler = Scheduler::new(pools(1, 1, 1, 1), false);
+        let admission = WriteAdmission::new(scheduler.writes());
+        let conversation = ConversationSlots::new(&scheduler, &admission, admission.enter().await);
+        conversation.writes_sent(false).await;
+        let held = scheduler.settle().await;
+        let mut settlement = std::pin::pin!(conversation.into_settlement());
+        assert!(futures::poll!(settlement.as_mut()).is_pending());
+        drop(held);
+        assert!(futures::poll!(settlement.as_mut()).is_ready());
+    }
+
+    #[test]
+    fn ingest_admission_counts_writing_and_settling_spaces_against_both_windows() {
+        let scheduler = Scheduler::new(pools(2, 3, 1, 1), false);
+        assert!(scheduler.can_admit_ingest(0, 0, 0));
+        assert!(scheduler.can_admit_ingest(2, 2, 9));
+        assert!(!scheduler.can_admit_ingest(2, 3, 0));
+        assert!(!scheduler.can_admit_ingest(5, 0, 0));
+    }
+
+    #[tokio::test]
+    async fn a_serial_run_admits_one_conversation_one_read_and_one_question_at_a_time() {
+        let scheduler = Scheduler::new(pools(4, 4, 8, 8), true);
+        assert_eq!(scheduler.writes(), 1);
+        assert_eq!(scheduler.conversations(), 1);
+        assert_eq!(scheduler.question_window(), 1);
+        assert_eq!(scheduler.read_concurrency(), 1);
+        assert!(scheduler.can_admit_ingest(0, 0, 0));
+        assert!(!scheduler.can_admit_ingest(1, 0, 0));
+        assert!(!scheduler.can_admit_ingest(0, 1, 0));
+        assert!(!scheduler.can_admit_ingest(0, 0, 1));
+    }
 
     #[tokio::test]
     async fn a_space_waiting_for_terminals_releases_its_write_slot() {

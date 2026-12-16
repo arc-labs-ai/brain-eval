@@ -453,6 +453,11 @@ impl RunState {
                 {
                     return Err(invalid("read started before space settlement"));
                 }
+                if let Unit::Judge(question) = unit {
+                    if self.unit(space, Unit::Answer(*question)) != Some(UnitState::Done) {
+                        return Err(invalid("judge started before its answer"));
+                    }
+                }
                 self.transition(space, *unit, UnitState::Running)?
             }
             Event::UnitDone { space, unit } => {
@@ -744,6 +749,45 @@ mod tests {
         state.apply(&JournalRecord::new(3, 3, read)).unwrap();
         state.apply(&JournalRecord::new(4, 4, recalled)).unwrap();
         assert_eq!(state.unit(&space, Unit::Read(0)), Some(UnitState::Done));
+    }
+
+    #[test]
+    fn judging_waits_for_the_question_answer() {
+        let mut state = RunState::default();
+        let space = SpaceKey::new(std::num::NonZeroUsize::MIN, "conversation".into());
+        let setup = [
+            Event::SpaceSelected {
+                space: space.clone(),
+                questions: 1,
+                writes: 0,
+            },
+            Event::SpaceSettled {
+                space: space.clone(),
+            },
+        ];
+        for (index, event) in setup.into_iter().enumerate() {
+            let at = index as u64 + 1;
+            state.apply(&JournalRecord::new(at, at, event)).unwrap();
+        }
+        let judge = Event::UnitStarted {
+            space: space.clone(),
+            unit: Unit::Judge(0),
+        };
+        assert!(state
+            .apply(&JournalRecord::new(3, 3, judge.clone()))
+            .is_err());
+        state
+            .apply(&JournalRecord::new(
+                3,
+                3,
+                Event::UnitDone {
+                    space: space.clone(),
+                    unit: Unit::Answer(0),
+                },
+            ))
+            .unwrap();
+        state.apply(&JournalRecord::new(4, 4, judge)).unwrap();
+        assert_eq!(state.unit(&space, Unit::Judge(0)), Some(UnitState::Running));
     }
 
     #[test]
