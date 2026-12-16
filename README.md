@@ -564,6 +564,9 @@ brain-eval run --config eval.toml --dataset longmemeval-s --max-questions 10 \
   --output-dir ./eval-reports/longmemeval
 ```
 
+[`scripts/README.md`](scripts/README.md) covers what the fetch script does and
+does not download, and the BEAM conversion.
+
 For a full pass, replace `--max-questions 10` with `--all-questions`.
 Set `full_trace = true` to save the measured RECALL’s structured trace in the
 `*.run.json` sidecar. It includes retriever lanes and statement-sourced
