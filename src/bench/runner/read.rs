@@ -18,7 +18,7 @@ use crate::config::Redactor;
 use crate::run::{Event, Failure, SpaceJournal, Unit};
 use brain_db_sdk::wire::types::{
     permissions, AnswerShapeWire, MemoryKindWire, MemoryListDirWire, MemoryListRequest,
-    MemoryListSortWire, MemoryListTimeAxisWire, RecallTrace, WireMemoryId,
+    MemoryListSortWire, MemoryListStateWire, RecallTrace, WireMemoryId,
 };
 use brain_db_sdk::CallOptions;
 
@@ -521,21 +521,23 @@ pub async fn verify_memory_list(
             } else {
                 Vec::new()
             },
-            include_tombstoned: false,
-            time_axis: MemoryListTimeAxisWire::Created,
-            from_unix_nanos: 0,
-            to_unix_nanos: 0,
-            salience_min: 0.0,
-            salience_max: 1.0,
-            text_contains: String::new(),
+            q: None,
+            state: MemoryListStateWire::Current,
+            pipeline: None,
+            speaker: None,
+            entity: None,
+            session: None,
+            ids: Vec::new(),
+            ingested_from: None,
+            ingested_to: None,
             act_as: harness.act_as(permissions::RECALL),
         };
-        let frames = match harness
+        let page = match harness
             .client()
-            .memory_list_frames(&request, &CallOptions::default())
+            .memory_list(&request, &CallOptions::default())
             .await
         {
-            Ok(f) => f.value,
+            Ok(page) => page.value,
             Err(e) => {
                 warn!(
                     conversation = %conv_key,
@@ -545,30 +547,24 @@ pub async fn verify_memory_list(
                 return;
             }
         };
-        let mut next_cursor: Vec<u8> = Vec::new();
-        for frame in frames {
-            #[allow(clippy::cast_possible_truncation)]
-            {
-                listed = listed.saturating_add(frame.items.len() as u64);
+        #[allow(clippy::cast_possible_truncation)]
+        {
+            listed = listed.saturating_add(page.items.len() as u64);
+        }
+        for item in page.items {
+            if let Some(remaining) = &mut remaining {
+                unexpected |= (item.kind != MemoryKindWire::Episodic as u8
+                    && item.kind != MemoryKindWire::Semantic as u8)
+                    || !remaining.remove(&item.memory_id);
             }
-            for item in frame.items {
-                if let Some(remaining) = &mut remaining {
-                    unexpected |= (item.kind != MemoryKindWire::Episodic as u8
-                        && item.kind != MemoryKindWire::Semantic as u8)
-                        || !remaining.remove(&item.memory_id);
-                }
-                if texts.len() < 5 {
-                    texts.push(redactor.text(&item.text));
-                }
-            }
-            if !frame.next_cursor.is_empty() {
-                next_cursor = frame.next_cursor;
+            if texts.len() < 5 {
+                texts.push(redactor.text(&item.text));
             }
         }
-        if next_cursor.is_empty() {
+        if page.next_cursor.is_empty() {
             break;
         }
-        cursor = next_cursor;
+        cursor = page.next_cursor;
     }
 
     let conv_key = redactor.text(conv_key);

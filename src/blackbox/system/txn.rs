@@ -2,7 +2,7 @@
 //! everyone sees after it, and whose space a delegated commit lands in.
 
 use brain_db_sdk::wire::types::{
-    permissions, ActAs, SpaceCreateRequest, TxnBeginRequest, TxnCommitRequest,
+    permissions, ActAs, ExtractionMode, SpaceCreateRequest, TxnBeginRequest, TxnCommitRequest,
 };
 use brain_db_sdk::CallOptions;
 use brain_db_sdk::{derive_space_id, EncodeBuilder, RecallBuilder};
@@ -144,6 +144,7 @@ async fn run_delegated_txn(server: &ServerHandle) -> Result<ScenarioOutcome, Har
         .create_space(
             &SpaceCreateRequest {
                 metadata: None,
+                extraction: ExtractionMode::Enabled,
                 act_as: Some(ActAs {
                     grant: permissions::ENCODE,
                     ..delegated.clone()

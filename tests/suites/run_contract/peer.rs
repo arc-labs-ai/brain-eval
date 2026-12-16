@@ -11,13 +11,13 @@ use brain_db_sdk::wire::envelope::ReceiptOutcome;
 use brain_db_sdk::wire::frame::{FLAG_EOS, HEADER_SIZE, OFF_PAYLOAD_LEN};
 use brain_db_sdk::wire::types::{
     permissions, ActAs, AuthCredentials, AuthOkPayload, AuthPayload, EncodeRequest, EncodeResponse,
-    ErrorCategoryWire, ErrorCodeWire, ErrorResponse, EventType, LaggedEvent, LifecycleEvent,
+    ErrorCategoryWire, ErrorCodeWire, ErrorResponse, EventType, Known, LaggedEvent, LifecycleEvent,
     LifecycleFailureCause, LifecycleObligation, LifecycleStage, LifecycleState,
-    LlmCredentialVerifyResponse, MemoryKindWire, MemoryResult, RecallRequest, RecallResponseFrame,
-    SchemaGetRequest, SchemaRederivationState, SchemaRederivationStatus, SpaceCreateResponse,
-    SpaceStatusFailure, SpaceStatusResponse, StageKind, SubscribeRequest, SubscriptionCursor,
-    SubscriptionEvent, SubscriptionJournalEvent, UnsubscribeRequest, UnsubscribeResponse,
-    VerifyOutcome, WaitMode,
+    LlmCredentialVerifyResponse, MemoryKindWire, MemoryLifecycleWire, MemoryPipelineWire,
+    MemoryResult, RecallRequest, RecallResponseFrame, SchemaGetRequest, SchemaRederivationState,
+    SchemaRederivationStatus, SpaceCreateResponse, SpaceStatusFailure, SpaceStatusResponse,
+    StageKind, SubscribeRequest, SubscriptionCursor, SubscriptionEvent, SubscriptionJournalEvent,
+    UnknownReason, UnsubscribeRequest, UnsubscribeResponse, VerifyOutcome, WaitMode,
 };
 use brain_db_sdk::wire::{Frame, Opcode};
 use brain_db_sdk::{Receipt, RequestEnvelope, ResponseEnvelope, ServerRequestId};
@@ -685,6 +685,8 @@ fn serve(
                     member: 0,
                     stage: LifecycleStage::Extraction,
                     cause,
+                    at_unix_nanos: None,
+                    memory_id: None,
                 });
                 let pending = match scenario {
                     Scenario::PendingThenSettled
@@ -831,6 +833,7 @@ fn serve(
                         subscription.expect("subscribe before encode"),
                         SubscriptionJournalEvent::Lifecycle(LifecycleEvent {
                             cursor: fixture_cursor(journal_position),
+                            memory_id: None,
                             write_lsn,
                             member: 0,
                             attempt: 0,
@@ -886,6 +889,7 @@ fn serve(
                     stream_id,
                     SubscriptionJournalEvent::Lifecycle(LifecycleEvent {
                         cursor: fixture_cursor(index as u64 + 2),
+                        memory_id: None,
                         write_lsn: WRITE_LSN,
                         member: 0,
                         attempt: 0,
@@ -924,8 +928,11 @@ fn send_journal(stream: &mut TcpStream, stream_id: u32, journal: SubscriptionJou
         event_type: match journal {
             SubscriptionJournalEvent::Lifecycle(_) => EventType::Lifecycle,
             SubscriptionJournalEvent::Lagged(_) => EventType::Lagged,
+            SubscriptionJournalEvent::Superseded(_) => EventType::Superseded,
+            SubscriptionJournalEvent::Forgotten(_) => EventType::Forgotten,
+            SubscriptionJournalEvent::Restored(_) => EventType::Restored,
         },
-        memory_id: 0,
+        memory_id: None,
         session_id: 0,
         text: String::new(),
         kind: MemoryKindWire::Episodic,
@@ -955,6 +962,7 @@ fn q1_oracle_reply(empty: &[u8]) -> Vec<u8> {
     response.memories.push(MemoryResult {
         speaker: None,
         matched_statements: Vec::new(),
+        matched_question: None,
         exchange: vec![brain_db_sdk::wire::types::ExchangeMember {
             memory_id: 1,
             text: Q1_ORACLE_MEMORY.to_owned(),
@@ -968,18 +976,22 @@ fn q1_oracle_reply(empty: &[u8]) -> Vec<u8> {
         text: Q1_ORACLE_MEMORY.to_owned(),
         similarity_score: 0.875,
         confidence: 0.75,
-        salience: 0.5,
+        salience_now: 0.5,
         kind: MemoryKindWire::Semantic,
         space_id: [1; 16],
         session_id: 0,
         ingested_at: 1,
-        last_accessed_at_unix_nanos: 1,
+        session_ordinal: None,
+        lifecycle: MemoryLifecycleWire::Current,
+        counts: Known::Unknown {
+            reason: UnknownReason::Unavailable,
+        },
+        pipeline: MemoryPipelineWire::Settled,
         edges: None,
         contributing_retrievers: vec![],
         fused_score: 0.625,
         rerank_score: None,
         salience_initial: 0.5,
-        access_count: 0,
         lsn: 1,
         flags: 0,
         consolidated_at_unix_nanos: None,

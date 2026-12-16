@@ -67,14 +67,15 @@ const MEMORY_LIST_PAGE: u32 = 100;
 /// scenarios actually make.
 ///
 /// Both scenarios mint a fresh space per run, so enumerating the space is
-/// exact. Tombstoned rows are enumerated but excluded: a row that came back
-/// as a tombstone is not a survivor.
+/// exact. The list selects current rows only: a superseded or forgotten row
+/// is not a survivor.
 pub async fn durable_active_memory_ids(
     client: &BrainClient,
     marker: &str,
 ) -> Result<std::collections::HashSet<u128>, String> {
     use brain_db_sdk::wire::types::{
-        MemoryListDirWire, MemoryListRequest, MemoryListSortWire, MemoryListTimeAxisWire,
+        MemoryLifecycleWire, MemoryListDirWire, MemoryListRequest, MemoryListSortWire,
+        MemoryListStateWire,
     };
     let mut present = std::collections::HashSet::new();
     let mut cursor: Vec<u8> = Vec::new();
@@ -85,39 +86,31 @@ pub async fn durable_active_memory_ids(
             limit: MEMORY_LIST_PAGE,
             cursor: cursor.clone(),
             kinds: Vec::new(),
-            include_tombstoned: true,
-            time_axis: MemoryListTimeAxisWire::Created,
-            from_unix_nanos: 0,
-            to_unix_nanos: 0,
-            salience_min: 0.0,
-            salience_max: 1.0,
-            text_contains: String::new(),
+            q: None,
+            state: MemoryListStateWire::Current,
+            pipeline: None,
+            speaker: None,
+            entity: None,
+            session: None,
+            ids: Vec::new(),
+            ingested_from: None,
+            ingested_to: None,
             act_as: None,
         };
-        let frames = client
-            .memory_list_frames(&req, &CallOptions::default())
+        let page = client
+            .memory_list(&req, &CallOptions::default())
             .await
             .map_err(|e| e.to_string())?
             .value;
-        let (mut last_cursor, mut done) = (Vec::new(), true);
-        for frame in &frames {
-            for item in &frame.items {
-                // state 0 = active.
-                if item.state == 0 && item.text.contains(marker) {
-                    // `WireMemoryId` is a `u128` in 0.4; it was `[u8; 16]` in 0.2. That change
-                    // is what produced "invalid length 9, expected a byte array of
-                    // length 16" against a HEAD server — CBOR encodes a small u128 in
-                    // nine bytes and the old client demanded a 16-byte string.
-                    present.insert(item.memory_id);
-                }
+        for item in page.items {
+            if item.lifecycle == MemoryLifecycleWire::Current && item.text.contains(marker) {
+                present.insert(item.memory_id);
             }
-            last_cursor = frame.next_cursor.clone();
-            done = frame.is_final;
         }
-        if done || last_cursor.is_empty() {
+        if page.next_cursor.is_empty() {
             break;
         }
-        cursor = last_cursor;
+        cursor = page.next_cursor;
     }
     Ok(present)
 }

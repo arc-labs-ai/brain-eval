@@ -5,8 +5,8 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use brain_db_sdk::wire::types::{
-    permissions, ErrorCodeWire, GetCapabilitiesRequest, SchemaGetRequest, SpaceCreateRequest,
-    WireUuid,
+    permissions, ErrorCodeWire, ExtractionMode, GetCapabilitiesRequest, SchemaGetRequest,
+    SpaceCreateRequest, WireUuid,
 };
 use brain_db_sdk::CallOptions;
 use brain_db_sdk::{Auth, BrainClient, BrainError, ClientConfig};
@@ -179,6 +179,7 @@ impl BrainEvalHarness {
     pub async fn create_space(&self) -> Result<bool, HarnessError> {
         let request = SpaceCreateRequest {
             metadata: None,
+            extraction: ExtractionMode::Enabled,
             act_as: self.act_as(permissions::ENCODE),
         };
         let response = self

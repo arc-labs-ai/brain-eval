@@ -318,7 +318,10 @@ impl LlmSynthesizer {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use brain_db_sdk::wire::types::{AnswerShapeWire, MemoryKindWire, MemoryResult};
+    use brain_db_sdk::wire::types::{
+        AnswerShapeWire, Known, MemoryKindWire, MemoryLifecycleWire, MemoryPipelineWire,
+        MemoryResult, UnknownReason,
+    };
 
     /// A `MemoryResult` carrying nothing but `text`. Shared with
     /// [`super::prompt`]'s tests, which render that text into the prompt.
@@ -326,6 +329,7 @@ mod tests {
         MemoryResult {
             speaker: None,
             matched_statements: Vec::new(),
+            matched_question: None,
             exchange: vec![brain_db_sdk::wire::types::ExchangeMember {
                 memory_id: 1,
                 text: text.into(),
@@ -339,18 +343,22 @@ mod tests {
             text: text.to_owned(),
             similarity_score: 0.0,
             confidence: 0.0,
-            salience: 0.0,
+            salience_now: 0.0,
             kind: MemoryKindWire::Episodic,
             space_id: [0u8; 16],
             session_id: 0,
             ingested_at: 0,
-            last_accessed_at_unix_nanos: 0,
+            session_ordinal: None,
+            lifecycle: MemoryLifecycleWire::Current,
+            counts: Known::Unknown {
+                reason: UnknownReason::Unavailable,
+            },
+            pipeline: MemoryPipelineWire::Settled,
             edges: None,
             contributing_retrievers: Vec::new(),
             fused_score: 0.0,
             rerank_score: None,
             salience_initial: 0.0,
-            access_count: 0,
             lsn: 0,
             flags: 0,
             consolidated_at_unix_nanos: None,

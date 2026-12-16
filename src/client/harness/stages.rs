@@ -188,7 +188,12 @@ pub async fn next_stage_event(
         Some(Ok(event)) => match event.journal.map(|journal| *journal) {
             Some(SubscriptionJournalEvent::Lifecycle(event)) => JournalEvent::Lifecycle(event),
             Some(SubscriptionJournalEvent::Lagged(lag)) => JournalEvent::Lagged(lag.cursor),
-            None => JournalEvent::Other,
+            Some(
+                SubscriptionJournalEvent::Superseded(_)
+                | SubscriptionJournalEvent::Forgotten(_)
+                | SubscriptionJournalEvent::Restored(_),
+            )
+            | None => JournalEvent::Other,
         },
         Some(Err(error)) => {
             tracing::warn!(%error, "write lifecycle subscription failed");
@@ -259,6 +264,7 @@ mod tests {
                 generation: [0; 16],
                 position,
             },
+            memory_id: None,
             write_lsn,
             member: 0,
             attempt: 0,

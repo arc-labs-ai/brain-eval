@@ -291,8 +291,9 @@ mod tests {
     #[test]
     fn recall_exchange_and_retrievers_survive_wire_projection_and_json() {
         use brain_db_sdk::wire::types::{
-            CreatedAt, ExchangeMember, MemoryKindWire, MemoryResult, PromotedAssertion,
-            RetrieverNameWire, TimePoint, TimePrecision,
+            CreatedAt, ExchangeMember, Known, MemoryKindWire, MemoryLifecycleWire,
+            MemoryPipelineWire, MemoryResult, PromotedAssertion, RetrieverNameWire, TimePoint,
+            TimePrecision, UnknownReason,
         };
 
         let memory_id = 42_u64 << 16;
@@ -317,6 +318,7 @@ mod tests {
         let wire = MemoryResult {
             speaker: None,
             matched_statements: Vec::new(),
+            matched_question: None,
             exchange: vec![
                 ExchangeMember {
                     memory_id: memory_id.into(),
@@ -341,12 +343,17 @@ mod tests {
             text: "Deploy at 02:10 UTC".into(),
             similarity_score: 0.5,
             confidence: 0.75,
-            salience: 0.5,
+            salience_now: 0.5,
             kind: MemoryKindWire::Episodic,
             space_id: [0; 16],
             session_id: 0,
             ingested_at: 1,
-            last_accessed_at_unix_nanos: 0,
+            session_ordinal: None,
+            lifecycle: MemoryLifecycleWire::Current,
+            counts: Known::Unknown {
+                reason: UnknownReason::Unavailable,
+            },
+            pipeline: MemoryPipelineWire::Settled,
             edges: None,
             contributing_retrievers: vec![
                 RetrieverNameWire::Semantic,
@@ -355,7 +362,6 @@ mod tests {
             fused_score: 0.5,
             rerank_score: None,
             salience_initial: 0.5,
-            access_count: 0,
             lsn: 0,
             flags: 0,
             consolidated_at_unix_nanos: None,

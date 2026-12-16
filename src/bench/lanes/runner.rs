@@ -4,7 +4,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use brain_db_sdk::wire::types::{
-    MemoryListDirWire, MemoryListRequest, MemoryListSortWire, MemoryListTimeAxisWire,
+    MemoryListDirWire, MemoryListRequest, MemoryListSortWire, MemoryListStateWire,
     RecallCandidateKind, RecallTrace, RecallTraceRetrieverStatus, RetrieverNameWire, WireUuid,
 };
 use brain_db_sdk::CallOptions;
@@ -205,8 +205,6 @@ pub struct LanesReport {
 /// Enumerate every memory in the connected space, mapping each stored text to its ids.
 ///
 /// Two turns deduplicated at write time share a text, so a text can carry several ids.
-/// `salience_max` is always a bound: `1.0` makes the upper end unbounded, while `0.0`
-/// returns nothing.
 ///
 /// # Errors
 /// Returns the harness error that ended the enumeration.
@@ -222,35 +220,32 @@ pub async fn memories_by_text(
             limit: 100,
             cursor: cursor.clone(),
             kinds: Vec::new(),
-            include_tombstoned: false,
-            time_axis: MemoryListTimeAxisWire::Created,
-            from_unix_nanos: 0,
-            to_unix_nanos: 0,
-            salience_min: 0.0,
-            salience_max: 1.0,
-            text_contains: String::new(),
+            q: None,
+            state: MemoryListStateWire::Current,
+            pipeline: None,
+            speaker: None,
+            entity: None,
+            session: None,
+            ids: Vec::new(),
+            ingested_from: None,
+            ingested_to: None,
             act_as: None,
         };
-        let frames = harness
+        let page = harness
             .client()
-            .memory_list_frames(&request, &CallOptions::default())
+            .memory_list(&request, &CallOptions::default())
             .await?
             .value;
-        for frame in &frames {
-            for item in &frame.items {
-                let ids = result.entry(item.text.clone()).or_default();
-                if !ids.contains(&item.memory_id) {
-                    ids.push(item.memory_id);
-                }
+        for item in page.items {
+            let ids = result.entry(item.text).or_default();
+            if !ids.contains(&item.memory_id) {
+                ids.push(item.memory_id);
             }
         }
-        let next = frames
-            .last()
-            .map_or_else(Vec::new, |frame| frame.next_cursor.clone());
-        if next.is_empty() {
+        if page.next_cursor.is_empty() {
             break;
         }
-        cursor = next;
+        cursor = page.next_cursor;
     }
     for ids in result.values_mut() {
         ids.sort_unstable();

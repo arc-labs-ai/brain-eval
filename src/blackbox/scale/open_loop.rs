@@ -7,7 +7,7 @@ use std::time::Duration;
 
 use brain_db_sdk::retry::{with_retry, RetryPolicy};
 use brain_db_sdk::wire::types::ErrorCodeWire;
-use brain_db_sdk::wire::types::SpaceCreateRequest;
+use brain_db_sdk::wire::types::{ExtractionMode, SpaceCreateRequest};
 use brain_db_sdk::CallOptions;
 use brain_db_sdk::{
     Auth, BrainClient, BrainError, ClientConfig, EncodeBuilder, ForgetBuilder, RecallBuilder,
@@ -978,6 +978,7 @@ pub async fn prepare_reclaim_corpus(
                 .create_space(
                     &SpaceCreateRequest {
                         metadata: None,
+                        extraction: ExtractionMode::Enabled,
                         act_as: None,
                     },
                     &CallOptions::default(),
@@ -1069,6 +1070,7 @@ pub async fn run_reclaim_latency(
                 .create_space(
                     &SpaceCreateRequest {
                         metadata: None,
+                        extraction: ExtractionMode::Enabled,
                         act_as: None,
                     },
                     &CallOptions::default(),

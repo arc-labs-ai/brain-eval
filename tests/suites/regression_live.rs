@@ -34,7 +34,7 @@
 
 use std::time::Duration;
 
-use brain_db_sdk::wire::types::SpaceCreateRequest;
+use brain_db_sdk::wire::types::{ExtractionMode, SpaceCreateRequest};
 use brain_db_sdk::{Auth, BrainClient, CallOptions, ClientConfig};
 use brain_eval::blackbox::scale::{
     no_regression, run_recall_quality, RecallQualityReport, RecallTargets,
@@ -99,6 +99,7 @@ async fn recall_quality_no_regression() {
             .create_space(
                 &SpaceCreateRequest {
                     metadata: None,
+                    extraction: ExtractionMode::Enabled,
                     act_as: None,
                 },
                 &CallOptions::default(),

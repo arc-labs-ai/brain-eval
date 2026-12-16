@@ -890,6 +890,7 @@ mod declared_stage_ledger_tests {
                             generation: [0; 16],
                             position: 1,
                         },
+                        memory_id: None,
                         write_lsn: lsn,
                         member: 0,
                         attempt: 0,

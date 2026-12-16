@@ -310,7 +310,8 @@ mod tests {
     #[test]
     fn locomo_source_context() {
         use brain_db_sdk::wire::types::{
-            CivilDateTime, CreatedAt, MemoryKindWire, MemoryResult, TimePoint, TimePrecision,
+            CivilDateTime, CreatedAt, Known, MemoryKindWire, MemoryLifecycleWire,
+            MemoryPipelineWire, MemoryResult, TimePoint, TimePrecision, UnknownReason,
         };
 
         use crate::bench::synthesize::prompt::memory_block;
@@ -417,21 +418,26 @@ mod tests {
             memory_id: 1,
             text: dated.content.clone(),
             matched_statements: Vec::new(),
+            matched_question: None,
             exchange: Vec::new(),
             similarity_score: 0.0,
             confidence: 0.0,
-            salience: 0.0,
+            salience_now: 0.0,
             kind: MemoryKindWire::Episodic,
             space_id: [0; 16],
             session_id: dated.session_id,
             ingested_at: 0,
-            last_accessed_at_unix_nanos: 0,
+            session_ordinal: None,
+            lifecycle: MemoryLifecycleWire::Current,
+            counts: Known::Unknown {
+                reason: UnknownReason::Unavailable,
+            },
+            pipeline: MemoryPipelineWire::Settled,
             edges: None,
             contributing_retrievers: Vec::new(),
             fused_score: 0.0,
             rerank_score: None,
             salience_initial: 0.0,
-            access_count: 0,
             lsn: 0,
             flags: 0,
             consolidated_at_unix_nanos: None,

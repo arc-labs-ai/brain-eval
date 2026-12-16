@@ -8,8 +8,8 @@
 use std::time::Duration;
 
 use brain_db_sdk::wire::types::{
-    EncodeRequest, MemoryListDirWire, MemoryListRequest, MemoryListSortWire,
-    MemoryListTimeAxisWire, WaitMode,
+    EncodeRequest, MemoryListDirWire, MemoryListRequest, MemoryListSortWire, MemoryListStateWire,
+    WaitMode,
 };
 use brain_db_sdk::CallOptions;
 use brain_eval::bench::config::{EvalArm, RunConfig};
@@ -100,13 +100,15 @@ fn memory_list_request() -> MemoryListRequest {
         limit: 100,
         cursor: Vec::new(),
         kinds: Vec::new(),
-        include_tombstoned: false,
-        time_axis: MemoryListTimeAxisWire::Created,
-        from_unix_nanos: 0,
-        to_unix_nanos: 0,
-        salience_min: 0.0,
-        salience_max: 1.0,
-        text_contains: String::new(),
+        q: None,
+        state: MemoryListStateWire::Current,
+        pipeline: None,
+        speaker: None,
+        entity: None,
+        session: None,
+        ids: Vec::new(),
+        ingested_from: None,
+        ingested_to: None,
         act_as: None,
     }
 }
@@ -117,6 +119,7 @@ async fn memory_count(client: &brain_db_sdk::BrainClient) -> usize {
         .await
         .expect("memory list should succeed")
         .value
+        .items
         .len()
 }
 
