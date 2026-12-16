@@ -319,7 +319,7 @@ mod provider_binding_tests {
         assert_eq!(binding.embedding_url(), Some("http://127.0.0.1:18765/v1"));
         assert!(binding.embedding_key().expose_secret() == EMBED_KEY);
         let request = binding.into_credential().to_request();
-        assert!(request.api_key == LLM_KEY);
+        assert!(request.api_key.as_deref() == Some(LLM_KEY));
         assert_eq!(request.model, "claude-test");
         assert_eq!(request.provider, "anthropic");
         assert_eq!(request.base_url, "https://provider.example/v1");

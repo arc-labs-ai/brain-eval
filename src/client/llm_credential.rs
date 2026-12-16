@@ -187,7 +187,7 @@ impl NamespaceLlmCredential {
                 .map_or_else(|| self.dialect.base_url(), ProviderEndpoint::as_str)
                 .to_owned(),
             model: self.model.clone(),
-            api_key: self.api_key.expose_secret().to_owned(),
+            api_key: Some(self.api_key.expose_secret().to_owned()),
             act_as: None,
         }
     }
@@ -369,7 +369,7 @@ mod tests {
         assert_eq!(request.kind, "openai");
         assert_eq!(request.provider, "openai");
         assert_eq!(request.base_url, "https://api.openai.com/v1");
-        assert!(request.api_key == key);
+        assert!(request.api_key.as_deref() == Some(key));
         assert!(!format!("{request:?}").contains(key));
         assert!(request.act_as.is_none());
 

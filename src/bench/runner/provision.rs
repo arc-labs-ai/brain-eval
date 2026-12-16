@@ -12,7 +12,7 @@ use std::path::PathBuf;
 
 use super::manifest_publication::{ManifestPublisher, PublicationReceipt};
 
-use tracing::{info, warn};
+use tracing::info;
 
 use crate::bench::core::benchmark::EvalError;
 use crate::bench::space_manifest::{CorpusFingerprint, SpaceManifest};
@@ -20,7 +20,8 @@ use crate::client::auth::KeyMinter;
 use crate::client::harness::{BrainEvalHarness, HarnessError};
 use crate::client::{CredentialError, NamespaceLlmCredential};
 use brain_db_sdk::wire::types::{
-    ErrorCodeWire, LlmCredentialGetRequest, LlmCredentialVerifyRequest, VerifyOutcome,
+    ErrorCodeWire, LlmCredentialGetRequest, LlmCredentialVerifyRequest,
+    LlmCredentialVerifyResponse, VerifyOutcome,
 };
 use brain_db_sdk::BrainError;
 use brain_db_sdk::CallOptions;
@@ -146,22 +147,40 @@ pub async fn ensure_namespace_credential(
         )
         .await
         .map_err(HarnessError::from)
-        .map_err(EvalError::Harness)?
+        .map_err(|error| {
+            if is_missing_llm_credential(&error) {
+                EvalError::NotAResult(missing_llm_credential_message(namespace))
+            } else {
+                EvalError::Harness(error)
+            }
+        })?
         .value;
+    verified_credential_admits_run(namespace, &verified)
+}
+
+/// Admit the run only when the provider accepted the namespace credential.
+///
+/// Every outcome other than `ok` refuses the run and names the outcome, the
+/// installed provider and the model; Brain's detail text is never shown.
+fn verified_credential_admits_run(
+    namespace: &str,
+    verified: &LlmCredentialVerifyResponse,
+) -> Result<(), EvalError> {
     match verified.outcome {
-        VerifyOutcome::Ok => Ok(()),
-        VerifyOutcome::Unreachable => {
-            warn!(
+        VerifyOutcome::Ok => {
+            info!(
                 namespace,
-                provider = verified.provider.as_deref().unwrap_or("unspecified"),
-                model = verified.model.as_deref().unwrap_or("unspecified"),
-                detail_present = verified.detail.is_some(),
-                "namespace LLM credential verification was inconclusive; proceeding"
+                provider = %verified.provider,
+                model = %verified.model,
+                "namespace LLM credential verified"
             );
             Ok(())
         }
         outcome => Err(EvalError::NotAResult(format!(
-            "namespace '{namespace}' LLM credential verification returned {outcome:?}; provider diagnostic text is withheld to protect the provider key"
+            "namespace '{namespace}' LLM credential verification returned '{}' for provider '{}' model '{}'; Eval refuses to run until verification returns 'ok'. Provider diagnostic text is withheld to protect the provider key.",
+            outcome.as_wire(),
+            verified.provider,
+            verified.model,
         ))),
     }
 }
@@ -629,6 +648,50 @@ mod credential_precondition_tests {
                 String::from_utf8_lossy(&output.stderr)
             );
             assert!(String::from_utf8_lossy(&output.stdout).contains("1 passed"));
+        }
+    }
+}
+
+#[cfg(test)]
+mod credential_verification_tests {
+    use super::verified_credential_admits_run;
+    use crate::bench::core::benchmark::EvalError;
+    use brain_db_sdk::wire::types::{LlmCredentialVerifyResponse, VerifyOutcome};
+
+    fn response(outcome: VerifyOutcome) -> LlmCredentialVerifyResponse {
+        LlmCredentialVerifyResponse {
+            outcome,
+            provider: "openai".to_owned(),
+            model: "gpt-4o-mini".to_owned(),
+            detail: Some("provider said something".to_owned()),
+        }
+    }
+
+    #[test]
+    fn a_verified_credential_admits_the_run() {
+        assert!(verified_credential_admits_run("eval-test", &response(VerifyOutcome::Ok)).is_ok());
+    }
+
+    #[test]
+    fn every_unverified_outcome_refuses_the_run_and_names_the_outcome() {
+        for (outcome, wire) in [
+            (VerifyOutcome::Unauthorized, "unauthorized"),
+            (VerifyOutcome::NotFound, "not_found"),
+            (VerifyOutcome::Unreachable, "unreachable"),
+            (VerifyOutcome::RefusedByPolicy, "refused_by_policy"),
+            (VerifyOutcome::TlsError, "tls_error"),
+            (VerifyOutcome::Timeout, "timeout"),
+            (VerifyOutcome::RateLimited, "rate_limited"),
+        ] {
+            let error = verified_credential_admits_run("eval-test", &response(outcome))
+                .expect_err("a non-ok outcome must refuse the run");
+            assert!(matches!(&error, EvalError::NotAResult(_)));
+            let message = error.to_string();
+            assert!(message.contains("namespace 'eval-test'"), "{message}");
+            assert!(message.contains(&format!("'{wire}'")), "{message}");
+            assert!(message.contains("'openai'"), "{message}");
+            assert!(message.contains("'gpt-4o-mini'"), "{message}");
+            assert!(!message.contains("provider said something"), "{message}");
         }
     }
 }
