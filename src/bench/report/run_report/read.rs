@@ -295,13 +295,14 @@ mod tests {
             RetrieverNameWire, TimePoint, TimePrecision,
         };
 
+        let memory_id = 42_u64 << 16;
         let created_at = CreatedAt {
             value: TimePoint::Instant(1_749_721_200_000_000_000),
             precision: TimePrecision::Minute,
             zone: None,
         };
         let assertion: PromotedAssertion = serde_json::from_value(serde_json::json!({
-            "assertion_id": {"memory_id": 42, "generation": 2, "ordinal": 1},
+            "assertion_id": {"memory_id": memory_id, "generation": 2, "ordinal": 1},
             "time": {
                 "start": {"known": {"Instant": 1_749_694_200_000_000_000_i64}},
                 "end": {"known": {"Instant": 1_749_694_260_000_000_000_i64}},
@@ -318,7 +319,7 @@ mod tests {
             matched_statements: Vec::new(),
             exchange: vec![
                 ExchangeMember {
-                    memory_id: 42,
+                    memory_id: memory_id.into(),
                     text: "Deploy at 02:10 UTC".into(),
                     created_at: Some(created_at.clone()),
                     promoted_assertion: Some(assertion.clone()),
@@ -327,7 +328,7 @@ mod tests {
                     matched: true,
                 },
                 ExchangeMember {
-                    memory_id: 43,
+                    memory_id: 43 << 16,
                     text: "Undated turn".into(),
                     created_at: None,
                     promoted_assertion: None,
@@ -336,7 +337,7 @@ mod tests {
                     matched: false,
                 },
             ],
-            memory_id: 42,
+            memory_id: memory_id.into(),
             text: "Deploy at 02:10 UTC".into(),
             similarity_score: 0.5,
             confidence: 0.75,
@@ -370,8 +371,8 @@ mod tests {
             json["contributing_retrievers"],
             serde_json::json!(["semantic", "statement"])
         );
-        assert_eq!(json["memory_id"], "42");
-        assert_eq!(json["exchange"][0]["memory_id"], "42");
+        assert_eq!(json["memory_id"], memory_id.to_string());
+        assert_eq!(json["exchange"][0]["memory_id"], memory_id.to_string());
         assert_eq!(json["exchange"][0]["matched"], true);
         assert_eq!(json["ingested_at"], 1);
         assert_eq!(json["assertion"]["time"]["text"], "at 02:10 UTC");

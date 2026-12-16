@@ -163,6 +163,18 @@ pub const SYNTHESIS_PROMPT_TEMPLATE: &str =
              Memories:\n{memories}\n\
              Answer:";
 
+/// The evidence the support judge grades: exactly the block the reader was
+/// given, over the same hits and cap. `None` when no answer is synthesised
+/// (retrieval-only) or recall returned nothing.
+#[must_use]
+pub fn support_judge_context(
+    memories: &[MemoryResult],
+    episodic_cap: usize,
+    retrieval_only: bool,
+) -> Option<String> {
+    (!retrieval_only && !memories.is_empty()).then(|| memory_block(memories, episodic_cap))
+}
+
 /// Render the synthesis prompt for `question` over the top-`episodic_cap`
 /// memory snippets.
 #[must_use]
@@ -287,7 +299,7 @@ mod tests {
     }
 
     #[test]
-    fn reader_block_feeds_context_judge() {
+    fn reader_prompt_keeps_ordered_exchange_statements_and_assertion_time() {
         use brain_db_sdk::wire::types::{
             ExchangeMember, MatchedStatement, TimePoint, TimePrecision,
         };
@@ -322,7 +334,7 @@ mod tests {
         });
 
         let mut anchor = mem("The cabinet is locked.");
-        anchor.memory_id = 4;
+        anchor.memory_id = 4 << 16;
         anchor.exchange.clear();
         anchor.created_at = Some(CreatedAt {
             value: TimePoint::Instant(1_749_721_200_000_000_000),
@@ -331,7 +343,7 @@ mod tests {
         });
         let assertion: PromotedAssertion = serde_json::from_str(
             r#"{
-                "assertion_id": {"memory_id": 4, "generation": 1, "ordinal": 0},
+                "assertion_id": {"memory_id": 262144, "generation": 1, "ordinal": 0},
                 "time": {
                     "start": {"known": {"Instant": 1749694200000000000}},
                     "end": {"known": {"Instant": 1749694260000000000}},
@@ -355,25 +367,28 @@ mod tests {
         assert_eq!(memory_block(&memories, 2), expected);
         let prompt = synthesis_prompt("Where is the relay?", &memories, 2);
         assert!(prompt.ends_with(&format!("Memories:\n{expected}\nAnswer:")));
+    }
 
-        let runner_source: String = include_str!("../runner/read.rs")
-            .split_whitespace()
-            .collect();
-        let runner_contains =
-            |snippet: &str| runner_source.contains(&snippet.split_whitespace().collect::<String>());
-        assert!(runner_contains(
-            "use crate::bench::synthesize::prompt::memory_block;"
-        ));
-        assert!(
-            runner_contains(
-                "let reader_context = (!runner.config.retrieval_only && !outcome.memories.is_empty())
-                    .then(|| memory_block(&outcome.memories, runner.config.max_results as usize));"
-            ),
-            "the judge context must use the reader's renderer, recall hits, and cap"
-        );
-        assert!(
-            runner_contains(".judge_support(instance, reader_context.as_slice())"),
-            "the runner must pass the reader block to the context judge"
+    #[test]
+    fn support_judge_grades_the_reader_block_over_the_same_hits_and_cap() {
+        let memories = [
+            mem("Alice lives in Paris."),
+            mem("Bob lives in Rome."),
+            mem("Carol lives in Oslo."),
+        ];
+        let context = support_judge_context(&memories, 2, false).expect("reader context");
+        assert_eq!(context, memory_block(&memories, 2));
+        let prompt = synthesis_prompt("Where does Alice live?", &memories, 2);
+        assert!(prompt.contains(&format!("Memories:\n{context}\nAnswer:")));
+        assert!(!context.contains("Carol"));
+    }
+
+    #[test]
+    fn support_judge_has_no_context_without_hits_or_in_retrieval_only_runs() {
+        assert_eq!(support_judge_context(&[], 5, false), None);
+        assert_eq!(
+            support_judge_context(&[mem("Alice lives in Paris.")], 5, true),
+            None
         );
     }
 

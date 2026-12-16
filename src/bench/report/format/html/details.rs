@@ -1156,6 +1156,7 @@ mod tests {
                         "retrieved": [{
                             "memory_id": "42",
                             "text": "Alice lives in Paris",
+                            "ingested_at": 1,
                             "similarity_score": 0.91,
                             "fused_score": 0.88,
                             "rerank_score": null,
@@ -1206,7 +1207,14 @@ mod tests {
         value["read"]["per_question"][0]["retrieved"][0]["graph"] = serde_json::json!({
             "entities": [{"name": "<script>Entity</script>", "type_qname": "brain:Person"}],
             "statements": [{"subject": "Alice", "predicate": "worksAt", "object": "Acme", "confidence": 0.9}],
-            "relations": [{"subject": "Alice", "predicate": "employedBy", "object": "Acme"}]
+            "relations": [{
+                "subject": "Alice",
+                "predicate": "employedBy",
+                "object": "Acme",
+                "polarity": "positive",
+                "modality": "actual",
+                "recurrence": "single"
+            }]
         });
         value["write"]["drain"] = serde_json::json!({
             "extractor_items_written": 0,

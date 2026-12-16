@@ -11,7 +11,7 @@ use crate::bench::core::benchmark::EvalError;
 use crate::bench::core::instance::EvalInstance;
 use crate::bench::core::outcome::{AnswerKind, JudgeResult, QuestionResult, SupportGrade, Verdict};
 use crate::bench::report::run_report::{FailStage, PlanTrace, QuestionRecord, RetrievedMemory};
-use crate::bench::synthesize::prompt::memory_block;
+use crate::bench::synthesize::prompt::support_judge_context;
 use crate::bench::synthesize::SynthOutput;
 use crate::client::harness::{BrainEvalHarness, RecallOutcome};
 use crate::config::Redactor;
@@ -167,8 +167,11 @@ pub async fn run_question(
                     runner.synth_answer(instance, &outcome).await
                 }
             };
-            let reader_context = (!runner.config.retrieval_only && !outcome.memories.is_empty())
-                .then(|| memory_block(&outcome.memories, runner.config.max_results as usize));
+            let reader_context = support_judge_context(
+                &outcome.memories,
+                runner.config.max_results as usize,
+                runner.config.retrieval_only,
+            );
             (
                 answer_kind,
                 retrieved,

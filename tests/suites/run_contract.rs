@@ -1209,7 +1209,7 @@ fn assert_dataset_contributors(dataset: &str, file: &str, rows: Vec<Value>) {
 }
 
 #[test]
-fn locomo_image_caption_is_ingested_and_matches_forensic_text() {
+fn locomo_caption_is_an_attachment_and_forensics_match_the_utterance() {
     assert_locomo_turn_text(
         serde_json::json!({
             "dia_id": "D1:1",
@@ -1218,12 +1218,12 @@ fn locomo_image_caption_is_ingested_and_matches_forensic_text() {
             "blip_caption": "A blue bicycle.",
             "img_url": ["https://example.invalid/bicycle.jpg"]
         }),
-        "[1:56 pm on 8 May, 2023] Alice: Look at this. [shares an image: A blue bicycle.]",
+        Some("A blue bicycle."),
     );
 }
 
 #[test]
-fn locomo_missing_image_caption_preserves_turn() {
+fn locomo_missing_caption_keeps_the_utterance_and_no_attachment() {
     assert_locomo_turn_text(
         serde_json::json!({
             "dia_id": "D1:1",
@@ -1231,11 +1231,12 @@ fn locomo_missing_image_caption_preserves_turn() {
             "text": "Look at this.",
             "img_url": ["https://example.invalid/bicycle.jpg"]
         }),
-        "[1:56 pm on 8 May, 2023] Alice: Look at this.",
+        None,
     );
 }
 
-fn assert_locomo_turn_text(turn: Value, expected: &str) {
+fn assert_locomo_turn_text(turn: Value, expected_caption: Option<&str>) {
+    use brain_db_sdk::wire::types::{CivilDateTime, TimePoint, TimePrecision};
     use brain_eval::bench::core::benchmark::Benchmark;
     use brain_eval::bench::datasets::locomo::LocomoBenchmark;
     use brain_eval::bench::lanes::load_conversations;
@@ -1256,7 +1257,32 @@ fn assert_locomo_turn_text(turn: Value, expected: &str) {
     fs::write(&path, serde_json::to_vec(&rows).unwrap()).expect("write LoCoMo fixture");
 
     let instances = LocomoBenchmark.load(&datasets).expect("load ingest turns");
-    assert_eq!(instances[0].sessions[0].turns[0].content, expected);
+    let turn = &instances[0].sessions[0].turns[0];
+    assert_eq!(turn.content, "Look at this.");
+    let context = turn.source_context.as_ref().expect("source context");
+    assert_eq!(context.creator.as_deref(), Some("Alice"));
+    let created = context.created_at.as_ref().expect("source time");
+    assert_eq!(created.precision, TimePrecision::Minute);
+    assert_eq!(
+        created.value,
+        TimePoint::Civil(CivilDateTime {
+            year: 2023,
+            month: 5,
+            day: 8,
+            hour: 13,
+            minute: 56,
+            second: 0,
+            nanosecond: 0,
+        })
+    );
+    assert_eq!(
+        context
+            .attachments
+            .iter()
+            .map(|attachment| attachment.text.as_ref() as &str)
+            .collect::<Vec<_>>(),
+        expected_caption.into_iter().collect::<Vec<_>>(),
+    );
 
     let conversations = load_conversations(&path).expect("load forensic turns");
     assert_eq!(
@@ -1265,7 +1291,7 @@ fn assert_locomo_turn_text(turn: Value, expected: &str) {
             .values()
             .map(String::as_str)
             .collect::<Vec<_>>(),
-        [expected]
+        [turn.content.as_str()]
     );
 }
 
@@ -2270,7 +2296,7 @@ fn independent_server_smoke() {
 }
 
 #[test]
-fn wave_two_latency_pass_runs_after_accuracy_at_one_read_permit() {
+fn latency_pass_runs_after_accuracy_at_one_read_permit() {
     let sandbox = Sandbox::new();
     write_online_dataset(&sandbox);
     let (output, events) = online_run(
@@ -2308,7 +2334,7 @@ fn wave_two_latency_pass_runs_after_accuracy_at_one_read_permit() {
 }
 
 #[test]
-fn wave_two_resume_reuses_the_ingest_and_completed_question_after_cancel() {
+fn resume_reuses_the_ingest_and_completed_question_after_cancel() {
     use brain_eval::run::{Phase, RunFolder};
 
     let sandbox = Sandbox::new();
@@ -2426,7 +2452,7 @@ fn wave_two_resume_reuses_the_ingest_and_completed_question_after_cancel() {
 }
 
 #[test]
-fn wave_two_resume_retries_a_failed_recall_and_replaces_its_journal_outcome() {
+fn resume_retries_a_failed_recall_and_replaces_its_journal_outcome() {
     use brain_eval::run::{Phase, RunFolder, SpaceKey, Unit, UnitState};
     let sandbox = Sandbox::new();
     write_online_dataset(&sandbox);
