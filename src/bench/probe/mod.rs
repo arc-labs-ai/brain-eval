@@ -32,7 +32,9 @@
 use std::net::SocketAddr;
 use std::time::Duration;
 
-use brain_db_sdk::wire::types::{MemoryResult, RecallTrace, StageKind, StageOutcome, WaitMode};
+use brain_db_sdk::wire::types::{
+    MemoryResult, RecallTrace, RecallTraceLaneBudget, StageKind, StageOutcome, WaitMode,
+};
 use brain_db_sdk::CallOptions;
 use brain_db_sdk::RecallBuilder;
 
@@ -442,10 +444,52 @@ fn render_recall_trace(trace: Option<&RecallTrace>) {
             retriever.name, retriever.candidate_count
         );
     }
+    if let Some(lanes) = trace
+        .diagnostics
+        .multihop
+        .as_ref()
+        .and_then(|multihop| multihop.lanes.as_ref())
+    {
+        for line in lane_budget_lines(&lanes.rows) {
+            println!("    {line}");
+        }
+    }
     println!(
         "    filter survivors: {} → {}",
         trace.filter_chain.before, trace.filter_chain.after_limit
     );
+}
+
+/// One line per multihop lane budget row, named by the lane's wire name
+/// (`hype` is the answered-question lane) and its statement bucket.
+fn lane_budget_lines(rows: &[RecallTraceLaneBudget]) -> Vec<String> {
+    rows.iter()
+        .map(|row| {
+            let mut line = format!("lane {}", wire_name(&row.lane));
+            if let Some(bucket) = &row.statement_bucket {
+                line.push_str(&format!(" [{}]", wire_name(bucket)));
+            }
+            line.push_str(&format!(
+                ": {} {}/{}",
+                wire_name(&row.work),
+                row.consumed,
+                row.ceiling
+            ));
+            if let Some(stop) = &row.first_stop {
+                line.push_str(&format!(", stopped by {}", wire_name(stop)));
+            }
+            line
+        })
+        .collect()
+}
+
+/// The snake_case wire name of a unit trace enum value.
+fn wire_name(value: &impl serde::Serialize) -> String {
+    match serde_json::to_value(value) {
+        Ok(serde_json::Value::String(name)) => name,
+        Ok(other) => other.to_string(),
+        Err(error) => format!("<{error}>"),
+    }
 }
 
 // ===========================================================================
@@ -612,8 +656,8 @@ mod stage_completion_tests {
 #[cfg(test)]
 mod tests {
     use brain_db_sdk::wire::types::{
-        AnswerShapeWire, EnrichedEntity, EnrichedRelation, EnrichedStatement, TraceModality,
-        TracePolarity,
+        AnswerShapeWire, EnrichedEntity, EnrichedRelation, EnrichedStatement, RecallTraceLane,
+        RecallTraceStatementBucket, RecallTraceStop, RecallTraceWork, TraceModality, TracePolarity,
     };
 
     use super::*;
@@ -665,6 +709,41 @@ mod tests {
         let rendered = describe_graph_facts(&graph);
         assert!(rendered.contains("Alice Johnson --worksAt--> Acme Corporation"));
         assert!(rendered.contains("Alice Johnson --employedBy--> Acme Corporation"));
+    }
+
+    #[test]
+    fn the_answered_question_lane_is_reported_under_its_own_name() {
+        let row = |lane, bucket, consumed, first_stop| RecallTraceLaneBudget {
+            lane,
+            statement_bucket: bucket,
+            backend: None,
+            lexical_fallback: None,
+            work: RecallTraceWork::Candidates,
+            ceiling: 250,
+            consumed,
+            first_stop,
+        };
+        let lines = lane_budget_lines(&[
+            row(
+                RecallTraceLane::StatementVector,
+                Some(RecallTraceStatementBucket::Facts),
+                3,
+                None,
+            ),
+            row(
+                RecallTraceLane::Hype,
+                Some(RecallTraceStatementBucket::GeneratedQuestions),
+                250,
+                Some(RecallTraceStop::CandidateLimit),
+            ),
+        ]);
+        assert_eq!(
+            lines,
+            [
+                "lane statement_vector [facts]: candidates 3/250",
+                "lane hype [generated_questions]: candidates 250/250, stopped by candidate_limit",
+            ]
+        );
     }
 
     #[test]
