@@ -157,8 +157,8 @@ async fn run(server: &ServerHandle) -> Result<ScenarioOutcome, HarnessError> {
 
     // --- confidence threshold --------------------------------------------
     // `confidence_threshold` filters candidates by their intrinsic *salience*,
-    // not by the cosine similarity each `MemoryResult.confidence` carries — a
-    // lexical or graph hit can surface with a ~0 cosine yet still be salient
+    // not by the calibrated relevance each `MemoryResult.confidence` carries — a
+    // lexical or graph hit can surface with low relevance yet still be salient
     // enough to pass. Salience isn't on the wire, so a client can't assert the
     // returned `confidence` value against the floor (they measure different
     // things). Assert the filter's observable contract instead: raising the

@@ -141,6 +141,7 @@ async fn run(server: &ServerHandle) -> Result<ScenarioOutcome, HarnessError> {
             &EntityListRequest {
                 entity_type_id: PERSON_TYPE_ID,
                 name_prefix: String::new(),
+                kind: String::new(),
                 mention_count_min: 0,
                 include_tombstoned: false,
                 include_merged: false,

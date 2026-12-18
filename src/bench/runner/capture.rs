@@ -14,7 +14,7 @@ use crate::bench::report::run_report::{
 use crate::client::harness::BrainEvalHarness;
 use brain_db_sdk::wire::types::{
     permissions, ActAs, GraphEdge, GraphEdgeKindWire, GraphFetchRequest, GraphFetchResponseFrame,
-    GraphNode, GraphNodeKindWire,
+    GraphNode, GraphNodeKindWire, ValidityFilterWire,
 };
 use brain_db_sdk::CallOptions;
 
@@ -106,6 +106,7 @@ fn graph_fetch_request(cursor: Vec<u8>, act_as: Option<ActAs>) -> GraphFetchRequ
         // The SDK/server reject this flag unless memories are included.
         include_memory_edges: false,
         include_tombstoned: false,
+        validity: ValidityFilterWire::Any,
         act_as,
     }
 }
@@ -250,7 +251,11 @@ fn memory_graph_from_fetch(capture: &GraphCapture) -> MemoryGraph {
         .filter(|node| node.kind == GraphNodeKindWire::Entity)
         .map(|node| GraphEntityView {
             name: node.label.clone(),
-            type_qname: node.type_qname.clone(),
+            type_qname: node
+                .type_qname
+                .clone()
+                .or_else(|| node.entity_kind.clone())
+                .unwrap_or_default(),
         })
         .collect();
     let statements = capture
@@ -299,7 +304,7 @@ fn memory_graph_from_fetch(capture: &GraphCapture) -> MemoryGraph {
 #[cfg(test)]
 mod graph_capture_tests {
     use brain_db_sdk::wire::types::{
-        Modality, Polarity, Recurrence, RelationIdentity, TypedRelationIdentity,
+        Modality, Polarity, Recurrence, RelationEvidence, RelationIdentity,
     };
 
     use super::{
@@ -316,7 +321,9 @@ mod graph_capture_tests {
             id: id.to_le_bytes(),
             kind,
             label: label.to_owned(),
-            type_qname: "brain:Thing".to_owned(),
+            type_qname: Some("brain:Thing".to_owned()),
+            entity_kind: None,
+            state: None,
         }
     }
 
@@ -327,13 +334,16 @@ mod graph_capture_tests {
             to_id: to.to_le_bytes(),
             kind,
             label: label.to_owned(),
-            relation: is_relation.then(|| {
-                RelationIdentity::Typed(TypedRelationIdentity {
-                    relation_id: [1; 16],
-                    relation_type: label.to_owned(),
-                    assertion_id: None,
-                    open_label: None,
-                })
+            statement: None,
+            relation: is_relation.then(|| RelationIdentity {
+                relation_id: [1; 16],
+                relation_type: label.to_owned(),
+                open_label: None,
+                symmetric: false,
+                evidence: RelationEvidence {
+                    count: 0,
+                    sources: Vec::new(),
+                },
             }),
             polarity: is_relation.then_some(Polarity::Positive),
             modality: is_relation.then_some(Modality::Actual),
@@ -355,7 +365,7 @@ mod graph_capture_tests {
         let first = node(1, GraphNodeKindWire::Entity, "first");
         let allocation = first.label.as_ptr();
         let mut repeated = node(1, GraphNodeKindWire::Entity, "later");
-        repeated.type_qname = "changed:Type".into();
+        repeated.type_qname = Some("changed:Type".into());
         let capture = collect_graph_pages(
             vec![Ok(rows(
                 vec![
@@ -369,7 +379,7 @@ mod graph_capture_tests {
         );
         assert_eq!(capture.nodes.len(), 2);
         assert_eq!(capture.nodes[0].label, "first");
-        assert_eq!(capture.nodes[0].type_qname, "brain:Thing");
+        assert_eq!(capture.nodes[0].type_qname.as_deref(), Some("brain:Thing"));
         assert_eq!(capture.nodes[0].label.as_ptr(), allocation);
         assert_eq!(capture.nodes[1].kind, GraphNodeKindWire::Statement);
         assert!(capture.complete);
@@ -576,7 +586,9 @@ mod graph_capture_tests {
                 id: [label.as_bytes()[0]; 16],
                 kind: GraphNodeKindWire::Entity,
                 label: label.to_owned(),
-                type_qname: "brain:Thing".to_owned(),
+                type_qname: Some("brain:Thing".to_owned()),
+                entity_kind: None,
+                state: None,
             }],
             edges: Vec::new(),
             next_cursor,

@@ -7,7 +7,7 @@
 
 use brain_db_sdk::wire::types::{
     EvidenceRefWire, RelationCreateRequest, RelationListFromRequest, RelationListToRequest,
-    RelationView,
+    RelationView, ValidityFilterWire,
 };
 use brain_db_sdk::CallOptions;
 
@@ -82,8 +82,8 @@ async fn run(server: &ServerHandle) -> Result<ScenarioOutcome, HarnessError> {
             &RelationListFromRequest {
                 from_entity,
                 relation_type_filter: String::new(),
-                time_range_start_unix_nanos: 0,
-                time_range_end_unix_nanos: 0,
+                label_filter: String::new(),
+                validity: ValidityFilterWire::Any,
                 include_superseded: false,
                 include_tombstoned: false,
                 limit: 1000,
@@ -95,13 +95,9 @@ async fn run(server: &ServerHandle) -> Result<ScenarioOutcome, HarnessError> {
         .await?
         .value;
     let is_created_relation = |relation: &RelationView| {
-        matches!(
-            relation,
-            RelationView::Typed(row)
-                if row.identity.relation_id == relation_id
-                    && row.from_entity == from_entity
-                    && row.to_entity == to_entity
-        )
+        relation.identity.relation_id == relation_id
+            && relation.from_entity == from_entity
+            && relation.to_entity == to_entity
     };
     let in_from = from_list.iter().any(is_created_relation);
 
@@ -112,8 +108,8 @@ async fn run(server: &ServerHandle) -> Result<ScenarioOutcome, HarnessError> {
             &RelationListToRequest {
                 to_entity,
                 relation_type_filter: String::new(),
-                time_range_start_unix_nanos: 0,
-                time_range_end_unix_nanos: 0,
+                label_filter: String::new(),
+                validity: ValidityFilterWire::Any,
                 include_superseded: false,
                 include_tombstoned: false,
                 limit: 1000,

@@ -16,6 +16,7 @@
 
 use brain_db_sdk::wire::types::{
     EvidenceRefWire, RelationCreateRequest, RelationTraverseRequest, TraversalPathWire,
+    ValidityFilterWire,
 };
 use brain_db_sdk::CallOptions;
 
@@ -122,11 +123,13 @@ fn traverse_req(start: [u8; 16], max_depth: u32) -> RelationTraverseRequest {
     RelationTraverseRequest {
         start_entity: start,
         relation_types: vec![RELATION_TYPE.to_string()],
+        labels: Vec::new(),
         direction: DIR_OUTGOING,
         max_depth,
         max_nodes: 1000,
-        time_at_unix_nanos: 0,
+        validity: ValidityFilterWire::Any,
         include_superseded: false,
+        include_qualified: true,
         act_as: None,
     }
 }

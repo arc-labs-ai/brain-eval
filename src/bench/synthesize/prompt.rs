@@ -331,6 +331,7 @@ mod tests {
             text: "The relay belongs to the test bench.".into(),
             subject: "relay".into(),
             event_at_unix_nanos: Some(1),
+            polarity: brain_db_sdk::wire::types::Polarity::Positive,
         });
 
         let mut anchor = mem("The cabinet is locked.");

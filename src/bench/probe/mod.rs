@@ -678,6 +678,7 @@ mod tests {
                 object_entity_id: Some([3; 16]),
                 confidence: 0.5,
                 event_at_unix_nanos: None,
+                polarity: brain_db_sdk::wire::types::Polarity::Positive,
             }],
             relations: vec![EnrichedRelation {
                 from_name: from.map(str::to_owned),

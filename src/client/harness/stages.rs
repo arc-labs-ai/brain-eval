@@ -290,6 +290,7 @@ mod tests {
             LifecycleState::Completed {
                 obligation,
                 count: 1,
+                extracted: None,
             },
         );
         assert!(!record_stage_event(&mut writes[1], completed));
