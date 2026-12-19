@@ -226,7 +226,7 @@ mod tests {
         let outcome = RecallOutcome {
             shape: Empty,
             memories: Vec::new(),
-            premise: None,
+            premise: Option::None,
             latency_ms: 0,
         };
         assert!(outcome.is_abstention());

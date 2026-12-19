@@ -4,7 +4,7 @@ top_k = 10
 judge_prompt_version = "v3"
 judge_prompt_sha256 = "975031cca462adfe21e4319af8dadefc3a81ffe92fb7740c0ba81b6630dbb7c4"
 synthesis_prompt_version = "v2"
-synthesis_prompt_sha256 = "4302aa3562559dccfa56fb8b85298730beb1b780291fa4046a5d61492eb42662"
+synthesis_prompt_sha256 = "9e908dfc3d84e3748581729a3e9da16460d64b6de7aa5a881a2b0290f44a0401"
 
 [dataset_sha256]
 locomo = "79fa87e90f04081343b8c8debecb80a9a6842b76a7aa537dc9fdf651ea698ff4"

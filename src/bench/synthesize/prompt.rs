@@ -171,8 +171,10 @@ pub const SYNTHESIS_PROMPT_TEMPLATE: &str =
              so do not answer as if the question's premise were true; correct \
              it instead, naming from the memories who or what it actually was, \
              in the form \"That was <who or what>, not <the one named>.\" \
-             no_evidence: memory holds no fact that answers the question; \
-             reply exactly \"I don't know — that isn't in memory.\" \
+             no_evidence: the check matched no fact for the question, but a \
+             retrieved memory that states the answer directly takes precedence: \
+             answer from it. Reply exactly \"I don't know — that isn't in \
+             memory.\" only when no retrieved memory supports an answer. \
              not_checked: apply the rules above.\n\n\
              Question: {question}\n\n\
              Premise check: {premise}\n\n\
