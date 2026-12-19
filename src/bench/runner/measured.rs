@@ -76,6 +76,7 @@ mod tests {
             retrieved: Vec::new(),
             fail_stage: None,
             recall_trace: None,
+            premise: None,
             write_settlement: None,
             plan_trace: None,
         };

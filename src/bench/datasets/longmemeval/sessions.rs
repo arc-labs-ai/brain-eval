@@ -1,7 +1,7 @@
 //! Haystack session ordering: `haystack_dates` decides ingest order, and
 //! positional session ids are assigned after the sort.
 
-use brain_db_sdk::wire::types::{Source, SourceContext};
+use brain_db_sdk::wire::types::{AgentKindWire, Source, SourceContext, SourceKindWire};
 
 use crate::bench::core::instance::Session;
 use crate::client::turn::TurnRecord;
@@ -62,6 +62,7 @@ pub fn chronological_sessions(
             } else {
                 &session_source
             };
+            let participants = session_participants(&turns);
             Session {
                 session_id: format!("session-{index}"),
                 turns: turns
@@ -73,6 +74,9 @@ pub fn chronological_sessions(
                             source_context: Some(SourceContext {
                                 created_at: created_at.clone(),
                                 creator: Some(role.clone()),
+                                creator_kind: Some(creator_kind(&role)),
+                                source_kind: Some(SourceKindWire::ConversationTurn),
+                                participants: participants.clone(),
                                 audience,
                                 source: Some(Source {
                                     id: Some(format!("{session_source}/turn-{turn_index}").into()),
@@ -90,6 +94,26 @@ pub fn chronological_sessions(
             }
         })
         .collect()
+}
+
+/// Everyone who speaks in the session, in order of first turn.
+fn session_participants(turns: &[LmeTurn]) -> Vec<String> {
+    let mut participants: Vec<String> = Vec::new();
+    for turn in turns {
+        if !participants.iter().any(|known| known == turn.role()) {
+            participants.push(turn.role().to_owned());
+        }
+    }
+    participants
+}
+
+/// The chat's `assistant` role is an AI agent; every other speaker is a person.
+fn creator_kind(role: &str) -> AgentKindWire {
+    if role == "assistant" {
+        AgentKindWire::Agent
+    } else {
+        AgentKindWire::Person
+    }
 }
 
 #[cfg(test)]

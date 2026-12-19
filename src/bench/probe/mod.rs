@@ -760,6 +760,7 @@ mod tests {
             let outcome = RecallOutcome {
                 shape,
                 memories: Vec::new(),
+                premise: None,
                 latency_ms: 0,
             };
             assert_eq!(answer_kind_name(outcome.answer_kind()), expected);

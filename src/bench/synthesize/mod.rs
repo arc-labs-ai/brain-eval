@@ -13,7 +13,10 @@
 //!     texts as a numbered list. Cheap and deterministic.
 //!   - **LLM** ([`LlmSynthesizer`], behind `live-llm` + a key): composes
 //!     a concise answer from the snippets, or declines when they don't
-//!     contain it. Falls back to the heuristic on a failed call.
+//!     contain it. It reads the recall's premise check: a contradicted
+//!     premise is corrected instead of answered, and a premise with no
+//!     evidence is reported as not in memory. Falls back to the heuristic on
+//!     a failed call.
 
 pub mod prompt;
 
@@ -268,7 +271,7 @@ impl LlmSynthesizer {
             };
         }
         let context = prompt::memory_block(&outcome.memories, episodic_cap);
-        let prompt = prompt::render_reader_prompt(question, &context);
+        let prompt = prompt::render_reader_prompt(question, outcome.premise, &context);
         let span = tracing::Span::current();
         let context_tokens = tokio::task::spawn_blocking(move || {
             span.in_scope(|| tiktoken_rs::o200k_base_singleton().count_ordinary(&context) as u64)
@@ -374,6 +377,7 @@ mod tests {
         RecallOutcome {
             shape,
             memories: texts.iter().map(|t| mem(t)).collect(),
+            premise: None,
             latency_ms: 0,
         }
     }
@@ -382,6 +386,7 @@ mod tests {
         RecallOutcome {
             shape: AnswerShapeWire::Empty,
             memories: Vec::new(),
+            premise: None,
             latency_ms: 0,
         }
     }

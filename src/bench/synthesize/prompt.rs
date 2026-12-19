@@ -13,6 +13,8 @@ use std::fmt::Write as _;
 
 use brain_db_sdk::wire::types::{CreatedAt, MemoryResult, PromotedAssertion};
 
+use crate::client::harness::Premise;
+
 use super::{matched_texts, write_created_at};
 
 /// Bumped whenever the synthesis prompt's wording changes. Reports carry it
@@ -21,7 +23,10 @@ use super::{matched_texts, write_created_at};
 /// against the snippet's bracketed date, apply single-hop world knowledge,
 /// match the answer slot the question asks for, return whole lists, and
 /// decline with exactly "I don't know." when no snippet supports an answer.
-pub const SYNTHESIS_PROMPT_VERSION: &str = "v1";
+/// v2 adds the recall's premise check: a contradicted premise is corrected
+/// instead of answered, and a premise with no evidence is reported as not in
+/// memory.
+pub const SYNTHESIS_PROMPT_VERSION: &str = "v2";
 
 /// Render the top-`cap` recall hits as numbered evidence for the reader and
 /// support judge. A hit without an exchange contributes its own text.
@@ -102,8 +107,8 @@ pub fn synthesis_prompt_sha256() -> String {
         .into_hex()
 }
 
-/// The synthesis prompt as written. `{question}` and `{memories}` are the
-/// substitution points [`synthesis_prompt`] fills per call; the template is
+/// The synthesis prompt as written. `{question}`, `{premise}` and
+/// `{memories}` are the substitution points [`synthesis_prompt`] fills per call; the template is
 /// hashed with them intact, because the rules are the methodology and the
 /// per-question data poured into them is not.
 pub const SYNTHESIS_PROMPT_TEMPLATE: &str =
@@ -158,8 +163,19 @@ pub const SYNTHESIS_PROMPT_TEMPLATE: &str =
              activity→profession, season→month), not only when stated \
              word-for-word. Prefer a well-grounded inference over abstaining. \
              Reply exactly \"I don't know.\" ONLY when no snippet supports an \
-             answer even after such reasoning.\n\n\
+             answer even after such reasoning.\n\
+             - PREMISE: the premise check reports whether memory holds the \
+             facts the question asks about for the people or things it names. \
+             supported: answer normally. contradicted: memory attributes those \
+             facts to someone or something other than what the question names, \
+             so do not answer as if the question's premise were true; correct \
+             it instead, naming from the memories who or what it actually was, \
+             in the form \"That was <who or what>, not <the one named>.\" \
+             no_evidence: memory holds no fact that answers the question; \
+             reply exactly \"I don't know — that isn't in memory.\" \
+             not_checked: apply the rules above.\n\n\
              Question: {question}\n\n\
+             Premise check: {premise}\n\n\
              Memories:\n{memories}\n\
              Answer:";
 
@@ -176,16 +192,24 @@ pub fn support_judge_context(
 }
 
 /// Render the synthesis prompt for `question` over the top-`episodic_cap`
-/// memory snippets.
+/// memory snippets and the recall's premise check.
 #[must_use]
-pub fn synthesis_prompt(question: &str, memories: &[MemoryResult], episodic_cap: usize) -> String {
-    render_reader_prompt(question, &memory_block(memories, episodic_cap))
+pub fn synthesis_prompt(
+    question: &str,
+    premise: Option<Premise>,
+    memories: &[MemoryResult],
+    episodic_cap: usize,
+) -> String {
+    render_reader_prompt(question, premise, &memory_block(memories, episodic_cap))
 }
 
-/// Render the prompt from its question and retrieved context.
-pub fn render_reader_prompt(question: &str, context: &str) -> String {
+/// Render the prompt from its question, premise check and retrieved context.
+/// A recall that did not check its premise renders as `not_checked`.
+pub fn render_reader_prompt(question: &str, premise: Option<Premise>, context: &str) -> String {
+    let premise = premise.map_or_else(|| "not_checked".to_owned(), |premise| premise.to_string());
     SYNTHESIS_PROMPT_TEMPLATE
         .replace("{question}", question)
+        .replace("{premise}", &premise)
         .replace("{memories}", context)
 }
 
@@ -241,6 +265,7 @@ mod tests {
     #[test]
     fn template_keeps_its_placeholders() {
         assert!(SYNTHESIS_PROMPT_TEMPLATE.contains("{question}"));
+        assert!(SYNTHESIS_PROMPT_TEMPLATE.contains("{premise}"));
         assert!(SYNTHESIS_PROMPT_TEMPLATE.contains("{memories}"));
     }
 
@@ -250,13 +275,16 @@ mod tests {
         // model that is not in the hashed template, apart from the question
         // and the memory block.
         let memories = [mem("Berlin is the capital"), mem("Paris is not")];
-        let rendered = synthesis_prompt("where?", &memories, 5);
+        let rendered = synthesis_prompt("where?", Some(Premise::Supported), &memories, 5);
         let expected = SYNTHESIS_PROMPT_TEMPLATE
             .replace("{question}", "where?")
+            .replace("{premise}", "supported")
             .replace("{memories}", &memory_block(&memories, 5));
         assert_eq!(rendered, expected);
         assert!(!rendered.contains("{question}"));
+        assert!(!rendered.contains("{premise}"));
         assert!(!rendered.contains("{memories}"));
+        assert!(rendered.contains("Premise check: supported\n"));
         assert!(rendered.contains("Question: where?"));
         assert!(rendered.contains("1.\n   [matched] Berlin is the capital"));
         assert!(rendered.ends_with("Answer:"));
@@ -292,7 +320,7 @@ mod tests {
                 matched: false,
             },
         );
-        let rendered = synthesis_prompt("q", &[memory], 1);
+        let rendered = synthesis_prompt("q", None, &[memory], 1);
         let exchange =
             "1.\n   [created_at=2022-11-11T00:06] Ana: preceding turn\n   [matched] matched turn\n";
         assert!(rendered.contains(exchange));
@@ -366,7 +394,7 @@ mod tests {
              \x20    assertion.time {time}\n"
         );
         assert_eq!(memory_block(&memories, 2), expected);
-        let prompt = synthesis_prompt("Where is the relay?", &memories, 2);
+        let prompt = synthesis_prompt("Where is the relay?", None, &memories, 2);
         assert!(prompt.ends_with(&format!("Memories:\n{expected}\nAnswer:")));
     }
 
@@ -379,7 +407,7 @@ mod tests {
         ];
         let context = support_judge_context(&memories, 2, false).expect("reader context");
         assert_eq!(context, memory_block(&memories, 2));
-        let prompt = synthesis_prompt("Where does Alice live?", &memories, 2);
+        let prompt = synthesis_prompt("Where does Alice live?", None, &memories, 2);
         assert!(prompt.contains(&format!("Memories:\n{context}\nAnswer:")));
         assert!(!context.contains("Carol"));
     }
@@ -394,9 +422,26 @@ mod tests {
     }
 
     #[test]
+    fn the_premise_check_reaches_the_reader_for_every_state() {
+        let memories = [mem("Ana adopted a dog.")];
+        for (premise, rendered) in [
+            (Some(Premise::Supported), "supported"),
+            (Some(Premise::Contradicted), "contradicted"),
+            (Some(Premise::NoEvidence), "no_evidence"),
+            (None, "not_checked"),
+        ] {
+            let prompt = synthesis_prompt("Who adopted a dog?", premise, &memories, 1);
+            assert!(
+                prompt.contains(&format!("Premise check: {rendered}\n")),
+                "{prompt}"
+            );
+        }
+    }
+
+    #[test]
     fn the_memory_block_is_capped() {
         let memories = [mem("one"), mem("two"), mem("three")];
-        let rendered = synthesis_prompt("q", &memories, 2);
+        let rendered = synthesis_prompt("q", None, &memories, 2);
         assert!(rendered.contains("1.\n   [matched] one"));
         assert!(rendered.contains("2.\n   [matched] two"));
         assert!(!rendered.contains("three"));

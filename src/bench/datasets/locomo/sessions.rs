@@ -2,7 +2,9 @@
 
 use std::collections::BTreeMap;
 
-use brain_db_sdk::wire::types::{Attachment, Audience, CreatedAt, Source, SourceContext};
+use brain_db_sdk::wire::types::{
+    AgentKindWire, Attachment, Audience, CreatedAt, Source, SourceContext, SourceKindWire,
+};
 
 use crate::bench::core::instance::Session;
 use crate::client::turn::TurnRecord;
@@ -139,6 +141,10 @@ fn normalize_turn(
         .into_iter()
         .collect();
     let locale = turn.locale.as_deref().or(session_locale);
+    // Every turn is one person speaking to the session's other participant.
+    let participants = participants
+        .map(|(a, b)| vec![a.to_owned(), b.to_owned()])
+        .unwrap_or_default();
     TurnRecord {
         session_id,
         role: "user".to_owned(),
@@ -155,6 +161,9 @@ fn normalize_turn(
             attachments,
             lang: locale.map(Into::into),
             region: locale.and_then(locale_region).map(Into::into),
+            source_kind: Some(SourceKindWire::ConversationTurn),
+            creator_kind: Some(AgentKindWire::Person),
+            participants,
             ..SourceContext::default()
         }),
     }

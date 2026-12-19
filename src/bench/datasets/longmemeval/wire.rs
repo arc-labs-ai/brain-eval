@@ -40,6 +40,11 @@ pub struct LmeTurn {
 }
 
 impl LmeTurn {
+    /// The speaker's role: `user` or `assistant`.
+    pub fn role(&self) -> &str {
+        &self.role
+    }
+
     pub fn into_parts(self) -> (String, String, Vec<Audience>) {
         let audience = self
             .recipient

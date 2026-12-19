@@ -13,7 +13,7 @@ use crate::bench::core::outcome::{AnswerKind, JudgeResult, QuestionResult, Suppo
 use crate::bench::report::run_report::{FailStage, PlanTrace, QuestionRecord, RetrievedMemory};
 use crate::bench::synthesize::prompt::support_judge_context;
 use crate::bench::synthesize::SynthOutput;
-use crate::client::harness::{BrainEvalHarness, RecallOutcome};
+use crate::client::harness::{BrainEvalHarness, Premise, RecallOutcome};
 use crate::config::Redactor;
 use crate::run::{Event, Failure, SpaceJournal, Unit};
 use brain_db_sdk::wire::types::{
@@ -68,6 +68,7 @@ pub async fn run_question(
                 RecallOutcome {
                     shape: AnswerShapeWire::Empty,
                     memories: Vec::new(),
+                    premise: None,
                     latency_ms: 0,
                 },
                 None,
@@ -126,9 +127,11 @@ pub async fn run_question(
         reader_context_tokens,
         reader_context,
         recall_trace,
+        premise,
     ) = match recall {
         Ok((outcome, trace)) => {
             let answer_kind = outcome.answer_kind();
+            let premise = outcome.premise;
             let retrieved: Vec<RetrievedMemory> = outcome
                 .memories
                 .iter()
@@ -182,6 +185,7 @@ pub async fn run_question(
                 synth.reader_context_tokens,
                 reader_context,
                 trace,
+                premise,
             )
         }
         Err(e) => {
@@ -198,6 +202,7 @@ pub async fn run_question(
                 String::new(),
                 None,
                 0,
+                None,
                 None,
                 None,
             )
@@ -339,6 +344,7 @@ pub async fn run_question(
         fail_stage,
         plan_trace: None,
         recall_trace,
+        premise,
         judge_tokens,
         heuristic_fallback,
         reader_context_tokens,
@@ -361,6 +367,8 @@ pub struct QuestionRun {
     fail_stage: Option<FailStage>,
     plan_trace: Option<PlanTrace>,
     recall_trace: Option<Box<RecallTrace>>,
+    /// The recall's premise check, when it ran.
+    premise: Option<Premise>,
     /// Harness-side LLM tokens grading this question cost — the verdict call
     /// and the support call added.
     ///
@@ -393,6 +401,7 @@ impl QuestionRun {
             fail_stage,
             plan_trace,
             recall_trace,
+            premise,
             judge_tokens: _,
             heuristic_fallback: _,
             reader_context_tokens,
@@ -404,6 +413,7 @@ impl QuestionRun {
             fail_stage,
             plan_trace,
             recall_trace,
+            premise,
             write_settlement: None,
         };
         (record, result)
@@ -710,6 +720,7 @@ mod question_run_tests {
             }],
             fail_stage: Some(FailStage::WrongAnswerSupportUnknown),
             recall_trace: None,
+            premise: Some(Premise::Contradicted),
             plan_trace: Some(PlanTrace {
                 trace_text: "trace evidence".into(),
                 total_latency_ms: 1.5,
@@ -734,6 +745,9 @@ mod question_run_tests {
             record.fail_stage,
             Some(FailStage::WrongAnswerSupportUnknown)
         ));
+        assert_eq!(record.premise, Some(Premise::Contradicted));
+        let json = serde_json::to_value(&record).expect("serialize question record");
+        assert_eq!(json["premise"], "contradicted");
         assert_eq!(record.plan_trace.unwrap().trace_text, "trace evidence");
         assert_eq!(result.question_id, "q1");
         assert_eq!(record.result.question_id, result.question_id);

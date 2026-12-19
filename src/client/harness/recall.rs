@@ -2,7 +2,9 @@
 
 use std::time::Instant;
 
-use brain_db_sdk::wire::types::{permissions, AnswerShapeWire, MemoryResult, RecallTrace};
+use brain_db_sdk::wire::types::{
+    permissions, AnswerShapeWire, MemoryResult, PremiseStateWire, PremiseWire, RecallTrace,
+};
 use brain_db_sdk::RecallBuilder;
 use brain_db_sdk::{BrainError, CallOptions};
 
@@ -38,26 +40,30 @@ impl BrainEvalHarness {
             .build();
         request.act_as = self.act_as(permissions::RECALL);
         let options = CallOptions::default();
-        let (shape, memories, trace) = if trace {
-            let mut frames = self.client.recall_frames(&request, &options).await?.value;
-            let final_frame = frames
-                .last_mut()
-                .ok_or_else(|| BrainError::Protocol("traced RECALL returned no frames".into()))?;
-            let shape = final_frame.shape;
-            let trace = final_frame.trace.take();
-            let memories = frames
-                .into_iter()
-                .flat_map(|frame| frame.memories)
-                .collect();
-            (shape, memories, trace)
-        } else {
-            let answer = self.client.recall(&request, &options).await?.value;
-            (answer.shape, answer.memories, None)
+        let mut frames = self.client.recall_frames(&request, &options).await?.value;
+        // The final frame carries the answer's shape, premise and trace. A
+        // server that sent no frame said nothing about the shape, and
+        // `Passages` is what an undeclared want resolves to.
+        let (shape, premise, trace) = match frames.last_mut() {
+            Some(last) => (
+                last.shape,
+                last.premise.as_ref().map(Premise::from),
+                last.trace.take().filter(|_| trace),
+            ),
+            None if trace => {
+                return Err(BrainError::Protocol("traced RECALL returned no frames".into()).into())
+            }
+            None => (AnswerShapeWire::Passages, None, None),
         };
+        let memories = frames
+            .into_iter()
+            .flat_map(|frame| frame.memories)
+            .collect();
         Ok((
             RecallOutcome {
                 shape,
                 memories,
+                premise,
                 latency_ms: elapsed_ms(start),
             },
             trace,
@@ -102,8 +108,46 @@ pub struct RecallOutcome {
     pub shape: AnswerShapeWire,
     /// The memories the router surfaced.
     pub memories: Vec<MemoryResult>,
+    /// Whether the evidence holds the premise the cue states about the
+    /// entities it names. `None` when the recall did not check.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub premise: Option<Premise>,
     /// Wall-clock time for the RECALL, in milliseconds.
     pub latency_ms: u64,
+}
+
+/// Whether a recall's evidence holds the premise of its cue, judged by the
+/// entities the cue names against the subjects of the facts that matched it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Premise {
+    /// A matching fact has a named entity as its subject.
+    Supported,
+    /// The matching facts hold for other subjects and for none of the named
+    /// entities: the cue attributes them to the wrong one.
+    Contradicted,
+    /// No fact matched the cue.
+    NoEvidence,
+}
+
+impl From<&PremiseWire> for Premise {
+    fn from(premise: &PremiseWire) -> Self {
+        match premise.state {
+            PremiseStateWire::Supported => Self::Supported,
+            PremiseStateWire::Contradicted => Self::Contradicted,
+            PremiseStateWire::NoEvidence => Self::NoEvidence,
+        }
+    }
+}
+
+impl std::fmt::Display for Premise {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            Self::Supported => "supported",
+            Self::Contradicted => "contradicted",
+            Self::NoEvidence => "no_evidence",
+        })
+    }
 }
 
 impl RecallOutcome {
@@ -182,6 +226,7 @@ mod tests {
         let outcome = RecallOutcome {
             shape: Empty,
             memories: Vec::new(),
+            premise: None,
             latency_ms: 0,
         };
         assert!(outcome.is_abstention());

@@ -9,6 +9,7 @@ use brain_db_sdk::wire::types::{
 };
 
 use crate::bench::core::outcome::QuestionResult;
+use crate::client::harness::Premise;
 
 use super::attribution::{FailStage, FailureAttribution};
 use super::graph::MemoryGraph;
@@ -53,6 +54,11 @@ pub struct QuestionRecord {
     /// Structured trace from the measured RECALL response.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub recall_trace: Option<Box<RecallTrace>>,
+    /// Whether the recall's evidence held the question's premise:
+    /// `supported`, `contradicted` or `no_evidence`. Absent when the recall
+    /// did not check or did not run.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub premise: Option<Premise>,
     /// Exact-space settlement snapshot when derivation failures affect this question context.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub write_settlement: Option<brain_db_sdk::wire::types::SpaceStatusResponse>,
@@ -267,6 +273,7 @@ mod tests {
             }],
             fail_stage: None,
             recall_trace: None,
+            premise: None,
             write_settlement: None,
             plan_trace: Some(PlanTrace {
                 trace_text: "route: semantic+lexical+graph\nfusion: rrf k=60".to_owned(),

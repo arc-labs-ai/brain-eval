@@ -369,6 +369,15 @@ mod tests {
 
         let context = dated.source_context.as_ref().expect("dated source context");
         assert_eq!(context.creator.as_deref(), Some("Nate"));
+        assert_eq!(
+            context.source_kind,
+            Some(brain_db_sdk::wire::types::SourceKindWire::ConversationTurn)
+        );
+        assert_eq!(
+            context.creator_kind,
+            Some(brain_db_sdk::wire::types::AgentKindWire::Person)
+        );
+        assert_eq!(context.participants, ["Joanna", "Nate"]);
         let [primary] = context.audience.as_slice() else {
             panic!("expected one primary audience member");
         };

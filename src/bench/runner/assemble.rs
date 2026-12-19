@@ -176,6 +176,7 @@ mod report_write_tests {
                     retrieved: Vec::new(),
                     fail_stage: None,
                     recall_trace: None,
+                    premise: None,
                     write_settlement: None,
                     plan_trace: Some(PlanTrace {
                         trace_text: "fixture query trace".to_owned(),
