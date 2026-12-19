@@ -9,7 +9,7 @@ pub use event::{Event, Failure, Phase, SpaceKey, Unit, UnitState};
 pub use folder::{BuildIdentity, RunFolder, RunId, RunIdentity, RunSpec};
 pub use journal::{replay, JournalReader, JournalRecord};
 pub use state::{RunState, Snapshot};
-pub use writer::{Journal, RunWriter, SpaceJournal};
+pub use writer::{Journal, RunWriter, SpaceJournal, NATIVE_SELECTOR};
 
 pub use folder::now_ms;
 

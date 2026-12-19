@@ -225,7 +225,7 @@ async fn execute(
             .verify_namespace(&service)
             .await
             .map_err(|error| error.to_string())?;
-        if plan.read_only_spaces().is_none() {
+        if !plan.reads_existing_corpus() {
             product.ensure_provider().await?;
         }
     }
@@ -255,7 +255,7 @@ fn verify_report(
     report: &BenchmarkReport,
 ) -> Result<(), String> {
     print_summary(report);
-    let mode = if plan.read_only_spaces().is_some() {
+    let mode = if plan.reads_existing_corpus() {
         ExecutionMode::ExternalReplay
     } else {
         ExecutionMode::Ingest

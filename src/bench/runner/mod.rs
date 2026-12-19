@@ -31,6 +31,7 @@ mod selection;
 
 use manifest_publication::ManifestPublisher;
 mod read;
+mod read_target;
 mod scheduler;
 pub use scheduler::{PoolConfig, PoolLimits};
 
@@ -706,7 +707,10 @@ impl EvalRunner {
             ));
         }
         let ingest_wait = self.config.ingest_wait;
-        if ingest_wait != IngestWaitMode::Ack && self.config.read_only_spaces.is_none() {
+        if ingest_wait != IngestWaitMode::Ack
+            && self.config.read_only_spaces.is_none()
+            && self.config.read_target.is_none()
+        {
             return Err(EvalError::Harness(HarnessError::UnsupportedIngestWait));
         }
         if self.config.repetitions <= 1 {
@@ -939,11 +943,56 @@ impl EvalRunner {
         // Read-only mode: reconnect to the spaces a prior `--persist-spaces`
         // run recorded and SKIP ingest entirely, so the read path can be
         // re-measured against the already-populated store with no write cost.
+        // Read-target mode: read the operator-named spaces with no manifest
+        // and no corpus check, skipping ingest and settlement.
+        let named = match (&self.config.read_target, &self.access) {
+            (None, _) => None,
+            (Some(_), RunAccess::Direct) => {
+                return Err(EvalError::Pipeline(
+                    "a read target requires a delegated service connection".into(),
+                ))
+            }
+            (Some(target), RunAccess::Delegated { service, .. }) => {
+                let conversations = groups.keys().collect::<Vec<_>>();
+                let selectors = read_target::resolve(
+                    target,
+                    &self.config.namespace,
+                    benchmark.id(),
+                    &conversations,
+                    service,
+                    self.journal.as_ref(),
+                )
+                .await?;
+                let mut manifest =
+                    SpaceManifest::new_delegated(self.config.endpoint.to_string(), corpus.clone())
+                        .map_err(|error| EvalError::Pipeline(error.to_string()))?;
+                let mut spaces = Vec::with_capacity(selectors.len());
+                for (conversation, selector) in selectors {
+                    spaces.push(format!("{conversation}={selector}"));
+                    manifest
+                        .record_delegated(&conversation, selector)
+                        .map_err(|error| EvalError::Pipeline(error.to_string()))?;
+                }
+                let caveat = format!(
+                    "read-only run against operator-named read target {target} in namespace {}: \
+                     {}; no ingest, no settlement and no corpus check",
+                    self.config.namespace,
+                    spaces.join(", ")
+                );
+                println!("eval: {caveat}");
+                meta = meta.with_corpus_caveats(vec![caveat]).map_err(|error| {
+                    EvalError::Pipeline(format!("raw report assembly refused: {error}"))
+                })?;
+                Some(manifest)
+            }
+        };
         let (read_only, persist_corpus) = match (
+            named,
             &self.config.read_only_spaces,
             &self.config.persist_spaces,
         ) {
-            (Some(path), persist_path) => {
+            (Some(manifest), _, _) => (Some(manifest), None),
+            (None, Some(path), persist_path) => {
                 let persist_corpus = persist_path.as_ref().map(|_| corpus.clone());
                 let m = if delegated {
                     load_delegated_manifest(path.clone(), corpus).await?
@@ -988,8 +1037,8 @@ impl EvalRunner {
                 })?;
                 (Some(m), persist_corpus)
             }
-            (None, Some(_)) => (None, Some(corpus)),
-            (None, None) => (None, None),
+            (None, None, Some(_)) => (None, Some(corpus)),
+            (None, None, None) => (None, None),
         };
         // Persist mode: record each conversation's space id so a later
         // read-only run can reuse it. Only meaningful on an ingesting run.
@@ -1303,7 +1352,7 @@ impl EvalRunner {
             if let (Some(journal), Ok(ConversationAccess::Delegated { selector, .. })) =
                 (&journal, &access)
             {
-                let name = "native-selector.json".to_owned();
+                let name = crate::run::NATIVE_SELECTOR.to_owned();
                 if let Some(previous) = journal.find::<String>(name.clone()).await? {
                     if previous != *selector {
                         return Err(EvalError::Pipeline(format!(

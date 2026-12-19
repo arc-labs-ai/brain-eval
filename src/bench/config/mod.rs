@@ -7,6 +7,7 @@ mod estimate;
 mod limits;
 mod modes;
 mod provenance;
+mod read_target;
 
 pub use estimate::{
     estimate_ingest_minutes, MEASURED_INGEST_THROUGHPUT_MEMORIES_PER_MINUTE,
@@ -22,6 +23,7 @@ pub use modes::{
     ReporterKind,
 };
 pub use provenance::{pipeline_code_provenance, PipelineCodeProvenance};
+pub use read_target::{ReadTarget, ReadTargetError};
 
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
@@ -81,6 +83,10 @@ pub struct RunConfig {
     /// store — read-path iteration with no write cost.
     /// `BRAIN_EVAL_READ_ONLY_SPACES`.
     pub read_only_spaces: Option<PathBuf>,
+    /// When set, SKIP ingest and settlement and read the operator-named
+    /// corpus in [`Self::namespace`]. No manifest and no corpus check stand
+    /// behind it. `read` in the run config.
+    pub read_target: Option<ReadTarget>,
     /// Tenant namespace minted data-plane keys bind to. `BRAIN_EVAL_NAMESPACE`,
     /// default `eval`.
     pub namespace: String,
@@ -188,6 +194,7 @@ enum DelegatedManifest {
     Fresh,
     Persist(PathBuf),
     Replay(PathBuf),
+    Read(ReadTarget),
 }
 
 /// Validated manifest and repetition policy for a delegated run.
@@ -236,6 +243,27 @@ impl DelegatedRunSettings {
             stability_tolerance,
         })
     }
+
+    /// Read an operator-named corpus instead of ingesting.
+    ///
+    /// # Errors
+    /// Refuses a manifest setting alongside it and more than one repetition.
+    pub fn with_read_target(
+        mut self,
+        target: Option<ReadTarget>,
+    ) -> Result<Self, DelegatedRunSettingsError> {
+        let Some(target) = target else {
+            return Ok(self);
+        };
+        if !matches!(self.manifest, DelegatedManifest::Fresh) {
+            return Err(DelegatedRunSettingsError::ReadTargetConflict);
+        }
+        if self.repetitions != 1 {
+            return Err(DelegatedRunSettingsError::ReadTargetRepetitions);
+        }
+        self.manifest = DelegatedManifest::Read(target);
+        Ok(self)
+    }
 }
 
 /// Invalid retrieval or concurrency settings for a delegated run.
@@ -263,6 +291,7 @@ impl DelegatedRunConfig {
             DelegatedManifest::Fresh => {}
             DelegatedManifest::Persist(path) => config.persist_spaces = Some(path),
             DelegatedManifest::Replay(path) => config.read_only_spaces = Some(path),
+            DelegatedManifest::Read(target) => config.read_target = Some(target),
         }
         config.repetitions = settings.repetitions;
         config.repeat_scope = settings.repeat_scope;
@@ -355,6 +384,12 @@ pub enum DelegatedRunSettingsError {
     /// Persistence and replay require separate runs.
     #[error("persist_spaces conflicts with read_only_spaces")]
     ManifestConflict,
+    /// An operator-named corpus replaces every manifest setting.
+    #[error("read conflicts with persist_spaces and read_only_spaces")]
+    ReadTargetConflict,
+    /// An operator-named corpus is read once.
+    #[error("read requires repetitions = 1")]
+    ReadTargetRepetitions,
     /// Each Full-scope repetition ingests a fresh corpus.
     #[error("{field} conflicts with repeat_scope = full when repetitions exceeds 1")]
     FullScopeManifest {
@@ -440,6 +475,7 @@ impl RunConfig {
             question_types: None,
             persist_spaces: None,
             read_only_spaces: None,
+            read_target: None,
             namespace,
             admin_secret: None,
             admin_port: DEFAULT_ADMIN_PORT,
@@ -680,6 +716,7 @@ impl RunConfig {
             question_types,
             persist_spaces,
             read_only_spaces,
+            read_target: None,
             namespace,
             admin_secret,
             admin_port,

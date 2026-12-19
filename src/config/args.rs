@@ -30,6 +30,8 @@ Dataset and output:
   --output-dir DIR        Report directory (default eval-reports)
   --persist-spaces FILE   Manifest output path
   --read-only-spaces FILE Manifest replay path, mutually exclusive with --persist-spaces
+  --read TARGET           Read already-ingested data, skipping ingest: space=SPACE (with
+                          --only-conversation), namespace=NS, or namespace=NS;space=SPACE
   --only-conversation ID
   --question-ids ID[,ID]
   --question-type TYPE[,TYPE]
@@ -92,6 +94,7 @@ const VALUE_OPTIONS: &[&str] = &[
     "output-dir",
     "persist-spaces",
     "read-only-spaces",
+    "read",
     "only-conversation",
     "question-ids",
     "question-type",

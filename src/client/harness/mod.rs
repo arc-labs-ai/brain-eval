@@ -220,6 +220,22 @@ impl BrainEvalHarness {
         self.identity.act_as(grant)
     }
 
+    /// Whether Brain has created this harness's space.
+    pub async fn space_exists(&self) -> Result<bool, BrainError> {
+        let request = SpaceStatusRequest {
+            act_as: self.act_as(permissions::RECALL),
+        };
+        match self
+            .client
+            .space_status(&request, &CallOptions::default())
+            .await
+        {
+            Ok(_) => Ok(true),
+            Err(error) if error.is_space_not_found() => Ok(false),
+            Err(error) => Err(error),
+        }
+    }
+
     /// Wait until Brain can search accepted writes through the target LSN.
     /// With no target, use the space's accepted watermark from the first snapshot.
     pub async fn wait_settled(

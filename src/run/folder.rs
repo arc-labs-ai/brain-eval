@@ -187,6 +187,10 @@ impl RunIdentity {
     pub fn suite(&self) -> &str {
         &self.suite
     }
+    /// Namespace the run's spaces live in.
+    pub fn namespace(&self) -> &str {
+        &self.tenant.namespace
+    }
     /// SHA-256 of the effective profile.
     pub fn profile_hash(&self) -> &str {
         &self.profile_sha256

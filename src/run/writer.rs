@@ -118,6 +118,54 @@ impl Journal {
         File::open(&self.folder)?.sync_all()
     }
 
+    /// Delegated selectors other runs of this suite recorded for a
+    /// conversation's first pass in `namespace`, one per run that has one.
+    pub async fn recorded_selectors(
+        &self,
+        namespace: &str,
+        conversation: &str,
+    ) -> io::Result<Vec<(RunId, String)>> {
+        let suite_dir = self
+            .folder
+            .parent()
+            .ok_or_else(|| io::Error::other("run folder has no suite directory"))?;
+        let root = suite_dir
+            .parent()
+            .ok_or_else(|| io::Error::other("run folder has no runs directory"))?
+            .to_path_buf();
+        let suite = suite_dir
+            .file_name()
+            .and_then(|name| name.to_str())
+            .ok_or_else(|| io::Error::other("run folder has no suite name"))?
+            .to_owned();
+        let key = SpaceKey::new(NonZeroUsize::MIN, self.label(conversation));
+        let namespace = namespace.to_owned();
+        let own = self.id;
+        tokio::task::spawn_blocking(move || {
+            let mut found = Vec::new();
+            RunFolder::visit(&root, Some(&suite), |folder| {
+                let id = folder.identity().id();
+                if id == own || folder.identity().namespace() != namespace {
+                    return Ok(());
+                }
+                let path = evidence_path(folder.path(), &key, NATIVE_SELECTOR);
+                match File::open(path) {
+                    Ok(file) => {
+                        let selector: String = serde_json::from_reader(BufReader::new(file))
+                            .map_err(io::Error::other)?;
+                        found.push((id, selector));
+                        Ok(())
+                    }
+                    Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
+                    Err(error) => Err(error),
+                }
+            })?;
+            Ok(found)
+        })
+        .await
+        .map_err(io::Error::other)?
+    }
+
     fn label(&self, raw: &str) -> String {
         let value = self.redactor.text(raw);
         if value.len() > LABEL_BYTES {
@@ -144,6 +192,14 @@ fn write_evidence(
         File::open(grandparent)?.sync_all()?;
     }
     Ok(())
+}
+
+/// Evidence file naming the delegated selector a conversation's space used.
+pub const NATIVE_SELECTOR: &str = "native-selector.json";
+
+fn evidence_path(folder: &Path, key: &SpaceKey, name: &str) -> PathBuf {
+    let key = ContentDigest::from_bytes(key.to_string().as_bytes()).into_hex();
+    folder.join("checkpoints").join(key).join(name)
 }
 
 fn item_component(value: &str) -> String {
@@ -183,8 +239,7 @@ impl SpaceJournal {
     }
 
     fn evidence_path(&self, name: String) -> PathBuf {
-        let key = ContentDigest::from_bytes(self.key.to_string().as_bytes()).into_hex();
-        self.journal.folder.join("checkpoints").join(key).join(name)
+        evidence_path(&self.journal.folder, &self.key, &name)
     }
 
     /// Save evidence before the journal advertises a completed unit.

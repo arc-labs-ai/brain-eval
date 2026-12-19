@@ -15,7 +15,7 @@ use std::time::Duration;
 use super::profile::PromptPins;
 use crate::bench::config::{
     DelegatedRunConfig, DelegatedRunSettings, DelegatedRunSettingsError, IngestWaitMode,
-    RepeatScope,
+    ReadTarget, RepeatScope,
 };
 use crate::bench::core::{benchmark::Benchmark, instance::QuestionType};
 use crate::bench::datasets::ContentDigest;
@@ -77,6 +77,7 @@ toml_fields!(
     output_dir,
     persist_spaces,
     read_only_spaces,
+    read,
     full_trace,
     only_conversation,
     question_ids,
@@ -603,6 +604,10 @@ fn settings_error(error: DelegatedRunSettingsError) -> String {
 
     match error {
         Error::ManifestConflict => invalid("persist_spaces", "conflicts with read_only_spaces"),
+        Error::ReadTargetConflict => {
+            invalid("read", "conflicts with persist_spaces and read_only_spaces")
+        }
+        Error::ReadTargetRepetitions => invalid("read", "requires repetitions = 1"),
         Error::FullScopeManifest { field } => invalid(
             field,
             "cannot be used with more than one full-scope repetition",
@@ -749,7 +754,7 @@ impl ResolvedConfig {
     pub async fn execution_policies(&self) -> (IngestPolicy, PoolLimits) {
         let brain = if !self.offline
             && (self.pools.needs_brain_defaults()
-                || (self.read_only_spaces().is_none() && self.ingest.window.is_none()))
+                || (!self.reads_existing_corpus() && self.ingest.window.is_none()))
         {
             self.ingest.advertised_window().await
         } else {
@@ -811,6 +816,14 @@ impl ResolvedConfig {
             .as_run_config()
             .read_only_spaces
             .as_deref()
+    }
+    /// The operator-named corpus a read-only run reads, if requested.
+    pub fn read_target(&self) -> Option<&ReadTarget> {
+        self.runner_config.as_run_config().read_target.as_ref()
+    }
+    /// Whether the run reads an existing corpus instead of ingesting one.
+    pub fn reads_existing_corpus(&self) -> bool {
+        self.read_only_spaces().is_some() || self.read_target().is_some()
     }
     /// Whether the question pass skips scoring.
     pub fn retrieval_only(&self) -> bool {
@@ -929,6 +942,7 @@ impl ResolvedConfig {
             "output_dir": self.output_dir(),
             "persist_spaces": config.persist_spaces.as_deref(),
             "read_only_spaces": self.read_only_spaces(),
+            "read": self.read_target(),
             "full_trace": config.full_trace(),
             "only_conversation": config.only_conversation,
             "question_ids": config.question_ids(),
@@ -1311,6 +1325,20 @@ fn resolve_with_project(
         })
         .transpose()?
         .unwrap_or_default();
+    let read_target = inputs
+        .text("read")?
+        .map(|text| ReadTarget::parse(&text).map_err(|error| invalid("read", &error.to_string())))
+        .transpose()?;
+    if read_target
+        .as_ref()
+        .and_then(ReadTarget::namespace)
+        .is_some_and(|read| read != namespace)
+    {
+        return Err(invalid(
+            "read",
+            "names a namespace other than the run namespace",
+        ));
+    }
     let settings = DelegatedRunSettings::new(
         manifest("persist_spaces")?,
         manifest("read_only_spaces")?,
@@ -1318,6 +1346,7 @@ fn resolve_with_project(
         repeat_scope,
         inputs.field("stability_tolerance")?.unwrap_or(0.0),
     )
+    .and_then(|settings| settings.with_read_target(read_target))
     .map_err(settings_error)?;
     let retrieval_only = inputs.field("retrieval_only")?.unwrap_or(false);
     let verify_memory_list = inputs.field("verify_memory_list")?.unwrap_or(false);
@@ -1341,6 +1370,7 @@ fn resolve_with_project(
         && !retrieval_only
         && !verify_memory_list
         && run_config.read_only_spaces.is_none()
+        && run_config.read_target.is_none()
     {
         return Err(invalid(
             "stage_subscribe",
@@ -1350,11 +1380,24 @@ fn resolve_with_project(
     if verify_memory_list
         && (run_config.persist_spaces.is_none()
             || run_config.read_only_spaces.is_some()
+            || run_config.read_target.is_some()
             || repetitions != 1)
     {
         return Err(invalid(
             "verify_memory_list",
             "requires one fresh ingest with persist_spaces",
+        ));
+    }
+
+    if run_config
+        .read_target
+        .as_ref()
+        .is_some_and(|target| target.space().is_some())
+        && run_config.only_conversation.is_none()
+    {
+        return Err(invalid(
+            "read",
+            "space requires exactly one conversation selected with only_conversation",
         ));
     }
 
@@ -1758,6 +1801,81 @@ stability_tolerance = 0.25
             assert_eq!(config.persist_spaces.as_deref(), None);
             assert!(!config.full_trace());
             assert_eq!(plan.safe_projection()["read_only_spaces"], path);
+        }
+    }
+
+    #[test]
+    fn read_target_skips_ingest_and_refuses_other_corpus_options() {
+        for (args, toml, namespace, space) in [
+            (
+                &["--dry-run", "--read=space=eval-locomo-conv-42-run"][..],
+                "only_conversation = 'conv-42'",
+                None,
+                Some("eval-locomo-conv-42-run"),
+            ),
+            (
+                &["--dry-run"][..],
+                "read = 'namespace=eval;space=01a28b99-6d4e-73b1-8f6c-9223c7753503'\nonly_conversation = 'conv-42'",
+                Some("eval"),
+                Some("01a28b99-6d4e-73b1-8f6c-9223c7753503"),
+            ),
+            (&["--dry-run", "--read=namespace=eval"][..], "", Some("eval"), None),
+        ] {
+            let plan = resolve_case(args, toml, &[]).unwrap();
+            let target = plan.read_target().unwrap();
+            assert_eq!((target.namespace(), target.space()), (namespace, space));
+            assert!(plan.reads_existing_corpus());
+            assert_eq!(plan.read_only_spaces(), None);
+            assert_eq!(plan.runner_config().as_run_config().persist_spaces, None);
+            assert_eq!(plan.safe_projection()["read"], target.to_string());
+        }
+        for (args, toml, message) in [
+            (
+                &[
+                    "--read=space=s",
+                    "--only-conversation=c",
+                    "--read-only-spaces=m.json",
+                ][..],
+                "",
+                "read conflicts with persist_spaces and read_only_spaces",
+            ),
+            (
+                &["--read=namespace=eval", "--persist-spaces=m.json"][..],
+                "",
+                "read conflicts with persist_spaces and read_only_spaces",
+            ),
+            (
+                &["--read=namespace=eval", "--repetitions=2"][..],
+                "",
+                "read requires repetitions = 1",
+            ),
+            (
+                &["--read=space=s"][..],
+                "",
+                "read space requires exactly one conversation selected with only_conversation",
+            ),
+            (
+                &["--read=namespace=other"][..],
+                "",
+                "read names a namespace other than the run namespace",
+            ),
+            (
+                &["--read=space=s;space=t"][..],
+                "",
+                "read names space more than once",
+            ),
+            (
+                &["--read=shard=1"][..],
+                "",
+                "read accepts only namespace=<ns> and space=<space> parts",
+            ),
+        ] {
+            let args = ["--dry-run"]
+                .into_iter()
+                .chain(args.iter().copied())
+                .collect::<Vec<_>>();
+            let error = resolve_case(&args, toml, &[]).err().unwrap();
+            assert_eq!(error, message);
         }
     }
 
