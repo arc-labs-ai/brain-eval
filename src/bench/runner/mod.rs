@@ -1671,8 +1671,11 @@ impl EvalRunner {
             let already_settled = journal
                 .as_ref()
                 .is_some_and(|journal| journal.previous(Unit::Settle) == Some(UnitState::Done));
-            let status_only_diagnostic =
-                self.config.retrieval_only && !is_read_only && !cw.stage_events_subscribed();
+            // A read target reads whatever the named space holds: failed
+            // writes there are a data-quality note on each question record,
+            // not a barrier.
+            let status_only_diagnostic = self.config.read_target.is_some()
+                || (self.config.retrieval_only && !is_read_only && !cw.stage_events_subscribed());
             let write_settlement = if !cw.ingest_failed() && !already_settled {
                 let target = cw
                     .memory_lifecycles()
@@ -1742,6 +1745,13 @@ impl EvalRunner {
             };
 
             drop(pre.settlement);
+            if let (Some(_), Some(status)) = (&self.config.read_target, &write_settlement) {
+                println!(
+                    "eval: read target data-quality note — conversation {conv_key} space has \
+                     {} failed writes; reading it as is",
+                    status.failed_writes
+                );
+            }
             if delegated && !status_only_diagnostic && write_settlement.is_some() {
                 return Err(EvalError::Pipeline(format!(
                     "conversation {conv_key} has failed writes at the settlement barrier",
