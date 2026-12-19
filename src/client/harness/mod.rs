@@ -32,7 +32,7 @@ mod stages;
 
 pub use connect::CheckedService;
 pub use ingest::{IngestOutcome, IngestPolicy, WriteObservation, WriteObserver};
-pub use recall::{answer_kind, AnswerKind, RecallOutcome};
+pub use recall::{answer_kind, AnswerKind, Premise, RecallOutcome};
 pub use stages::{
     MemoryStageCompletion, MemoryWriteLifecycle, MemoryWriteStage, ObservedLifecycleEvent,
     ENV_STAGE_SUBSCRIBE,
@@ -252,54 +252,23 @@ impl BrainEvalHarness {
             .map(|_| ())
     }
 
-    /// Return the space snapshot once the requested writes are searchable or
-    /// all queued and running work has drained after a terminal failure.
+    /// Return the space snapshot once every write through the target is
+    /// settled. A write whose derivation failed terminally is settled with its
+    /// failure, so the snapshot's `failed_writes`, `first_failure` and
+    /// `latest_failure` report it; whether a failure stops the run is the
+    /// caller's decision.
     pub async fn wait_for_question_context(
         &self,
         target: Option<u64>,
         timeout: Duration,
     ) -> Result<SpaceStatusResponse, WaitSettledError> {
-        let deadline = tokio::time::Instant::now() + timeout;
         let request = SpaceStatusRequest {
             act_as: self.act_as(permissions::RECALL),
         };
-        let options = CallOptions::default();
-        let target = match self
-            .client
-            .wait_settled(&request, &options, timeout, target)
+        self.client
+            .wait_settled(&request, &CallOptions::default(), timeout, target)
             .await
-        {
-            Ok(answer) => return Ok(answer.value),
-            Err(WaitSettledError::Failed(_)) => target.unwrap_or_default(),
-            Err(error) => return Err(error),
-        };
-
-        loop {
-            let status =
-                tokio::time::timeout_at(deadline, self.client.space_status(&request, &options))
-                    .await
-                    .map_err(|_| WaitSettledError::Timeout(timeout))??
-                    .value;
-            let drained = [
-                status.extraction_pending,
-                status.entity_resolution_pending,
-                status.statement_indexing_pending,
-                status.lexical_publication_pending,
-                status.statement_vectors_queued,
-                status.statement_vectors_in_flight,
-                status.auto_edges_pending,
-                status.temporal_edges_pending,
-            ]
-            .into_iter()
-            .all(|pending| pending == 0);
-            if status.accepted_write_lsn >= target && drained {
-                return Ok(status);
-            }
-            tokio::time::sleep_until(
-                deadline.min(tokio::time::Instant::now() + Duration::from_millis(250)),
-            )
-            .await;
-        }
+            .map(|answer| answer.value)
     }
 
     /// Borrow the underlying SDK client (escape hatch for tests touching

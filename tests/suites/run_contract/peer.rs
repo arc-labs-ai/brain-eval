@@ -695,7 +695,9 @@ fn serve(
                     Scenario::SettlementDeadline => true,
                     _ => false,
                 };
-                let settled = !pending && failure.is_none();
+                // A terminal failure settles its write: only pending work
+                // holds the watermark.
+                let settled = !pending;
                 let accepted = if matches!(scenario, Scenario::SlidingWindow { .. }) {
                     4
                 } else {
@@ -705,6 +707,7 @@ fn serve(
                     accepted_write_lsn: accepted,
                     settled_through_lsn: if settled { accepted } else { 0 },
                     settled,
+                    embedding_pending: 0,
                     extraction_pending: 0,
                     entity_resolution_pending: 0,
                     statement_indexing_pending: 0,
@@ -726,6 +729,8 @@ fn serve(
                         pending: 0,
                         failed: 0,
                     },
+                    processing_lag: u64::from(pending),
+                    processing_lag_budget: 1024,
                 };
                 settled_through_lsn = Some(response.settled_through_lsn);
                 (Opcode::SpaceStatusResp, FLAG_EOS, to_cbor_bytes(&response))
@@ -877,6 +882,7 @@ fn serve(
                     LifecycleState::Completed {
                         obligation,
                         count: 1,
+                        extracted: None,
                     },
                     terminal,
                 ]

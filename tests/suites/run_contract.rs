@@ -2148,6 +2148,8 @@ async fn runner_waits_for_space_settlement_before_first_question() {
             .iter()
             .position(|event| event.opcode() == Opcode::RecallReq)
             .expect("question after terminal failure");
+        // A terminal failure settles its write: the wait ends at the first
+        // snapshot with no pending work, which reports the failure.
         assert!(
             events[..first_question]
                 .iter()
@@ -2156,7 +2158,7 @@ async fn runner_waits_for_space_settlement_before_first_question() {
                 >= if matches!(scenario, Scenario::FailedPendingAck) {
                     3
                 } else {
-                    2
+                    1
                 }
         );
         let sidecar = report_files(&sandbox, "reports")
