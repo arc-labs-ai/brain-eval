@@ -300,3 +300,6 @@ impl ProviderSet {
         self.get(model.dialect().provider()).or(self.proxy.as_ref())
     }
 }
+
+#[cfg(test)]
+mod tests;

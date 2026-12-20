@@ -72,3 +72,6 @@ impl fmt::Display for HttpUrl {
         f.write_str(self.0.as_str())
     }
 }
+
+#[cfg(test)]
+mod tests;

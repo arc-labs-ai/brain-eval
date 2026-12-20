@@ -276,3 +276,6 @@ impl Selection {
         self.answerable
     }
 }
+
+#[cfg(test)]
+mod tests;

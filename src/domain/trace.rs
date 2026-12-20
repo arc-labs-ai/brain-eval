@@ -121,3 +121,6 @@ impl fmt::Display for TraceSet {
         Ok(())
     }
 }
+
+#[cfg(test)]
+mod tests;

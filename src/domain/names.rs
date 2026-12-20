@@ -154,3 +154,6 @@ impl FromStr for ManifestPath {
         Ok(Self(PathBuf::from(path)))
     }
 }
+
+#[cfg(test)]
+mod tests;

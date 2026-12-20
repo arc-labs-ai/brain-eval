@@ -193,3 +193,6 @@ impl Repetition {
         self.tolerance
     }
 }
+
+#[cfg(test)]
+mod tests;

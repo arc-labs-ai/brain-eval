@@ -369,3 +369,6 @@ fn read_only(selection: &Selection) -> Result<(), TargetError> {
         Answerability::FromIngested => Err(TargetError::AnswerableWithoutIngest),
     }
 }
+
+#[cfg(test)]
+mod tests;

@@ -232,3 +232,6 @@ impl ScoringMode {
         }
     }
 }
+
+#[cfg(test)]
+mod tests;

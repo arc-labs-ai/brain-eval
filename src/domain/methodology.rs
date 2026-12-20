@@ -122,3 +122,6 @@ impl Methodology {
             .collect()
     }
 }
+
+#[cfg(test)]
+mod tests;
