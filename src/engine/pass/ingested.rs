@@ -9,11 +9,9 @@
 
 use tracing::warn;
 
-use super::{ConversationPlan, CorpusLedger, PassWork, PlannedSpace};
+use super::{ConversationPlan, PassWork, PlannedSpace};
 use crate::bench::core::benchmark::EvalError;
 use crate::bench::report::run_report::QuestionRecord;
-use crate::bench::space_manifest::ConversationIngest;
-use crate::client::drain::{merge_declared_stages, DeclaredStageLedger};
 use crate::client::harness::HarnessError;
 use crate::engine::access::{ConversationAccess, RunAccess};
 use crate::engine::ingest::{failed_question_result, failed_record, ingest_sessions, ConvWrite};
@@ -50,7 +48,54 @@ pub struct Ingested<'run> {
     settlement: tokio::sync::OwnedSemaphorePermit,
 }
 
+impl<'run> IngestOutcome<'run> {
+    /// The conversation key, its question indexes, its space when it has
+    /// one, what it wrote, why it failed, the server version it saw, the
+    /// rows of questions it can no longer answer and its settlement permit.
+    #[allow(clippy::type_complexity)]
+    pub fn into_parts(
+        self,
+    ) -> (
+        String,
+        Vec<usize>,
+        Option<ConversationAccess<'run>>,
+        ConvWrite,
+        Option<String>,
+        Option<String>,
+        Vec<QuestionRecord>,
+        Option<tokio::sync::OwnedSemaphorePermit>,
+    ) {
+        (
+            self.conv_key,
+            self.idxs,
+            self.access,
+            self.cw,
+            self.failure,
+            self.server_version,
+            self.failed_records,
+            self.settlement,
+        )
+    }
+}
+
 impl<'run> Ingested<'run> {
+    /// A written conversation that goes on to settlement.
+    pub const fn new(
+        conv_key: String,
+        idxs: Vec<usize>,
+        access: ConversationAccess<'run>,
+        cw: ConvWrite,
+        settlement: tokio::sync::OwnedSemaphorePermit,
+    ) -> Self {
+        Self {
+            conv_key,
+            idxs,
+            access,
+            cw,
+            settlement,
+        }
+    }
+
     /// The conversation key, its question indexes, its space, what it wrote
     /// and its settlement permit.
     pub fn into_parts(
@@ -326,106 +371,4 @@ async fn journal_writes(
         })
         .await?;
     Ok(writes)
-}
-
-/// What the pass's ingests wrote, over every conversation: the write-side
-/// evidence of the run report and the rows of questions whose conversation
-/// failed before it could be read.
-pub struct WriteLedger {
-    /// What the writes declared outstanding at ENCODE and how much of it the
-    /// completion stream reported.
-    pub declared_stages: Option<DeclaredStageLedger>,
-    /// Whether any conversation wrote; a read-only pass has no write-side
-    /// health to scrape.
-    pub ingested_any: bool,
-    /// Conversations whose ingest failed.
-    pub failed_conversations: usize,
-    /// The first ingest failure's cause.
-    pub failure_cause: Option<String>,
-    /// Whether every writing conversation observed its lifecycle stream.
-    pub lifecycle_observed: Option<bool>,
-    /// The server version the first connection reported.
-    pub server_version: Option<String>,
-    /// Rows of questions whose conversation failed before reading.
-    pub failed_records: Vec<QuestionRecord>,
-}
-
-impl WriteLedger {
-    /// An empty ledger.
-    pub fn new() -> Self {
-        Self {
-            declared_stages: Some(DeclaredStageLedger::default()),
-            ingested_any: false,
-            failed_conversations: 0,
-            failure_cause: None,
-            lifecycle_observed: None,
-            server_version: None,
-            failed_records: Vec::new(),
-        }
-    }
-
-    /// Account for one conversation's ingest; the conversation goes on to
-    /// settlement unless it failed.
-    ///
-    /// # Errors
-    /// The ingest's own error, and a corpus record that refuses the space.
-    pub fn admit<'run>(
-        &mut self,
-        outcome: Result<IngestOutcome<'run>, EvalError>,
-        corpus: &mut CorpusLedger,
-        read_only: bool,
-    ) -> Result<Option<Ingested<'run>>, EvalError> {
-        let mut o = outcome?;
-        if !read_only && o.cw.attempted() > 0 {
-            self.lifecycle_observed =
-                Some(self.lifecycle_observed.unwrap_or(true) && o.cw.stage_events_subscribed());
-        }
-        if self.server_version.is_none() {
-            self.server_version = o.server_version.take();
-        }
-        // A space id is recorded BEFORE the first write, so on its own it
-        // says only "a space was minted for this key": a conversation whose
-        // writes all failed leaves exactly the same manifest entry as one
-        // that stored every turn. Record what the ingest achieved next to
-        // it, so a later read-only run can tell the two apart.
-        if !read_only {
-            corpus.record_written(
-                &o.conv_key,
-                o.access.as_ref(),
-                ConversationIngest {
-                    attempted: o.cw.attempted(),
-                    stored: o.cw.stored(),
-                    failed: o.cw.ingest_failed() || o.failure.is_some(),
-                },
-            )?;
-        }
-        self.declared_stages =
-            merge_declared_stages(self.declared_stages.take(), o.cw.take_declared_stages());
-        match (o.access, o.failure) {
-            (Some(access), None) => {
-                if !read_only {
-                    self.ingested_any = true;
-                }
-                Ok(Some(Ingested {
-                    conv_key: o.conv_key,
-                    idxs: o.idxs,
-                    access,
-                    cw: o.cw,
-                    settlement: o
-                        .settlement
-                        .expect("accepted ingest owns its settlement permit"),
-                }))
-            }
-            (_, failure) => {
-                if !read_only {
-                    self.failed_conversations += 1;
-                    if self.failure_cause.is_none() {
-                        self.failure_cause = failure;
-                    }
-                }
-                self.failed_records.extend(o.failed_records);
-                Ok(None)
-            }
-        }
-    }
 }

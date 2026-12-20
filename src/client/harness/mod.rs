@@ -239,7 +239,7 @@ impl BrainEvalHarness {
 
     /// How many current memories the space holds, of every kind.
     pub async fn current_memories(&self) -> Result<u64, BrainError> {
-        const PAGE: u32 = 500;
+        const PAGE: u32 = 100;
         let mut cursor = Vec::new();
         let mut held = 0u64;
         loop {

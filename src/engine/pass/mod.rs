@@ -1,27 +1,35 @@
 //! One pass of a run, as phases whose order the types enforce.
 //!
 //! A [`RunPass`] is planned (the report's protocol and the corpus
-//! identity), then provisioned (the target verified and every conversation
-//! given its space). Each phase consumes the one before it, so no pass can
-//! write before its spaces are chosen.
+//! identity), provisioned (the target verified and every conversation
+//! given its space), executed (every conversation written, settled and
+//! read) and scored (metrics and reports). Each phase consumes the one
+//! before it, so no pass writes before its spaces are chosen and none is
+//! scored before every conversation is read.
 //!
-//! Conversations then move through their own phases, pipelined so one
-//! conversation reads while another still writes: a [`ConversationPlan`]
-//! is ingested into an [`Ingested`] conversation, which settles into a
-//! [`Settled`] one. Only a settled conversation can be read.
+//! Within execution, conversations move through their own phases,
+//! pipelined so one conversation reads while another still writes: a
+//! [`ConversationPlan`] is ingested into an [`Ingested`] conversation,
+//! which settles into a [`Settled`] one. Only a settled conversation can be
+//! read.
 
 mod direct;
+mod executed;
 mod ingested;
 mod ledger;
 mod planned;
 mod provisioned;
+mod read;
+mod scored;
 mod settled;
+mod written;
 
-pub use ingested::{Ingested, WriteLedger};
+pub use ingested::{IngestOutcome, Ingested};
 pub use ledger::CorpusLedger;
 pub use planned::Planned;
 pub use provisioned::{ConversationPlan, PlannedSpace, Provisioned};
-pub use settled::Settlement;
+pub use settled::{Settled, Settlement};
+pub use written::WriteLedger;
 
 use std::collections::BTreeSet;
 use std::num::NonZeroUsize;
@@ -193,6 +201,11 @@ impl<'run> PassWork<'run> {
     /// The runner driving the pass.
     pub const fn runner(&self) -> &'run EvalRunner {
         self.run.runner
+    }
+
+    /// The pass's ordinal among the run's repetitions.
+    pub const fn pass(&self) -> NonZeroUsize {
+        self.run.pass
     }
 
     /// The selected questions, in source order.

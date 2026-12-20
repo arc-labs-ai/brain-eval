@@ -17,7 +17,6 @@ use crate::bench::report::shape::BenchmarkMeta;
 use crate::bench::space_manifest::{CorpusFingerprint, SpaceManifest};
 use crate::client::harness::CheckedService;
 use crate::engine::access::{ConversationAccess, RunAccess};
-use crate::engine::full_trace_enabled;
 use crate::engine::ingest::capped_writes;
 use crate::engine::progress::LiveProgress;
 use crate::engine::target::{PassScope, SpacePlan, SpaceSource, TargetSource};
@@ -259,4 +258,16 @@ async fn target_spaces<'run>(
         held,
     };
     Ok((spaces, caveats))
+}
+
+/// Whether full-trace stage capture is enabled. An affirmative value opts in;
+/// falsey values retain the existing opt-out spelling.
+fn full_trace_enabled() -> bool {
+    match std::env::var("BRAIN_EVAL_FULL_TRACE") {
+        Ok(v) => matches!(
+            v.trim().to_ascii_lowercase().as_str(),
+            "1" | "true" | "yes" | "on"
+        ),
+        Err(_) => false,
+    }
 }
