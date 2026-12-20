@@ -70,12 +70,10 @@ pub mod llm;
 pub mod app;
 /// The command line: verbs and their flags.
 pub mod cli;
-/// Layered configuration for the evaluator CLI.
 pub mod config;
 /// Run domain values: target, selection, scoring, repetition, trace and
 /// methodology.
 pub mod domain;
-/// Run-time sizing decisions that need I/O.
 pub mod engine;
 pub mod report;
 /// Durable evaluation run identity, journal, and snapshots.

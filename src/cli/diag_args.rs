@@ -101,7 +101,7 @@ pub struct LanesArgs {
     /// Brain data-plane address.
     #[arg(long, value_name = "ADDR", default_value = DEFAULT_ENDPOINT)]
     endpoint: SocketAddr,
-    /// LoCoMo file (default <datasets dir>/locomo/locomo10.json).
+    /// LoCoMo file (default locomo/locomo10.json under the datasets directory).
     #[arg(long, value_name = "FILE")]
     dataset: Option<PathBuf>,
     /// Memories recalled per question.

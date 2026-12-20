@@ -7,7 +7,7 @@
 //! answer from the top-K hits and judges it against the ground truth.
 //! Instances sharing a non-empty `conversation_id` are ingested once per
 //! conversation and queried multiple times — the LongMemEval / LoCoMo
-//! shape. The phases of a pass live in [`pass`].
+//! shape. The phases of a pass live in the private `pass` module.
 
 mod access;
 mod assemble;

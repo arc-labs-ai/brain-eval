@@ -11,7 +11,7 @@
 //!   cue. Synthesis composes the answer from their text:
 //!   - **Heuristic** ([`synthesize_answer`]): concatenates the memory
 //!     texts as a numbered list. Cheap and deterministic.
-//!   - **LLM** ([`LlmSynthesizer`], behind `live-llm` + a key): composes
+//!   - **LLM** (`LlmSynthesizer`, behind `live-llm` + a key): composes
 //!     a concise answer from the snippets, or declines when they don't
 //!     contain it. It reads the recall's premise check: a contradicted
 //!     premise is corrected instead of answered. A premise with no evidence
