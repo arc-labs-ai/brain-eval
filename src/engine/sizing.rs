@@ -6,9 +6,9 @@ use std::time::Duration;
 
 use serde::Deserialize;
 
-use crate::bench::runner::PoolLimits;
 use crate::client::harness::IngestPolicy;
 use crate::config::RunConfig;
+use crate::engine::PoolLimits;
 
 /// The largest bounds document read.
 const MAX_BOUNDS_BYTES: usize = 64 * 1024;

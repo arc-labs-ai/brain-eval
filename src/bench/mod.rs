@@ -10,7 +10,7 @@
 //! | [`datasets`]  | Which benchmarks do we know how to load? (DMR, LongMemEval-S, LoCoMo, smoke, plus the compiled-in lexical/paraphrase/supersession/rule-execution stress sets) |
 //! | [`score`]     | How do we score answers? (heuristic + `live-llm` judge, retrieval/latency/context-recall metrics) |
 //! | [`report`]    | What does the output look like?                  |
-//! | `config`, `space_manifest`, `synthesize`, `runner` | How does a run happen? (config, per-space probing, answer synthesis, orchestration) |
+//! | `config`, `space_manifest`, `synthesize` | How does a run happen? (config, per-space probing, answer synthesis; orchestration is `crate::engine`) |
 
 pub mod capability;
 pub mod config;
@@ -21,7 +21,6 @@ pub mod lanes;
 /// instruments each write/read stage instead of only aggregating accuracy.
 pub mod probe;
 pub mod report;
-pub mod runner;
 pub mod score;
 pub mod space_manifest;
 pub mod synthesize;
@@ -39,7 +38,7 @@ mod grading {
     /// `async fn`) rather than a `dyn` trait object, which `async fn` can't
     /// back without an extra dependency. The `#[cfg(feature = "live-llm")]`
     /// juggling is confined to the variant and [`Judge::from_env`], so callers
-    /// (the dataset [`crate::bench::runner`] and the [`crate::bench::probe`]
+    /// (the dataset [`crate::engine`] and the [`crate::bench::probe`]
     /// staged probe) grade uniformly and never see the feature flag.
     ///
     /// The strategy is shared only by the benchmark module's descendants.
@@ -161,8 +160,7 @@ mod grading {
     }
 }
 
-use grading::Judge;
+pub use grading::Judge;
 
 pub use config::{ReporterKind, RunConfig};
-pub use runner::{datasets_dir, DatasetsDir, EvalRunner, DATASETS_DIR_VAR};
 pub use synthesize::synthesize_answer;

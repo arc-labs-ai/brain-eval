@@ -18,6 +18,7 @@ mod replay;
 
 use std::future::Future;
 use std::num::NonZeroUsize;
+use std::path::PathBuf;
 
 use crate::bench::core::benchmark::EvalError;
 use crate::bench::space_manifest::CorpusFingerprint;
@@ -175,6 +176,7 @@ pub trait SpaceSource {
 }
 
 /// The run's one space source, chosen by its target.
+#[derive(Clone)]
 pub enum TargetSource {
     /// Spaces the run creates.
     Fresh(FreshSource),
@@ -209,6 +211,40 @@ impl TargetSource {
             RunTarget::Recorded(recorded) => Self::Recorded(RecordedSource::new(recorded)),
             RunTarget::Replay(replay) => Self::Replay(ReplaySource::new(replay)),
         })
+    }
+
+    /// The source of a pass that ingests this corpus and records it at
+    /// `manifest`; `None` unless the run creates its spaces.
+    #[must_use]
+    pub fn recording(&self, manifest: PathBuf) -> Option<Self> {
+        match self {
+            Self::Fresh(source) => Some(Self::Fresh(source.recording(manifest))),
+            Self::Existing(_) | Self::Recorded(_) | Self::Replay(_) => None,
+        }
+    }
+
+    /// The source of a pass that reads the corpus recorded at `manifest`.
+    #[must_use]
+    pub const fn replaying(manifest: PathBuf) -> Self {
+        Self::Replay(ReplaySource::at(manifest))
+    }
+
+    /// The recorder of a fresh corpus recorded for later runs.
+    ///
+    /// # Errors
+    /// Refuses a corpus namespace a delegated manifest cannot hold.
+    pub fn recorder(&self, scope: &PassScope<'_>) -> Result<Option<CorpusRecorder>, EvalError> {
+        match self {
+            Self::Fresh(source) => source.recorder(scope),
+            Self::Existing(_) | Self::Recorded(_) | Self::Replay(_) => Ok(None),
+        }
+    }
+
+    /// Whether the spaces hold memories this corpus did not write: their
+    /// settlement status is a data-quality note, not a barrier.
+    #[must_use]
+    pub const fn reads_foreign_spaces(&self) -> bool {
+        matches!(self, Self::Existing(_) | Self::Recorded(_))
     }
 }
 

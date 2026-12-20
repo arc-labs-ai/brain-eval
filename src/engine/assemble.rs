@@ -615,10 +615,10 @@ mod arm_tests {
     use crate::bench::capability::Capability;
     use crate::bench::core::outcome::{AnswerKind, QuestionResult, Verdict};
     use crate::bench::report::shape::{measured_at_or_below_floor, CapabilityBracketMetric};
-    use crate::bench::runner::read::shuffled_index;
     use crate::bench::score::metrics::{CapabilityCoverage, CapabilityMetrics};
     use crate::bench::score::retrieval::RetrievalStats;
     use crate::domain::QuestionType;
+    use crate::engine::read::shuffled_index;
 
     fn retrieval_question() -> QuestionResult {
         QuestionResult {

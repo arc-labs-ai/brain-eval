@@ -704,9 +704,10 @@ pub mod tests {
         use crate::bench::core::benchmark::{Benchmark, EvalError};
         use crate::bench::core::instance::EvalInstance;
         use crate::bench::datasets::smoke::SmokeBenchmark;
-        use crate::bench::runner::PreparedDataset;
         use crate::bench::synthesize::LlmSynthesizer;
-        use crate::bench::{EvalRunner, Judge, RunConfig};
+        use crate::bench::{Judge, RunConfig};
+        use crate::engine::EvalRunner;
+        use crate::engine::PreparedDataset;
         use crate::llm::ModelPolicyError;
 
         if case == "missing-key" {

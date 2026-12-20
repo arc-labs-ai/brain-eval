@@ -40,8 +40,8 @@ impl MeasuredRows {
 mod tests {
     use super::*;
     use crate::bench::core::outcome::{AnswerKind, Verdict};
-    use crate::bench::runner::assemble::restore_instance_order;
     use crate::domain::QuestionType;
+    use crate::engine::assemble::restore_instance_order;
 
     fn push_question(rows: &mut MeasuredRows, idx: usize, score: f64) {
         let result = QuestionResult {

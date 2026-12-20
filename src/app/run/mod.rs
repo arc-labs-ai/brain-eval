@@ -14,11 +14,11 @@ use self::verify::verify_report;
 use crate::bench::core::benchmark::{Benchmark, EvalError};
 use crate::bench::report::shape::DatasetBundle;
 use crate::bench::report::BenchmarkReport;
-use crate::bench::runner::{PoolLimits, PreparedDataset};
-use crate::bench::{EvalRunner, RunConfig as RunnerConfig};
+use crate::bench::RunConfig as RunnerConfig;
 use crate::client::harness::CheckedService;
 use crate::config::RunConfig;
 use crate::engine::execution_policies;
+use crate::engine::{EvalRunner, PoolLimits, PreparedDataset};
 use crate::run::{BuildIdentity, Event, Failure, Journal, Phase, RunFolder, RunSpec, RunWriter};
 
 /// `run`: start a durable run of `config`. Exit 0 when every selected
@@ -278,19 +278,10 @@ async fn execute(
             .text(&config.files().output_dir().display().to_string())
     );
 
-    if let Some(product) = inputs.product() {
-        product
-            .verify_namespace(&service)
-            .await
-            .map_err(|error| error.to_string())?;
-        if config.target().ingest().is_some() {
-            product.ensure_provider().await?;
-        }
-    }
-    let mut runner = EvalRunner::new_delegated(
+    let runner = EvalRunner::new_delegated(
         inputs.config().clone(),
         config.competitors(),
-        service,
+        (service, inputs.target().clone()),
         inputs.judge(),
         inputs.synth(),
         config.connection().metrics_url().cloned(),
@@ -298,9 +289,6 @@ async fn execute(
     .map_err(|error| format!("could not configure eval runner: {error}"))?
     .with_journal(journal)
     .with_pools(pools);
-    if let Some(product) = inputs.product() {
-        runner = runner.with_product_namespace(product.clone());
-    }
     runner
         .run_prepared(benchmark.as_ref(), dataset)
         .await

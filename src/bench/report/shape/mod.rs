@@ -73,7 +73,7 @@ pub struct BenchmarkReport {
     pub accuracy_read_concurrency: Option<usize>,
     /// Separate serial RECALL measurement over settled, scored spaces.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub latency_pass: Option<crate::bench::runner::LatencyPass>,
+    pub latency_pass: Option<crate::engine::LatencyPass>,
     /// Whether the write path was proven settled before any read ran.
     ///
     /// Promoted here from [`crate::bench::report::run_report::WriteReport`]
@@ -113,7 +113,7 @@ impl BenchmarkReport {
     pub fn with_recall_measurement(
         mut self,
         concurrency: Option<usize>,
-        latency: Option<crate::bench::runner::LatencyPass>,
+        latency: Option<crate::engine::LatencyPass>,
     ) -> Self {
         self.accuracy_read_concurrency = concurrency;
         self.latency_pass = latency;

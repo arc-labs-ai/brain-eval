@@ -688,8 +688,8 @@ mod grading_spend_tests {
 #[cfg(test)]
 mod question_run_tests {
     use super::*;
-    use crate::bench::runner::ingest::failed_question_result;
     use crate::domain::QuestionType;
+    use crate::engine::ingest::failed_question_result;
 
     fn outcome(judge_tokens: Option<u64>) -> QuestionRun {
         let instance = EvalInstance {

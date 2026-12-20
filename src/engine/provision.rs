@@ -635,7 +635,7 @@ mod credential_precondition_tests {
             let mut child = std::process::Command::new(std::env::current_exe().unwrap());
             child
                 .arg("--exact")
-                .arg("bench::runner::provision::credential_precondition_tests::namespace_precondition_refuses_missing_and_invalid_keys")
+                .arg("engine::provision::credential_precondition_tests::namespace_precondition_refuses_missing_and_invalid_keys")
                 .env(CHILD, case)
                 .env_remove("BRAIN__LLM__API_KEY");
             if case == "invalid" {

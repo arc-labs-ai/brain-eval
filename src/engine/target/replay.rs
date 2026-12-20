@@ -7,23 +7,30 @@
 //! reaches this run's report only as the manifest's reuse caveats.
 
 use crate::bench::core::benchmark::EvalError;
-use crate::bench::runner::load_delegated_manifest;
-use crate::domain::{IngestScope, ManifestPath, ReplayCorpus};
+use std::path::PathBuf;
+
+use crate::domain::{IngestScope, ReplayCorpus};
+use crate::engine::provision::load_delegated_manifest;
 
 use super::{PassScope, PreparedSpaces, SpacePlan, SpaceSource};
 
 /// Spaces a manifest names.
+#[derive(Clone)]
 pub struct ReplaySource {
-    manifest: ManifestPath,
+    manifest: PathBuf,
 }
 
 impl ReplaySource {
     /// The source of `corpus`.
     #[must_use]
     pub fn new(corpus: &ReplayCorpus) -> Self {
-        Self {
-            manifest: corpus.manifest().clone(),
-        }
+        Self::at(corpus.manifest().as_path().to_owned())
+    }
+
+    /// The spaces the manifest at `manifest` names.
+    #[must_use]
+    pub const fn at(manifest: PathBuf) -> Self {
+        Self { manifest }
     }
 }
 
@@ -37,9 +44,7 @@ impl SpaceSource for ReplaySource {
         scope: &PassScope<'_>,
         conversations: &[&str],
     ) -> Result<PreparedSpaces, EvalError> {
-        let manifest =
-            load_delegated_manifest(self.manifest.as_path().to_owned(), scope.corpus.clone())
-                .await?;
+        let manifest = load_delegated_manifest(self.manifest.clone(), scope.corpus.clone()).await?;
         let mut spaces = Vec::with_capacity(conversations.len());
         for conversation in conversations {
             let selector = manifest.selector_for(conversation).ok_or_else(|| {

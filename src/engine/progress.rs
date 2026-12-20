@@ -557,8 +557,8 @@ mod tests {
     use super::*;
     use crate::bench::core::instance::EvalInstance;
     use crate::bench::core::outcome::{QuestionResult, Verdict};
-    use crate::bench::runner::ingest::{failed_question_result, failed_record};
     use crate::domain::QuestionType;
+    use crate::engine::ingest::{failed_question_result, failed_record};
     use serde_json::{json, Value};
     use tracing::instrument::WithSubscriber;
 

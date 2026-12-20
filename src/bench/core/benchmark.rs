@@ -1,6 +1,6 @@
 //! The `Benchmark` trait — one impl per dataset.
 //!
-//! The [`crate::bench::EvalRunner`] is generic over `&dyn Benchmark`,
+//! The [`crate::engine::EvalRunner`] is generic over `&dyn Benchmark`,
 //! so adding a new dataset is mechanical: define a struct, implement
 //! the trait, drop it into `src/datasets/`.
 

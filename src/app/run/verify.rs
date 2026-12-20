@@ -3,11 +3,11 @@
 
 use crate::bench::report::shape::RepetitionBlockReason;
 use crate::bench::report::BenchmarkReport;
-use crate::bench::runner::PreparedDataset;
 use crate::cli::print_summary;
 use crate::client::drain::DrainVerdict;
 use crate::config::RunConfig;
 use crate::domain::{RunTarget, ScoringMode};
+use crate::engine::PreparedDataset;
 
 /// Print the summary of `report` and refuse it unless it is a result.
 pub fn verify_report(

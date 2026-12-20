@@ -37,7 +37,7 @@ use brain_eval::cli::{
 pub fn datasets_cmd(args: &DatasetsArgs) -> ExitCode {
     let datasets_dir = match args.datasets_dir() {
         Some(dir) => dir.to_owned(),
-        None => match brain_eval::bench::datasets_dir() {
+        None => match brain_eval::engine::datasets_dir() {
             Ok(resolved) => resolved.path().to_owned(),
             Err(error) => {
                 eprintln!("error: dataset matrix failed: {error}");

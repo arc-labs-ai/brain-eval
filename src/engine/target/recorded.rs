@@ -14,6 +14,7 @@ use crate::run::Journal;
 use super::{space_slug, PassScope, PreparedSpaces, SpacePlan, SpaceSource};
 
 /// Spaces earlier runs recorded.
+#[derive(Clone)]
 pub struct RecordedSource {
     namespace: Namespace,
 }

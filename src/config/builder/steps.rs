@@ -9,7 +9,6 @@ use ::toml::{Table, Value};
 use uuid::Uuid;
 
 use super::{Builder, Connection, Execution, IngestTuning};
-use crate::bench::runner::PoolConfig;
 use crate::client::auth::DEFAULT_ADMIN_PORT;
 use crate::client::harness::IngestPolicy;
 use crate::config::layers::Origin;
@@ -20,6 +19,7 @@ use crate::domain::{
     Provisioning, Repetition, Role, RunTarget, Scorers, ScoringMode, Selection, SpaceRef, TurnCap,
     TypeSet, Window,
 };
+use crate::engine::PoolConfig;
 use crate::llm::DEFAULT_OPENAI_MODEL;
 
 const POOLS: [&str; 6] = [

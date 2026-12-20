@@ -1,9 +1,8 @@
 //! The one translation of a [`RunConfig`] into what the current runner
 //! takes. It refuses, naming the setting, what that runner cannot do yet:
-//! an existing-space target, a turn cap and answerable-only scoring.
+//! a turn cap and answerable-only scoring.
 
-use crate::bench::config::{DelegatedRunConfig, DelegatedRunSettings, IngestWaitMode, ReadTarget};
-use crate::client::gateway::ProductNamespace;
+use crate::bench::config::{DelegatedRunConfig, DelegatedRunSettings, IngestWaitMode};
 use crate::client::harness::HarnessOptions;
 use crate::client::Secret;
 use crate::config::{ConfigError, RunConfig};
@@ -11,7 +10,7 @@ use crate::domain::{
     Answerability, Endpoint, KeyEnv, Limit, ModelId, RepeatScope, RunTarget, ScoringMode, Trace,
     TurnCap,
 };
-use crate::engine::target::product_namespace;
+use crate::engine::target::TargetSource;
 use crate::llm::{ProviderBaseUrl, ProviderBinding, ValidatedModel};
 
 /// What the runner needs beyond the configuration itself.
@@ -19,7 +18,7 @@ pub struct RunnerInputs {
     config: DelegatedRunConfig,
     judge: Option<ProviderBinding>,
     synth: Option<ProviderBinding>,
-    product: Option<ProductNamespace>,
+    target: TargetSource,
 }
 
 impl RunnerInputs {
@@ -38,9 +37,9 @@ impl RunnerInputs {
         self.synth.as_ref()
     }
 
-    /// The dashboard provisioner of a dashboard-provisioned fresh run.
-    pub const fn product(&self) -> Option<&ProductNamespace> {
-        self.product.as_ref()
+    /// Where the run's conversations live, with its credentials bound.
+    pub const fn target(&self) -> &TargetSource {
+        &self.target
     }
 }
 
@@ -57,24 +56,10 @@ pub fn harness_options(config: &RunConfig) -> HarnessOptions {
 /// yet, and a provider binding the model client refuses.
 pub fn runner_inputs(config: &RunConfig) -> Result<RunnerInputs, ConfigError> {
     let target = config.target();
-    let (persist, replay, read) = match target {
-        RunTarget::Fresh(fresh) => (
-            fresh.record().map(|path| path.as_path().to_owned()),
-            None,
-            None,
-        ),
-        RunTarget::Replay(replay) => (None, Some(replay.manifest().as_path().to_owned()), None),
-        RunTarget::Recorded(recorded) => {
-            let read = ReadTarget::parse(&format!("namespace={}", recorded.namespace()))
-                .map_err(|error| ConfigError::new("target", error.to_string()))?;
-            (None, None, Some(read))
-        }
-        RunTarget::Existing(_) => {
-            return Err(ConfigError::new(
-                "target",
-                "existing:<namespace>/<space> is not yet available to the runner",
-            ))
-        }
+    let (persist, replay) = match target {
+        RunTarget::Fresh(fresh) => (fresh.record().map(|path| path.as_path().to_owned()), None),
+        RunTarget::Replay(replay) => (None, Some(replay.manifest().as_path().to_owned())),
+        RunTarget::Recorded(_) | RunTarget::Existing(_) => (None, None),
     };
     if target
         .ingest()
@@ -104,7 +89,6 @@ pub fn runner_inputs(config: &RunConfig) -> Result<RunnerInputs, ConfigError> {
         scope,
         repetition.tolerance().get(),
     )
-    .and_then(|settings| settings.with_read_target(read))
     .map_err(|error| ConfigError::new("repeat.count", error.to_string()))?;
     let window = selection.window();
     let limit = match window.limit() {
@@ -171,7 +155,7 @@ pub fn runner_inputs(config: &RunConfig) -> Result<RunnerInputs, ConfigError> {
         config: runner,
         judge,
         synth,
-        product: product_namespace(config)?,
+        target: TargetSource::from_config(config)?,
     })
 }
 

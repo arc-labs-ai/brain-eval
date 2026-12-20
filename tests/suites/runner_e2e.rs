@@ -28,7 +28,8 @@ use brain_eval::client::server::{DockerServerOpts, ServerHandle};
 
 use brain_eval::bench::datasets::smoke::SmokeBenchmark;
 use brain_eval::bench::report::smoke_competitor_baselines;
-use brain_eval::bench::{EvalRunner, ReporterKind, RunConfig};
+use brain_eval::bench::{ReporterKind, RunConfig};
+use brain_eval::engine::EvalRunner;
 
 /// Container defaults for Docker mode.
 fn server_opts() -> DockerServerOpts {

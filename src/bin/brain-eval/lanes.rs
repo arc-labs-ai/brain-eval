@@ -13,7 +13,7 @@ use brain_eval::cli::LanesArgs;
 pub async fn lanes_cmd(args: &LanesArgs) -> ExitCode {
     let dataset = match args.dataset() {
         Some(path) => path.to_owned(),
-        None => match brain_eval::bench::datasets_dir() {
+        None => match brain_eval::engine::datasets_dir() {
             Ok(directory) => directory.path().join("locomo/locomo10.json"),
             Err(error) => return fail(&error.to_string(), 1),
         },

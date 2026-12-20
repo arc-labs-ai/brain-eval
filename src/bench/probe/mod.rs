@@ -40,10 +40,10 @@ use brain_db_sdk::RecallBuilder;
 
 use crate::bench::core::outcome::AnswerKind;
 use crate::bench::report::run_report::MemoryGraph;
-use crate::bench::runner::capture_conversation_graph;
 use crate::client::auth::KeyMinter;
 use crate::client::harness::{answer_kind, BrainEvalHarness, HarnessError, MemoryWriteLifecycle};
 use crate::client::turn::TurnRecord;
+use crate::engine::capture_conversation_graph;
 
 pub mod staged;
 

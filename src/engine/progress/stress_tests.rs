@@ -11,7 +11,7 @@ use super::tests::{question_result, Scratch, WarningCount};
 use super::*;
 use crate::bench::core::outcome::Verdict;
 use crate::bench::report::run_report::{PlanTrace, RetrievedMemory};
-use crate::bench::runner::ingest::failed_record;
+use crate::engine::ingest::failed_record;
 
 async fn paths(progress: &LiveProgress) -> (PathBuf, PathBuf) {
     let owner = progress.owner.lock().await;

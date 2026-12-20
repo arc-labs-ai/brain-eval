@@ -53,7 +53,7 @@ const HYPE_ITEM_KIND: &str = "item_kind=\"hype\"";
 ///
 /// `flushed: false` here is a RECORD, not a refusal: this function returns
 /// it and the caller proceeds. That is correct for
-/// `bench::runner`, which waits after its reads and wants the field as a
+/// `engine`, which waits after its reads and wants the field as a
 /// caveat, and wrong for anything gating a read — those callers want
 /// [`drain_write_path`] and [`DrainOutcome::require_settled`], which also
 /// report the wait, the queue depth at the end and which workers were still

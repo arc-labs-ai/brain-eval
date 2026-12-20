@@ -13,12 +13,13 @@ use std::path::PathBuf;
 
 use crate::bench::core::benchmark::EvalError;
 use crate::bench::datasets::ContentDigest;
-use crate::bench::runner::{save_space_manifest, ManifestPublisher, PublicationReceipt};
 use crate::bench::space_manifest::{ConversationIngest, SpaceManifest};
 use crate::client::drain::DrainBarrierStats;
 use crate::client::gateway::ProductNamespace;
 use crate::config::{ConfigError, RunConfig};
-use crate::domain::{FreshCorpus, IngestScope, ManifestPath, Provider, Provisioning, RunTarget};
+use crate::domain::{FreshCorpus, IngestScope, Provider, Provisioning, RunTarget};
+use crate::engine::manifest_publication::{ManifestPublisher, PublicationReceipt};
+use crate::engine::provision::save_space_manifest;
 use crate::run::{RunId, SpaceJournal};
 
 use super::{bound_secret, OpenedSpace, PassScope, PreparedSpaces, SpacePlan, SpaceSource};
@@ -29,9 +30,10 @@ const GATEWAY_SLUG_BYTES: usize = 63;
 const PRODUCT_SPACE_EVIDENCE: &str = "product-space.json";
 
 /// Spaces the run creates.
+#[derive(Clone)]
 pub struct FreshSource {
     product: Option<ProductNamespace>,
-    record: Option<ManifestPath>,
+    record: Option<PathBuf>,
     ingest: IngestScope,
 }
 
@@ -42,8 +44,18 @@ impl FreshSource {
     pub fn new(corpus: &FreshCorpus, product: Option<ProductNamespace>) -> Self {
         Self {
             product,
-            record: corpus.record().cloned(),
+            record: corpus.record().map(|path| path.as_path().to_owned()),
             ingest: corpus.ingest(),
+        }
+    }
+
+    /// The same corpus, recorded at `manifest` for the passes that read it
+    /// again.
+    #[must_use]
+    pub fn recording(&self, manifest: PathBuf) -> Self {
+        Self {
+            record: Some(manifest),
+            ..self.clone()
         }
     }
 
@@ -59,7 +71,7 @@ impl FreshSource {
         let manifest = SpaceManifest::new_delegated(scope.endpoint, scope.corpus.clone())
             .map_err(|error| EvalError::Pipeline(error.to_string()))?;
         Ok(Some(CorpusRecorder {
-            path: path.as_path().to_owned(),
+            path: path.clone(),
             manifest,
         }))
     }
@@ -156,6 +168,12 @@ impl CorpusRecorder {
             .record_delegated(conversation, selector)
             .map(|_| ())
             .map_err(|error| EvalError::Pipeline(error.to_string()))
+    }
+
+    /// Whether a space is recorded for the conversation.
+    #[must_use]
+    pub fn holds(&self, conversation: &str) -> bool {
+        self.manifest.space_for(conversation).is_some()
     }
 
     /// Record what a conversation's ingest achieved.

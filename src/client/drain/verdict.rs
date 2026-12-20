@@ -10,7 +10,7 @@ use super::gauges::busy_label;
 /// The drain-barrier plateau — what the async write pipeline had produced
 /// when reads were allowed to start.
 ///
-/// This is the whole of what a run report keeps of a wait: `bench::runner`
+/// This is the whole of what a run report keeps of a wait: `engine`
 /// stores [`DrainOutcome::stats`] and discards the rest. So everything a
 /// reporter needs in order to say WHY the barrier gave up has to be in here,
 /// which is why [`Self::verdict`] travels alongside [`Self::flushed`] and

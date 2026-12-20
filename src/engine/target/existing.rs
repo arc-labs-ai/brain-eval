@@ -20,6 +20,7 @@ use crate::domain::{ExistingSpace, IngestScope, SpaceRef};
 use super::{space_exists, PassScope, PreparedSpaces, SpacePlan, SpaceSource};
 
 /// One existing space.
+#[derive(Clone)]
 pub struct ExistingSource {
     space: SpaceRef,
     key: Secret,

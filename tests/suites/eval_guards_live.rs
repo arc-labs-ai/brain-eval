@@ -16,8 +16,8 @@ use brain_eval::bench::config::{EvalArm, RunConfig};
 use brain_eval::bench::datasets::smoke::SmokeBenchmark;
 use brain_eval::bench::report::smoke_competitor_baselines;
 use brain_eval::bench::score::retrieval::RetrievalStats;
-use brain_eval::bench::EvalRunner;
 use brain_eval::client::server::{DockerServerOpts, ServerHandle};
+use brain_eval::engine::EvalRunner;
 
 fn server_opts(name: &str, data_port: u16, metrics_port: u16, admin_port: u16) -> DockerServerOpts {
     let tag = std::env::var("BRAIN_EVAL_IMAGE_TAG").unwrap_or_else(|_| "latest".to_string());

@@ -20,7 +20,7 @@
 //! denominator this crate reports against.
 //!
 //! We expand one sample into many [`EvalInstance`]s sharing the
-//! same `conversation_id` so [`crate::bench::runner::EvalRunner`] ingests
+//! same `conversation_id` so [`crate::engine::EvalRunner`] ingests
 //! the conversation once and queries it per-question.
 //! The evaluator receives utterance text and separate source context for
 //! each turn in numeric session order and original turn order.

@@ -92,7 +92,7 @@ pub struct JudgeResult {
 ///
 /// Declared here rather than beside the LLM judge that fills it because
 /// `score::llm_judge` compiles only under `live-llm` while every caller —
-/// [`crate::bench::score::judge`], [`crate::bench::runner`] and
+/// [`crate::bench::score::judge`], [`crate::engine`] and
 /// `crate::bench::probe::staged` — compiles without the feature.
 ///
 /// This used to be a `(Option<bool>, String)` tuple, which dropped the cost on
