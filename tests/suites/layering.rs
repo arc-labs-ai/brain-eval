@@ -114,3 +114,109 @@ fn the_turn_record_lives_in_client() {
     };
     assert_eq!(turn.role, "user");
 }
+
+fn src_dir() -> PathBuf {
+    Path::new(env!("CARGO_MANIFEST_DIR")).join("src")
+}
+
+/// The production code of a file: line comments removed, and nothing from
+/// the first inline `#[cfg(test)]` module on, which by convention closes the
+/// file.
+fn production_code(source: &str) -> String {
+    let code = code_only(source);
+    let lines: Vec<&str> = code.lines().collect();
+    let tests_at = lines.iter().enumerate().position(|(at, line)| {
+        let line = line.trim();
+        (line.starts_with("#[cfg(test)]") || line.starts_with("#[cfg(all(test"))
+            && lines[at + 1..]
+                .iter()
+                .map(|next| next.trim())
+                .find(|next| !next.starts_with("#["))
+                .is_some_and(|next| next.starts_with("mod ") && next.ends_with('{'))
+    });
+    lines[..tests_at.unwrap_or(lines.len())].join("\n")
+}
+
+/// A file holding only tests: `tests.rs`, `*_tests.rs` or under a `tests/`
+/// directory.
+fn is_test_file(rel: &Path) -> bool {
+    rel.components().any(|part| part.as_os_str() == "tests")
+        || rel
+            .file_stem()
+            .and_then(|stem| stem.to_str())
+            .is_some_and(|stem| stem == "tests" || stem.ends_with("_tests"))
+}
+
+/// The domain is pure values: it names no other module of the crate, so
+/// it cannot reach a client, a model provider, the engine or the
+/// configuration, and it never reads the process environment.
+#[test]
+fn the_domain_names_no_other_layer_and_reads_no_environment() {
+    let root = src_dir().join("domain");
+    let files = rust_sources(&root);
+    assert!(
+        files.iter().any(|f| f == Path::new("target.rs")),
+        "the walk missed the domain: {files:?}"
+    );
+    let mut offenders = BTreeSet::new();
+    for rel in files {
+        let source = std::fs::read_to_string(root.join(&rel)).expect("readable source file");
+        let code = code_only(&source);
+        let other_layer = code
+            .match_indices("crate::")
+            .any(|(at, _)| !code[at..].starts_with("crate::domain"));
+        if other_layer || code.contains("std::env") || code.contains("env::var") {
+            offenders.insert(rel.to_string_lossy().replace('\\', "/"));
+        }
+    }
+    assert!(
+        offenders.is_empty(),
+        "the domain may name only itself and never the environment; these files do not: {offenders:?}"
+    );
+}
+
+/// Files whose production code may read an environment variable: the
+/// configuration's environment layer (settings and secrets by name), the
+/// run folder's build identity, and the black-box server harness.
+const ENVIRONMENT_READERS: &[&str] = &["config/layers/env.rs", "run/folder.rs", "blackbox/"];
+
+/// Every other module takes its environment as a value built once by the
+/// configuration, so a run's inputs are the ones its plan shows.
+#[test]
+fn only_the_configuration_reads_environment_variables() {
+    let root = src_dir();
+    let files = rust_sources(&root);
+    assert!(
+        files.iter().any(|f| f == Path::new("config/layers/env.rs")),
+        "the walk missed the environment layer: {files:?}"
+    );
+    let mut offenders = BTreeSet::new();
+    for rel in files {
+        let name = rel.to_string_lossy().replace('\\', "/");
+        if is_test_file(&rel) || ENVIRONMENT_READERS.iter().any(|ok| name.starts_with(ok)) {
+            continue;
+        }
+        let source = std::fs::read_to_string(root.join(&rel)).expect("readable source file");
+        let code = production_code(&source);
+        if ["env::var", "env::home_dir", "use std::env"]
+            .iter()
+            .any(|read| code.contains(read))
+        {
+            offenders.insert(name);
+        }
+    }
+    assert!(
+        offenders.is_empty(),
+        "these files read the environment outside the configuration: {offenders:?}"
+    );
+}
+
+/// The test-code filter must not hide production reads: a read placed
+/// before a file's test module is still found.
+#[test]
+fn a_read_before_the_test_module_is_production_code() {
+    let source = "fn f() { std::env::var(\"X\"); }\n#[cfg(test)]\nmod tests {\n    fn g() { std::env::var(\"Y\"); }\n}\n";
+    let code = production_code(source);
+    assert!(code.contains("env::var(\"X\")"));
+    assert!(!code.contains("env::var(\"Y\")"));
+}

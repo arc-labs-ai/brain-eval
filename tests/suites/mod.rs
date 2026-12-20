@@ -7,6 +7,7 @@
 
 mod basic_e2e;
 mod benchmark_surface;
+mod cli_help;
 mod config_characterisation;
 mod config_refusals;
 mod durability;

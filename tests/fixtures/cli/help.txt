@@ -1,0 +1,458 @@
+==== brain-eval -h
+`brain-eval`: evaluate a Brain server against a benchmark
+
+Usage: brain-eval <COMMAND>
+
+Commands:
+  run       Ingest into the target, settle, score and report one benchmark
+  plan      Print a verb's resolved plan offline: each setting, its source and the profile hash
+  resume    Continue an interrupted run from its recorded settings
+  runs      List the recorded runs
+  status    Show one run's state (the latest run by default)
+  watch     Follow one run's journal until it ends
+  cancel    Ask a running run to stop
+  compare   Compare a run with a baseline of the same suite and dataset
+  report    Recompute a report from a streamed partial-results file
+  datasets  Inspect every dataset offline
+  diag      Diagnostics: the staged probe, per-lane retrieval and the judge itself
+  system    Server qualification: acceptance, soak and reclaim latency
+  help      Print this message or the help of the given subcommand(s)
+
+Options:
+  -h, --help     Print help
+  -V, --version  Print version
+
+Benchmarks: smoke, lexical-stress, paraphrase-stress, supersession-stress, rule-execution
+(compiled in); dmr, longmemeval-s, locomo, beam (read from data.dir, default
+$HOME/brain-eval-datasets).
+
+Run settings resolve command line > BRAIN_EVAL_<KEY> > --config TOML > --profile > default;
+`brain-eval plan run ...` prints every value with its source. Secrets are named by
+variable (--data-token-env, --provider NAME=URL,key_env=VAR) and never printed.
+==== brain-eval run -h
+Ingest into the target, settle, score and report one benchmark
+
+Usage: brain-eval run [OPTIONS] [BENCH]
+
+Arguments:
+  [BENCH]  Benchmark: smoke, locomo, longmemeval-s, dmr, beam, rule-execution (default smoke) [env: BRAIN_EVAL_BENCH]
+
+Options:
+  -h, --help     Print help
+  -V, --version  Print version
+
+Files:
+      --config <CONFIG>      TOML file of settings (default ./brain-eval.toml when present) [env: BRAIN_EVAL_CONFIG]
+      --profile <PROFILE>    methodology profile pinning models, top_k and dataset digests (round11) [env: BRAIN_EVAL_PROFILE]
+      --datasets-dir <DIR>   dataset directory (default $HOME/brain-eval-datasets when the benchmark needs one) [env: BRAIN_EVAL_DATA_DIR]
+      --output-dir <DIR>     report directory [env: BRAIN_EVAL_OUTPUT_DIR] [default: eval-reports]
+      --runs-dir <RUNS_DIR>  durable run folders [env: BRAIN_EVAL_OUTPUT_RUNS_DIR] [default: runs]
+      --formats <FORMATS>    report formats: json, text, html [env: BRAIN_EVAL_OUTPUT_FORMATS] [default: json,text,html]
+
+Connection:
+      --endpoint <ENDPOINT>
+          Brain data-plane IP:port (required) [env: BRAIN_EVAL_BRAIN_ENDPOINT]
+      --namespace <NAMESPACE>
+          namespace the service delegation acts in (required) [env: BRAIN_EVAL_BRAIN_NAMESPACE]
+      --service-space <SERVICE_SPACE>
+          service space selector, a non-nil UUID (required) [env: BRAIN_EVAL_BRAIN_SERVICE_SPACE]
+      --data-token-env <DATA_TOKEN_ENV>
+          variable holding the data-plane token (required) [env: BRAIN_EVAL_BRAIN_DATA_TOKEN_ENV]
+      --gateway-url <GATEWAY_URL>
+          dashboard gateway; HTTPS or loopback HTTP [env: BRAIN_EVAL_BRAIN_GATEWAY_URL] [default: http://127.0.0.1:8080]
+      --metrics-url <METRICS_URL>
+          Prometheus metrics URL [env: BRAIN_EVAL_BRAIN_METRICS_URL]
+      --require-schema[=<REQUIRE_SCHEMA>]
+          require the namespace schema in preflight [env: BRAIN_EVAL_BRAIN_REQUIRE_SCHEMA] [default: false]
+
+Target:
+      --target <TARGET>
+          fresh[:service|dashboard] | existing:<ns>/<space> | recorded:<ns> | replay:<manifest> [env: BRAIN_EVAL_TARGET] [default: fresh]
+      --space-key-env <SPACE_KEY_ENV>
+          variable holding an existing space's key [env: BRAIN_EVAL_TARGET_SPACE_KEY_ENV]
+      --namespace-key-env <NAMESPACE_KEY_ENV>
+          variable holding the dashboard namespace key [env: BRAIN_EVAL_TARGET_NAMESPACE_KEY_ENV]
+      --record <RECORD>
+          record a fresh corpus's spaces to this manifest [env: BRAIN_EVAL_TARGET_RECORD]
+
+Ingest:
+      --ingest <INGEST>
+          all | none | turns:<N> [env: BRAIN_EVAL_INGEST] [default: all]
+      --ingest-window <WINDOW>
+          writes in flight per space (default Brain bounds, else machine) [env: BRAIN_EVAL_INGEST_WINDOW]
+      --ingest-timeout-secs <TERMINAL_TIMEOUT_SECS>
+          seconds a write may take to reach its terminal stage (default 300) [env: BRAIN_EVAL_INGEST_TERMINAL_TIMEOUT_SECS]
+      --ingest-bounds-url <BOUNDS_URL>
+          Brain bounds URL (default derived from the endpoint when a token is set) [env: BRAIN_EVAL_INGEST_BOUNDS_URL]
+      --ingest-bounds-token-env <BOUNDS_TOKEN_ENV>
+          variable holding the bounds token [env: BRAIN_EVAL_INGEST_BOUNDS_TOKEN_ENV]
+
+Selection:
+      --conversation <CONVERSATION>  score one conversation [env: BRAIN_EVAL_SELECT_CONVERSATION]
+      --ids <IDS>                    score these question ids [env: BRAIN_EVAL_SELECT_IDS]
+      --types <TYPES>                score these question types [env: BRAIN_EVAL_SELECT_TYPES]
+      --offset <OFFSET>              matching questions skipped first [env: BRAIN_EVAL_SELECT_OFFSET] [default: 0]
+      --limit <LIMIT>                N | all [env: BRAIN_EVAL_SELECT_LIMIT] [default: 3]
+      --answerable[=<ANSWERABLE>]    score only questions the ingested turns answer [env: BRAIN_EVAL_SELECT_ANSWERABLE] [default: false]
+
+Scoring:
+      --scoring <MODE>
+          full | retrieval | list [env: BRAIN_EVAL_SCORING_MODE] [default: full]
+      --judge <JUDGE>
+          judge model (default the evaluator default, called only with an endpoint) [env: BRAIN_EVAL_SCORING_JUDGE]
+      --synth <SYNTH>
+          synthesis model (default as for the judge) [env: BRAIN_EVAL_SCORING_SYNTH]
+      --provider <NAME=URL,key_env=VAR>
+          model provider endpoint, repeatable; NAME is proxy, openai or anthropic. A dialect slot without URL takes its public API (openai=,key_env=VAR) [env: BRAIN_EVAL_PROVIDERS_<NAME>_BASE_URL, _KEY_ENV]
+
+Execution:
+      --top-k <TOP_K>
+          memories recalled per question [env: BRAIN_EVAL_READ_TOP_K] [default: 10]
+      --repetitions <COUNT>
+          observations of the result [env: BRAIN_EVAL_REPEAT_COUNT] [default: 1]
+      --repeat-scope <SCOPE>
+          read | full [env: BRAIN_EVAL_REPEAT_SCOPE] [default: read]
+      --tolerance <TOLERANCE>
+          accuracy spread the stability gate accepts [env: BRAIN_EVAL_REPEAT_TOLERANCE] [default: 0]
+      --arms <ARMS>
+          control arms run beside the measured one: none, oracle, shuffled [env: BRAIN_EVAL_RUN_ARMS]
+      --question-error-limit <QUESTION_ERROR_LIMIT>
+          stop after this many question errors [env: BRAIN_EVAL_RUN_QUESTION_ERROR_LIMIT]
+      --concurrency <FALLBACK>
+          permits for unset pools (default machine parallelism) [env: BRAIN_EVAL_SCHEDULER_FALLBACK]
+      --latency-samples <LATENCY_SAMPLES>
+          serial recalls sampled for latency [env: BRAIN_EVAL_SCHEDULER_LATENCY_SAMPLES]
+      --trace <TRACE>
+          captures: write, stages, full, or none [env: BRAIN_EVAL_TRACE] [default: write,stages]
+==== brain-eval plan -h
+Print a verb's resolved plan offline: each setting, its source and the profile hash
+
+Usage: brain-eval plan <COMMAND>
+
+Commands:
+  run   The plan `brain-eval run` would execute
+  help  Print this message or the help of the given subcommand(s)
+
+Options:
+  -h, --help     Print help
+  -V, --version  Print version
+==== brain-eval plan run -h
+The plan `brain-eval run` would execute
+
+Usage: brain-eval plan run [OPTIONS] [BENCH]
+
+Arguments:
+  [BENCH]  Benchmark: smoke, locomo, longmemeval-s, dmr, beam, rule-execution (default smoke) [env: BRAIN_EVAL_BENCH]
+
+Options:
+      --json     Print the plan as JSON instead of `key = value  # origin` lines
+  -h, --help     Print help
+  -V, --version  Print version
+
+Files:
+      --config <CONFIG>      TOML file of settings (default ./brain-eval.toml when present) [env: BRAIN_EVAL_CONFIG]
+      --profile <PROFILE>    methodology profile pinning models, top_k and dataset digests (round11) [env: BRAIN_EVAL_PROFILE]
+      --datasets-dir <DIR>   dataset directory (default $HOME/brain-eval-datasets when the benchmark needs one) [env: BRAIN_EVAL_DATA_DIR]
+      --output-dir <DIR>     report directory [env: BRAIN_EVAL_OUTPUT_DIR] [default: eval-reports]
+      --runs-dir <RUNS_DIR>  durable run folders [env: BRAIN_EVAL_OUTPUT_RUNS_DIR] [default: runs]
+      --formats <FORMATS>    report formats: json, text, html [env: BRAIN_EVAL_OUTPUT_FORMATS] [default: json,text,html]
+
+Connection:
+      --endpoint <ENDPOINT>
+          Brain data-plane IP:port (required) [env: BRAIN_EVAL_BRAIN_ENDPOINT]
+      --namespace <NAMESPACE>
+          namespace the service delegation acts in (required) [env: BRAIN_EVAL_BRAIN_NAMESPACE]
+      --service-space <SERVICE_SPACE>
+          service space selector, a non-nil UUID (required) [env: BRAIN_EVAL_BRAIN_SERVICE_SPACE]
+      --data-token-env <DATA_TOKEN_ENV>
+          variable holding the data-plane token (required) [env: BRAIN_EVAL_BRAIN_DATA_TOKEN_ENV]
+      --gateway-url <GATEWAY_URL>
+          dashboard gateway; HTTPS or loopback HTTP [env: BRAIN_EVAL_BRAIN_GATEWAY_URL] [default: http://127.0.0.1:8080]
+      --metrics-url <METRICS_URL>
+          Prometheus metrics URL [env: BRAIN_EVAL_BRAIN_METRICS_URL]
+      --require-schema[=<REQUIRE_SCHEMA>]
+          require the namespace schema in preflight [env: BRAIN_EVAL_BRAIN_REQUIRE_SCHEMA] [default: false]
+
+Target:
+      --target <TARGET>
+          fresh[:service|dashboard] | existing:<ns>/<space> | recorded:<ns> | replay:<manifest> [env: BRAIN_EVAL_TARGET] [default: fresh]
+      --space-key-env <SPACE_KEY_ENV>
+          variable holding an existing space's key [env: BRAIN_EVAL_TARGET_SPACE_KEY_ENV]
+      --namespace-key-env <NAMESPACE_KEY_ENV>
+          variable holding the dashboard namespace key [env: BRAIN_EVAL_TARGET_NAMESPACE_KEY_ENV]
+      --record <RECORD>
+          record a fresh corpus's spaces to this manifest [env: BRAIN_EVAL_TARGET_RECORD]
+
+Ingest:
+      --ingest <INGEST>
+          all | none | turns:<N> [env: BRAIN_EVAL_INGEST] [default: all]
+      --ingest-window <WINDOW>
+          writes in flight per space (default Brain bounds, else machine) [env: BRAIN_EVAL_INGEST_WINDOW]
+      --ingest-timeout-secs <TERMINAL_TIMEOUT_SECS>
+          seconds a write may take to reach its terminal stage (default 300) [env: BRAIN_EVAL_INGEST_TERMINAL_TIMEOUT_SECS]
+      --ingest-bounds-url <BOUNDS_URL>
+          Brain bounds URL (default derived from the endpoint when a token is set) [env: BRAIN_EVAL_INGEST_BOUNDS_URL]
+      --ingest-bounds-token-env <BOUNDS_TOKEN_ENV>
+          variable holding the bounds token [env: BRAIN_EVAL_INGEST_BOUNDS_TOKEN_ENV]
+
+Selection:
+      --conversation <CONVERSATION>  score one conversation [env: BRAIN_EVAL_SELECT_CONVERSATION]
+      --ids <IDS>                    score these question ids [env: BRAIN_EVAL_SELECT_IDS]
+      --types <TYPES>                score these question types [env: BRAIN_EVAL_SELECT_TYPES]
+      --offset <OFFSET>              matching questions skipped first [env: BRAIN_EVAL_SELECT_OFFSET] [default: 0]
+      --limit <LIMIT>                N | all [env: BRAIN_EVAL_SELECT_LIMIT] [default: 3]
+      --answerable[=<ANSWERABLE>]    score only questions the ingested turns answer [env: BRAIN_EVAL_SELECT_ANSWERABLE] [default: false]
+
+Scoring:
+      --scoring <MODE>
+          full | retrieval | list [env: BRAIN_EVAL_SCORING_MODE] [default: full]
+      --judge <JUDGE>
+          judge model (default the evaluator default, called only with an endpoint) [env: BRAIN_EVAL_SCORING_JUDGE]
+      --synth <SYNTH>
+          synthesis model (default as for the judge) [env: BRAIN_EVAL_SCORING_SYNTH]
+      --provider <NAME=URL,key_env=VAR>
+          model provider endpoint, repeatable; NAME is proxy, openai or anthropic. A dialect slot without URL takes its public API (openai=,key_env=VAR) [env: BRAIN_EVAL_PROVIDERS_<NAME>_BASE_URL, _KEY_ENV]
+
+Execution:
+      --top-k <TOP_K>
+          memories recalled per question [env: BRAIN_EVAL_READ_TOP_K] [default: 10]
+      --repetitions <COUNT>
+          observations of the result [env: BRAIN_EVAL_REPEAT_COUNT] [default: 1]
+      --repeat-scope <SCOPE>
+          read | full [env: BRAIN_EVAL_REPEAT_SCOPE] [default: read]
+      --tolerance <TOLERANCE>
+          accuracy spread the stability gate accepts [env: BRAIN_EVAL_REPEAT_TOLERANCE] [default: 0]
+      --arms <ARMS>
+          control arms run beside the measured one: none, oracle, shuffled [env: BRAIN_EVAL_RUN_ARMS]
+      --question-error-limit <QUESTION_ERROR_LIMIT>
+          stop after this many question errors [env: BRAIN_EVAL_RUN_QUESTION_ERROR_LIMIT]
+      --concurrency <FALLBACK>
+          permits for unset pools (default machine parallelism) [env: BRAIN_EVAL_SCHEDULER_FALLBACK]
+      --latency-samples <LATENCY_SAMPLES>
+          serial recalls sampled for latency [env: BRAIN_EVAL_SCHEDULER_LATENCY_SAMPLES]
+      --trace <TRACE>
+          captures: write, stages, full, or none [env: BRAIN_EVAL_TRACE] [default: write,stages]
+==== brain-eval resume -h
+Continue an interrupted run from its recorded settings
+
+Usage: brain-eval resume [OPTIONS] <RUN_ID>
+
+Arguments:
+  <RUN_ID>  The run's UUIDv7 id
+
+Options:
+      --runs-dir <DIR>   Durable run folders [env: BRAIN_EVAL_OUTPUT_RUNS_DIR] [default: runs, or output.runs_dir in the settings file]
+      --config <CONFIG>  TOML file of settings read for output.runs_dir [env: BRAIN_EVAL_CONFIG] (default ./brain-eval.toml when present)
+  -h, --help             Print help
+  -V, --version          Print version
+==== brain-eval runs -h
+List the recorded runs
+
+Usage: brain-eval runs [OPTIONS]
+
+Options:
+      --suite <SUITE>    List only runs of this suite
+      --runs-dir <DIR>   Durable run folders [env: BRAIN_EVAL_OUTPUT_RUNS_DIR] [default: runs, or output.runs_dir in the settings file]
+      --config <CONFIG>  TOML file of settings read for output.runs_dir [env: BRAIN_EVAL_CONFIG] (default ./brain-eval.toml when present)
+  -h, --help             Print help
+  -V, --version          Print version
+==== brain-eval status -h
+Show one run's state (the latest run by default)
+
+Usage: brain-eval status [OPTIONS] [RUN_ID]
+
+Arguments:
+  [RUN_ID]  The run's UUIDv7 id (default the latest run)
+
+Options:
+      --runs-dir <DIR>   Durable run folders [env: BRAIN_EVAL_OUTPUT_RUNS_DIR] [default: runs, or output.runs_dir in the settings file]
+      --config <CONFIG>  TOML file of settings read for output.runs_dir [env: BRAIN_EVAL_CONFIG] (default ./brain-eval.toml when present)
+  -h, --help             Print help
+  -V, --version          Print version
+==== brain-eval watch -h
+Follow one run's journal until it ends
+
+Usage: brain-eval watch [OPTIONS] [RUN_ID]
+
+Arguments:
+  [RUN_ID]  The run's UUIDv7 id (default the latest run)
+
+Options:
+      --runs-dir <DIR>   Durable run folders [env: BRAIN_EVAL_OUTPUT_RUNS_DIR] [default: runs, or output.runs_dir in the settings file]
+      --config <CONFIG>  TOML file of settings read for output.runs_dir [env: BRAIN_EVAL_CONFIG] (default ./brain-eval.toml when present)
+      --json             Print each journal record as one JSON line instead of the live summary
+  -h, --help             Print help
+  -V, --version          Print version
+==== brain-eval cancel -h
+Ask a running run to stop
+
+Usage: brain-eval cancel [OPTIONS] <RUN_ID>
+
+Arguments:
+  <RUN_ID>  The run's UUIDv7 id
+
+Options:
+      --runs-dir <DIR>   Durable run folders [env: BRAIN_EVAL_OUTPUT_RUNS_DIR] [default: runs, or output.runs_dir in the settings file]
+      --config <CONFIG>  TOML file of settings read for output.runs_dir [env: BRAIN_EVAL_CONFIG] (default ./brain-eval.toml when present)
+  -h, --help             Print help
+  -V, --version          Print version
+==== brain-eval compare -h
+Compare a run with a baseline of the same suite and dataset
+
+Usage: brain-eval compare [OPTIONS] <RUN_ID> <BASELINE>
+
+Arguments:
+  <RUN_ID>    The candidate run
+  <BASELINE>  The baseline run
+
+Options:
+      --allow-profile-drift  Compare even when the profile SHA-256 differs
+      --runs-dir <DIR>       Durable run folders [env: BRAIN_EVAL_OUTPUT_RUNS_DIR] [default: runs, or output.runs_dir in the settings file]
+      --config <CONFIG>      TOML file of settings read for output.runs_dir [env: BRAIN_EVAL_CONFIG] (default ./brain-eval.toml when present)
+  -h, --help                 Print help
+  -V, --version              Print version
+==== brain-eval report -h
+Recompute a report from a streamed partial-results file
+
+Usage: brain-eval report <PARTIAL_JSONL>
+
+Arguments:
+  <PARTIAL_JSONL>  A run's `<id>-<ts>.partial.jsonl` per-question results
+
+Options:
+  -h, --help     Print help
+  -V, --version  Print version
+==== brain-eval datasets -h
+Inspect every dataset offline
+
+Usage: brain-eval datasets [OPTIONS]
+
+Options:
+      --datasets-dir <DIR>  Dataset directory (the `data.dir` setting: default $BRAIN_EVAL_DATA_DIR, else $HOME/brain-eval-datasets)
+  -h, --help                Print help
+  -V, --version             Print version
+==== brain-eval diag -h
+Diagnostics: the staged probe, per-lane retrieval and the judge itself
+
+Usage: brain-eval diag <COMMAND>
+
+Commands:
+  probe  One controlled write and read, or a staged per-stage run over BENCH, with a wanted-versus-got table per stage
+  lanes  Retrieval-only per-lane measurement over an already-ingested space
+  judge  Measure the judge against a human-labelled gold set; no server
+  help   Print this message or the help of the given subcommand(s)
+
+Options:
+  -h, --help     Print help
+  -V, --version  Print version
+==== brain-eval diag probe -h
+One controlled write and read, or a staged per-stage run over BENCH, with a wanted-versus-got table per stage
+
+Usage: brain-eval diag probe [OPTIONS] [BENCH]
+
+Arguments:
+  [BENCH]  Benchmark for a staged run: smoke, locomo, beam, longmemeval-s, dmr; absent probes one write and read
+
+Options:
+      --endpoint <ADDR>      Brain data-plane address of a running server [default: 127.0.0.1:9090]
+      --self-boot            Boot a throwaway brain:latest container instead of using a running server
+      --keep-server          Keep a self-booted server running afterwards for a reads-only rerun
+      --reuse-space <UUID>   Read this already-ingested space instead of writing (staged run)
+      --metrics-port <PORT>  Metrics port on the server host, used to drain writes before reading [default: 9091]
+      --max-questions <N>    Stop a staged run after this many questions
+  -h, --help                 Print help
+  -V, --version              Print version
+==== brain-eval diag lanes -h
+Retrieval-only per-lane measurement over an already-ingested space
+
+Usage: brain-eval diag lanes [OPTIONS] --space <UUID> --namespace <NAMESPACE>
+
+Options:
+      --space <UUID>           The ingested space measured
+      --namespace <NAMESPACE>  Namespace the space lives in
+      --endpoint <ADDR>        Brain data-plane address [default: 127.0.0.1:9090]
+      --dataset <FILE>         LoCoMo file (default locomo/locomo10.json under the datasets directory)
+      --top-k <N>              Memories recalled per question [default: 10]
+      --repeat <N>             Measurements per question [default: 3]
+      --max-questions <N>      Stop after this many questions
+      --label <LABEL>          Label written into the report file names [default: unlabelled]
+      --out <DIR>              Directory the report files are written to [default: .]
+  -h, --help                   Print help
+  -V, --version                Print version
+==== brain-eval diag judge -h
+Measure the judge against a human-labelled gold set; no server
+
+Usage: brain-eval diag judge [OPTIONS] <GOLD_JSONL>
+
+Arguments:
+  <GOLD_JSONL>  Human-labelled gold set, one JSON object per line
+
+Options:
+      --judge <JUDGE>      The judge measured [default: llm] [possible values: llm, heuristic]
+      --json               Print the report as JSON
+      --min-agreement <F>  Gate: smallest raw agreement (needs --min-kappa and --max-bias)
+      --min-kappa <F>      Gate: smallest Cohen's kappa (needs --min-agreement and --max-bias)
+      --max-bias <F>       Gate: largest leniency bias (needs --min-agreement and --min-kappa)
+  -h, --help               Print help (see more with '--help')
+  -V, --version            Print version
+==== brain-eval system -h
+Server qualification: acceptance, soak and reclaim latency
+
+Usage: brain-eval system <COMMAND>
+
+Commands:
+  acceptance       The v1.0 acceptance suite; correctness gates must pass everywhere
+  soak             Sustained workload with drift sampling
+  reclaim-latency  Open-loop recall and encode latency while Brain reclaims space
+  help             Print this message or the help of the given subcommand(s)
+
+Options:
+  -h, --help     Print help
+  -V, --version  Print version
+==== brain-eval system acceptance -h
+The v1.0 acceptance suite; correctness gates must pass everywhere
+
+Usage: brain-eval system acceptance [OPTIONS]
+
+Options:
+      --endpoint <ADDR>   Brain data-plane address [default: 127.0.0.1:9090]
+      --full              Reference-hardware scale (1M memories) with the storage and chaos gates
+      --restart-recovery  Add the docker-booting restart-recovery gate to the smoke scale
+  -h, --help              Print help
+  -V, --version           Print version
+==== brain-eval system soak -h
+Sustained workload with drift sampling
+
+Usage: brain-eval system soak [OPTIONS]
+
+Options:
+      --endpoint <ADDR>  Brain data-plane address [default: 127.0.0.1:9090]
+      --full             The 48 h reference-hardware configuration and thresholds
+      --secs <SECS>      Run for this many seconds; the selected thresholds stay unchanged
+  -h, --help             Print help
+  -V, --version          Print version
+==== brain-eval system reclaim-latency -h
+Open-loop recall and encode latency while Brain reclaims space
+
+Usage: brain-eval system reclaim-latency [OPTIONS] <--prepare|--recall-space <UUID>>
+
+Options:
+      --endpoint <ADDR>              Brain data-plane address [default: 127.0.0.1:9090]
+      --prepare                      Prepare a corpus and print its recall space
+      --recall-space <UUID>          Measure in this prepared recall space
+      --memories <N>                 Memories written when preparing [default: 200000]
+      --spaces <N>                   Spaces written when preparing [default: 8]
+      --metrics-endpoint <ADDR>      Metrics listener (default the data-plane IP and BRAIN_EVAL_METRICS_PORT, else 9091)
+      --recall-rate <N>              Recalls per second [default: 100]
+      --encode-rate <N>              Encodes per second; an encode-on run measures write latency and never passes [default: 0]
+      --max-in-flight <N>            Total requests in flight, also capped per connection [default: 64]
+      --max-p99-ratio <F>            Largest accepted reclaim-to-baseline p99 ratio [default: 1.2]
+      --warmup-secs <SECS>           Warm-up seconds [default: 60]
+      --baseline-secs <SECS>         Baseline seconds [default: 120]
+      --reclaim-secs <SECS>          Reclaim-phase seconds [default: 120]
+      --cooldown-secs <SECS>         Cool-down seconds [default: 60]
+      --reclaim-every-secs <SECS>    Seconds between reclaims; also the late-start limit for the reclaim phase's opening metrics snapshot [default: 1]
+      --metrics-timeout-secs <SECS>  Metrics request timeout in seconds, positive [default: 30]
+      --json                         Print the report as JSON
+  -h, --help                         Print help
+  -V, --version                      Print version
