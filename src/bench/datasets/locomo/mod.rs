@@ -59,7 +59,7 @@
 //!
 //! ## File layout
 //!
-//! `$BRAIN_EVAL_DATASETS_DIR/locomo/locomo10.json` — JSON array of
+//! `$BRAIN_EVAL_DATA_DIR/locomo/locomo10.json` — JSON array of
 //! samples, each matching the wire shape below.
 //!
 //! ## Wire shape

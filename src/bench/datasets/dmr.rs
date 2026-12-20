@@ -21,7 +21,7 @@
 //!
 //! ## File layout
 //!
-//! `BRAIN_EVAL_DATASETS_DIR/dmr/dmr.jsonl` — one JSON object per line.
+//! `$BRAIN_EVAL_DATA_DIR/dmr/dmr.jsonl` — one JSON object per line.
 //! Each line decodes to a single `EvalInstance`. Expected shape (the
 //! field names follow the MemGPT release; `serde(rename)` glues them to
 //! our internal struct):

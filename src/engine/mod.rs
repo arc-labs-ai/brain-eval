@@ -12,7 +12,6 @@
 mod access;
 mod assemble;
 mod capture;
-mod datasets_dir;
 mod ingest;
 mod inputs;
 mod latency;
@@ -33,7 +32,6 @@ mod sizing;
 pub mod target;
 
 pub use capture::capture_conversation_graph;
-pub use datasets_dir::{datasets_dir, DatasetsDir, DATASETS_DIR_VAR};
 pub use inputs::{checked_service, RunInputs};
 pub use latency::LatencyPass;
 pub use prepared::PreparedDataset;

@@ -576,11 +576,11 @@ Fetch the datasets from the Eval checkout, then run either benchmark with the
 operator-provisioned identity and metrics URL from `eval.toml`.
 
 ```bash
-export BRAIN_EVAL_DATASETS_DIR="$HOME/brain-eval-datasets"
+export BRAIN_EVAL_DATA_DIR="$HOME/brain-eval-datasets"
 ./scripts/fetch-datasets.sh
-brain-eval run locomo --config eval.toml --datasets-dir "$BRAIN_EVAL_DATASETS_DIR" \
+brain-eval run locomo --config eval.toml \
   --limit 10 --output-dir ./eval-reports/locomo
-brain-eval run longmemeval-s --config eval.toml --datasets-dir "$BRAIN_EVAL_DATASETS_DIR" \
+brain-eval run longmemeval-s --config eval.toml \
   --limit 10 --output-dir ./eval-reports/longmemeval
 ```
 
@@ -726,7 +726,7 @@ BRAIN__ADMIN__TOKEN=eval-admin-secret \
   cargo run --bin brain-server --manifest-path ../brain-db/Cargo.toml
 
 # 2. Point the eval at your datasets directory and the matching admin secret:
-export BRAIN_EVAL_DATASETS_DIR=/path/to/your/datasets
+export BRAIN_EVAL_DATA_DIR=/path/to/your/datasets
 export BRAIN_EVAL_ADMIN_SECRET=eval-admin-secret   # must match BRAIN__ADMIN__TOKEN
 
 # 3. Drive the integration test (one ingest + recall round-trip):
@@ -979,7 +979,6 @@ constructor:
 | `BRAIN_EVAL_NAMESPACE` | `eval` | external servers | Namespace minted keys bind to. |
 | `BRAIN_EVAL_METRICS_PORT` | `9091` | external servers | `/metrics` port on the endpoint host. `system reclaim-latency --metrics-endpoint` overrides the address. |
 | `BRAIN_EVAL_CREDENTIAL_PORT` | _(unset)_ | external servers | Published port of a credential relay; when set, a namespace minter registers `BRAIN__LLM__API_KEY` through it. |
-| `BRAIN_EVAL_DATASETS_DIR` | `$HOME/brain-eval-datasets` | `datasets`, `diag probe`, `diag lanes` | Dataset root when no `--datasets-dir` is given. An empty value reads as unset. `run` takes `data.dir` instead. |
 | `BRAIN_EVAL_JUDGE_MODEL` | `BRAIN__LLM__MODEL`, then `gpt-6.2-sol` | `diag probe`, `diag judge` | Judge model. See [Judges](#judges). |
 | `BRAIN_EVAL_FOCUS_QID` | _(unset)_ | `diag probe <bench>` | Dump every read stage for this one question. |
 | `BRAIN_EVAL_OUTPUT_DIR` | `./reports` | `diag probe <bench>` | Where the staged probe writes its report text. |
@@ -996,27 +995,20 @@ subscribes to stage events; a `run` chooses both through `trace`
 
 ## Dataset layout
 
-Every loader expects a file under `$BRAIN_EVAL_DATASETS_DIR/<dataset>/`.
+Every loader expects a file under `<data.dir>/<dataset>/`.
 
-**That root has one resolution, shared by every entry point**:
-`BRAIN_EVAL_DATASETS_DIR` when it is set to a non-empty value, else
-`$HOME/brain-eval-datasets` (no leading dot). A dataset benchmark,
-`brain-eval datasets` and `brain-eval diag probe <benchmark>` all call
-`brain_eval::bench::datasets_dir`, and each prints the directory it resolved
-and whether the variable or the default chose it, because a number is only
-meaningful alongside the corpus it was read from. The only refusal left is an
-unset variable with no absolute home directory to default from, which reports
-`EvalError::DatasetsDirNotSet`.
+**The root is one setting, `data.dir`, for every verb**: `--datasets-dir`
+where the verb takes it (`run`, `datasets`), else `BRAIN_EVAL_DATA_DIR` (a
+`run` also reads `data.dir` from its TOML file), else
+`$HOME/brain-eval-datasets` (no leading dot). `run` resolves it with the rest
+of its settings, and `datasets`, `diag probe` and `diag lanes` call
+`brain_eval::config::datasets_dir`, which applies the same rules. Each prints
+the directory it resolved and whether the variable or the default chose it,
+because a number is only meaningful alongside the corpus it was read from.
 
-An empty `BRAIN_EVAL_DATASETS_DIR` reads as unset. It used to resolve relative
-to the working directory, which is how `probe` came to read a different corpus
-than a benchmark run against the same files.
-
-There were four resolutions and two of them disagreed on the same machine: with
-the variable unset, the dataset matrix found the BEAM dataset while
-`brain-eval beam` answered `dataset directory is not configured`. A single
-reader of the variable is pinned by a test, so a second resolution cannot be
-added without failing the build.
+Every verb refuses an empty, non-UTF-8 or control-character value, and an
+unset value with no absolute home directory to default from
+(`data.dir is required when HOME is unavailable`).
 
 `scripts/fetch-datasets.sh` resolves the same way and prints the same two
 forms, so the directory it writes to is the directory a run reads from. It also

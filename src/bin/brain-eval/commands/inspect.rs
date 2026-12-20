@@ -13,7 +13,7 @@ use brain_eval::config::process_environment;
 pub fn datasets_cmd(args: &DatasetsArgs) -> ExitCode {
     let datasets_dir = match args.datasets_dir() {
         Some(dir) => dir.to_owned(),
-        None => match brain_eval::engine::datasets_dir(&process_environment()) {
+        None => match brain_eval::config::datasets_dir(&process_environment()) {
             Ok(resolved) => resolved.path().to_owned(),
             Err(error) => {
                 eprintln!("error: dataset matrix failed: {error}");

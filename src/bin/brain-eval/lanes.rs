@@ -14,7 +14,7 @@ pub async fn lanes_cmd(args: &LanesArgs) -> ExitCode {
     let environment = brain_eval::config::process_environment();
     let dataset = match args.dataset() {
         Some(path) => path.to_owned(),
-        None => match brain_eval::engine::datasets_dir(&environment) {
+        None => match brain_eval::config::datasets_dir(&environment) {
             Ok(directory) => directory.path().join("locomo/locomo10.json"),
             Err(error) => return fail(&error.to_string(), 1),
         },

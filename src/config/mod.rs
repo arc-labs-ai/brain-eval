@@ -4,6 +4,7 @@
 
 mod benchmarks;
 mod builder;
+mod datasets;
 mod layers;
 mod redact;
 mod resolver;
@@ -17,6 +18,7 @@ pub use builder::{
     resolve_recorded, resolve_run, runs_dir, Connection, Execution, Files, IngestTuning, RunConfig,
     PROJECT_FILE,
 };
+pub use datasets::{datasets_dir, DatasetsDir};
 pub use layers::{
     current_prompts, process_environment, CliLayer, Defaults, EnvLayer, Layer, Origin,
     ProfileLayer, Raw, TomlLayer,

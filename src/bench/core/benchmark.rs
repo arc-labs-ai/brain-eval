@@ -38,10 +38,10 @@ pub enum EvalError {
         /// Description of the parse failure.
         reason: String,
     },
-    /// `BRAIN_EVAL_DATASETS_DIR` is not set — the runner can't locate
-    /// dataset files. Run `scripts/fetch-datasets.sh` (or set the
-    /// env var manually) before invoking the eval.
-    #[error("BRAIN_EVAL_DATASETS_DIR is not set; run scripts/fetch-datasets.sh first")]
+    /// The `data.dir` setting resolved to nothing — the runner can't locate
+    /// dataset files. Run `scripts/fetch-datasets.sh` and set `data.dir`
+    /// (`--datasets-dir` or `BRAIN_EVAL_DATA_DIR`) before invoking the eval.
+    #[error("data.dir is not set; run scripts/fetch-datasets.sh first")]
     DatasetsDirNotSet,
     /// Something went wrong driving the harness (TCP, handshake, op error).
     #[error("harness error: {0}")]
@@ -131,7 +131,7 @@ pub trait Benchmark: Send + Sync {
     }
 
     /// When `true` (the default), the runner refuses to start unless
-    /// `BRAIN_EVAL_DATASETS_DIR` is set — file-backed benchmarks need
+    /// the `data.dir` setting names a directory — file-backed benchmarks need
     /// it to locate their data. Compiled-in benchmarks (the smoke
     /// corpus) override this to `false` so they run with zero config.
     fn requires_datasets_dir(&self) -> bool {

@@ -14,11 +14,11 @@ None of them talk to a Brain server.
 ## Quick start: LoCoMo data
 
 ```bash
-export BRAIN_EVAL_DATASETS_DIR="$HOME/brain-eval-datasets"
+export BRAIN_EVAL_DATA_DIR="$HOME/brain-eval-datasets"
 ./scripts/fetch-datasets.sh
 ```
 
-This writes `$BRAIN_EVAL_DATASETS_DIR/locomo/locomo10.json` and prints its
+This writes `$BRAIN_EVAL_DATA_DIR/locomo/locomo10.json` and prints its
 size and SHA-256. The script has no per-dataset option. It also tries to
 download LongMemEval-S, a file of several hundred MB, and prints manual-step
 notices for DMR and BEAM. Those notices do not stop the LoCoMo run. Then run
@@ -33,7 +33,7 @@ without interaction.
 ### Usage
 
 ```bash
-BRAIN_EVAL_DATASETS_DIR=/path/to/datasets scripts/fetch-datasets.sh
+BRAIN_EVAL_DATA_DIR=/path/to/datasets scripts/fetch-datasets.sh
 ```
 
 The script reads no arguments or flags. It reads one environment variable.
@@ -41,14 +41,14 @@ The script reads no arguments or flags. It reads one environment variable.
 The datasets directory resolves the way every `brain-eval` entry point
 resolves it:
 
-1. `BRAIN_EVAL_DATASETS_DIR`, when set to a non-empty value. An empty value
-   counts as unset.
+1. `BRAIN_EVAL_DATA_DIR` (the `data.dir` setting), when set. An empty value is
+   refused, as `brain-eval` refuses it.
 2. Otherwise `$HOME/brain-eval-datasets`, provided `HOME` is an absolute path.
 3. Otherwise the script exits 1. A `brain-eval` run in the same situation
-   reports `EvalError::DatasetsDirNotSet`.
+   reports `data.dir is required when HOME is unavailable`.
 
 The first line of output names the directory it chose and why, either
-`(from BRAIN_EVAL_DATASETS_DIR)` or `(default; BRAIN_EVAL_DATASETS_DIR unset)`.
+`(from BRAIN_EVAL_DATA_DIR)` or `(default; BRAIN_EVAL_DATA_DIR unset)`.
 Compare it with the line a run prints.
 
 ### Layout produced
@@ -135,7 +135,7 @@ only this JSONL and never reads parquet.
 
 ```bash
 python3 -I scripts/convert-beam.py SOURCE.parquet \
-  "$BRAIN_EVAL_DATASETS_DIR/beam/beam-100K.jsonl"
+  "$BRAIN_EVAL_DATA_DIR/beam/beam-100K.jsonl"
 ```
 
 There are two positional arguments: `input`, the parquet file, and `output`,

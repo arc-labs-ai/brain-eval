@@ -28,7 +28,7 @@ use brain_eval::bench::core::instance::EvalInstance;
 use brain_eval::bench::datasets::longmemeval::LongMemEvalS;
 use brain_eval::domain::QuestionType;
 
-/// Stage the smoke fixture under a temp `BRAIN_EVAL_DATASETS_DIR`-shaped
+/// Stage the smoke fixture under a temp `BRAIN_EVAL_DATA_DIR`-shaped
 /// directory and return the path. Each test gets its own temp dir.
 fn stage_smoke_fixture() -> tempdir::TempDir {
     let dir = tempdir::TempDir::new("brain-eval-lme").expect("temp dir");

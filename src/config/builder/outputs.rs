@@ -7,6 +7,7 @@ use ::toml::Value;
 
 use super::{Builder, Files};
 use crate::bench::config::{EvalArm, ReporterKind};
+use crate::config::datasets::{default_datasets_dir, home_required};
 use crate::config::settings::ConfigError;
 
 impl Builder<'_> {
@@ -14,15 +15,8 @@ impl Builder<'_> {
         let datasets_dir = match self.parse("data.dir", |text| Ok::<_, &str>(text.into()))? {
             Some(dir) => Some(dir),
             None if needs_datasets => {
-                let home = self
-                    .env
-                    .variable("HOME")
-                    .map(PathBuf::from)
-                    .filter(|path| path.is_absolute())
-                    .ok_or_else(|| {
-                        ConfigError::new("data.dir", "is required when HOME is unavailable")
-                    })?;
-                let dir = home.join("brain-eval-datasets");
+                let dir = default_datasets_dir(self.env.variable("HOME").map(PathBuf::from))
+                    .ok_or_else(home_required)?;
                 self.derived("data.dir", Value::String(dir.display().to_string()));
                 Some(dir)
             }

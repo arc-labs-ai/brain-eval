@@ -185,7 +185,8 @@ impl ReportArgs {
 /// `datasets`: where the datasets live.
 #[derive(Debug, Clone, clap::Args)]
 pub struct DatasetsArgs {
-    /// Dataset directory (default $HOME/brain-eval-datasets).
+    /// Dataset directory (the `data.dir` setting: default
+    /// $BRAIN_EVAL_DATA_DIR, else $HOME/brain-eval-datasets).
     #[arg(long, value_name = "DIR")]
     datasets_dir: Option<PathBuf>,
 }

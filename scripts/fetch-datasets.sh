@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 #
-# Fetch the eval datasets into $BRAIN_EVAL_DATASETS_DIR, laid out exactly
+# Fetch the eval datasets into $BRAIN_EVAL_DATA_DIR, laid out exactly
 # where the loaders expect them:
 #
 #   $DIR/locomo/locomo10.json
@@ -9,9 +9,9 @@
 #   $DIR/beam/beam-100K.jsonl
 #
 # The directory resolves the way every `brain-eval` entry point resolves it:
-# $BRAIN_EVAL_DATASETS_DIR when set to a non-empty value, else
-# $HOME/brain-eval-datasets. An empty value reads as unset, and the resolution
-# is printed so it can be matched against the line a run prints.
+# $BRAIN_EVAL_DATA_DIR (the data.dir setting) when set, else
+# $HOME/brain-eval-datasets. An empty value is refused, and the resolution is
+# printed so it can be matched against the line a run prints.
 #
 # LoCoMo is fetched automatically from its raw GitHub URL. LongMemEval and DMR
 # are released through gated / large hosts (HuggingFace, Google Drive), so this
@@ -32,20 +32,25 @@
 # publishes, so an operator can see that today's run read yesterday's bytes.
 #
 # Usage:
-#   BRAIN_EVAL_DATASETS_DIR=~/brain-datasets scripts/fetch-datasets.sh
+#   BRAIN_EVAL_DATA_DIR=~/brain-datasets scripts/fetch-datasets.sh
 set -euo pipefail
 
-if [[ -n "${BRAIN_EVAL_DATASETS_DIR:-}" ]]; then
-  DIR="$BRAIN_EVAL_DATASETS_DIR"
-  echo "datasets dir: $DIR (from BRAIN_EVAL_DATASETS_DIR)"
+if [[ -n "${BRAIN_EVAL_DATA_DIR+set}" ]]; then
+  if [[ -z "$BRAIN_EVAL_DATA_DIR" ]]; then
+    # brain-eval refuses an empty data.dir too.
+    echo "BRAIN_EVAL_DATA_DIR is set but empty; set it to the datasets directory or unset it." >&2
+    exit 1
+  fi
+  DIR="$BRAIN_EVAL_DATA_DIR"
+  echo "datasets dir: $DIR (from BRAIN_EVAL_DATA_DIR)"
 elif [[ "${HOME:-}" == /* ]]; then
   DIR="$HOME/brain-eval-datasets"
-  echo "datasets dir: $DIR (default; BRAIN_EVAL_DATASETS_DIR unset)"
+  echo "datasets dir: $DIR (default; BRAIN_EVAL_DATA_DIR unset)"
 else
-  # The one case the crate refuses too: unset variable, no absolute home to
-  # default from. A run would answer EvalError::DatasetsDirNotSet.
-  echo "BRAIN_EVAL_DATASETS_DIR is not set and HOME is not an absolute path;" >&2
-  echo "set BRAIN_EVAL_DATASETS_DIR to the directory the benchmarks will read." >&2
+  # The case brain-eval refuses too: unset variable, no absolute home to
+  # default from ("data.dir is required when HOME is unavailable").
+  echo "BRAIN_EVAL_DATA_DIR is not set and HOME is not an absolute path;" >&2
+  echo "set BRAIN_EVAL_DATA_DIR to the directory the benchmarks will read." >&2
   exit 1
 fi
 mkdir -p "$DIR/locomo" "$DIR/longmemeval" "$DIR/dmr" "$DIR/beam"
@@ -149,6 +154,6 @@ if [[ "$missing" -eq 0 ]]; then
   echo "all datasets present under $DIR"
 else
   echo "some datasets need a manual download (see ⚠ above). Set"
-  echo "BRAIN_EVAL_DATASETS_DIR=$DIR and re-run a benchmark once they're in place."
+  echo "BRAIN_EVAL_DATA_DIR=$DIR and re-run a benchmark once they're in place."
 fi
 echo "compare the fingerprints above against meta.dataset_bundles in the run report."

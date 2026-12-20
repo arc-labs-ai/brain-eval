@@ -1,7 +1,7 @@
 //! BEAM-100K — balanced long-memory conversations with ten probing abilities.
 //!
 //! The offline conversion produces one JSON object per conversation at
-//! `BRAIN_EVAL_DATASETS_DIR/beam/beam-100K.jsonl`. Every question for a
+//! `$BRAIN_EVAL_DATA_DIR/beam/beam-100K.jsonl`. Every question for a
 //! conversation keeps that conversation's id so the runner ingests the
 //! haystack once and asks all of its questions against it.
 //!

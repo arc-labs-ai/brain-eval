@@ -97,7 +97,7 @@
 //!
 //! ## File layout
 //!
-//! `$BRAIN_EVAL_DATASETS_DIR/longmemeval/longmemeval_s.json` — a single
+//! `$BRAIN_EVAL_DATA_DIR/longmemeval/longmemeval_s.json` — a single
 //! JSON file containing an array of objects, each matching the wire
 //! shape below.
 //!

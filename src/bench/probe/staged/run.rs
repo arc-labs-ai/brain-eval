@@ -47,7 +47,7 @@ pub async fn run_prepared_staged(
     // read the same corpus.
     let datasets_dir = if benchmark.requires_datasets_dir() {
         let resolved =
-            crate::engine::datasets_dir(&env).map_err(|e| ProbeError::Load(e.to_string()))?;
+            crate::config::datasets_dir(&env).map_err(|e| ProbeError::Load(e.to_string()))?;
         println!("  datasets : {resolved}");
         resolved.path().to_path_buf()
     } else {

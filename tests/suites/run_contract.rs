@@ -1661,7 +1661,7 @@ fn live_progress_control_only_waits_for_every_arm() {
         .env("BRAIN_EVAL_ADMIN_PORT", mint.port().to_string())
         .env("BRAIN_EVAL_ADMIN_SECRET", ADMIN_TOKEN)
         .env("BRAIN_EVAL_NAMESPACE", "acme")
-        .env("BRAIN_EVAL_DATASETS_DIR", "datasets")
+        .env("BRAIN_EVAL_DATA_DIR", "datasets")
         .env("BRAIN_EVAL_OUTPUT_DIR", reports)
         .env("BRAIN_EVAL_ARMS", "none,oracle")
         .env("BRAIN_EVAL_CONCURRENCY", "2")
