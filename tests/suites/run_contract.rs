@@ -17,16 +17,23 @@ use brain_eval::report::shape::ProtocolBlockReason;
 use serde_json::Value;
 use uuid::Uuid;
 
+#[path = "run_contract/gateway.rs"]
+mod gateway;
 #[path = "run_contract/peer.rs"]
 mod peer;
 
-use peer::{Event, MintPeer, Peer, Scenario, Q1_ORACLE_CUE, Q1_ORACLE_MEMORY, WRITE_LSN};
+use gateway::{Gateway, Whoami};
+use peer::{Event, Peer, Scenario, Q1_ORACLE_CUE, Q1_ORACLE_MEMORY, WRITE_LSN};
 
 const ADMIN_TOKEN: &str = "private-admin-token-fixture";
 const TOKEN: &str = "private-data-token-fixture";
 const PROXY_KEY: &str = "private-proxy-key-fixture";
 const INVALID_DATASET: &str = "private-invalid-dataset-fixture";
 const STAGING_TOKEN_ENV: &str = "BRAIN_EVAL_SMOKE_DATA_TOKEN";
+const SERVICE_SPACE: &str = "22222222-2222-2222-2222-222222222222";
+const SPACE_KEY: &str = "private-space-key-fixture-for-an-existing-space";
+const SPACE_KEY_ENV: &str = "BRAIN_EVAL_FIXTURE_SPACE_KEY";
+const EXISTING_SPACE_ID: &str = "01a2912d-cc90-7bf0-9df2-94f6f86bc2f8";
 
 struct Sandbox(PathBuf);
 
@@ -175,16 +182,28 @@ impl OfflineFixture {
         fs::write(
             sandbox.0.join("eval.toml"),
             format!(
-                r#"endpoint = "{endpoint}"
+                r#"bench = "dmr"
+
+[brain]
+endpoint = "{endpoint}"
 namespace = "toml-namespace"
-service_space_id = "15a99947-619a-4e8d-b116-0a02e1283ab1"
+service_space = "15a99947-619a-4e8d-b116-0a02e1283ab1"
 data_token_env = "BRAIN_EVAL_FIXTURE_TOKEN"
-proxy_base_url = "http://{endpoint}/v1"
-proxy_key_env = "BRAIN_EVAL_FIXTURE_PROXY_KEY"
-dataset = "dmr"
-datasets_dir = "missing-datasets"
-output_dir = "reports"
-max_questions = 8
+
+[providers.proxy]
+base_url = "http://{endpoint}/v1"
+key_env = "BRAIN_EVAL_FIXTURE_PROXY_KEY"
+
+[data]
+dir = "missing-datasets"
+
+[output]
+dir = "reports"
+
+[select]
+limit = 8
+
+[read]
 top_k = 2
 "#
             ),
@@ -197,18 +216,30 @@ top_k = 2
         }
     }
 
-    fn run(&self, args: &[&str]) -> Output {
-        self.run_with_proxy_key(args, Some(PROXY_KEY))
+    /// `plan run --json` over the fixture configuration.
+    fn plan(&self, args: &[&str]) -> Output {
+        self.invoke(&["plan", "run", "--json"], args, Some(PROXY_KEY))
     }
 
-    fn run_with_proxy_key(&self, args: &[&str], proxy_key: Option<&str>) -> Output {
-        let mut command = self.sandbox.command();
+    /// `plan run` printing `key = value  # origin` lines.
+    fn plan_text(&self, args: &[&str]) -> Output {
+        self.invoke(&["plan", "run"], args, Some(PROXY_KEY))
+    }
+
+    /// `run` over the fixture configuration.
+    fn run(&self, args: &[&str]) -> Output {
+        self.invoke(&["run"], args, Some(PROXY_KEY))
+    }
+
+    fn invoke(&self, verb: &[&str], args: &[&str], proxy_key: Option<&str>) -> Output {
+        let mut command = self.sandbox.base_command();
         command
+            .args(verb)
             .args(["--config", "eval.toml"])
             .args(args)
             .env("BRAIN_EVAL_FIXTURE_TOKEN", TOKEN)
-            .env("BRAIN_EVAL_NAMESPACE", "env-namespace")
-            .env("BRAIN_EVAL_TOP_K", "4");
+            .env("BRAIN_EVAL_BRAIN_NAMESPACE", "env-namespace")
+            .env("BRAIN_EVAL_READ_TOP_K", "4");
         if let Some(key) = proxy_key {
             command.env("BRAIN_EVAL_FIXTURE_PROXY_KEY", key);
         }
@@ -217,7 +248,7 @@ top_k = 2
             self.sandbox.operation_log(Some(&self.listener)),
             Vec::<String>::new()
         );
-        for path in ["reports", "eval-reports", "missing-datasets"] {
+        for path in ["reports", "eval-reports", "missing-datasets", "runs"] {
             assert!(!self
                 .sandbox
                 .0
@@ -231,6 +262,16 @@ top_k = 2
     }
 }
 
+/// The resolved value of `key` in a JSON plan.
+fn planned<'a>(plan: &'a Value, key: &str) -> &'a Value {
+    &plan["settings"]
+        .as_array()
+        .expect("plan settings")
+        .iter()
+        .find(|row| row["key"] == key)
+        .unwrap_or_else(|| panic!("plan omits {key}"))["value"]
+}
+
 #[test]
 fn run_help_describes_the_wire_client() {
     let sandbox = Sandbox::new();
@@ -240,11 +281,11 @@ fn run_help_describes_the_wire_client() {
     for label in [
         "--config",
         "--endpoint",
+        "--service-space",
         "--data-token-env",
-        "--validate-config",
-        "--dry-run",
-        "--proxy-base-url",
-        "The operator runs Brain",
+        "--target",
+        "--provider",
+        "Brain data-plane IP:port",
     ] {
         assert!(help.contains(label), "run help omitted {label}");
     }
@@ -253,8 +294,20 @@ fn run_help_describes_the_wire_client() {
         "--model-volume",
         "--admin-secret",
         "--self-boot",
+        "--validate-config",
+        "--dry-run",
+        "--proxy-base-url",
     ] {
         assert!(!help.contains(removed), "run help advertised {removed}");
+    }
+    let output = execute(
+        sandbox.base_command().args(["plan", "run", "--help"]),
+        Duration::from_secs(10),
+    );
+    assert_eq!(output.status.code(), Some(0));
+    let help = String::from_utf8_lossy(&output.stdout);
+    for label in ["--json", "--config", "--endpoint"] {
+        assert!(help.contains(label), "plan run help omitted {label}");
     }
     assert!(sandbox.operation_log(None).is_empty());
 }
@@ -262,22 +315,53 @@ fn run_help_describes_the_wire_client() {
 #[test]
 fn offline_modes_print_the_redacted_plan_without_connecting_or_loading_datasets() {
     let fixture = OfflineFixture::new();
-    for mode in ["--validate-config", "--dry-run"] {
-        let output = fixture.run(&[mode, "--top-k", "6", "--retrieval-only"]);
-        assert_eq!(output.status.code(), Some(0), "{mode}");
-        assert!(output.stderr.is_empty(), "{mode} emitted diagnostics");
-        let plan: Value = serde_json::from_slice(&output.stdout).expect("read redacted plan");
-        assert_eq!(plan["endpoint"], fixture.endpoint.as_str());
-        assert_eq!(plan["namespace"], "env-namespace");
-        assert_eq!(plan["max_questions"], 8);
-        assert_eq!(plan["top_k"], 6);
-        assert_eq!(plan["dataset"], "dmr");
-        assert_eq!(plan["datasets_dir"], "missing-datasets");
-        assert_eq!(plan["data_token_env"], "BRAIN_EVAL_FIXTURE_TOKEN");
-        for slot in ["judge", "synth"] {
-            assert_eq!(plan[slot]["key_env"], "BRAIN_EVAL_FIXTURE_PROXY_KEY");
-            assert_eq!(plan[slot]["enabled"], false);
-        }
+    let args = ["--top-k", "6", "--scoring", "retrieval"];
+    let output = fixture.plan(&args);
+    assert_eq!(output.status.code(), Some(0));
+    assert!(output.stderr.is_empty(), "plan emitted diagnostics");
+    let plan: Value = serde_json::from_slice(&output.stdout).expect("read redacted plan");
+    assert_eq!(planned(&plan, "brain.endpoint"), fixture.endpoint.as_str());
+    assert_eq!(planned(&plan, "brain.namespace"), "env-namespace");
+    assert_eq!(planned(&plan, "select.limit"), "8");
+    assert_eq!(planned(&plan, "read.top_k"), 6);
+    assert_eq!(planned(&plan, "bench"), "dmr");
+    assert_eq!(planned(&plan, "data.dir"), "missing-datasets");
+    assert_eq!(
+        planned(&plan, "brain.data_token_env"),
+        "env:BRAIN_EVAL_FIXTURE_TOKEN (set)"
+    );
+    for slot in ["judge", "synth"] {
+        assert_eq!(
+            plan["scorers"][slot]["key_env"],
+            "BRAIN_EVAL_FIXTURE_PROXY_KEY"
+        );
+        assert_eq!(plan["scorers"][slot]["enabled"], false);
+    }
+    assert!(
+        plan["selection"]["unavailable"]
+            .as_str()
+            .expect("unread dataset note")
+            .contains("missing-datasets"),
+        "the plan claimed a selection from a dataset that does not exist"
+    );
+
+    let output = fixture.plan_text(&args);
+    assert_eq!(output.status.code(), Some(0));
+    assert!(output.stderr.is_empty(), "text plan emitted diagnostics");
+    let text = String::from_utf8_lossy(&output.stdout);
+    for line in [
+        "read.top_k = 6  # cli".to_owned(),
+        "brain.namespace = \"env-namespace\"  # env:BRAIN_EVAL_BRAIN_NAMESPACE".to_owned(),
+        "brain.data_token_env = env:BRAIN_EVAL_FIXTURE_TOKEN (set)  # toml:eval.toml".to_owned(),
+        format!(
+            "brain.endpoint = \"{}\"  # toml:eval.toml",
+            fixture.endpoint
+        ),
+    ] {
+        assert!(
+            text.lines().any(|row| row == line),
+            "text plan omitted {line}"
+        );
     }
 }
 
@@ -288,59 +372,47 @@ fn scoring_configuration_matches_binary() {
     let config = fs::read_to_string(&path).expect("read synthetic TOML");
     fs::write(
         &path,
-        config
-            .replace("proxy_base_url", "anthropic_base_url")
-            .replace("proxy_key_env", "anthropic_key_env"),
+        config.replace("[providers.proxy]", "[providers.anthropic]"),
     )
     .expect("configure the Anthropic-compatible scoring slot");
 
-    for (slot, field, flag, other) in [
-        (
-            "judge",
-            "judge_model",
-            "--judge-model=claude-sonnet-4-6",
-            "synth",
-        ),
-        (
-            "synth",
-            "synth_model",
-            "--synth-model=claude-sonnet-4-6",
-            "judge",
-        ),
+    for (slot, flag, other) in [
+        ("judge", "--judge=claude-sonnet-4-6", "synth"),
+        ("synth", "--synth=claude-sonnet-4-6", "judge"),
     ] {
-        for mode in ["--validate-config", "--dry-run"] {
-            let output = fixture.run_with_proxy_key(&[mode, flag, "--retrieval-only"], None);
-            assert_eq!(output.status.code(), Some(0));
-            assert!(output.stderr.is_empty());
-            let plan: Value = serde_json::from_slice(&output.stdout).expect("read retrieval plan");
-            assert_eq!(plan[slot]["enabled"], false);
-            assert_eq!(plan[other]["enabled"], false);
-        }
+        let output = fixture.invoke(
+            &["plan", "run", "--json"],
+            &[flag, "--scoring", "retrieval"],
+            None,
+        );
+        assert_eq!(output.status.code(), Some(0));
+        assert!(output.stderr.is_empty());
+        let plan: Value = serde_json::from_slice(&output.stdout).expect("read retrieval plan");
+        assert_eq!(plan["scorers"][slot]["enabled"], false);
+        assert_eq!(plan["scorers"][other]["enabled"], false);
 
         if cfg!(feature = "live-llm") {
-            for mode in ["--validate-config", "--dry-run"] {
-                let output = fixture.run(&[mode, flag]);
-                assert_eq!(output.status.code(), Some(0));
-                assert!(output.stderr.is_empty());
-                let plan: Value =
-                    serde_json::from_slice(&output.stdout).expect("read scoring plan");
-                assert_eq!(plan[slot]["provider"], "anthropic");
-                assert_eq!(
-                    plan[slot]["base_url"],
-                    format!("http://{}/v1", fixture.endpoint)
-                );
-                assert_eq!(plan[slot]["enabled"], true);
-                assert_eq!(plan[other]["enabled"], false);
-            }
+            let output = fixture.plan(&[flag]);
+            assert_eq!(output.status.code(), Some(0));
+            assert!(output.stderr.is_empty());
+            let plan: Value = serde_json::from_slice(&output.stdout).expect("read scoring plan");
+            assert_eq!(plan["scorers"][slot]["provider"], "anthropic");
+            assert_eq!(
+                plan["scorers"][slot]["base_url"],
+                format!("http://{}/v1", fixture.endpoint)
+            );
+            assert_eq!(plan["scorers"][slot]["enabled"], true);
+            assert_eq!(plan["scorers"][other]["enabled"], false);
         } else {
-            for mode in [None, Some("--validate-config"), Some("--dry-run")] {
-                let args: Vec<_> = mode.into_iter().chain([flag]).collect();
-                let output = fixture.run_with_proxy_key(&args, None);
-                assert_eq!(output.status.code(), Some(2), "{field} in {mode:?}");
+            // Full scoring calls the judge, so it is the first role refused
+            // whichever model the flag names.
+            for verb in [&["run"][..], &["plan", "run"], &["plan", "run", "--json"]] {
+                let output = fixture.invoke(verb, &[flag], None);
+                assert_eq!(output.status.code(), Some(2), "{flag} in {verb:?}");
                 assert!(output.stdout.is_empty());
                 assert_eq!(
                     String::from_utf8_lossy(&output.stderr).trim(),
-                    format!("error: {field} requires the live-llm build feature\nSee brain-eval run --help.")
+                    "error: scoring.judge requires the live-llm build feature"
                 );
             }
         }
@@ -360,20 +432,35 @@ fn offline_config_file_size_boundary() {
     for (size, status) in [(LIMIT, 0), (LIMIT + 1, 2)] {
         config.resize(size, b' ');
         fs::write(&path, &config).expect("write padded synthetic TOML");
-        for mode in ["--validate-config", "--dry-run"] {
-            let output = fixture.run(&[mode, "--retrieval-only"]);
-            assert_eq!(output.status.code(), Some(status), "{mode} at {size} bytes");
-            if status == 0 {
-                assert!(output.stderr.is_empty());
-                let plan: Value =
-                    serde_json::from_slice(&output.stdout).expect("read redacted plan");
-                assert_eq!(plan["dataset"], "dmr");
+        for json in [true, false] {
+            let args = ["--scoring", "retrieval"];
+            let output = if json {
+                fixture.plan(&args)
             } else {
+                fixture.plan_text(&args)
+            };
+            assert_eq!(
+                output.status.code(),
+                Some(status),
+                "json={json} at {size} bytes"
+            );
+            if status != 0 {
                 assert!(output.stdout.is_empty());
                 assert_eq!(
                     String::from_utf8_lossy(&output.stderr).trim(),
-                    "error: config exceeds the 1 MiB size limit\nSee brain-eval run --help."
+                    "error: config exceeds the 1 MiB size limit"
                 );
+                continue;
+            }
+            assert!(output.stderr.is_empty());
+            if json {
+                let plan: Value =
+                    serde_json::from_slice(&output.stdout).expect("read redacted plan");
+                assert_eq!(planned(&plan, "bench"), "dmr");
+            } else {
+                assert!(String::from_utf8_lossy(&output.stdout)
+                    .lines()
+                    .any(|line| line == "bench = \"dmr\"  # toml:eval.toml"));
             }
         }
     }
@@ -382,27 +469,28 @@ fn offline_config_file_size_boundary() {
 #[test]
 fn invalid_preflight_refuses_before_connecting() {
     let fixture = OfflineFixture::new();
-    for (args, field) in [
-        (["--dataset", INVALID_DATASET], "dataset"),
+    for (args, setting) in [
+        (&[INVALID_DATASET][..], "bench"),
         (
-            ["--data-token-env", "BRAIN_EVAL_MISSING_TOKEN"],
-            "data_token_env",
+            &["--data-token-env", "BRAIN_EVAL_MISSING_TOKEN"][..],
+            "brain.data_token_env",
         ),
     ] {
-        let output = fixture.run(&[&args[..], &["--retrieval-only"]].concat());
+        let args = [args, &["--scoring", "retrieval"]].concat();
+        let output = fixture.run(&args);
         assert_eq!(output.status.code(), Some(2));
         assert!(output.stdout.is_empty());
         let diagnostic = String::from_utf8_lossy(&output.stderr);
         assert!(
-            diagnostic.contains(&format!("error: {field} ")),
-            "missing {field} diagnostic"
+            diagnostic.contains(&format!("error: {setting} ")),
+            "missing {setting} diagnostic"
         );
     }
 }
 
 fn assert_redacted(bytes: &[u8]) {
     let text = String::from_utf8_lossy(bytes);
-    for marker in [TOKEN, ADMIN_TOKEN, PROXY_KEY, INVALID_DATASET] {
+    for marker in [TOKEN, ADMIN_TOKEN, PROXY_KEY, INVALID_DATASET, SPACE_KEY] {
         assert!(
             !text.contains(marker),
             "subprocess exposed a private fixture value"
@@ -469,7 +557,7 @@ fn online_run_with_command(
     let metrics =
         (!extra.contains(&"--metrics-url")).then(|| peer.diagnostic_metrics(QUIET_METRICS));
     if let Some(metrics) = &metrics {
-        command.env("BRAIN_EVAL_METRICS_URL", metrics.url());
+        command.env("BRAIN_EVAL_BRAIN_METRICS_URL", metrics.url());
     }
     let admin = TcpListener::bind(("127.0.0.1", 0)).expect("bind admin observer");
     admin
@@ -486,29 +574,25 @@ fn online_run_with_command(
                 .to_string(),
         )
         .env("BRAIN_EVAL_ADMIN_SECRET", ADMIN_TOKEN)
-        .env("BRAIN_EVAL_LATENCY_SAMPLES", "0")
+        .env("BRAIN_EVAL_SCHEDULER_LATENCY_SAMPLES", "0")
         .args([
             "--endpoint",
             &peer.endpoint().to_string(),
             "--namespace",
             "acme",
-            "--service-space-id",
-            "22222222-2222-2222-2222-222222222222",
+            "--service-space",
+            SERVICE_SPACE,
             "--data-token-env",
             "BRAIN_EVAL_FIXTURE_TOKEN",
             "--datasets-dir",
             "datasets",
             "--output-dir",
             reports,
-            "--retrieval-only",
-            if write_trace {
-                "--write-trace=true"
-            } else {
-                "--write-trace=false"
-            },
+            "--scoring",
+            "retrieval",
         ]);
-    if !extra.iter().any(|arg| arg.starts_with("--stage-subscribe")) {
-        command.arg("--stage-subscribe=false");
+    if !extra.contains(&"--trace") {
+        command.args(["--trace", if write_trace { "write" } else { "none" }]);
     }
     command.args(extra);
     let output = if observer.is_some() {
@@ -563,21 +647,21 @@ fn online_refusals_stop_at_the_relevant_boundary() {
         (
             Scenario::SchemaMissing,
             false,
-            &["--require-namespace-schema"],
+            &["--require-schema"],
             &[Hello, Auth, GetCapabilitiesReq, SchemaGetReq],
             "Brain namespace has no active schema; provision one",
         ),
         (
             Scenario::Normal,
             true,
-            &["--question-ids", "q-missing"],
+            &["--ids", "q-missing"],
             &[Hello, Auth, GetCapabilitiesReq],
             "question ID \"q-missing\" was not found",
         ),
         (
             Scenario::CredentialMissing,
             true,
-            &["--max-questions", "1"],
+            &["--limit", "1"],
             &[
                 Hello,
                 Auth,
@@ -596,7 +680,7 @@ fn online_refusals_stop_at_the_relevant_boundary() {
         if dataset {
             write_online_dataset(&sandbox);
         }
-        let args = ["--persist-spaces", "spaces.json"]
+        let args = ["--record", "spaces.json"]
             .into_iter()
             .chain(extra.iter().copied())
             .collect::<Vec<_>>();
@@ -907,16 +991,17 @@ fn run_sliding_ingest(stuck: bool) -> (Output, Vec<Event>, Vec<Value>) {
         Scenario::SlidingWindow { stuck },
         "reports",
         &[
-            "--stage-subscribe",
+            "--trace",
+            "stages",
             if stuck {
                 "--ingest-window=1"
             } else {
                 "--ingest-window=2"
             },
             if stuck {
-                "--ingest-terminal-timeout-secs=1"
+                "--ingest-timeout-secs=1"
             } else {
-                "--ingest-terminal-timeout-secs=4"
+                "--ingest-timeout-secs=4"
             },
         ],
     );
@@ -1074,7 +1159,7 @@ fn online_ingest_and_external_replay_reuse_conversation_selectors() {
         &sandbox,
         Scenario::Normal,
         "fresh",
-        &["--persist-spaces", "spaces.json"],
+        &["--record", "spaces.json"],
     );
     assert_eq!(
         output.status.code(),
@@ -1121,8 +1206,8 @@ fn online_ingest_and_external_replay_reuse_conversation_selectors() {
             Scenario::Normal,
             reports,
             &[
-                "--read-only-spaces",
-                "spaces.json",
+                "--target",
+                "replay:spaces.json",
                 "--repetitions",
                 repetitions,
             ],
@@ -1156,7 +1241,7 @@ fn online_ingest_and_external_replay_reuse_conversation_selectors() {
     }
 }
 
-fn assert_dataset_contributors(dataset: &str, file: &str, rows: Vec<Value>) {
+fn assert_dataset_contributors(bench: &str, dataset: &str, file: &str, rows: Vec<Value>) {
     use std::collections::{BTreeMap, BTreeSet};
 
     let sandbox = Sandbox::new();
@@ -1170,7 +1255,7 @@ fn assert_dataset_contributors(dataset: &str, file: &str, rows: Vec<Value>) {
         "reports",
         false,
         &["--concurrency", "2"],
-        sandbox.command().arg(dataset),
+        sandbox.command().arg(bench),
         None,
     );
     assert_success(&output);
@@ -1311,7 +1396,7 @@ fn locomo_delegated_encode_uses_a_stable_contributor() {
             })
         })
         .collect();
-    assert_dataset_contributors("locomo", "locomo10.json", rows);
+    assert_dataset_contributors("locomo", "locomo", "locomo10.json", rows);
 }
 
 #[test]
@@ -1334,7 +1419,7 @@ fn longmemeval_delegated_encode_uses_a_stable_contributor() {
             })
         })
         .collect();
-    assert_dataset_contributors("longmemeval", "longmemeval_s.json", rows);
+    assert_dataset_contributors("longmemeval-s", "longmemeval", "longmemeval_s.json", rows);
 }
 
 fn progress_rows(sandbox: &Sandbox, reports: &str) -> Result<Vec<Vec<Value>>, String> {
@@ -1519,7 +1604,7 @@ fn live_progress_local_cli() {
         peer,
         "live",
         false,
-        &["--concurrency", "2", "--persist-spaces", "spaces.json"],
+        &["--concurrency", "2", "--record", "spaces.json"],
         sandbox.command().arg("dmr"),
         Some(&mut || {
             if observed_seq.is_some() {
@@ -1616,7 +1701,7 @@ fn live_progress_local_cli() {
         &sandbox,
         Scenario::Normal,
         "live-replay",
-        &["--read-only-spaces", "spaces.json", "--repetitions", "2"],
+        &["--target", "replay:spaces.json", "--repetitions", "2"],
     );
     assert_success(&output);
     report_files(&sandbox, "live-replay");
@@ -1648,29 +1733,31 @@ fn live_progress_local_cli() {
 }
 
 #[test]
-fn live_progress_control_only_waits_for_every_arm() {
+fn live_progress_follows_the_measured_arm_and_the_report_waits_for_every_arm() {
     let sandbox = Sandbox::new();
     write_online_dataset(&sandbox);
-    let reports = "live-control-only";
-    let (peer, gate) = Peer::start_with_recall_gate(Scenario::Direct, Q1_ORACLE_CUE);
-    let mint = MintPeer::start();
-    let metrics = peer.metrics(QUIET_METRICS, None);
+    let reports = "live-control-arms";
+    let (peer, gate) = Peer::start_with_recall_gate(Scenario::OracleArm, Q1_ORACLE_CUE);
+    let metrics = peer.diagnostic_metrics(QUIET_METRICS);
     let mut command = sandbox.base_command();
     command
-        .args(["dmr", "--endpoint", &peer.endpoint().to_string()])
-        .env("BRAIN_EVAL_ADMIN_PORT", mint.port().to_string())
-        .env("BRAIN_EVAL_ADMIN_SECRET", ADMIN_TOKEN)
-        .env("BRAIN_EVAL_NAMESPACE", "acme")
+        .args(["run", "dmr"])
+        .env("BRAIN_EVAL_BRAIN_ENDPOINT", peer.endpoint().to_string())
+        .env("BRAIN_EVAL_BRAIN_NAMESPACE", "acme")
+        .env("BRAIN_EVAL_BRAIN_SERVICE_SPACE", SERVICE_SPACE)
+        .env(
+            "BRAIN_EVAL_BRAIN_DATA_TOKEN_ENV",
+            "BRAIN_EVAL_FIXTURE_TOKEN",
+        )
+        .env("BRAIN_EVAL_FIXTURE_TOKEN", TOKEN)
         .env("BRAIN_EVAL_DATA_DIR", "datasets")
         .env("BRAIN_EVAL_OUTPUT_DIR", reports)
-        .env("BRAIN_EVAL_ARMS", "none,oracle")
-        .env("BRAIN_EVAL_CONCURRENCY", "2")
-        .env("BRAIN_EVAL_RETRIEVAL_ONLY", "1")
-        .env("BRAIN_EVAL_REPETITIONS", "1")
-        .env("BRAIN_EVAL_STAGE_SUBSCRIBE", "0")
-        .env("BRAIN_EVAL_WRITE_TRACE", "0")
-        .env("BRAIN_EVAL_INGEST_WAIT", "ack")
-        .env("BRAIN_EVAL_DRAIN_ADMIN_PORT", metrics.port().to_string());
+        .env("BRAIN_EVAL_RUN_ARMS", "none,oracle")
+        .env("BRAIN_EVAL_SCHEDULER_FALLBACK", "2")
+        .env("BRAIN_EVAL_SCORING_MODE", "retrieval")
+        .env("BRAIN_EVAL_REPEAT_COUNT", "1")
+        .env("BRAIN_EVAL_TRACE", "none")
+        .env("BRAIN_EVAL_BRAIN_METRICS_URL", metrics.url());
     let mut released = false;
     let output = execute_observed(
         &mut command,
@@ -1682,17 +1769,23 @@ fn live_progress_control_only_waits_for_every_arm() {
                     let [rows] = streams.as_slice() else {
                         return Err("expected one progress stream at q1 oracle gate".to_owned());
                     };
-                    let mut last_state = None;
-                    for row in rows.iter().filter(|row| row["index"] == 0) {
-                        if row["event"] == "terminal" {
-                            return Err("q1 terminal before gate release".to_owned());
-                        }
-                        last_state = row["state"].as_str();
-                    }
-                    if last_state != Some("reading") {
+                    // The measured arm runs first and its terminal is the
+                    // question's progress; a control arm still reading
+                    // holds only the report.
+                    let q1 = rows
+                        .iter()
+                        .rfind(|row| row["index"] == 0)
+                        .ok_or("q1 has no progress at the oracle gate")?;
+                    if q1["event"] != "terminal" || q1["arm"] != "measured" {
                         return Err(format!(
-                            "expected q1 reading at oracle gate, got {last_state:?}"
+                            "expected q1's measured terminal at the oracle gate, got {q1}"
                         ));
+                    }
+                    let published = report_files(&sandbox, reports)
+                        .iter()
+                        .any(|path| path.to_string_lossy().ends_with(".run.json"));
+                    if published {
+                        return Err("report published while the oracle arm was reading".into());
                     }
                     Ok(())
                 })?;
@@ -1717,7 +1810,7 @@ fn live_progress_control_only_waits_for_every_arm() {
         panic!("expected one progress stream");
     };
     assert_inventory(rows, 1, 1);
-    assert_eq!(rows[0]["progress_arm"], "none");
+    assert_eq!(rows[0]["progress_arm"], "measured");
     assert_progress_console(&output, rows);
     let mut terminals: Vec<_> = rows
         .iter()
@@ -1730,7 +1823,7 @@ fn live_progress_control_only_waits_for_every_arm() {
     assert_eq!(q1["index"], 0);
     assert_eq!(q2["index"], 1);
     assert_eq!(q1["state"], "completed");
-    assert_eq!(q1["arm"], "none");
+    assert_eq!(q1["arm"], "measured");
     let record = &q1["record"];
     let decoded: QuestionRecord =
         serde_json::from_value(record.clone()).expect("full q1 question record");
@@ -1748,9 +1841,12 @@ fn live_progress_control_only_waits_for_every_arm() {
         retrieved
             .iter()
             .all(|memory| memory["text"] != Q1_ORACLE_MEMORY),
-        "q1 none terminal contains oracle-only fixture memory"
+        "q1 measured terminal contains oracle-only fixture memory"
     );
-    assert!(retrieved.is_empty(), "q1 none terminal retrieved memories");
+    assert!(
+        retrieved.is_empty(),
+        "q1 measured terminal retrieved memories"
+    );
     assert_eq!(
         rows.last().expect("final progress row")["counts"],
         serde_json::json!({
@@ -1765,16 +1861,28 @@ fn live_progress_control_only_waits_for_every_arm() {
         .iter()
         .find(|path| path.to_string_lossy().ends_with(".partial.jsonl"))
         .expect("partial ledger");
-    assert!(fs::read(partial).expect("read partial ledger").is_empty());
+    assert_eq!(
+        fs::read_to_string(partial)
+            .expect("read partial ledger")
+            .lines()
+            .count(),
+        2
+    );
     let report = read_json(&partial.with_extension("").with_extension("json"));
-    assert_eq!(report["per_question"], serde_json::json!([]));
+    let measured: Vec<_> = report["per_question"]
+        .as_array()
+        .expect("measured question records")
+        .iter()
+        .map(|row| row["question_id"].as_str().expect("question id"))
+        .collect();
+    assert_eq!(measured, ["q1", "q2"]);
     let arms: Vec<_> = report["arms"]
         .as_array()
         .expect("report arms")
         .iter()
         .map(|arm| arm["arm"].as_str().expect("arm name"))
         .collect();
-    assert_eq!(arms, ["none", "oracle"]);
+    assert_eq!(arms, ["measured", "none", "oracle"]);
 }
 
 fn assert_progress_console(output: &Output, rows: &[Value]) {
@@ -1963,7 +2071,7 @@ fn online_ack_repetition_carries_corpus_wait_identity() {
             Peer::start(scenario),
             "reports",
             write_trace,
-            &["--persist-spaces", "spaces.json", "--repetitions", "2"],
+            &["--record", "spaces.json", "--repetitions", "2"],
         );
         let stderr = String::from_utf8_lossy(&output.stderr);
         assert_eq!(
@@ -2036,7 +2144,7 @@ async fn runner_waits_for_space_settlement_before_first_question() {
         peer,
         "reports",
         false,
-        &["--max-questions", "1", "--metrics-url", &metrics.url()],
+        &["--limit", "1", "--metrics-url", &metrics.url()],
     );
     assert!(
         output.status.success(),
@@ -2086,7 +2194,7 @@ async fn runner_waits_for_space_settlement_before_first_question() {
             Peer::start(scenario),
             "reports",
             true,
-            &["--max-questions", "1", "--persist-spaces", "spaces.json"],
+            &["--limit", "1", "--record", "spaces.json"],
         );
         assert_eq!(output.status.code(), Some(1));
         let stderr = String::from_utf8_lossy(&output.stderr);
@@ -2132,7 +2240,7 @@ async fn runner_waits_for_space_settlement_before_first_question() {
             Peer::start(scenario),
             "reports",
             true,
-            &["--max-questions", "1"],
+            &["--limit", "1"],
         );
         let stderr = String::from_utf8_lossy(&output.stderr);
         if matches!(scenario, Scenario::FailedPendingAck) {
@@ -2223,21 +2331,20 @@ async fn runner_waits_for_space_settlement_before_first_question() {
 }
 
 /// Preconfigure a running staging Brain server with a dedicated Eval namespace.
-/// Set BRAIN_EVAL_ENDPOINT (IP:port), BRAIN_EVAL_NAMESPACE, and
-/// BRAIN_EVAL_SERVICE_SPACE_ID (the service token principal's non-nil UUID).
-/// Set BRAIN_EVAL_DATA_TOKEN_ENV to BRAIN_EVAL_SMOKE_DATA_TOKEN and export the
-/// latter with that principal's token. The principal needs ACT_AS scoped to
-/// the Eval namespace, ENCODE and RECALL, with admin disabled
-/// (src/client/harness/connect.rs:76 and :105).
-/// The fixture uses one user turn (DMR row format in src/bench/datasets/dmr.rs:28).
+/// Set BRAIN_EVAL_BRAIN_ENDPOINT (IP:port), BRAIN_EVAL_BRAIN_NAMESPACE, and
+/// BRAIN_EVAL_BRAIN_SERVICE_SPACE (the service token principal's non-nil UUID).
+/// Set BRAIN_EVAL_BRAIN_DATA_TOKEN_ENV to BRAIN_EVAL_SMOKE_DATA_TOKEN and export
+/// the latter with that principal's token. The principal needs ACT_AS scoped
+/// to the Eval namespace, ENCODE and RECALL, with admin disabled.
+/// The fixture uses one user turn in the DMR row format.
 #[test]
-#[ignore = "requires a provisioned staging Brain server and BRAIN_EVAL_* connection variables"]
+#[ignore = "requires a provisioned staging Brain server and BRAIN_EVAL_BRAIN_* connection variables"]
 fn independent_server_smoke() {
     let names = [
-        "BRAIN_EVAL_ENDPOINT",
-        "BRAIN_EVAL_NAMESPACE",
-        "BRAIN_EVAL_SERVICE_SPACE_ID",
-        "BRAIN_EVAL_DATA_TOKEN_ENV",
+        "BRAIN_EVAL_BRAIN_ENDPOINT",
+        "BRAIN_EVAL_BRAIN_NAMESPACE",
+        "BRAIN_EVAL_BRAIN_SERVICE_SPACE",
+        "BRAIN_EVAL_BRAIN_DATA_TOKEN_ENV",
         STAGING_TOKEN_ENV,
     ];
     let connection = names.map(|name| {
@@ -2248,7 +2355,7 @@ fn independent_server_smoke() {
     });
     assert!(
         connection[3].1.as_os_str() == STAGING_TOKEN_ENV,
-        "BRAIN_EVAL_DATA_TOKEN_ENV must name BRAIN_EVAL_SMOKE_DATA_TOKEN"
+        "BRAIN_EVAL_BRAIN_DATA_TOKEN_ENV must name BRAIN_EVAL_SMOKE_DATA_TOKEN"
     );
 
     let sandbox = Sandbox::new();
@@ -2270,9 +2377,10 @@ fn independent_server_smoke() {
             ".",
             "--output-dir",
             "reports",
-            "--max-questions",
+            "--limit",
             "1",
-            "--retrieval-only",
+            "--scoring",
+            "retrieval",
         ]),
         Duration::from_secs(120),
     );
@@ -2305,7 +2413,7 @@ fn latency_pass_runs_after_accuracy_at_one_read_permit() {
         &sandbox,
         Scenario::Normal,
         "reports",
-        &["--all-questions", "--latency-samples", "2"],
+        &["--limit", "all", "--latency-samples", "2"],
     );
     assert!(
         output.status.success(),
@@ -2345,23 +2453,25 @@ fn resume_reuses_the_ingest_and_completed_question_after_cancel() {
     let (peer, gate) = Peer::start_with_recall_gate(Scenario::Normal, "Color 2?");
     let mut command = sandbox.command();
     command.env("BRAIN_EVAL_FIXTURE_TOKEN", TOKEN).args([
-        "--dataset",
         "dmr",
         "--endpoint",
         &peer.endpoint().to_string(),
         "--namespace",
         "acme",
-        "--service-space-id",
-        "22222222-2222-2222-2222-222222222222",
+        "--service-space",
+        SERVICE_SPACE,
         "--data-token-env",
         "BRAIN_EVAL_FIXTURE_TOKEN",
         "--datasets-dir",
         "datasets",
         "--output-dir",
         "reports",
-        "--all-questions",
-        "--stage-subscribe=false",
-        "--retrieval-only",
+        "--limit",
+        "all",
+        "--trace",
+        "write",
+        "--scoring",
+        "retrieval",
         "--latency-samples",
         "0",
     ]);
@@ -2418,7 +2528,7 @@ fn resume_reuses_the_ingest_and_completed_question_after_cancel() {
         sandbox
             .base_command()
             .env("BRAIN_EVAL_FIXTURE_TOKEN", TOKEN)
-            .env("BRAIN_EVAL_TOP_K", "0")
+            .env("BRAIN_EVAL_READ_TOP_K", "0")
             .arg("resume")
             .arg(folder.identity().id().to_string()),
         Duration::from_secs(15),
@@ -2465,24 +2575,25 @@ fn resume_retries_a_failed_recall_and_replaces_its_journal_outcome() {
             .command()
             .env("BRAIN_EVAL_FIXTURE_TOKEN", TOKEN)
             .args([
-                "--dataset",
                 "dmr",
                 "--endpoint",
                 &peer.endpoint().to_string(),
                 "--namespace",
                 "acme",
-                "--service-space-id",
-                "22222222-2222-2222-2222-222222222222",
+                "--service-space",
+                SERVICE_SPACE,
                 "--data-token-env",
                 "BRAIN_EVAL_FIXTURE_TOKEN",
                 "--datasets-dir",
                 "datasets",
                 "--output-dir",
                 "reports",
-                "--max-questions",
+                "--limit",
                 "1",
-                "--stage-subscribe=false",
-                "--retrieval-only",
+                "--trace",
+                "write",
+                "--scoring",
+                "retrieval",
                 "--latency-samples",
                 "0",
             ]),
@@ -2529,4 +2640,272 @@ fn resume_retries_a_failed_recall_and_replaces_its_journal_outcome() {
             .count(),
         2
     );
+}
+
+/// The LoCoMo conversation an existing space is given: turns in ingest
+/// order as (dia_id, speaker, text), split across two sessions.
+const EXISTING_TURNS: [(&str, &str, &str); 5] = [
+    ("D1:1", "Alice", "Alice adopted a grey cat named Pebble."),
+    ("D1:2", "Bob", "Bob started learning the cello."),
+    ("D1:3", "Alice", "Alice moved to Lisbon in March."),
+    ("D1:4", "Bob", "Bob's sister lives in Oslo."),
+    ("D2:1", "Alice", "Alice finished her first marathon."),
+];
+
+/// Each question's cited evidence, in file order (ids `conv-x-0000`…).
+const EXISTING_QUESTIONS: [&[&str]; 5] = [
+    &["D1:3"],
+    &["D1:1"],
+    &["D2:1"],
+    &["D1:1", "D1:2"],
+    &["D1:4"],
+];
+
+const INGESTED_TURNS: usize = 2;
+
+fn write_existing_conversation(sandbox: &Sandbox) {
+    let turn = |(dia_id, speaker, text): (&str, &str, &str)| serde_json::json!({"dia_id": dia_id, "speaker": speaker, "text": text});
+    let qa: Vec<_> = EXISTING_QUESTIONS
+        .iter()
+        .enumerate()
+        .map(|(index, evidence)| {
+            serde_json::json!({
+                "question": format!("Fixture question {index}?"),
+                "answer": "fixture answer",
+                "category": 1,
+                "evidence": evidence,
+            })
+        })
+        .collect();
+    let rows = serde_json::json!([{
+        "sample_id": "conv-x",
+        "conversation": {
+            "speaker_a": "Alice",
+            "speaker_b": "Bob",
+            "session_1": EXISTING_TURNS[..4].iter().copied().map(turn).collect::<Vec<_>>(),
+            "session_1_date_time": "1:56 pm on 8 May, 2023",
+            "session_2": EXISTING_TURNS[4..].iter().copied().map(turn).collect::<Vec<_>>(),
+            "session_2_date_time": "9:10 am on 9 May, 2023",
+        },
+        "qa": qa,
+    }]);
+    let folder = sandbox.0.join("datasets/locomo");
+    fs::create_dir_all(&folder).expect("create LoCoMo fixture directory");
+    fs::write(
+        folder.join("locomo10.json"),
+        serde_json::to_vec(&rows).unwrap(),
+    )
+    .expect("write LoCoMo fixture");
+}
+
+/// The question ids whose cited turns all lie within the first `cap` turns.
+fn answerable_within(cap: usize) -> Vec<String> {
+    EXISTING_QUESTIONS
+        .iter()
+        .enumerate()
+        .filter(|(_, evidence)| {
+            evidence.iter().all(|cited| {
+                EXISTING_TURNS
+                    .iter()
+                    .position(|(dia_id, _, _)| dia_id == cited)
+                    .expect("fixture evidence names a fixture turn")
+                    < cap
+            })
+        })
+        .map(|(index, _)| format!("conv-x-{index:04}"))
+        .collect()
+}
+
+/// `run locomo` into `existing:acme/my-agent`, verified by a fake gateway
+/// answering `whoami`, ingesting the first [`INGESTED_TURNS`] turns and
+/// scoring only the questions they answer.
+fn run_existing_space(whoami: Whoami) -> (Sandbox, Output, Vec<Event>, Vec<gateway::Request>) {
+    let sandbox = Sandbox::new();
+    write_existing_conversation(&sandbox);
+    let gateway = Gateway::start(whoami);
+    let ingest = format!("turns:{INGESTED_TURNS}");
+    let mut command = sandbox.command();
+    command.arg("locomo").env(SPACE_KEY_ENV, SPACE_KEY);
+    let (output, events) = online_run_with_command(
+        &sandbox,
+        Peer::start(Scenario::Existing),
+        "reports",
+        false,
+        &[
+            "--target",
+            "existing:acme/my-agent",
+            "--space-key-env",
+            SPACE_KEY_ENV,
+            "--conversation",
+            "conv-x",
+            "--ingest",
+            &ingest,
+            "--answerable",
+            "--limit",
+            "all",
+            "--gateway-url",
+            gateway.url(),
+        ],
+        &mut command,
+        None,
+    );
+    let requests = gateway.finish();
+    (sandbox, output, events, requests)
+}
+
+fn existing_identity() -> Whoami {
+    Whoami::Identity {
+        namespace: "acme",
+        space: "my-agent",
+        space_id: EXISTING_SPACE_ID,
+    }
+}
+
+fn assert_one_whoami_for_the_named_space(requests: &[gateway::Request]) {
+    let [request] = requests else {
+        panic!("expected one whoami request, got {}", requests.len());
+    };
+    assert_eq!(request.line, "GET /v1/whoami HTTP/1.1");
+    assert!(
+        request.bearer.as_deref() == Some(SPACE_KEY),
+        "whoami did not present the space key as a bearer token"
+    );
+    assert_eq!(request.space.as_deref(), Some("my-agent"));
+}
+
+#[test]
+fn existing_space_ingests_capped_turns_into_the_verified_selector() {
+    let (_sandbox, output, events, requests) = run_existing_space(existing_identity());
+    assert_success(&output);
+    assert_one_whoami_for_the_named_space(&requests);
+
+    assert!(
+        !events
+            .iter()
+            .any(|event| event.opcode() == Opcode::SpaceCreateReq),
+        "an existing space is never created"
+    );
+    let space_ops: Vec<_> = events
+        .iter()
+        .filter(|event| {
+            matches!(
+                event.opcode(),
+                Opcode::SpaceStatusReq
+                    | Opcode::MemoryListReq
+                    | Opcode::EncodeReq
+                    | Opcode::RecallReq
+            )
+        })
+        .collect();
+    assert!(!space_ops.is_empty());
+    for event in &space_ops {
+        assert_eq!(event.identity().namespace, "acme");
+        assert_eq!(
+            event.identity().space,
+            EXISTING_SPACE_ID,
+            "{:?} left the verified selector",
+            event.opcode()
+        );
+    }
+    let first_write = space_ops
+        .iter()
+        .position(|event| event.opcode() == Opcode::EncodeReq)
+        .expect("ingested turns");
+    assert!(
+        space_ops[..first_write]
+            .iter()
+            .any(|event| event.opcode() == Opcode::MemoryListReq),
+        "the space's memories are counted before the first write"
+    );
+    let writes: Vec<_> = events
+        .iter()
+        .filter_map(Event::encode)
+        .map(|request| request.text.as_str())
+        .collect();
+    let expected: Vec<_> = EXISTING_TURNS[..INGESTED_TURNS]
+        .iter()
+        .map(|(_, _, text)| *text)
+        .collect();
+    assert_eq!(writes, expected);
+    assert!(events
+        .iter()
+        .filter(|event| event.opcode() == Opcode::EncodeReq)
+        .all(Event::accepted_write));
+}
+
+#[test]
+fn answerable_questions_follow_the_ingested_turns() {
+    let (sandbox, output, events, _) = run_existing_space(existing_identity());
+    assert_success(&output);
+    let expected = answerable_within(INGESTED_TURNS);
+    assert_eq!(expected, ["conv-x-0001", "conv-x-0003"]);
+
+    let sidecar = report_files(&sandbox, "reports")
+        .into_iter()
+        .find(|path| path.to_string_lossy().ends_with(".run.json"))
+        .expect("published run sidecar");
+    let report = read_json(&sidecar);
+    let mut asked: Vec<_> = report["read"]["per_question"]
+        .as_array()
+        .expect("reported questions")
+        .iter()
+        .map(|row| row["question_id"].as_str().expect("question id").to_owned())
+        .collect();
+    asked.sort_unstable();
+    assert_eq!(asked, expected);
+    assert_eq!(
+        events
+            .iter()
+            .filter(|event| event.opcode() == Opcode::RecallReq)
+            .count(),
+        expected.len(),
+        "a question the ingested turns cannot answer was asked"
+    );
+}
+
+#[test]
+fn existing_space_refuses_a_key_for_another_space() {
+    for (whoami, reason) in [
+        (
+            Whoami::Identity {
+                namespace: "other",
+                space: "my-agent",
+                space_id: EXISTING_SPACE_ID,
+            },
+            "the space key belongs to namespace 'other', not 'acme'",
+        ),
+        (
+            Whoami::Identity {
+                namespace: "acme",
+                space: "other-space",
+                space_id: EXISTING_SPACE_ID,
+            },
+            "the space key addresses space 'other-space', not 'my-agent'",
+        ),
+        (
+            Whoami::Status(403),
+            "the gateway refused the space key (HTTP 403)",
+        ),
+    ] {
+        let (sandbox, output, events, requests) = run_existing_space(whoami);
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert_eq!(output.status.code(), Some(1), "{reason}: {stderr}");
+        assert!(
+            stderr.contains(&format!("target existing:acme/my-agent: {reason}")),
+            "expected {reason}: {stderr}"
+        );
+        assert_one_whoami_for_the_named_space(&requests);
+        let opcodes: Vec<_> = events.iter().map(Event::opcode).collect();
+        assert!(
+            opcodes.iter().all(|opcode| matches!(
+                opcode,
+                Opcode::Hello | Opcode::Auth | Opcode::GetCapabilitiesReq
+            )),
+            "{reason}: the refused space was touched: {opcodes:?}"
+        );
+        assert!(!events.iter().any(Event::accepted_write));
+        assert!(report_files(&sandbox, "reports")
+            .iter()
+            .all(|file| !file.to_string_lossy().ends_with(".run.json")));
+    }
 }

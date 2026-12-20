@@ -1,4 +1,4 @@
-use std::io::{self, BufRead, BufReader, Read, Write};
+use std::io::{self, Read, Write};
 use std::net::{SocketAddr, TcpListener, TcpStream};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::mpsc::{self, Receiver, SyncSender, TryRecvError};
@@ -12,12 +12,12 @@ use brain_db_sdk::wire::frame::{FLAG_EOS, HEADER_SIZE, OFF_PAYLOAD_LEN};
 use brain_db_sdk::wire::types::{
     permissions, ActAs, AuthCredentials, AuthOkPayload, AuthPayload, EncodeRequest, EncodeResponse,
     ErrorCategoryWire, ErrorCodeWire, ErrorResponse, EventType, Known, LaggedEvent, LifecycleEvent,
-    LifecycleFailureCause, LifecycleObligation, LifecycleStage, LifecycleState,
-    LlmCredentialVerifyResponse, MemoryKindWire, MemoryLifecycleWire, MemoryPipelineWire,
-    MemoryResult, RecallRequest, RecallResponseFrame, SchemaGetRequest, SchemaRederivationState,
-    SchemaRederivationStatus, SpaceCreateResponse, SpaceStatusFailure, SpaceStatusResponse,
-    StageKind, SubscribeRequest, SubscriptionCursor, SubscriptionEvent, SubscriptionJournalEvent,
-    UnknownReason, UnsubscribeRequest, UnsubscribeResponse, VerifyOutcome, WaitMode,
+    LifecycleFailureCause, LifecycleObligation, LifecycleStage, LifecycleState, MemoryKindWire,
+    MemoryLifecycleWire, MemoryListResponseFrame, MemoryPipelineWire, MemoryResult, RecallRequest,
+    RecallResponseFrame, SchemaGetRequest, SchemaRederivationState, SchemaRederivationStatus,
+    SpaceCreateResponse, SpaceStatusFailure, SpaceStatusResponse, StageKind, SubscribeRequest,
+    SubscriptionCursor, SubscriptionEvent, SubscriptionJournalEvent, UnknownReason,
+    UnsubscribeRequest, UnsubscribeResponse, WaitMode,
 };
 use brain_db_sdk::wire::{Frame, Opcode};
 use brain_db_sdk::{Receipt, RequestEnvelope, ResponseEnvelope, ServerRequestId};
@@ -43,7 +43,8 @@ pub enum Scenario {
     CredentialMissing,
     Normal,
     FirstRecallRefused,
-    Direct,
+    OracleArm,
+    Existing,
     PendingThenSettled,
     SettlementDeadline,
     SettlementDenied,
@@ -235,70 +236,11 @@ impl Peer {
     }
 }
 
-pub struct MintPeer(Worker<()>);
-
-impl MintPeer {
-    pub fn start() -> Self {
-        Self(Worker::start(|listener, stop| {
-            let deadline = Instant::now() + Duration::from_secs(25);
-            for _ in 0..3 {
-                let Some(stream) = accept_until(&listener, stop, deadline) else {
-                    return;
-                };
-                serve_mint(stream).expect("serve fixture mint request");
-            }
-        }))
-    }
-
-    pub fn port(&self) -> u16 {
-        self.0.endpoint.port()
-    }
-}
-
-fn serve_mint(mut stream: TcpStream) -> io::Result<()> {
-    stream.set_nonblocking(false)?;
-    stream.set_read_timeout(Some(IO_TIMEOUT))?;
-    stream.set_write_timeout(Some(IO_TIMEOUT))?;
-    let mut input = BufReader::new(&mut stream).take(MAX_PAYLOAD as u64);
-    let mut line = String::new();
-    input.read_line(&mut line)?;
-    assert_eq!(line, "POST /v1/api-keys HTTP/1.1\r\n");
-    let mut content_length = None;
-    loop {
-        line.clear();
-        assert!(
-            input.read_line(&mut line)? > 0,
-            "incomplete mint request headers"
-        );
-        if line == "\r\n" {
-            break;
-        }
-        let (name, value) = line.split_once(':').expect("mint header");
-        if name.eq_ignore_ascii_case("content-length") {
-            content_length = Some(value.trim().parse::<usize>().expect("mint body length"));
-        }
-    }
-    let content_length = content_length.expect("mint content length");
-    assert!(content_length <= MAX_PAYLOAD);
-    input.read_exact(&mut vec![0; content_length])?;
-
-    let body = serde_json::json!({"secret": TOKEN}).to_string();
-    write!(
-        stream,
-        "HTTP/1.1 201 Created\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
-        body.len()
-    )
-}
-
 pub struct MetricsPeer(Worker<usize>);
 
 impl MetricsPeer {
     pub fn url(&self) -> String {
         format!("http://{}/custom-metrics", self.0.endpoint)
-    }
-
-    pub fn port(&self) -> u16 {
-        self.0.endpoint.port()
     }
 
     pub fn finish(self) {
@@ -449,7 +391,7 @@ fn serve(
     let mut writes = 0;
     let mut journal_position = 0;
     let mut settled_through_lsn = None;
-    const ALLOWED: [Opcode; 13] = [
+    const ALLOWED: [Opcode; 12] = [
         Opcode::Hello,
         Opcode::Auth,
         Opcode::Bye,
@@ -461,13 +403,13 @@ fn serve(
         Opcode::EncodeReq,
         Opcode::RecallReq,
         Opcode::SpaceStatusReq,
-        Opcode::LlmCredentialGetReq,
-        Opcode::LlmCredentialVerifyReq,
+        Opcode::MemoryListReq,
     ];
     let frame_budget = MAX_FRAMES
         + match scenario {
             Scenario::StageAckLagged => 2,
             Scenario::SlidingWindow { .. } => 5,
+            Scenario::Existing => 16,
             _ => 0,
         };
     for _ in 0..frame_budget {
@@ -497,14 +439,14 @@ fn serve(
             }
         };
         let identity = match opcode {
-            _ if matches!(scenario, Scenario::Direct) => None,
             Opcode::GetCapabilitiesReq => {
                 Some(delegation(body, permissions::ENCODE | permissions::RECALL))
             }
             Opcode::SchemaGetReq
             | Opcode::RecallReq
             | Opcode::SubscribeReq
-            | Opcode::SpaceStatusReq => Some(delegation(body, permissions::RECALL)),
+            | Opcode::SpaceStatusReq
+            | Opcode::MemoryListReq => Some(delegation(body, permissions::RECALL)),
             Opcode::SpaceCreateReq | Opcode::EncodeReq => {
                 Some(delegation(body, permissions::ENCODE))
             }
@@ -517,14 +459,19 @@ fn serve(
             let write_scope = identity
                 .as_ref()
                 .map(|actor| (&actor.namespace, &actor.space));
-            assert!(observed.iter().any(|event| {
-                event.opcode == Opcode::SpaceCreateReq
-                    && event
-                        .identity
-                        .as_ref()
-                        .map(|actor| (&actor.namespace, &actor.space))
-                        == write_scope
-            }));
+            // A run writes only into a space it created, or into the
+            // existing space it was given, which it never creates.
+            assert!(
+                matches!(scenario, Scenario::Existing)
+                    || observed.iter().any(|event| {
+                        event.opcode == Opcode::SpaceCreateReq
+                            && event
+                                .identity
+                                .as_ref()
+                                .map(|actor| (&actor.namespace, &actor.space))
+                                == write_scope
+                    })
+            );
             Some(request)
         } else {
             None
@@ -572,26 +519,6 @@ fn serve(
                 assert_eq!(request.namespace, "acme");
                 assert_eq!(request.version, 0, "request the active schema");
                 refusal(ErrorCodeWire::MemoryNotFound, ErrorCategoryWire::NotFound)
-            }
-            Opcode::LlmCredentialGetReq if matches!(scenario, Scenario::Direct) => (
-                Opcode::LlmCredentialGetResp,
-                FLAG_EOS,
-                response_body(include_bytes!(
-                    "../../../../brain-sdk/conformance/corpus/resp_llm_credential_get.bin"
-                ))
-                .to_vec(),
-            ),
-            Opcode::LlmCredentialVerifyReq if matches!(scenario, Scenario::Direct) => {
-                let mut response: LlmCredentialVerifyResponse =
-                    decode(response_body(include_bytes!(
-                        "../../../../brain-sdk/conformance/corpus/resp_llm_credential_verify.bin"
-                    )));
-                response.outcome = VerifyOutcome::Ok;
-                (
-                    Opcode::LlmCredentialVerifyResp,
-                    FLAG_EOS,
-                    to_cbor_bytes(&response),
-                )
             }
             Opcode::SubscribeReq if scenario.streams_lifecycle() => {
                 let request: SubscribeRequest = decode(body);
@@ -644,7 +571,10 @@ fn serve(
             Opcode::EncodeReq
                 if matches!(
                     scenario,
-                    Scenario::Normal | Scenario::FirstRecallRefused | Scenario::Direct
+                    Scenario::Normal
+                        | Scenario::FirstRecallRefused
+                        | Scenario::OracleArm
+                        | Scenario::Existing
                 ) || encode.is_some() =>
             {
                 let mut response: EncodeResponse = decode(response_body(include_bytes!(
@@ -744,7 +674,10 @@ fn serve(
             Opcode::RecallReq
                 if matches!(
                     scenario,
-                    Scenario::Normal | Scenario::FirstRecallRefused | Scenario::Direct
+                    Scenario::Normal
+                        | Scenario::FirstRecallRefused
+                        | Scenario::OracleArm
+                        | Scenario::Existing
                 ) || matches!(
                     scenario,
                     Scenario::PendingThenSettled
@@ -763,7 +696,7 @@ fn serve(
                 );
                 let payload = if matches!(
                     (scenario, timing),
-                    (Scenario::Direct, RecallTiming::Gate { .. })
+                    (Scenario::OracleArm, RecallTiming::Gate { .. })
                 ) {
                     let request: RecallRequest = decode(body);
                     if request.cue_text == Q1_ORACLE_CUE {
@@ -775,6 +708,14 @@ fn serve(
                     empty.to_vec()
                 };
                 (Opcode::RecallResp, FLAG_EOS, payload)
+            }
+            Opcode::MemoryListReq if matches!(scenario, Scenario::Existing) => {
+                let mut page: MemoryListResponseFrame = decode(response_body(include_bytes!(
+                    "../../../../brain-sdk/conformance/corpus/resp_memory_list.bin"
+                )));
+                page.items.clear();
+                page.next_cursor.clear();
+                (Opcode::MemoryListResp, FLAG_EOS, to_cbor_bytes(&page))
             }
             Opcode::Bye => return,
             _ => panic!("unexpected {opcode:?} for recording peer scenario"),
