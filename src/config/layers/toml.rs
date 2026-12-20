@@ -124,7 +124,7 @@ fn collect(
 fn raw(setting: &Setting, value: &Value) -> Result<Raw, ConfigError> {
     let text = match (setting.kind(), value) {
         (Kind::Text, Value::String(text)) => text.clone(),
-        (Kind::Integer, Value::Integer(number)) => number.to_string(),
+        (Kind::Text | Kind::Integer, Value::Integer(number)) => number.to_string(),
         (Kind::Float, Value::Float(number)) => number.to_string(),
         (Kind::Float, Value::Integer(number)) => number.to_string(),
         (Kind::Bool, Value::Boolean(flag)) => flag.to_string(),

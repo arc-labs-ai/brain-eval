@@ -237,5 +237,5 @@ table! {
     "scheduler.provider_rpm", None, Some("scheduler.provider_rpm"), Integer, Plain, "NonZeroUsize", None, "provider requests per minute";
     "scheduler.provider_tpm", None, Some("scheduler.provider_tpm"), Integer, Plain, "NonZeroUsize", None, "provider tokens per minute";
     "scheduler.latency_samples", Some("latency-samples"), Some("scheduler.latency_samples"), Integer, Plain, "usize", None, "serial recalls sampled for latency";
-    "trace", Some("trace"), Some("trace"), List, Plain, "TraceSet", Some("write,stages"), "captures: write, stages, full";
+    "trace", Some("trace"), Some("trace"), List, Plain, "TraceSet", Some("write,stages"), "captures: write, stages, full, or none";
 }
