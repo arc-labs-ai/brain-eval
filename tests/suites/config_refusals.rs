@@ -1,0 +1,164 @@
+//! Contradictory run settings are refused offline with exit 2, naming the setting.
+//!
+//! `tests/fixtures/plan/refusals.json` names, for each refusal, the exit code
+//! and the refused setting in domain terms (`target.record`, `scoring.list_only`).
+//! A change to the command-line or configuration spelling edits only the
+//! section marked "Spelling" below: the refusal inputs and the field each
+//! domain setting is spelled as in today's diagnostics.
+
+use std::fs;
+use std::path::Path;
+
+use serde_json::Value;
+
+use super::config_characterisation::{Case, PlanSandbox};
+
+// ---------------------------------------------------------------- Spelling --
+
+/// How today's diagnostics name each refused setting.
+const SETTING_SPELLING: &[(&str, &str)] = &[
+    ("target.record", "persist_spaces"),
+    ("target.replay", "read_only_spaces"),
+    ("target.read", "read"),
+    ("scoring.list_only", "verify_memory_list"),
+    ("scoring.judge_model", "judge_model"),
+    ("providers.openai.key_env", "openai_key_env"),
+    ("trace.stages", "stage_subscribe"),
+];
+
+const fn refusal(name: &'static str, args: &'static [&'static str]) -> Case {
+    Case {
+        name,
+        args,
+        env: &[],
+        toml: None,
+        own_connection: false,
+        scored: false,
+    }
+}
+
+const REFUSALS: &[Case] = &[
+    refusal(
+        "record-with-replay",
+        &["--persist-spaces", "a.json", "--read-only-spaces", "b.json"],
+    ),
+    refusal(
+        "read-with-record",
+        &["--read", "namespace=eval-ns", "--persist-spaces", "a.json"],
+    ),
+    refusal(
+        "read-with-replay",
+        &[
+            "--read",
+            "namespace=eval-ns",
+            "--read-only-spaces",
+            "b.json",
+        ],
+    ),
+    refusal(
+        "read-repeated",
+        &["--read", "namespace=eval-ns", "--repetitions", "2"],
+    ),
+    refusal(
+        "record-full-scope-repeated",
+        &[
+            "--persist-spaces",
+            "a.json",
+            "--repetitions",
+            "2",
+            "--repeat-scope",
+            "full",
+        ],
+    ),
+    refusal(
+        "replay-full-scope-repeated",
+        &[
+            "--read-only-spaces",
+            "b.json",
+            "--repetitions",
+            "2",
+            "--repeat-scope",
+            "full",
+        ],
+    ),
+    refusal("list-only-without-record", &["--verify-memory-list"]),
+    refusal(
+        "list-only-with-replay",
+        &["--verify-memory-list", "--read-only-spaces", "b.json"],
+    ),
+    refusal(
+        "list-only-with-read",
+        &["--verify-memory-list", "--read", "namespace=eval-ns"],
+    ),
+    refusal(
+        "list-only-repeated",
+        &[
+            "--verify-memory-list",
+            "--persist-spaces",
+            "a.json",
+            "--repetitions",
+            "2",
+        ],
+    ),
+    refusal("scored-fresh-without-stages", &["--stage-subscribe=false"]),
+    refusal("read-space-without-conversation", &["--read", "space=s"]),
+    refusal("read-other-namespace", &["--read", "namespace=other"]),
+    refusal(
+        "scoring-without-key",
+        &["--proxy-base-url", "http://127.0.0.1:4000/v1"],
+    ),
+];
+
+/// The first diagnostic line today names the refused setting first.
+fn names_setting(stderr: &str, setting: &str) -> bool {
+    let field = SETTING_SPELLING
+        .iter()
+        .find(|(domain, _)| *domain == setting)
+        .unwrap_or_else(|| panic!("no spelling for {setting}"))
+        .1;
+    stderr.starts_with(&format!("error: {field} "))
+}
+
+// ------------------------------------------------------------- Harness --
+
+#[test]
+fn contradictory_settings_are_refused_naming_the_setting() {
+    let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/plan/refusals.json");
+    let golden: Value =
+        serde_json::from_slice(&fs::read(path).expect("read refusals")).expect("parse refusals");
+    let golden = golden.as_object().expect("refusals by name");
+    let mut names: Vec<_> = REFUSALS.iter().map(|case| case.name).collect();
+    names.sort_unstable();
+    assert_eq!(
+        golden.keys().map(String::as_str).collect::<Vec<_>>(),
+        names,
+        "refusal goldens name other cases",
+    );
+
+    let build = if cfg!(feature = "live-llm") {
+        "live-llm"
+    } else {
+        "default"
+    };
+    for case in REFUSALS {
+        let expected = &golden[case.name];
+        let setting = match &expected["setting"] {
+            Value::String(setting) => setting.as_str(),
+            per_build => per_build[build].as_str().expect("setting for this build"),
+        };
+        let output = PlanSandbox::new().run(case);
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert_eq!(
+            output.status.code().map(i64::from),
+            expected["exit"].as_i64(),
+            "{}: {stderr}",
+            case.name,
+        );
+        assert!(output.stdout.is_empty(), "{} printed a plan", case.name);
+        assert!(
+            names_setting(&stderr, setting),
+            "{} should refuse {setting}: {stderr}",
+            case.name,
+        );
+    }
+}

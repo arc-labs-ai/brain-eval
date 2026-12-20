@@ -7,6 +7,8 @@
 
 mod basic_e2e;
 mod benchmark_surface;
+mod config_characterisation;
+mod config_refusals;
 mod durability;
 mod layering;
 mod longmemeval_loader;

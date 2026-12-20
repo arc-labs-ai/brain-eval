@@ -1,0 +1,19 @@
+{
+  "list-only-repeated": { "exit": 2, "setting": "scoring.list_only" },
+  "list-only-with-read": { "exit": 2, "setting": "scoring.list_only" },
+  "list-only-with-replay": { "exit": 2, "setting": "scoring.list_only" },
+  "list-only-without-record": { "exit": 2, "setting": "scoring.list_only" },
+  "read-other-namespace": { "exit": 2, "setting": "target.read" },
+  "read-repeated": { "exit": 2, "setting": "target.read" },
+  "read-space-without-conversation": { "exit": 2, "setting": "target.read" },
+  "read-with-record": { "exit": 2, "setting": "target.read" },
+  "read-with-replay": { "exit": 2, "setting": "target.read" },
+  "record-full-scope-repeated": { "exit": 2, "setting": "target.record" },
+  "record-with-replay": { "exit": 2, "setting": "target.record" },
+  "replay-full-scope-repeated": { "exit": 2, "setting": "target.replay" },
+  "scored-fresh-without-stages": { "exit": 2, "setting": "trace.stages" },
+  "scoring-without-key": {
+    "exit": 2,
+    "setting": { "default": "scoring.judge_model", "live-llm": "providers.openai.key_env" }
+  }
+}
