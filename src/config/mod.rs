@@ -11,6 +11,8 @@ mod resolver;
 mod secrets;
 mod server;
 mod settings;
+#[cfg(test)]
+mod tests;
 mod view;
 
 pub use benchmarks::resolve_benchmark;
