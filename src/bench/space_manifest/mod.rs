@@ -4,9 +4,9 @@
 //! Each benchmark conversation is ingested under its own space id (so a
 //! question can only retrieve its own haystack). A normal run mints a
 //! fresh space per conversation and throws it away. With
-//! `BRAIN_EVAL_PERSIST_SPACES=<path>` the run records each
-//! `conversation_key → space_id` here; a later run with
-//! `BRAIN_EVAL_READ_ONLY_SPACES=<path>` reconnects to those same spaces,
+//! `--target fresh --record <path>` the run records each
+//! `conversation_key → space` here; a later run with
+//! `--target replay:<path>` reconnects to those same spaces,
 //! **skips ingest entirely**, and runs only retrieval + judging against
 //! the already-populated store. That makes read-path iteration free of
 //! the (slow, sometimes rate-limited) write pipeline.
@@ -383,7 +383,7 @@ impl SpaceManifest {
                 format!(
                     "{} already holds a manifest for a different corpus \
                      (dataset_sha256 {}, selector {}); refusing to overwrite it — give \
-                     this run its own BRAIN_EVAL_PERSIST_SPACES path",
+                     this run its own target.record path",
                     path.display(),
                     existing.dataset_sha256,
                     existing.selector

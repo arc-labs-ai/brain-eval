@@ -13,7 +13,7 @@ use crate::bench::core::benchmark::EvalError;
 use crate::bench::core::outcome::QuestionResult;
 use crate::bench::report::run_report::{
     ConversationWrite, ExtractionHealth, FailureAttribution, QuestionRecord, ReadReport,
-    RunMetadata, RunMode, RunReport, WriteReport,
+    RunMetadata, RunReport, WriteReport,
 };
 use crate::bench::report::shape::{
     measured_at_or_below_floor, ArmReport, BenchmarkReport, CapabilityBracket, ContractEvidence,
@@ -21,9 +21,7 @@ use crate::bench::report::shape::{
 };
 use crate::bench::score::metrics::compute_full_metrics;
 use crate::bench::score::stats::{aggregate_stage_latency, StageLatencySample};
-use crate::client::drain::{drain_write_path_declared, observe_write_path_with_scrapes};
-use crate::client::metrics::PrometheusMetrics;
-use crate::engine::access::RunAccess;
+use crate::client::drain::observe_write_path_with_scrapes;
 use crate::engine::assemble::{
     bracket_metric, bracket_value, incomplete_derivation_counts, metrics_for_arm,
     restore_instance_order,
@@ -48,7 +46,6 @@ impl<'run> RunPass<'run, Read<'run>> {
             serial_latency,
             read_concurrency,
             read_only,
-            drain_metrics_addr,
         } = state;
         let WriteLedger {
             declared_stages,
@@ -106,7 +103,7 @@ impl<'run> RunPass<'run, Read<'run>> {
             .map_err(assembly_refused)?;
 
         let mut arm_reports = Vec::new();
-        for arm in &config.arms {
+        for arm in config.arms() {
             let metrics = if *arm == EvalArm::Measured {
                 measured_metrics.take()
             } else {
@@ -126,7 +123,7 @@ impl<'run> RunPass<'run, Read<'run>> {
             || compute_full_metrics(&question_results, &write_counts),
             |a| a.metrics.clone(),
         );
-        let contract = ContractEvidence::from_results(&question_results, config.max_results);
+        let contract = ContractEvidence::from_results(&question_results, config.top_k());
         let expected_ids = instances
             .iter()
             .map(|instance| instance.question_id.clone())
@@ -148,7 +145,7 @@ impl<'run> RunPass<'run, Read<'run>> {
         meta = meta
             .with_execution_evidence(contract, completeness)
             .map_err(assembly_refused)?;
-        let brackets = capability_brackets(&arm_reports, config.retrieval_only);
+        let brackets = capability_brackets(&arm_reports, config.retrieval_only());
         if let Some(measured) = arm_reports.iter_mut().find(|a| a.arm == EvalArm::Measured) {
             measured.record_capability_brackets(brackets);
         }
@@ -162,53 +159,29 @@ impl<'run> RunPass<'run, Read<'run>> {
         )
         .map_err(assembly_refused)?;
 
-        let mut delegated_extraction = None;
-        let drain = match &runner.access {
-            RunAccess::Delegated { metrics_url, .. } if !read_only && ingested_any => Some(
+        let mut extraction = None;
+        let drain = if !read_only && ingested_any {
+            Some(
                 observe_write_path_with_scrapes(
-                    metrics_url.as_deref(),
+                    runner.access.metrics_url(),
                     "all-conversations",
                     declared_stages.as_ref(),
                     |sample| {
-                        ExtractionHealth::record_observation(&mut delegated_extraction, sample);
+                        ExtractionHealth::record_observation(&mut extraction, sample);
                     },
                 )
                 .await,
-            ),
-            RunAccess::Direct if ingested_any => match drain_metrics_addr {
-                Some(addr) => Some(
-                    drain_write_path_declared(addr, "all-conversations", declared_stages.as_ref())
-                        .await,
-                ),
-                None => None,
-            },
-            _ => None,
-        };
-        // Extraction health is a run-level snapshot of cumulative
-        // server-wide counters; a delegated run keeps the latest scrape that
-        // carried extraction evidence.
-        let extraction = if runner.access.delegated() {
-            delegated_extraction
-        } else if !read_only {
-            match drain_metrics_addr {
-                Some(addr) => PrometheusMetrics::scrape(addr)
-                    .await
-                    .ok()
-                    .map(|m| ExtractionHealth::from_metrics(&m)),
-                None => None,
-            }
+            )
         } else {
             None
         };
+        // Extraction health is a run-level snapshot of cumulative
+        // server-wide counters; the run keeps the latest scrape that carried
+        // extraction evidence.
         let run_finished = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .map_or(0, |d| d.as_nanos());
-        let run_meta = RunMetadata::from_parts(
-            &report.meta,
-            config,
-            RunMode::from_config(config),
-            run_finished,
-        );
+        let run_meta = RunMetadata::from_parts(&report.meta, config.run_scope(), run_finished);
         let failure_attribution = FailureAttribution::from_records(&question_records);
         let write = WriteReport {
             summary: report.metrics.write_quality.clone(),
@@ -324,6 +297,7 @@ mod write_evidence_tests {
     use crate::bench::space_manifest::{CorpusFingerprint, SpaceManifest};
     use crate::client::drain::{DrainBarrierStats, DrainVerdict};
     use crate::client::metrics::PrometheusMetrics;
+    use crate::engine::target::CorpusRecorder;
 
     #[test]
     fn summary_detailed_report_and_manifest_share_unobserved_drain_stats() {
@@ -365,15 +339,13 @@ mod write_evidence_tests {
             ..WriteReport::default()
         };
 
-        let mut ledger = CorpusLedger::Direct {
-            manifest: Box::new(manifest),
-            path: std::path::PathBuf::from("unused-manifest.json"),
-        };
+        let mut ledger = CorpusLedger::Recorded(Box::new(CorpusRecorder::fixture(manifest)));
         let summary =
             attach_write_evidence(report, &write, &mut ledger).expect("attach write evidence");
-        let CorpusLedger::Direct { manifest, .. } = ledger else {
-            unreachable!("the ledger stays a direct manifest");
+        let CorpusLedger::Recorded(recorder) = ledger else {
+            unreachable!("the ledger stays recorded");
         };
+        let manifest = recorder.manifest();
         assert!(!summary.meets_publication_bar());
         let repeated = BenchmarkReport::from_repetitions(
             vec![summary.clone(), summary.clone(), summary.clone()],

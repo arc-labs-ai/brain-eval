@@ -162,5 +162,5 @@ mod grading {
 
 pub use grading::Judge;
 
-pub use config::{ReporterKind, RunConfig};
+pub use config::ReporterKind;
 pub use synthesize::synthesize_answer;

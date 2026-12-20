@@ -161,6 +161,21 @@ pub struct CorpusRecorder {
 }
 
 impl CorpusRecorder {
+    /// A recorder filling `manifest`, published nowhere.
+    #[cfg(test)]
+    pub fn fixture(manifest: SpaceManifest) -> Self {
+        Self {
+            path: PathBuf::from("unused-manifest.json"),
+            manifest,
+        }
+    }
+
+    /// The manifest being filled.
+    #[cfg(test)]
+    pub const fn manifest(&self) -> &SpaceManifest {
+        &self.manifest
+    }
+
     /// Record the selector a conversation was written under.
     ///
     /// # Errors

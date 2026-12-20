@@ -52,6 +52,7 @@ mod docker;
 mod health;
 mod opts;
 mod secrets;
+mod service;
 
 use byok::{await_relay, parse_relay_endpoint, RELAY_PORT, RELAY_SCRIPT, RELAY_TIMEOUT};
 use docker::{embedding_env, run_docker, OwnedContainer, ProviderEnv};
@@ -60,6 +61,7 @@ use secrets::SecretEnvFile;
 
 pub use docker::remove_volume;
 pub use opts::{DockerProviderBinding, DockerProviderBindingError, DockerServerOpts};
+pub use service::ServiceBinding;
 
 /// Fixed admin bearer secret the eval boots its docker servers with and
 /// mints against. The brain image ships a placeholder secret; we override it
@@ -407,12 +409,6 @@ impl ServerHandle {
         self.registrar.as_ref().map(CredentialRegistrar::endpoint)
     }
 
-    /// Whether this handle started a Docker container, including kept containers.
-    #[must_use]
-    pub fn is_docker_backed(&self) -> bool {
-        self.registrar.is_some()
-    }
-
     /// The address this server publishes `/metrics` and `/healthz` on.
     ///
     /// Pass it to [`crate::client::drain::wait_for_write_flush`] to block
@@ -442,10 +438,21 @@ impl ServerHandle {
         )
     }
 
-    /// The bound admin port and token for a runner targeting this server.
-    #[must_use]
-    pub fn admin_settings(&self) -> (u16, Secret) {
-        (self.admin_port, self.admin_secret.clone())
+    /// Mint a service principal in this server's namespace, for a run that
+    /// acts through the service delegation.
+    ///
+    /// # Errors
+    /// The admin plane refuses or cannot be reached.
+    pub async fn service_binding(&self) -> Result<ServiceBinding, crate::client::MintError> {
+        let space = uuid::Uuid::new_v4();
+        let token = self.key_minter().mint_service(*space.as_bytes()).await?;
+        Ok(ServiceBinding::new(
+            self.endpoint,
+            self.namespace.clone(),
+            space,
+            Secret::new(token),
+            Some(self.metrics),
+        ))
     }
 
     /// The tenant namespace bound to the default key minter.

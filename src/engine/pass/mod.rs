@@ -13,7 +13,6 @@
 //! which settles into a [`Settled`] one. Only a settled conversation can be
 //! read.
 
-mod direct;
 mod executed;
 mod ingested;
 mod ledger;
@@ -28,7 +27,7 @@ pub use ingested::{IngestOutcome, Ingested};
 pub use ledger::CorpusLedger;
 pub use planned::Planned;
 pub use provisioned::{ConversationPlan, PlannedSpace, Provisioned};
-pub use settled::{Settled, Settlement};
+pub use settled::Settled;
 pub use written::WriteLedger;
 
 use std::collections::BTreeSet;
@@ -118,10 +117,10 @@ impl<'run> PassRun<'run> {
     /// run, else the configured fallback bounded by the selection.
     pub fn concurrency(&self) -> usize {
         let config = &self.runner.config;
-        if config.question_error_limit.is_some() {
+        if config.question_error_limit().is_some() {
             1
         } else {
-            self.dataset.concurrency(config.concurrency)
+            self.dataset.concurrency(config.concurrency())
         }
     }
 }
@@ -168,15 +167,15 @@ impl<'run> PassWork<'run> {
                 None,
             )
         });
-        let scheduler = Scheduler::new(limits, config.question_error_limit.is_some());
+        let scheduler = Scheduler::new(limits, config.question_error_limit().is_some());
         let admission = WriteAdmission::new(scheduler.writes());
-        let latency_targets = if runner.journal.is_some() && !config.verify_memory_list {
+        let latency_targets = if runner.journal.is_some() && !config.list_only() {
             sample_questions(run.dataset().instances().len(), limits.latency_samples()).collect()
         } else {
             BTreeSet::new()
         };
         let first_ack = Semaphore::new(0);
-        if !runner.access.delegated() || read_only {
+        if read_only {
             first_ack.close();
         }
         let turns = runner.access.turn_cap();
@@ -221,11 +220,6 @@ impl<'run> PassWork<'run> {
             .map(|journal| journal.space(self.run.pass, conversation))
     }
 
-    /// Whether the run acts through the service delegation.
-    pub const fn delegated(&self) -> bool {
-        self.runner().access.delegated()
-    }
-
     /// The pass's admission pools.
     pub const fn scheduler(&self) -> &Scheduler {
         &self.scheduler
@@ -266,7 +260,7 @@ impl<'run> PassWork<'run> {
     /// # Errors
     /// Stops the run once the budget is spent.
     pub fn record_question_error(&self, record: &QuestionRecord) -> Result<(), EvalError> {
-        if let Some(limit) = self.runner().config.question_error_limit {
+        if let Some(limit) = self.runner().config.question_error_limit() {
             if (record.result.ingestion_failed || record.result.retrieval_failed)
                 && self.question_errors.fetch_add(1, Ordering::Relaxed) + 1 >= limit.get()
             {

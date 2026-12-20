@@ -1,4 +1,4 @@
-//! Bounded execution of synchronous manifest publication and verified reuse.
+//! Bounded execution of synchronous manifest publication.
 
 use std::io;
 use std::path::{Path, PathBuf};
@@ -7,7 +7,7 @@ use std::sync::Arc;
 use tokio::sync::{Semaphore, TryAcquireError};
 use tokio::task::JoinError;
 
-use crate::bench::space_manifest::{CorpusFingerprint, CorpusMismatch, SpaceManifest};
+use crate::bench::space_manifest::SpaceManifest;
 
 /// One queued-or-running manifest job per runner family, with fail-fast admission.
 #[derive(Clone)]
@@ -93,45 +93,6 @@ impl From<ManifestJobFailure> for PublicationFailure {
     }
 }
 
-/// A read-only manifest refusal with its original cause.
-#[derive(Debug, thiserror::Error)]
-pub enum ReuseFailure {
-    /// The worker could not run the load to completion.
-    #[error("read-only space manifest: {0}")]
-    Job(#[from] ManifestJobFailure),
-    /// The source could not be opened, decoded or validated.
-    #[error("read-only space manifest {}: {source}", path.display())]
-    Load {
-        /// The configured source path.
-        path: PathBuf,
-        /// The original load or validation error.
-        #[source]
-        source: io::Error,
-    },
-    /// The loaded snapshot does not answer the requested corpus.
-    #[error("read-only space manifest {}: {source}. Re-ingest this corpus with BRAIN_EVAL_PERSIST_SPACES=<new path>, or point BRAIN_EVAL_READ_ONLY_SPACES at its matching manifest; retain the existing corpus record.", path.display())]
-    Corpus {
-        /// The configured source path.
-        path: PathBuf,
-        /// The typed fingerprint refusal.
-        #[source]
-        source: CorpusMismatch,
-    },
-}
-
-impl ReuseFailure {
-    /// Preserve the typed refusal in the core's I/O envelope.
-    pub fn into_io(self) -> io::Error {
-        let kind = match &self {
-            Self::Job(ManifestJobFailure::Busy(_)) => io::ErrorKind::WouldBlock,
-            Self::Job(ManifestJobFailure::Join(_)) => io::ErrorKind::Other,
-            Self::Load { source, .. } => source.kind(),
-            Self::Corpus { .. } => io::ErrorKind::InvalidData,
-        };
-        io::Error::new(kind, self)
-    }
-}
-
 impl Default for ManifestPublisher {
     fn default() -> Self {
         Self::new()
@@ -157,25 +118,6 @@ impl ManifestPublisher {
             match manifest.save(&path) {
                 Ok(()) => Ok(PublicationReceipt { path, spaces }),
                 Err(source) => Err(PublicationFailure::Filesystem { path, source }),
-            }
-        })
-        .await?
-    }
-
-    /// Load and verify the requested corpus under one owned blocking job.
-    pub async fn load_verified(
-        &self,
-        path: PathBuf,
-        corpus: CorpusFingerprint,
-    ) -> Result<SpaceManifest, ReuseFailure> {
-        self.run_job(move || {
-            let manifest = match SpaceManifest::load(&path) {
-                Ok(manifest) => manifest,
-                Err(source) => return Err(ReuseFailure::Load { path, source }),
-            };
-            match manifest.verify_for(&corpus) {
-                Ok(()) => Ok(manifest),
-                Err(source) => Err(ReuseFailure::Corpus { path, source }),
             }
         })
         .await?

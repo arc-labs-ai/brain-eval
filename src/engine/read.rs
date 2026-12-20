@@ -75,17 +75,17 @@ pub async fn run_question(
             )),
             EvalArm::Measured => {
                 harness
-                    .recall_with_trace(&instance.question, runner.config.max_results, full_trace)
+                    .recall_with_trace(&instance.question, runner.config.top_k(), full_trace)
                     .await
             }
             EvalArm::Oracle => harness
-                .recall(oracle_cue(instance), runner.config.max_results)
+                .recall(oracle_cue(instance), runner.config.top_k())
                 .await
                 .map(|outcome| (outcome, None)),
             EvalArm::Shuffled => harness
                 .recall(
                     shuffled_instance.map_or(instance.question.as_str(), oracle_cue),
-                    runner.config.max_results,
+                    runner.config.top_k(),
                 )
                 .await
                 .map(|outcome| (outcome, None)),
@@ -142,7 +142,7 @@ pub async fn run_question(
             // above, and every retrieval metric is computed from it
             // plus the ground truth. Synthesis is pure downstream
             // cost here, so it does not run.
-            let synth = if runner.config.retrieval_only {
+            let synth = if runner.config.retrieval_only() {
                 SynthOutput {
                     answer: String::new(),
                     tokens: None,
@@ -172,8 +172,8 @@ pub async fn run_question(
             };
             let reader_context = support_judge_context(
                 &outcome.memories,
-                runner.config.max_results as usize,
-                runner.config.retrieval_only,
+                runner.config.top_k() as usize,
+                runner.config.retrieval_only(),
             );
             (
                 answer_kind,
@@ -219,8 +219,8 @@ pub async fn run_question(
     // system got it wrong" in every report that aggregates accuracy.
     // `NotJudged` keeps that population out of the accuracy denominator.
     let answer_judge = async {
-        Ok::<_, EvalError>(if runner.config.retrieval_only || retrieval_failed {
-            let verdict = if runner.config.retrieval_only {
+        Ok::<_, EvalError>(if runner.config.retrieval_only() || retrieval_failed {
+            let verdict = if runner.config.retrieval_only() {
                 Verdict::NotJudged
             } else {
                 Verdict::Incorrect
@@ -267,7 +267,7 @@ pub async fn run_question(
     };
     // Grade whether the reader's evidence supports the gold answer.
     let context_judge = async {
-        Ok::<_, EvalError>(if retrieval_failed || runner.config.retrieval_only {
+        Ok::<_, EvalError>(if retrieval_failed || runner.config.retrieval_only() {
             SupportGrade::not_graded()
         } else {
             if let Some((journal, question)) = evidence {
@@ -299,7 +299,7 @@ pub async fn run_question(
     // Attribution asks "which stage lost this answer?", which presumes an
     // answer was graded. Without a verdict it cannot be computed, so it is
     // absent rather than guessed.
-    let fail_stage = if retrieval_failed || runner.config.retrieval_only {
+    let fail_stage = if retrieval_failed || runner.config.retrieval_only() {
         None
     } else {
         FailStage::attribute(

@@ -8,16 +8,14 @@
 //! metrics sampler observes throttles admission for the whole pass.
 
 use std::collections::VecDeque;
-use std::net::SocketAddr;
 
 use futures::{stream::FuturesUnordered, StreamExt as _};
 
-use super::read::{GroupOutcome, ReadLedger};
-use super::{CorpusLedger, Ingested, PassWork, Provisioned, RunPass, Settlement, WriteLedger};
+use super::read::ReadLedger;
+use super::{CorpusLedger, Ingested, PassWork, Provisioned, RunPass, WriteLedger};
 use crate::bench::core::benchmark::EvalError;
 use crate::bench::report::shape::BenchmarkMeta;
 use crate::client::drain::ResolvedMetrics;
-use crate::engine::access::RunAccess;
 use crate::engine::LatencyPass;
 use crate::run::Phase;
 
@@ -37,8 +35,6 @@ pub struct Read<'run> {
     pub read_concurrency: Option<usize>,
     /// Whether the pass read spaces without writing them.
     pub read_only: bool,
-    /// The admin-minted run's drain metrics listener.
-    pub drain_metrics_addr: Option<SocketAddr>,
 }
 
 impl<'run> RunPass<'run, Provisioned<'run>> {
@@ -59,7 +55,6 @@ impl<'run> RunPass<'run, Provisioned<'run>> {
             progress,
             progress_arm,
             full_trace,
-            drain_metrics_addr,
         } = provisioned;
         let runner = run.runner();
         if !read_only {
@@ -77,27 +72,19 @@ impl<'run> RunPass<'run, Provisioned<'run>> {
             .into_iter()
             .enumerate()
             .map(|(ordinal, plan)| plan.ingest(work, ordinal));
-        let evaluate = |ingested: Ingested<'run>| async move {
-            match ingested.settle(work).await? {
-                Settlement::Settled(settled) => settled.read(work).await,
-                Settlement::Unreachable { cw, skipped } => {
-                    Ok(GroupOutcome::unreachable(&cw, skipped))
-                }
-            }
-        };
+        let evaluate =
+            |ingested: Ingested<'run>| async move { ingested.settle(work).await?.read(work).await };
 
         let mut written = WriteLedger::new();
         let mut read = ReadLedger::default();
         let mut writes = FuturesUnordered::new();
         let mut ready = VecDeque::new();
         let mut outcomes = FuturesUnordered::new();
-        let metrics = match &runner.access {
-            RunAccess::Delegated {
-                metrics_url: Some(url),
-                ..
-            } if !read_only => ResolvedMetrics::new(url),
-            _ => None,
-        };
+        let metrics = runner
+            .access
+            .metrics_url()
+            .filter(|_| !read_only)
+            .and_then(ResolvedMetrics::new);
         let mut pressure = std::pin::pin!(work.admission().watch(metrics, runner.journal.as_ref()));
         loop {
             while outcomes.len() < scheduler.conversations() {
@@ -148,7 +135,6 @@ impl<'run> RunPass<'run, Provisioned<'run>> {
                 serial_latency,
                 read_concurrency,
                 read_only,
-                drain_metrics_addr,
             },
         })
     }
@@ -175,13 +161,9 @@ async fn serial_latency(
     let mut latency = LatencyPass::new(work.scheduler().read_concurrency());
     for (idx, access) in samples {
         let instance = &instances[idx];
-        let harness = access.connect(runner.config.endpoint).await?;
+        let harness = access.connect().await?;
         let recall = harness
-            .recall_with_trace(
-                &instance.question,
-                runner.config.max_results,
-                work.full_trace(),
-            )
+            .recall_with_trace(&instance.question, runner.config.top_k(), work.full_trace())
             .await;
         harness.close().await?;
         latency.record(

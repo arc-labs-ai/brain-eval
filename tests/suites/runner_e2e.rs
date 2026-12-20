@@ -1,6 +1,7 @@
-//! End-to-end test of the full `EvalRunner` against a live `brain-server`.
-//! External mode uses `BRAIN_EVAL_ENDPOINT` and a matching admin bearer
-//! secret:
+//! End-to-end test of the full `EvalRunner` against a live `brain-server`,
+//! acting through a service principal the admin plane mints. External mode
+//! uses `BRAIN_EVAL_ENDPOINT` and a matching admin bearer secret, and the
+//! namespace must already hold its LLM credential:
 //!
 //! ```bash
 //! BRAIN_EVAL_ENDPOINT=127.0.0.1:9090 \
@@ -27,9 +28,8 @@ use std::time::Duration;
 use brain_eval::client::server::{DockerServerOpts, ServerHandle};
 
 use brain_eval::bench::datasets::smoke::SmokeBenchmark;
-use brain_eval::bench::report::smoke_competitor_baselines;
-use brain_eval::bench::{ReporterKind, RunConfig};
-use brain_eval::engine::EvalRunner;
+use brain_eval::config::RunConfig;
+use brain_eval::engine::{checked_service, EvalRunner, RunInputs};
 
 /// Container defaults for Docker mode.
 fn server_opts() -> DockerServerOpts {
@@ -51,11 +51,26 @@ async fn smoke_benchmark_runs_against_live_server() {
         .expect("server should be reachable (external) or boot and become healthy (docker)");
     let addr = server.endpoint();
 
-    let mut config = RunConfig::for_server(&server);
-    // No report files written during the test.
-    config.reporters = Vec::<ReporterKind>::new();
+    let binding = server
+        .service_binding()
+        .await
+        .expect("the admin plane mints a service principal");
+    let reports = std::path::Path::new(env!("CARGO_TARGET_TMPDIR")).join("runner-e2e-reports");
+    let config = RunConfig::for_server(&binding)
+        .set("select.limit", "all")
+        .set("read.top_k", "100")
+        .set("repeat.count", "3")
+        .set("output.dir", reports.display().to_string())
+        .build()
+        .expect("the run settings resolve");
+    let (service, pools) = checked_service(&config)
+        .await
+        .expect("the service principal passes preflight");
+    let inputs = RunInputs::from_config(&config).expect("the run inputs resolve");
 
-    let report = EvalRunner::new(config, smoke_competitor_baselines)
+    let report = EvalRunner::new(&inputs, service)
+        .expect("the runner binds the service")
+        .with_pools(pools)
         .run(&SmokeBenchmark)
         .await
         .expect("smoke benchmark should run end-to-end against the server");

@@ -2,37 +2,28 @@
 //! given the space it writes or reads, the corpus ledger opened, and the
 //! live progress started.
 //!
-//! Delegated runs take their spaces from the run's [`SpaceSource`]; a
-//! dashboard space is created, and a fresh space is created, only when the
-//! conversation is first written. Admin-minted runs mint one key per space
-//! here.
+//! A run takes its spaces from its [`SpaceSource`]; a dashboard space is
+//! created, and a fresh space is created, only when the conversation is
+//! first written.
 
-use std::net::SocketAddr;
-
-use super::direct::{direct_conversations, direct_corpus};
 use super::{assembly_refused, CorpusLedger, PassRun, Planned, RunPass};
 use crate::bench::config::EvalArm;
 use crate::bench::core::benchmark::EvalError;
 use crate::bench::report::shape::BenchmarkMeta;
-use crate::bench::space_manifest::{CorpusFingerprint, SpaceManifest};
+use crate::bench::space_manifest::CorpusFingerprint;
 use crate::client::harness::CheckedService;
-use crate::engine::access::{ConversationAccess, RunAccess};
 use crate::engine::ingest::capped_writes;
 use crate::engine::progress::LiveProgress;
 use crate::engine::target::{PassScope, SpacePlan, SpaceSource, TargetSource};
 use crate::run::{Event, Phase, RunId};
 
-/// How one conversation reaches its space, before the space is opened.
-pub enum PlannedSpace<'run> {
-    /// An admin-minted key, or why the conversation has none.
-    Direct(Result<ConversationAccess<'run>, &'static str>),
-    /// The target's plan, opened through the service delegation.
-    Target {
-        /// The checked service delegation.
-        service: &'run CheckedService,
-        /// The space the target planned.
-        plan: SpacePlan,
-    },
+/// How one conversation reaches its space, before the space is opened: the
+/// target's plan, opened through the service delegation.
+pub struct PlannedSpace<'run> {
+    /// The checked service delegation.
+    pub service: &'run CheckedService,
+    /// The space the target planned.
+    pub plan: SpacePlan,
 }
 
 /// One selected conversation and its planned space.
@@ -63,14 +54,12 @@ pub struct Provisioned<'run> {
     pub progress_arm: Option<EvalArm>,
     /// Whether every read captures the full stage trace.
     pub full_trace: bool,
-    /// The admin-minted run's drain metrics listener.
-    pub drain_metrics_addr: Option<SocketAddr>,
 }
 
 /// What the target resolved: the spaces, whether they are only read, and
 /// the ledger a recorded corpus fills.
 pub struct TargetSpaces<'run> {
-    /// The planned conversations; empty until an admin-minted run mints.
+    /// The planned conversations.
     pub conversations: Vec<ConversationPlan<'run>>,
     /// Whether the pass reads spaces without writing them.
     pub read_only: bool,
@@ -78,8 +67,6 @@ pub struct TargetSpaces<'run> {
     pub foreign_spaces: bool,
     /// The record of a recorded corpus.
     pub ledger: CorpusLedger,
-    /// The admin-minted run's reused manifest.
-    pub reused: Option<SpaceManifest>,
     /// Current memories a space the run did not create held before ingest.
     pub held: Option<u64>,
 }
@@ -89,18 +76,15 @@ impl<'run> RunPass<'run, Planned> {
     /// live progress.
     ///
     /// # Errors
-    /// Refuses a target that cannot be verified, a manifest that does not
-    /// answer this corpus, and admin-plane key minting that fails.
+    /// Refuses a target that cannot be verified and a manifest that does
+    /// not answer this corpus.
     pub async fn provision(self) -> Result<RunPass<'run, Provisioned<'run>>, EvalError> {
         let Self { run, state } = self;
         let (mut meta, corpus) = state.into_parts();
         let runner = run.runner();
-        let (spaces, caveats) = match &runner.access {
-            RunAccess::Direct => direct_corpus(&run, corpus).await?,
-            RunAccess::Delegated {
-                service, target, ..
-            } => target_spaces(&run, service, target.as_ref(), &corpus).await?,
-        };
+        let access = &runner.access;
+        let (spaces, caveats) =
+            target_spaces(&run, access.service(), access.target(), &corpus).await?;
         if !caveats.is_empty() {
             meta = meta
                 .with_corpus_caveats(caveats)
@@ -112,11 +96,10 @@ impl<'run> RunPass<'run, Planned> {
                 .map_err(assembly_refused)?;
         }
         let TargetSpaces {
-            mut conversations,
+            conversations,
             read_only,
             foreign_spaces,
-            mut ledger,
-            reused,
+            ledger,
             held: _,
         } = spaces;
         let config = &runner.config;
@@ -129,11 +112,7 @@ impl<'run> RunPass<'run, Planned> {
                 } else {
                     capped_writes(&instances[indexes[0]].sessions, runner.access.turn_cap())
                 };
-                let questions = if config.verify_memory_list {
-                    0
-                } else {
-                    indexes.len()
-                };
+                let questions = if config.list_only() { 0 } else { indexes.len() };
                 journal
                     .space(run.pass(), name)
                     .record(|space| Event::SpaceSelected {
@@ -145,17 +124,17 @@ impl<'run> RunPass<'run, Planned> {
             }
         }
         let progress_arm = config
-            .arms
+            .arms()
             .iter()
             .copied()
             .find(|&arm| arm == EvalArm::Measured)
-            .or_else(|| config.arms.first().copied());
+            .or_else(|| config.arms().first().copied());
         let progress = LiveProgress::start_redacted(
-            &config.output_dir,
+            config.output_dir(),
             &meta,
             (run.pass().get(), run.repetitions()),
             read_only,
-            config.verify_memory_list,
+            config.list_only(),
             (progress_arm, runner.redactor()),
             instances
                 .iter()
@@ -163,16 +142,7 @@ impl<'run> RunPass<'run, Planned> {
                 .collect(),
         )
         .await;
-        let delegated = runner.access.delegated();
-        let full_trace = if delegated {
-            config.full_trace()
-        } else {
-            full_trace_enabled()
-        };
-        let drain_metrics_addr = (!delegated).then(|| config.drain_metrics());
-        if !delegated {
-            conversations = direct_conversations(&run, reused.as_ref(), &mut ledger).await?;
-        }
+        let full_trace = config.full_trace();
         Ok(RunPass {
             run,
             state: Provisioned {
@@ -184,7 +154,6 @@ impl<'run> RunPass<'run, Planned> {
                 progress,
                 progress_arm,
                 full_trace,
-                drain_metrics_addr,
             },
         })
     }
@@ -206,7 +175,7 @@ async fn target_spaces<'run>(
             .parse::<RunId>()
             .map_err(EvalError::Io)?,
     };
-    let endpoint = runner.config.endpoint.to_string();
+    let endpoint = runner.config.endpoint().to_string();
     let scope = PassScope::new(
         service,
         run.benchmark().id(),
@@ -221,7 +190,7 @@ async fn target_spaces<'run>(
     let ledger = target
         .recorder(&scope)?
         .map_or(CorpusLedger::Unrecorded, |recorder| {
-            CorpusLedger::Delegated(Box::new(recorder))
+            CorpusLedger::Recorded(Box::new(recorder))
         });
     let prepared = target.prepare(&scope, &keys).await?;
     let held = prepared.held();
@@ -235,7 +204,7 @@ async fn target_spaces<'run>(
             Ok(ConversationPlan {
                 conv_key,
                 idxs,
-                space: PlannedSpace::Target { service, plan },
+                space: PlannedSpace { service, plan },
             })
         })
         .collect::<Result<Vec<_>, EvalError>>()?;
@@ -254,20 +223,7 @@ async fn target_spaces<'run>(
         read_only: target.ingest().is_none(),
         foreign_spaces: target.reads_foreign_spaces(),
         ledger,
-        reused: None,
         held,
     };
     Ok((spaces, caveats))
-}
-
-/// Whether full-trace stage capture is enabled. An affirmative value opts in;
-/// falsey values retain the existing opt-out spelling.
-fn full_trace_enabled() -> bool {
-    match std::env::var("BRAIN_EVAL_FULL_TRACE") {
-        Ok(v) => matches!(
-            v.trim().to_ascii_lowercase().as_str(),
-            "1" | "true" | "yes" | "on"
-        ),
-        Err(_) => false,
-    }
 }

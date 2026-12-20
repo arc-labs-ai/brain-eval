@@ -699,16 +699,8 @@ pub mod tests {
     }
 
     fn check_evaluator_model_configuration(case: &str) {
-        use std::path::Path;
-
-        use crate::bench::core::benchmark::{Benchmark, EvalError};
-        use crate::bench::core::instance::EvalInstance;
-        use crate::bench::datasets::smoke::SmokeBenchmark;
         use crate::bench::synthesize::LlmSynthesizer;
-        use crate::bench::{Judge, RunConfig};
-        use crate::engine::EvalRunner;
-        use crate::engine::PreparedDataset;
-        use crate::llm::ModelPolicyError;
+        use crate::bench::Judge;
 
         if case == "missing-key" {
             assert!(matches!(Judge::from_env(), Ok(Judge::Heuristic)));
@@ -722,53 +714,6 @@ pub mod tests {
             LlmSynthesizer::from_env().map(|_| ())
         };
         assert!(matches!(result, Err(LlmClientConfigError::Model(_))));
-
-        struct UnreachableBenchmark;
-
-        impl Benchmark for UnreachableBenchmark {
-            fn id(&self) -> &'static str {
-                panic!("invalid scoring setup must precede dataset work");
-            }
-
-            fn display_name(&self) -> &'static str {
-                unreachable!()
-            }
-
-            fn url(&self) -> &'static str {
-                unreachable!()
-            }
-
-            fn load(&self, _: &Path) -> Result<Vec<EvalInstance>, EvalError> {
-                unreachable!()
-            }
-
-            fn requires_datasets_dir(&self) -> bool {
-                false
-            }
-        }
-
-        fn assert_model_error(
-            result: Result<crate::bench::report::shape::BenchmarkReport, EvalError>,
-        ) {
-            let Err(EvalError::ScoringConfiguration(error)) = result else {
-                panic!("expected invalid model configuration");
-            };
-            assert!(matches!(
-                error.as_ref(),
-                LlmClientConfigError::Model(ModelPolicyError::InvalidModel)
-            ));
-        }
-
-        let config = RunConfig::default_for("127.0.0.1:9090".parse().unwrap());
-        let prepared = PreparedDataset::load(&SmokeBenchmark, &config).unwrap();
-        let runner = EvalRunner::new(config, Vec::new);
-        tokio::runtime::Builder::new_current_thread()
-            .build()
-            .unwrap()
-            .block_on(async {
-                assert_model_error(runner.run(&UnreachableBenchmark).await);
-                assert_model_error(runner.run_prepared(&UnreachableBenchmark, &prepared).await);
-            });
     }
 
     #[test]

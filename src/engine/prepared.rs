@@ -5,13 +5,11 @@ use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
 use super::assemble::{file_bundles, generated_bundle};
-use super::datasets_dir;
-use crate::bench::config::RunConfig;
+use super::RunSettings;
 use crate::bench::core::benchmark::{Benchmark, EvalError};
 use crate::bench::core::instance::EvalInstance;
 use crate::bench::datasets::SelectedInstances;
 use crate::bench::report::shape::DatasetBundle;
-use crate::bench::space_manifest::CorpusSelector;
 
 /// Validated dataset section shared by preflight and every repetition.
 pub struct PreparedDataset {
@@ -25,15 +23,16 @@ pub struct PreparedDataset {
 impl PreparedDataset {
     /// Prepare a section without contacting a server. File-backed datasets
     /// validate every source row, retaining only the selected questions.
-    pub fn load(benchmark: &dyn Benchmark, config: &RunConfig) -> Result<Self, EvalError> {
-        let datasets_path = if let Some(path) = config.datasets_dir_override() {
-            Some(path.to_path_buf())
-        } else if benchmark.requires_datasets_dir() {
-            Some(datasets_dir()?.path().to_path_buf())
-        } else {
-            None
-        };
-        let selection = CorpusSelector::from_config(config);
+    ///
+    /// # Errors
+    /// Refuses a file-backed benchmark with no datasets directory, and
+    /// every refusal of the benchmark's loader and selection.
+    pub fn load(benchmark: &dyn Benchmark, config: &RunSettings) -> Result<Self, EvalError> {
+        let datasets_path = config.datasets_dir().map(Path::to_path_buf);
+        if datasets_path.is_none() && benchmark.requires_datasets_dir() {
+            return Err(EvalError::DatasetsDirNotSet);
+        }
+        let selection = config.corpus_selector();
         let path = datasets_path.as_deref().unwrap_or_else(|| Path::new("."));
         let (selected, mut bundles) =
             SelectedInstances::load(benchmark, path, selection, config.admission())?;
@@ -56,11 +55,11 @@ impl PreparedDataset {
 
     /// Whether this section is the one `config` selects from `benchmark`.
     #[must_use]
-    pub fn answers(&self, benchmark: &dyn Benchmark, config: &RunConfig) -> bool {
+    pub fn answers(&self, benchmark: &dyn Benchmark, config: &RunSettings) -> bool {
         benchmark.id() == self.benchmark_id
-            && CorpusSelector::from_config(config).section_identity() == self.selection_identity
+            && config.corpus_selector().section_identity() == self.selection_identity
             && config
-                .datasets_dir_override()
+                .datasets_dir()
                 .is_none_or(|path| self.datasets_path() == Some(path))
     }
 
@@ -103,8 +102,9 @@ impl PreparedDataset {
 
 #[cfg(test)]
 mod tests {
-    use super::{PreparedDataset, RunConfig};
+    use super::PreparedDataset;
     use crate::bench::datasets::{dmr::DmrBenchmark, ContentDigest};
+    use crate::engine::settings::settings_fixture;
 
     #[test]
     fn a_prepared_section_keeps_the_digest_of_the_source_it_parsed() {
@@ -114,9 +114,12 @@ mod tests {
         let replacement = b"{\"id\":\"new\",\"question\":\"What?\",\"answer\":\"New\"}\n";
         std::fs::create_dir_all(path.parent().unwrap()).unwrap();
         std::fs::write(&path, original).unwrap();
-        let mut config = RunConfig::default_for("127.0.0.1:9090".parse().unwrap())
-            .with_datasets_dir(root.clone());
-        config.max_questions = Some(1);
+        let datasets_dir = root.display().to_string();
+        let config = settings_fixture(&[
+            ("bench", "dmr"),
+            ("data.dir", &datasets_dir),
+            ("select.limit", "1"),
+        ]);
         let prepared = PreparedDataset::load(&DmrBenchmark, &config).unwrap();
         let pending = path.with_extension("new");
         std::fs::write(&pending, replacement).unwrap();

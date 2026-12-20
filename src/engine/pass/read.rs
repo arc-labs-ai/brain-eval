@@ -8,9 +8,6 @@
 
 use std::collections::BTreeMap;
 
-use futures::StreamExt as _;
-use tracing::warn;
-
 use super::{PassWork, Settled};
 use crate::bench::config::EvalArm;
 use crate::bench::core::benchmark::EvalError;
@@ -28,6 +25,7 @@ use crate::engine::progress::ProgressState;
 use crate::engine::read::{run_question, shuffled_index, verify_memory_list, GradingSpend};
 use crate::engine::scheduler::SettledSpace;
 use crate::run::{Event, Failure, SpaceJournal, Unit};
+use futures::StreamExt as _;
 
 /// What one conversation's read produced.
 pub struct GroupOutcome<'run> {
@@ -60,15 +58,6 @@ impl<'run> GroupOutcome<'run> {
             grading: GradingSpend::default(),
         }
     }
-
-    /// A conversation whose space could not be reached again: its questions
-    /// are already recorded as failed.
-    pub fn unreachable(cw: &ConvWrite, skipped: Vec<(usize, QuestionRecord)>) -> Self {
-        Self {
-            skipped_records: skipped,
-            ..Self::new(cw)
-        }
-    }
 }
 
 /// One question's rows: the measured record, a failed row, the other arms'
@@ -93,18 +82,18 @@ impl<'run> Settled<'run> {
         let config = &runner.config;
         let mut out = GroupOutcome::new(&cw);
         let settled = (!cw.ingest_failed()).then(|| SettledSpace::new(&harness));
-        if config.verify_memory_list && !cw.ingest_failed() {
+        if config.list_only() && !cw.ingest_failed() {
             verify_memory_list(
                 &harness,
                 &conv_key,
                 cw.stored(),
-                work.delegated().then_some(cw.stored_ids()),
+                Some(cw.stored_ids()),
                 &runner.redactor(),
             )
             .await;
         }
 
-        if !config.verify_memory_list {
+        if !config.list_only() {
             work.reading().await?;
             let question = |&idx: &usize| {
                 read_question(
@@ -139,12 +128,7 @@ impl<'run> Settled<'run> {
         if !work.read_only() {
             out.conversation_write = Some(conversation_write(work, &conv_key, &cw, &harness).await);
         }
-        if let Err(error) = harness.close().await {
-            if work.delegated() {
-                return Err(EvalError::Harness(error));
-            }
-            warn!(%error, "harness close failed");
-        }
+        harness.close().await.map_err(EvalError::Harness)?;
         if let Some(journal) = &journal {
             journal
                 .record(|space| Event::UnitDone {
@@ -189,7 +173,7 @@ async fn read_question(
         return Ok((idx, measured, Some(record), arms, grading));
     }
     let mut control_evidence = None;
-    for &arm in &runner.config.arms {
+    for &arm in runner.config.arms() {
         let run = run_question(
             runner,
             settled.expect("ingest and settlement precede questions"),
@@ -258,7 +242,7 @@ async fn conversation_write(
 ) -> ConversationWrite {
     let graph_capture = if work.full_trace()
         && !cw.ingest_failed()
-        && (!work.runner().config.verify_memory_list
+        && (!work.runner().config.list_only()
             || (!cw.completion_observation_incomplete()
                 && cw
                     .memory_lifecycles()

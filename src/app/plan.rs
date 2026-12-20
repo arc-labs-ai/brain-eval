@@ -9,12 +9,10 @@ use std::process::ExitCode;
 
 use serde_json::json;
 
-use super::run::runner_config;
 use crate::bench::datasets::{survey, SelectionSurvey};
-use crate::bench::space_manifest::CorpusSelector;
 use crate::cli::PlanCommand;
 use crate::config::RunConfig;
-use crate::engine::datasets_dir;
+use crate::engine::RunSettings;
 
 /// Print the plan; exit 2 naming the first refused setting.
 #[must_use]
@@ -60,25 +58,17 @@ struct Refusal(String);
 type Survey = Result<SelectionSurvey, String>;
 
 fn selection_survey(config: &RunConfig) -> Result<Survey, Refusal> {
-    let runner = runner_config(config).map_err(|error| Refusal(error.to_string()))?;
-    let runner = runner.as_run_config();
+    let runner = RunSettings::from_config(config).map_err(|error| Refusal(error.to_string()))?;
     let benchmark = config.benchmark();
     let admission = runner.admission();
     admission
         .check(benchmark.as_ref())
         .map_err(|error| Refusal(format!("select.answerable {error}")))?;
-    let path = match runner.datasets_dir_override() {
-        Some(path) => path.to_path_buf(),
-        None if benchmark.requires_datasets_dir() => match datasets_dir() {
-            Ok(dir) => dir.path().to_path_buf(),
-            Err(error) => return Ok(Err(error.to_string())),
-        },
-        None => Path::new(".").to_path_buf(),
-    };
+    let path = runner.datasets_dir().unwrap_or_else(|| Path::new("."));
     Ok(survey(
         benchmark.as_ref(),
-        &path,
-        CorpusSelector::from_config(runner),
+        path,
+        runner.corpus_selector(),
         admission,
     )
     .map_err(|error| config.redactor().text(&error.to_string())))

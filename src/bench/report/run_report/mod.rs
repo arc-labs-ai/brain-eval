@@ -18,7 +18,6 @@
 
 use serde::{Deserialize, Serialize};
 
-use crate::bench::config::RunConfig;
 use crate::bench::report::shape::{
     BenchmarkMeta, CompetitorRow, ContextBudget, ContractEvidence, DatasetBundle, QuestionCounts,
     TaskCompleteness,
@@ -114,20 +113,22 @@ pub enum RunMode {
     Persist,
 }
 
-impl RunMode {
-    /// Derive the mode from the run config's manifest flags. Read-only wins
-    /// (it skips ingest entirely); persist is an ingesting run that also
-    /// records the manifest.
-    #[must_use]
-    pub fn from_config(config: &RunConfig) -> Self {
-        if config.read_only_spaces.is_some() {
-            Self::ReadOnly
-        } else if config.persist_spaces.is_some() {
-            Self::Persist
-        } else {
-            Self::Ingest
-        }
-    }
+/// What a run report records about where a run was pointed and how it
+/// selected its questions.
+#[derive(Debug, Clone)]
+pub struct RunScope {
+    /// The Brain data-plane endpoint.
+    pub endpoint: String,
+    /// The namespace the run acted in.
+    pub namespace: String,
+    /// The recall result cap.
+    pub max_results: u32,
+    /// The question cap; `None` for every selected question.
+    pub max_questions: Option<usize>,
+    /// The question-type filter; `None` for every type.
+    pub question_types: Option<Vec<String>>,
+    /// The ingest/read mode.
+    pub mode: RunMode,
 }
 
 /// Run-level metadata. Never carries the admin secret.
@@ -228,29 +229,36 @@ pub struct RunMetadata {
 }
 
 impl RunMetadata {
-    /// Build from the assembled [`BenchmarkMeta`], the run config, the
-    /// derived mode, and the run-finish timestamp. Pulls the judge identity
+    /// Build from the assembled [`BenchmarkMeta`], the run's scope and the
+    /// run-finish timestamp. Pulls the judge identity
     /// and benchmark identity straight from `meta` so the two artifacts can
     /// never disagree, and folds in the config-only fields the summary
     /// report never carried. The admin secret is deliberately absent.
     #[must_use]
     pub fn from_parts(
         meta: &BenchmarkMeta,
-        config: &RunConfig,
-        mode: RunMode,
+        scope: RunScope,
         run_finished_unix_nanos: u128,
     ) -> Self {
+        let RunScope {
+            endpoint,
+            namespace,
+            max_results,
+            max_questions,
+            question_types,
+            mode,
+        } = scope;
         Self {
             benchmark_id: meta.benchmark_id.clone(),
             benchmark_name: meta.benchmark_name.clone(),
             benchmark_url: meta.benchmark_url.clone(),
             instance_count: meta.instance_count,
             full_instance_count: meta.full_instance_count,
-            endpoint: config.endpoint.to_string(),
-            namespace: config.namespace.clone(),
-            max_results: config.max_results,
-            max_questions: config.max_questions,
-            question_types: config.question_types.clone(),
+            endpoint,
+            namespace,
+            max_results,
+            max_questions,
+            question_types,
             mode,
             judge_type: meta.judge_type.clone(),
             judge_model: meta.judge_model.clone(),
@@ -289,17 +297,10 @@ pub use crate::client::drain::DrainBarrierStats;
 
 #[cfg(test)]
 mod tests {
-    use super::{RunMode, RUN_REPORT_SCHEMA_VERSION};
+    use super::RUN_REPORT_SCHEMA_VERSION;
 
     #[test]
     fn schema_version_is_three() {
         assert_eq!(RUN_REPORT_SCHEMA_VERSION, 3);
-    }
-
-    #[test]
-    fn run_mode_priority_read_only_over_persist() {
-        // Not building a full RunConfig here — RunMode::from_config is
-        // exercised via the runner integration; this documents the intent.
-        assert_ne!(RunMode::ReadOnly, RunMode::Persist);
     }
 }

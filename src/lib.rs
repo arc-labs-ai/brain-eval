@@ -26,16 +26,18 @@
 //!
 //! ```no_run
 //! # async fn run() -> Result<(), Box<dyn std::error::Error>> {
-//! use brain_eval::bench::{
-//!     datasets::dmr::DmrBenchmark,
-//!     report::dmr_competitor_baselines,
-//!     EvalRunner, RunConfig,
-//! };
+//! use brain_eval::bench::datasets::smoke::SmokeBenchmark;
+//! use brain_eval::client::ServerHandle;
+//! use brain_eval::config::RunConfig;
+//! use brain_eval::engine::{checked_service, EvalRunner, RunInputs};
 //!
-//! let endpoint = "127.0.0.1:9090".parse()?;
-//! let config = RunConfig::default_for(endpoint);
-//! let runner = EvalRunner::new(config, dmr_competitor_baselines);
-//! let report = runner.run(&DmrBenchmark).await?;
+//! let server = ServerHandle::external("127.0.0.1:9090".parse()?);
+//! let config = RunConfig::for_server(&server.service_binding().await?)
+//!     .set("select.limit", "all")
+//!     .build()?;
+//! let (service, pools) = checked_service(&config).await?;
+//! let runner = EvalRunner::new(&RunInputs::from_config(&config)?, service)?.with_pools(pools);
+//! let report = runner.run(&SmokeBenchmark).await?;
 //! match report.metrics.accuracy {
 //!     Some(accuracy) => println!("accuracy: {accuracy:.3}"),
 //!     None => println!("accuracy: not measured"),

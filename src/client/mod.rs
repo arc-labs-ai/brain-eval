@@ -37,5 +37,5 @@ pub use llm_credential::{
     CredentialError, CredentialRegistrar, NamespaceLlmCredential, ProviderDialect,
 };
 pub use metrics::{PrometheusMetrics, DEFAULT_METRICS_PORT, ENV_METRICS_PORT};
-pub use server::{remove_volume, DockerServerOpts, ServerError, ServerHandle};
+pub use server::{remove_volume, DockerServerOpts, ServerError, ServerHandle, ServiceBinding};
 pub use turn::TurnRecord;

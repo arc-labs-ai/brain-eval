@@ -13,11 +13,11 @@ use super::{ConversationPlan, PassWork, PlannedSpace};
 use crate::bench::core::benchmark::EvalError;
 use crate::bench::report::run_report::QuestionRecord;
 use crate::client::harness::HarnessError;
-use crate::engine::access::{ConversationAccess, RunAccess};
+use crate::engine::access::ConversationAccess;
 use crate::engine::ingest::{failed_question_result, failed_record, ingest_sessions, ConvWrite};
 use crate::engine::observed;
 use crate::engine::progress::ProgressState;
-use crate::engine::provision::{delegated_credential_refusal, missing_llm_credential_message};
+use crate::engine::provision::delegated_credential_refusal;
 use crate::engine::scheduler::ConversationSlots;
 use crate::engine::target::SpaceSource;
 use crate::run::{Event, Failure, SpaceJournal, Unit, UnitState, NATIVE_SELECTOR};
@@ -138,7 +138,6 @@ impl<'run> ConversationPlan<'run> {
         let runner = work.runner();
         let config = &runner.config;
         let instances = work.instances();
-        let delegated = work.delegated();
         let read_only = work.read_only();
         if ordinal != 0 {
             let _ = work.first_ack.acquire().await;
@@ -167,112 +166,73 @@ impl<'run> ConversationPlan<'run> {
         let provisioned = journal
             .as_ref()
             .is_some_and(|journal| journal.previous(Unit::Provision) == Some(UnitState::Done));
-        let (access, creates) = match space {
-            PlannedSpace::Target { service, plan } => {
-                let RunAccess::Delegated { target, .. } = &runner.access else {
-                    unreachable!("a target plan belongs to a delegated run");
-                };
-                let opened = target.open(plan, journal.as_ref()).await?;
-                let creates = opened.creates();
-                let selector = opened.selector().to_owned();
-                (
-                    Ok(ConversationAccess::Delegated { service, selector }),
-                    creates,
-                )
-            }
-            PlannedSpace::Direct(access) => (access, !read_only),
-        };
-        if let (Some(journal), Ok(ConversationAccess::Delegated { selector, .. })) =
-            (&journal, &access)
-        {
-            check_selector(journal, &conv_key, selector).await?;
+        let PlannedSpace { service, plan } = space;
+        let opened = runner.access.target().open(plan, journal.as_ref()).await?;
+        let creates = opened.creates();
+        let access = ConversationAccess::new(service, opened.selector().to_owned());
+        if let Some(journal) = &journal {
+            check_selector(journal, &conv_key, access.selector()).await?;
         }
-        let (access, cw, failure, server_version) = match access {
-            Err(reason) => (None, ConvWrite::skipped(), Some(reason.to_owned()), None),
-            Ok(access) => match access.connect(config.endpoint).await {
-                Err(error) if delegated => {
-                    if let Some(journal) = &journal {
-                        journal.fail(Unit::Provision, Failure::Provision).await?;
-                    }
-                    return Err(EvalError::Harness(error));
+        let harness = match access.connect().await {
+            Ok(harness) => harness,
+            Err(error) => {
+                if let Some(journal) = &journal {
+                    journal.fail(Unit::Provision, Failure::Provision).await?;
                 }
-                Err(error) => {
-                    warn!(conversation = %conv_key, %error, "harness connect failed");
-                    (
-                        None,
-                        ConvWrite::skipped(),
-                        Some(format!("connect failed: {error}")),
-                        None,
-                    )
+                return Err(EvalError::Harness(error));
+            }
+        };
+        let creation = if !creates || provisioned {
+            Ok(false)
+        } else {
+            harness.create_space().await
+        };
+        let cw = if read_only || creation.is_err() {
+            ConvWrite::skipped()
+        } else {
+            if let Some(journal) = &journal {
+                journal
+                    .record(|space| Event::UnitDone {
+                        space,
+                        unit: Unit::Provision,
+                    })
+                    .await?;
+            }
+            let cached = match &journal {
+                Some(journal) if journal.resuming() => journal.find("ingest.json".into()).await?,
+                _ => None,
+            };
+            if let Some(cached) = cached {
+                cached
+            } else {
+                let ingest = ingest_sessions(
+                    &harness,
+                    &instances[idxs[0]],
+                    (WaitMode::Ack, work.turns),
+                    journal.as_ref(),
+                    (ordinal == 0).then_some(&work.first_ack),
+                    &slots,
+                )
+                .await;
+                if ingest.missing_llm_credential() {
+                    return Err(delegated_credential_refusal(config.namespace()));
                 }
-                Ok(harness) => {
-                    let creation = if !creates || provisioned {
-                        Ok(false)
-                    } else {
-                        harness.create_space().await
-                    };
-                    let cw = if read_only || creation.is_err() {
-                        ConvWrite::skipped()
-                    } else {
-                        if let Some(journal) = &journal {
-                            journal
-                                .record(|space| Event::UnitDone {
-                                    space,
-                                    unit: Unit::Provision,
-                                })
-                                .await?;
-                        }
-                        let cached = match &journal {
-                            Some(journal) if journal.resuming() => {
-                                journal.find("ingest.json".into()).await?
-                            }
-                            _ => None,
-                        };
-                        if let Some(cached) = cached {
-                            cached
-                        } else {
-                            let ingest = ingest_sessions(
-                                &harness,
-                                &instances[idxs[0]],
-                                (WaitMode::Ack, work.turns),
-                                journal.as_ref(),
-                                (ordinal == 0).then_some(&work.first_ack),
-                                &slots,
-                            )
-                            .await;
-                            if ingest.missing_llm_credential() {
-                                return Err(if delegated {
-                                    delegated_credential_refusal(&config.namespace)
-                                } else {
-                                    EvalError::NotAResult(missing_llm_credential_message(
-                                        &config.namespace,
-                                    ))
-                                });
-                            }
-                            journal_writes(journal.as_ref(), ConvWrite::from_ingest(ingest)).await?
-                        }
-                    };
-                    let server_version = Some(harness.server_id().to_owned());
-                    if let Err(error) = harness.close().await {
-                        if delegated {
-                            return Err(EvalError::Harness(error));
-                        }
-                        warn!(%error, "harness close failed");
-                    }
-                    match creation {
-                        Ok(_) => (Some(access), cw, None, server_version),
-                        Err(error) => {
-                            if let HarnessError::SpaceCreate(source) = &error {
-                                if source.is_overloaded() {
-                                    work.admission().overload(source.retry_after());
-                                }
-                            }
-                            warn!(conversation = %conv_key, %error, "space creation failed");
-                            (None, cw, Some(error.to_string()), server_version)
-                        }
+                journal_writes(journal.as_ref(), ConvWrite::from_ingest(ingest)).await?
+            }
+        };
+        let server_version = Some(harness.server_id().to_owned());
+        harness.close().await.map_err(EvalError::Harness)?;
+        let (access, failure) = match creation {
+            Ok(_) => (Some(access), None),
+            Err(error) => {
+                if let HarnessError::SpaceCreate(source) = &error {
+                    if source.is_overloaded() {
+                        work.admission().overload(source.retry_after());
                     }
                 }
-            },
+                warn!(conversation = %conv_key, %error, "space creation failed");
+                (None, Some(error.to_string()))
+            }
         };
         if let Some(journal) = &journal {
             if access.is_none() || failure.is_some() {

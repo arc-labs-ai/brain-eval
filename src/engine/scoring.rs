@@ -20,15 +20,6 @@ struct SynthSlot {
 }
 
 impl SynthSlot {
-    fn from_env() -> Result<Self, LlmClientConfigError> {
-        #[cfg(not(feature = "live-llm"))]
-        crate::llm::model_from_env("BRAIN_EVAL_SYNTH_MODEL")?;
-        Ok(Self {
-            #[cfg(feature = "live-llm")]
-            synth: crate::bench::synthesize::LlmSynthesizer::from_env()?,
-        })
-    }
-
     fn for_pass(&self) -> Self {
         Self {
             #[cfg(feature = "live-llm")]
@@ -70,14 +61,6 @@ pub struct Scoring {
 }
 
 impl Scoring {
-    /// Heuristic judging and synthesis, which no provider backs.
-    pub fn heuristic() -> Self {
-        Self {
-            judge: Judge::Heuristic,
-            synth: SynthSlot::default(),
-        }
-    }
-
     /// Record provider retries in the run journal.
     pub fn observe_retries(&mut self, _journal: &Journal) {
         #[cfg(feature = "live-llm")]
@@ -163,13 +146,11 @@ impl Scoring {
         )
     }
 
-    pub fn from_env() -> Result<Self, LlmClientConfigError> {
-        Ok(Self {
-            judge: Judge::from_env()?,
-            synth: SynthSlot::from_env()?,
-        })
-    }
-
+    /// The judge and synthesiser `judge` and `synth` bind; a role with no
+    /// binding is heuristic.
+    ///
+    /// # Errors
+    /// Refuses a binding the build cannot score with.
     pub fn from_bindings(
         _judge: Option<&ProviderBinding>,
         _synth: Option<&ProviderBinding>,
@@ -191,6 +172,7 @@ impl Scoring {
         })
     }
 
+    /// The same scoring with fresh per-pass state.
     pub fn for_pass(&self) -> Self {
         Self {
             judge: self.judge.for_pass(),
@@ -202,14 +184,12 @@ impl Scoring {
 #[cfg(test)]
 mod judge_temperature_tests {
     use super::*;
-    use crate::bench::config::DelegatedRunSettings;
-    use crate::bench::config::{DelegatedRunConfig, RepeatScope};
     use crate::bench::report::format::{
         html::HtmlReporter, json::JsonReporter, run_json::JsonRunReporter, text::TextReporter,
         Reporter,
     };
     use crate::bench::report::run_report::{
-        ReadReport, RunMetadata, RunMode, RunReport, WriteReport,
+        ReadReport, RunMetadata, RunMode, RunReport, RunScope, WriteReport,
     };
     use crate::bench::report::shape::BenchmarkReport;
     use crate::bench::score::metrics::compute_full_metrics;
@@ -257,14 +237,16 @@ mod judge_temperature_tests {
             Vec::new(),
         )
         .unwrap();
-        let settings = DelegatedRunSettings::new(None, None, 1, RepeatScope::Read, 0.0).unwrap();
-        let config = DelegatedRunConfig::new(
-            "127.0.0.1:1".parse().unwrap(),
-            "synthetic".to_owned(),
-            settings,
-        );
+        let scope = RunScope {
+            endpoint: "127.0.0.1:1".to_owned(),
+            namespace: "synthetic".to_owned(),
+            max_results: 100,
+            max_questions: None,
+            question_types: None,
+            mode: RunMode::Ingest,
+        };
         let run = RunReport::new(
-            RunMetadata::from_parts(&summary.meta, config.as_run_config(), RunMode::Ingest, 0),
+            RunMetadata::from_parts(&summary.meta, scope, 0),
             WriteReport::default(),
             ReadReport::default(),
             summary.metrics.clone(),

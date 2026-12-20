@@ -6,73 +6,84 @@ use super::target::{SpaceSource, TargetSource};
 use crate::client::harness::{BrainEvalHarness, CheckedService, HarnessError};
 use crate::domain::TurnCap;
 
-/// The run's connection: admin-minted keys, or the checked service
-/// delegation acting in the spaces its target names.
+/// The run's connection: the checked service delegation, the spaces its
+/// target names and the metrics endpoint the write path is observed
+/// through.
 #[derive(Clone)]
-pub enum RunAccess {
-    /// Data-plane keys minted per space through the admin plane.
-    Direct,
-    /// The checked service, the spaces its target names, and the metrics
-    /// endpoint the write path is observed through.
-    Delegated {
-        /// The checked service delegation.
-        service: CheckedService,
-        /// Where this pass's conversations live.
-        target: Arc<TargetSource>,
-        /// The Brain metrics endpoint, when configured.
-        metrics_url: Option<Arc<reqwest::Url>>,
-    },
+pub struct RunAccess {
+    service: CheckedService,
+    target: Arc<TargetSource>,
+    metrics_url: Option<Arc<reqwest::Url>>,
 }
 
 impl RunAccess {
-    /// Whether the run acts through the service delegation.
-    pub const fn delegated(&self) -> bool {
-        matches!(self, Self::Delegated { .. })
+    /// The delegation `service` acting in the spaces `target` names.
+    pub fn new(
+        service: CheckedService,
+        target: TargetSource,
+        metrics_url: Option<reqwest::Url>,
+    ) -> Self {
+        Self {
+            service,
+            target: Arc::new(target),
+            metrics_url: metrics_url.map(Arc::new),
+        }
+    }
+
+    /// The same connection with `target` in place of the run's target.
+    pub fn with_target(&self, target: TargetSource) -> Self {
+        Self {
+            service: self.service.clone(),
+            target: Arc::new(target),
+            metrics_url: self.metrics_url.clone(),
+        }
+    }
+
+    /// The checked service delegation.
+    pub const fn service(&self) -> &CheckedService {
+        &self.service
+    }
+
+    /// Where this pass's conversations live.
+    pub fn target(&self) -> &TargetSource {
+        &self.target
+    }
+
+    /// The Brain metrics endpoint, when configured.
+    pub fn metrics_url(&self) -> Option<&reqwest::Url> {
+        self.metrics_url.as_deref()
     }
 
     /// How many turns of each conversation the run ingests.
     pub fn turn_cap(&self) -> TurnCap {
-        match self {
-            Self::Delegated { target, .. } => {
-                target.ingest().map_or(TurnCap::All, |scope| scope.turns())
-            }
-            Self::Direct => TurnCap::All,
-        }
+        self.target
+            .ingest()
+            .map_or(TurnCap::All, |scope| scope.turns())
     }
 }
 
-/// One conversation's opened space.
+/// One conversation's opened space: a selector the delegation addresses.
 #[derive(Clone)]
-pub enum ConversationAccess<'a> {
-    /// A space addressed by its own minted key.
-    Direct {
-        /// The space id.
-        space_id: [u8; 16],
-        /// The space's data-plane key.
-        token: String,
-    },
-    /// A space the delegation addresses by selector.
-    Delegated {
-        /// The checked service delegation.
-        service: &'a CheckedService,
-        /// The delegated selector.
-        selector: String,
-    },
+pub struct ConversationAccess<'a> {
+    service: &'a CheckedService,
+    selector: String,
 }
 
-impl ConversationAccess<'_> {
+impl<'a> ConversationAccess<'a> {
+    /// The space `selector` names, reached through `service`.
+    pub const fn new(service: &'a CheckedService, selector: String) -> Self {
+        Self { service, selector }
+    }
+
+    /// The delegated selector.
+    pub fn selector(&self) -> &str {
+        &self.selector
+    }
+
     /// A fresh native connection to the space.
-    pub async fn connect(
-        &self,
-        endpoint: std::net::SocketAddr,
-    ) -> Result<BrainEvalHarness, HarnessError> {
-        match self {
-            Self::Direct { space_id, token } => {
-                BrainEvalHarness::connect_with_token(endpoint, *space_id, token.clone()).await
-            }
-            Self::Delegated { service, selector } => {
-                service.connect_conversation(selector.clone()).await
-            }
-        }
+    pub async fn connect(&self) -> Result<BrainEvalHarness, HarnessError> {
+        self.service
+            .connect_conversation(self.selector.clone())
+            .await
     }
 }

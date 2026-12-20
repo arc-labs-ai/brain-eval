@@ -2,31 +2,28 @@
 //! Brain server in a durable run folder, and refuse to call the result a
 //! benchmark figure unless every selected question completed.
 
-mod legacy;
 mod verify;
 
 use std::path::Path;
 use std::process::ExitCode;
 use std::sync::Arc;
 
-pub use self::legacy::runner_config;
-use self::legacy::{harness_options, runner_inputs, RunnerInputs};
 use self::verify::verify_report;
 use crate::bench::core::benchmark::{Benchmark, EvalError};
 use crate::bench::report::shape::DatasetBundle;
 use crate::bench::report::BenchmarkReport;
-use crate::bench::RunConfig as RunnerConfig;
 use crate::client::harness::CheckedService;
 use crate::config::RunConfig;
-use crate::engine::execution_policies;
-use crate::engine::{EvalRunner, PoolLimits, PreparedDataset};
+use crate::engine::{
+    checked_service, EvalRunner, PoolLimits, PreparedDataset, RunInputs, RunSettings,
+};
 use crate::run::{BuildIdentity, Event, Failure, Journal, Phase, RunFolder, RunSpec, RunWriter};
 
 /// `run`: start a durable run of `config`. Exit 0 when every selected
 /// question completed, 1 when the run failed or is not a result, 2 when the
 /// runner cannot execute the configuration, 130 when interrupted.
 pub async fn run(config: RunConfig, working_dir: &Path) -> ExitCode {
-    let inputs = match runner_inputs(&config) {
+    let inputs = match RunInputs::from_config(&config) {
         Ok(inputs) => inputs,
         Err(error) => {
             eprintln!("error: {error}");
@@ -39,7 +36,7 @@ pub async fn run(config: RunConfig, working_dir: &Path) -> ExitCode {
 /// `resume`: continue the run recorded in `folder`, whose settings
 /// resolved to `config`.
 pub async fn resume(config: RunConfig, folder: RunFolder) -> ExitCode {
-    let inputs = match runner_inputs(&config) {
+    let inputs = match RunInputs::from_config(&config) {
         Ok(inputs) => inputs,
         Err(error) => {
             eprintln!("error: {error}");
@@ -61,7 +58,7 @@ fn report_exit(config: &RunConfig, result: Result<ExitCode, String>) -> ExitCode
 
 async fn run_durable(
     config: &RunConfig,
-    inputs: &RunnerInputs,
+    inputs: &RunInputs,
     working_dir: &Path,
 ) -> Result<ExitCode, String> {
     let prepared = tokio::select! {
@@ -122,10 +119,10 @@ async fn run_durable(
 
 async fn resume_durable(
     config: &RunConfig,
-    inputs: &RunnerInputs,
+    inputs: &RunInputs,
     folder: RunFolder,
 ) -> Result<ExitCode, String> {
-    let dataset = prepare_dataset(config.benchmark(), inputs.config().as_run_config())
+    let dataset = prepare_dataset(config.benchmark(), inputs.settings())
         .await
         .map_err(|error| format!("dataset selection failed: {error}"))?;
     if !folder.identity().matches_dataset(dataset.bundles()) {
@@ -187,7 +184,7 @@ async fn finish_run(
 
 async fn execute_prepared(
     config: &RunConfig,
-    inputs: &RunnerInputs,
+    inputs: &RunInputs,
     writer: &RunWriter,
     service: CheckedService,
     dataset: &PreparedDataset,
@@ -223,37 +220,18 @@ fn check_dataset(config: &RunConfig, bundles: &[DatasetBundle]) -> Result<(), St
 
 async fn preflight(
     config: &RunConfig,
-    inputs: &RunnerInputs,
+    inputs: &RunInputs,
 ) -> Result<(CheckedService, PreparedDataset, PoolLimits), String> {
     let (service, pools) = checked_service(config).await?;
-    let dataset = prepare_dataset(config.benchmark(), inputs.config().as_run_config())
+    let dataset = prepare_dataset(config.benchmark(), inputs.settings())
         .await
         .map_err(|error| format!("dataset selection failed: {error}"))?;
     Ok((service, dataset, pools))
 }
 
-async fn checked_service(config: &RunConfig) -> Result<(CheckedService, PoolLimits), String> {
-    let connection = config.connection();
-    let token = config
-        .secret(connection.data_token_env())
-        .ok_or("brain.data_token_env references an unbound credential variable")?;
-    let service = CheckedService::connect(
-        connection.endpoint(),
-        connection.namespace().as_str().to_owned(),
-        *connection.service_space().as_bytes(),
-        token.clone(),
-        connection.require_schema(),
-    )
-    .await
-    .map_err(|error| format!("Brain service preflight failed: {error}"))?;
-    let (ingest, pools) = execution_policies(config).await;
-    let service = service.with_harness_options(harness_options(config).with_ingest_policy(ingest));
-    Ok((service, pools))
-}
-
 async fn execute(
     config: &RunConfig,
-    inputs: &RunnerInputs,
+    inputs: &RunInputs,
     service: CheckedService,
     dataset: &PreparedDataset,
     journal: Journal,
@@ -279,17 +257,10 @@ async fn execute(
             .text(&config.files().output_dir().display().to_string())
     );
 
-    let runner = EvalRunner::new_delegated(
-        inputs.config().clone(),
-        config.competitors(),
-        (service, inputs.target().clone()),
-        inputs.judge(),
-        inputs.synth(),
-        config.connection().metrics_url().cloned(),
-    )
-    .map_err(|error| format!("could not configure eval runner: {error}"))?
-    .with_journal(journal)
-    .with_pools(pools);
+    let runner = EvalRunner::new(inputs, service)
+        .map_err(|error| format!("could not configure eval runner: {error}"))?
+        .with_journal(journal)
+        .with_pools(pools);
     runner
         .run_prepared(benchmark.as_ref(), dataset)
         .await
@@ -299,7 +270,7 @@ async fn execute(
 /// Select the dataset on a blocking worker, inside the caller's span.
 async fn prepare_dataset(
     benchmark: &Arc<dyn Benchmark>,
-    config: &RunnerConfig,
+    config: &RunSettings,
 ) -> Result<PreparedDataset, EvalError> {
     let benchmark = Arc::clone(benchmark);
     let config = config.clone();

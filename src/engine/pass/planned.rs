@@ -26,7 +26,7 @@ impl<'run> RunPass<'run, Planned> {
     /// Plan pass `repetition` of `repetitions` of `benchmark` over `dataset`.
     ///
     /// # Errors
-    /// Refuses unconfigured scoring and metadata the report refuses.
+    /// Refuses metadata the report refuses.
     pub fn plan(
         runner: &'run EvalRunner,
         benchmark: &'run dyn Benchmark,
@@ -37,7 +37,7 @@ impl<'run> RunPass<'run, Planned> {
         let run = PassRun::new(runner, benchmark, dataset, (repetition, repetitions));
         let config = &runner.config;
         let instances = dataset.instances();
-        let meta = runner.scoring()?.benchmark_meta(
+        let meta = runner.scoring.benchmark_meta(
             benchmark.id(),
             benchmark.display_name(),
             benchmark.url(),
@@ -50,13 +50,13 @@ impl<'run> RunPass<'run, Planned> {
             .map_err(assembly_refused)?
             .with_full_instance_count(dataset.full_count())
             .map_err(assembly_refused)?
-            .with_max_questions(config.max_questions)
+            .with_max_questions(config.max_questions())
             .map_err(assembly_refused)?
-            .with_repeat_and_top_k(config.repetitions, config.max_results)
+            .with_repeat_and_top_k(config.repetitions(), config.top_k())
             .map_err(assembly_refused)?
-            .with_retrieval_only(config.retrieval_only)
+            .with_retrieval_only(config.retrieval_only())
             .map_err(assembly_refused)?
-            .with_repeat_scope(config.repeat_scope)
+            .with_repeat_scope(config.repeat_scope())
             .map_err(assembly_refused)?
             .with_ingest_wait(ingest_wait)
             .map_err(assembly_refused)?
@@ -74,12 +74,8 @@ impl<'run> RunPass<'run, Planned> {
         // it; a read-only run checks the manifest against it, because
         // reused space ids resolve whether or not the bytes behind them are
         // the ones these questions were written against.
-        let corpus = CorpusFingerprint::for_run(
-            benchmark.id(),
-            config,
-            &meta.dataset_bundles,
-            instances.len(),
-        );
+        let corpus =
+            config.corpus_fingerprint(benchmark.id(), &meta.dataset_bundles, instances.len());
         Ok(Self {
             run,
             state: Planned { meta, corpus },

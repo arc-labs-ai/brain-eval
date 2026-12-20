@@ -10,7 +10,6 @@
 use serde::{Deserialize, Serialize};
 
 use super::{CorpusMismatch, SpaceManifest};
-use crate::bench::config::RunConfig;
 use crate::bench::report::shape::DatasetBundle;
 use crate::domain::{Answerability, TurnCap};
 
@@ -40,21 +39,7 @@ pub struct CorpusSelector<'a> {
     pub answerable: Answerability,
 }
 
-impl<'a> CorpusSelector<'a> {
-    /// Resolve selection from the same config used to prepare the dataset.
-    #[must_use]
-    pub fn from_config(config: &'a RunConfig) -> Self {
-        Self {
-            question_types: config.question_types.as_deref(),
-            max_questions: config.max_questions,
-            only_conversation: config.only_conversation.as_deref(),
-            question_ids: config.question_ids(),
-            offset: config.question_offset(),
-            turns: config.turn_cap,
-            answerable: config.answerable,
-        }
-    }
-
+impl CorpusSelector<'_> {
     /// Unambiguous identity for comparing prepared inputs.
     #[must_use]
     pub fn section_identity(&self) -> String {
@@ -165,29 +150,6 @@ impl CorpusFingerprint {
             instance_count,
             ingest_repetitions,
         }
-    }
-
-    /// Fingerprint an ingesting run from its own config.
-    ///
-    /// The form the runner uses. Reading the knobs off [`RunConfig`] rather
-    /// than taking them one by one is deliberate: a knob added to the
-    /// config that shapes an ingest is then one edit away from entering the
-    /// fingerprint, instead of silently staying out of it.
-    #[must_use]
-    pub fn for_run(
-        benchmark: impl Into<String>,
-        config: &RunConfig,
-        bundles: &[DatasetBundle],
-        instance_count: usize,
-    ) -> Self {
-        Self::new(
-            benchmark,
-            config.namespace.clone(),
-            bundles,
-            &CorpusSelector::from_config(config),
-            instance_count,
-            config.repetitions,
-        )
     }
 }
 
@@ -441,28 +403,6 @@ mod tests {
         assert_ne!(unfiltered.section_identity(), named_all.section_identity());
     }
 
-    /// The runner's entry point must produce exactly what the explicit
-    /// constructor does, or the check passes in tests and not in a run.
-    #[test]
-    fn the_config_form_matches_the_explicit_form() {
-        let mut config = RunConfig::repetition_fixture(
-            "127.0.0.1:9090".parse().unwrap(),
-            1,
-            crate::bench::config::RepeatScope::Read,
-            None,
-            None,
-        );
-        config.namespace = "eval".to_owned();
-        let bundles = [bundle("locomo/locomo10.json", "aa")];
-        assert_eq!(
-            CorpusFingerprint::for_run("locomo", &config, &bundles, 199),
-            fingerprint()
-        );
-    }
-
-    /// An ingest of one conversation must not verify against a full run:
-    /// the manifest covers one space and the other 25 questions would score
-    /// as retrieval failures.
     #[test]
     fn a_single_conversation_ingest_does_not_verify_against_a_full_run() {
         let one = CorpusFingerprint::new(

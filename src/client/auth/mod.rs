@@ -240,6 +240,22 @@ impl KeyMinter {
         self.mint_with(body).await
     }
 
+    /// Mint a service principal for `space_id`: it may encode and recall,
+    /// and act in this minter's namespace on behalf of the spaces it names.
+    ///
+    /// # Errors
+    /// As [`mint`](Self::mint).
+    pub async fn mint_service(&self, space_id: [u8; 16]) -> Result<String, MintError> {
+        self.mint_with(serde_json::json!({
+            "space_id_hex": hex_lower(&space_id),
+            "namespace": self.namespace,
+            "permissions": ["ENCODE", "RECALL", "ACT_AS"],
+            "may_act": [self.namespace],
+            "service_principal": true,
+        }))
+        .await
+    }
+
     /// POST a fully-formed mint body to the admin plane and return the raw
     /// secret token. Shared by [`mint`](Self::mint) and
     /// [`mint_with_may_act`](Self::mint_with_may_act).

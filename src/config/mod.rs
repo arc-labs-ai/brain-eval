@@ -8,6 +8,7 @@ mod layers;
 mod redact;
 mod resolver;
 mod secrets;
+mod server;
 mod settings;
 mod view;
 
@@ -22,5 +23,6 @@ pub use layers::{
 pub use redact::{OutputEncoding, RedactedWriter, Redactor};
 pub use resolver::{Entry, Provenance, Resolved, Resolver};
 pub use secrets::{SecretBinder, Secrets};
+pub use server::ServerRun;
 pub use settings::{find as find_setting, ConfigError, Flag, Kind, Setting, SETTINGS};
 pub use view::PlanView;

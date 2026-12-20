@@ -10,7 +10,8 @@ use std::sync::Arc;
 
 use tracing::warn;
 
-use crate::bench::config::{ReporterKind, RunConfig};
+use super::RunSettings;
+use crate::bench::config::ReporterKind;
 use crate::bench::core::benchmark::{Benchmark, EvalError};
 use crate::bench::core::instance::EvalInstance;
 use crate::bench::core::outcome::QuestionResult;
@@ -31,13 +32,13 @@ use crate::run::Journal;
 use brain_db_sdk::wire::types::{StageKind, StageOutcome};
 
 pub async fn publish_reports(
-    config: &RunConfig,
+    config: &RunSettings,
     report: BenchmarkReport,
     run_report: RunReport,
     observed: Option<(&Journal, &[EvalInstance])>,
 ) -> Result<BenchmarkReport, EvalError> {
-    let output_dir = config.output_dir.clone();
-    let reporters = config.reporters.clone();
+    let output_dir = config.output_dir().to_owned();
+    let reporters = config.reporters().to_vec();
     let publication = observed.map(|(journal, instances)| {
         let spaces = instances
             .iter()
@@ -144,25 +145,25 @@ fn write_reports(
 
 #[cfg(test)]
 mod report_write_tests {
-    use super::{publish_reports, BenchmarkReport, EvalError, ReporterKind, RunConfig, RunReport};
+    use super::{publish_reports, BenchmarkReport, EvalError, RunReport};
     use crate::bench::report::run_report::{
-        PlanTrace, QuestionRecord, ReadReport, RunMetadata, RunMode, WriteReport,
+        PlanTrace, QuestionRecord, ReadReport, RunMetadata, WriteReport,
     };
+    use crate::engine::settings::settings_fixture;
 
     #[tokio::test]
     async fn html_write_failure_is_returned_after_remaining_reports_are_written() {
         let output = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
             .join("../.work/scratchpad/113-brain-eval-runtime-separation")
             .join(format!("eval-reporter-{}", uuid::Uuid::now_v7()));
-        let config = RunConfig::default_for("127.0.0.1:9090".parse().expect("test endpoint"))
-            .with_output_dir(output.clone())
-            .with_reporters(vec![ReporterKind::Html, ReporterKind::Text]);
+        let output_dir = output.display().to_string();
+        let config =
+            settings_fixture(&[("output.dir", &output_dir), ("output.formats", "html,text")]);
         let report = BenchmarkReport::measured_repetition_fixture();
         let run_report = RunReport::new(
             RunMetadata::from_parts(
                 &report.meta,
-                &config,
-                RunMode::Ingest,
+                config.run_scope(),
                 report.meta.run_started_unix_nanos + 1,
             ),
             WriteReport {

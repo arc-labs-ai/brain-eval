@@ -3,7 +3,6 @@
 //! multiplying during request retries.
 //!
 //! Run with the `live` nextest profile and `--run-ignored ignored-only`.
-//! The mutation guard needs `BRAIN_EVAL_ARMS=measured,none,oracle,shuffled`.
 
 use std::time::Duration;
 
@@ -12,12 +11,12 @@ use brain_db_sdk::wire::types::{
     WaitMode,
 };
 use brain_db_sdk::CallOptions;
-use brain_eval::bench::config::{EvalArm, RunConfig};
+use brain_eval::bench::config::EvalArm;
 use brain_eval::bench::datasets::smoke::SmokeBenchmark;
-use brain_eval::bench::report::smoke_competitor_baselines;
 use brain_eval::bench::score::retrieval::RetrievalStats;
 use brain_eval::client::server::{DockerServerOpts, ServerHandle};
-use brain_eval::engine::EvalRunner;
+use brain_eval::config::RunConfig;
+use brain_eval::engine::{checked_service, EvalRunner, RunInputs};
 
 fn server_opts(name: &str, data_port: u16, metrics_port: u16, admin_port: u16) -> DockerServerOpts {
     let tag = std::env::var("BRAIN_EVAL_IMAGE_TAG").unwrap_or_else(|_| "latest".to_string());
@@ -44,20 +43,28 @@ async fn shuffled_retrieval_is_at_floor_and_below_measured() {
     let server = ServerHandle::from_env_or_docker(server_opts("mutation", 38110, 39210, 39220))
         .await
         .expect("server should be reachable (external) or boot and become healthy (docker)");
-    let mut config = RunConfig::for_server(&server);
-    config.retrieval_only = true;
-    config.max_questions = Some(12);
-    config.repetitions = 1;
-    config.concurrency = 1;
-    config.reporters.clear();
-    config.arms = vec![
-        EvalArm::Measured,
-        EvalArm::None,
-        EvalArm::Oracle,
-        EvalArm::Shuffled,
-    ];
+    let binding = server
+        .service_binding()
+        .await
+        .expect("the admin plane mints a service principal");
+    let reports = std::path::Path::new(env!("CARGO_TARGET_TMPDIR")).join("eval-guards-reports");
+    let config = RunConfig::for_server(&binding)
+        .set("scoring.mode", "retrieval")
+        .set("select.limit", "12")
+        .set("read.top_k", "100")
+        .set("scheduler.fallback", "1")
+        .set("run.arms", "none,oracle,shuffled")
+        .set("output.dir", reports.display().to_string())
+        .build()
+        .expect("the run settings resolve");
+    let (service, pools) = checked_service(&config)
+        .await
+        .expect("the service principal passes preflight");
+    let inputs = RunInputs::from_config(&config).expect("the run inputs resolve");
 
-    let report = EvalRunner::new(config, smoke_competitor_baselines)
+    let report = EvalRunner::new(&inputs, service)
+        .expect("the runner binds the service")
+        .with_pools(pools)
         .run(&SmokeBenchmark)
         .await
         .expect("smoke benchmark should complete");
