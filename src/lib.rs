@@ -68,5 +68,8 @@ pub mod llm;
 pub mod cli;
 /// Layered configuration for the evaluator CLI.
 pub mod config;
+/// Run domain values: target, selection, scoring, repetition, trace and
+/// methodology.
+pub mod domain;
 /// Durable evaluation run identity, journal, and snapshots.
 pub mod run;
