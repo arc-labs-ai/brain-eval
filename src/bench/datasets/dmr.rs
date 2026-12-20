@@ -53,10 +53,10 @@ use serde::Deserialize;
 
 use crate::bench::core::benchmark::{Benchmark, EvalError};
 use crate::bench::core::instance::{EvalInstance, Session};
-use crate::bench::report::shape::DatasetBundle;
 use crate::bench::score::metrics::SignalMetric;
 use crate::client::turn::TurnRecord;
 use crate::domain::QuestionType;
+use crate::report::shape::DatasetBundle;
 
 /// The DMR benchmark.
 pub struct DmrBenchmark;

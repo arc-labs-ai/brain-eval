@@ -77,5 +77,6 @@ pub mod config;
 pub mod domain;
 /// Run-time sizing decisions that need I/O.
 pub mod engine;
+pub mod report;
 /// Durable evaluation run identity, journal, and snapshots.
 pub mod run;

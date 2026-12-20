@@ -1,7 +1,7 @@
 //! Shared fixtures for this module's tests.
 
 use super::{CorpusFingerprint, CorpusSelector, SpaceManifest};
-use crate::bench::report::shape::DatasetBundle;
+use crate::report::shape::DatasetBundle;
 
 pub fn bundle(path: &str, sha: &str) -> DatasetBundle {
     DatasetBundle {

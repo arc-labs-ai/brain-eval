@@ -4,10 +4,10 @@
 use super::{assembly_refused, PassRun, RunPass};
 use crate::bench::config::{pipeline_code_provenance, IngestWaitMode};
 use crate::bench::core::benchmark::{Benchmark, EvalError};
-use crate::bench::report::shape::BenchmarkMeta;
 use crate::bench::space_manifest::CorpusFingerprint;
 use crate::engine::assemble::question_counts;
 use crate::engine::{EvalRunner, PreparedDataset};
+use crate::report::shape::BenchmarkMeta;
 
 /// The pass's protocol, fixed before provisioning.
 pub struct Planned {

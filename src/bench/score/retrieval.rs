@@ -412,24 +412,24 @@ mod tests {
         // section. A new block or section file must be added to its list or
         // this test silently stops covering it.
         let text_src = concat!(
-            include_str!("../report/format/text/mod.rs"),
-            include_str!("../report/format/text/breakdown.rs"),
-            include_str!("../report/format/text/capability.rs"),
-            include_str!("../report/format/text/comparability.rs"),
-            include_str!("../report/format/text/competitors.rs"),
-            include_str!("../report/format/text/meta.rs"),
-            include_str!("../report/format/text/retrieval.rs"),
-            include_str!("../report/format/text/summary.rs"),
-            include_str!("../report/format/text/values.rs"),
+            include_str!("../../report/format/text/mod.rs"),
+            include_str!("../../report/format/text/breakdown.rs"),
+            include_str!("../../report/format/text/capability.rs"),
+            include_str!("../../report/format/text/comparability.rs"),
+            include_str!("../../report/format/text/competitors.rs"),
+            include_str!("../../report/format/text/meta.rs"),
+            include_str!("../../report/format/text/retrieval.rs"),
+            include_str!("../../report/format/text/summary.rs"),
+            include_str!("../../report/format/text/values.rs"),
         );
         let html_src = concat!(
-            include_str!("../report/format/html.rs"),
-            include_str!("../report/format/html/capability.rs"),
-            include_str!("../report/format/html/cells.rs"),
-            include_str!("../report/format/html/integrity.rs"),
-            include_str!("../report/format/html/page.rs"),
-            include_str!("../report/format/html/spread.rs"),
-            include_str!("../report/format/html/style.rs"),
+            include_str!("../../report/format/html.rs"),
+            include_str!("../../report/format/html/capability.rs"),
+            include_str!("../../report/format/html/cells.rs"),
+            include_str!("../../report/format/html/integrity.rs"),
+            include_str!("../../report/format/html/page.rs"),
+            include_str!("../../report/format/html/spread.rs"),
+            include_str!("../../report/format/html/style.rs"),
         );
         for (reporter, src) in [("text", text_src), ("html", html_src)] {
             for field in &fields {

@@ -592,7 +592,7 @@ Add `full` to the trace (`--trace write,stages,full`) to save the measured RECAL
 `*.run.json` sidecar. It includes retriever lanes and statement-sourced
 promotions. Returned memories carry matched statement text, subject, and event
 time when Brain supplies them.
-[Read report](src/bench/report/run_report/read.rs).
+[Read report](src/report/run_report/read.rs).
 
 ### Follow a run and inspect a question
 
@@ -616,7 +616,7 @@ arm's record appears once the question finishes all configured arms. Failures
 before an arm produces evidence have no `arm` field.
 [Event schema](src/bench/runner/progress.rs#L28),
 [path announcement](src/bench/runner/progress.rs#L262),
-[headline rule](src/bench/report/shape/arms.rs#L24).
+[headline rule](src/report/shape/arms.rs#L24).
 
 ```sh
 while IFS= read -r line; do printf '%s\n' "$line"; done < "$events" |
@@ -626,7 +626,7 @@ while IFS= read -r line; do printf '%s\n' "$line"; done < "$events" |
 This filter shows the full terminal record for index 4, including the answer,
 verdict, retrieved memories and their scores, and any per-read trace captured
 by the run.
-[Question record](src/bench/report/run_report/read.rs#L24).
+[Question record](src/report/run_report/read.rs#L24).
 
 `counts.selected` is the size of the inventory. `pending` includes questions
 waiting to start or awaiting a read after preparation. `active` covers access
@@ -740,7 +740,7 @@ BRAIN_EVAL_ENDPOINT=127.0.0.1:9090 \
 
 - `metrics.accuracy` is `mean(score)` over the **graded** questions, where a `Verdict::Correct` scores 1.0, a `Verdict::Partial` 0.5 and a `Verdict::Incorrect` 0.0. It is therefore not the `correct / graded` fraction unless no answer took half credit, and the same value means two different things depending on which case produced it. The text report says which: a `scoring regime` line sits directly under the accuracy figure and reads either `binary — no partial credits …` or `PARTIAL CREDIT — …`, and in the partial case it names how many points the partials carry, their share of the figure, and the binary re-score (`a partial counts wrong`) that a binary-scored leaderboard would read. When partials contributed and the benchmark has published baselines, a `WARNING: not apples-to-apples` line is printed above the **Competitor comparison** rows, pointing at the binary re-score instead of the headline. See [Comparability limit](#comparability-limit).
 - `meta.judge_type` records which judge actually scored the run (see [Judges](#judges)). On the default heuristic judge, numbers are cross-comparable for `single-session-user` and `single-session-preference` questions but **directional only** for `multi-session`, `temporal-reasoning`, `knowledge-update`, `abstention`. Use the LLM judge before quoting numbers against [Wu et al.'s published Table 4](https://arxiv.org/abs/2410.10813) or the competitor baselines.
-- Review the report’s `drain` and `extraction` evidence before interpreting the figures. `Unobserved` means drain diagnostics were unavailable. [Report caveats](src/bench/report/format/honesty.rs#L701).
+- Review the report’s `drain` and `extraction` evidence before interpreting the figures. `Unobserved` means drain diagnostics were unavailable. [Report caveats](src/report/format/honesty/publication.rs#L22).
 - `metrics.tokens.*` render as `unavailable` in text and serialize as `null`. Brain's wire protocol carries no token counts on `EncodeResponse`, `EncodeTrace`, `RecallResponseFrame`, or `RecallTrace`, so this is a protocol limitation, not a measurement of zero. Do not report `0 tokens` as a finding.
 - The reader receives each recalled exchange in session order with the matched turn marked. The `*.run.json` sidecar reports `reader_context_tokens` per question and the sum and mean under `read`. The counts use the fixed `o200k_base` tokenizer on the memory block. Questions that skip the reader contribute zero to the mean.
 - Reports for benchmarks with dataset-native category tags include a **Per-category accuracy** section. LoCoMo uses categories `1`–`5`: multi-hop, temporal, open-domain, single-hop, and adversarial / unanswerable — the 1/4 pairing reads backwards and is settled against the released file's evidence counts, not against the numbering, in [Dataset layout](#dataset-layout). The table reports each category's question count, graded count, and accuracy; untagged benchmarks do not get this section. Its figures are descriptive slices, not permission to quote a category-subset score: the published LoCoMo protocol uses a five-category denominator including adversarial category 5, and a well-known published figure inflated its score by roughly 25 points by dropping category 5 while still counting correct abstentions.
@@ -761,7 +761,7 @@ The live suites use real Brain and are ignored by default.
 
 ---
 
-A full DMR / LoCoMo run follows the dataset selection example in [Quick start](#quick-start); the dataset-specific `_competitor_baselines()` functions in `src/bench/report/baselines.rs` are the substitution point for those benchmarks.
+A full DMR / LoCoMo run follows the dataset selection example in [Quick start](#quick-start); the dataset-specific `_competitor_baselines()` functions in `src/report/baselines.rs` are the substitution point for those benchmarks.
 
 ## Reclaim latency
 
@@ -945,7 +945,7 @@ brain-eval/
                                 `cargo test`.
 ```
 
-`client/` is the shared adapter layer both surfaces sit on: connect, authenticate, scrape metrics, manage the server process. `bench/` drives one dataset through the cognitive ops loop per question — types in `bench/core/`, orchestration in `bench/runner/`, scoring in `bench/score/`, presentation in `bench/report/`, dataset loaders in `bench/datasets/`. `blackbox/` is the parallel track — whole-server suites (`scale/`, `system/`, `soak/`) rather than per-question scoring — composed together by `blackbox/acceptance/` into the v1.0 gate. The library surface is production code only — test fixtures live in the tests that use them.
+`client/` is the shared adapter layer both surfaces sit on: connect, authenticate, scrape metrics, manage the server process. `bench/` drives one dataset through the cognitive ops loop per question — types in `bench/core/`, orchestration in `bench/runner/`, scoring in `bench/score/`, presentation in `report/`, dataset loaders in `bench/datasets/`. `blackbox/` is the parallel track — whole-server suites (`scale/`, `system/`, `soak/`) rather than per-question scoring — composed together by `blackbox/acceptance/` into the v1.0 gate. The library surface is production code only — test fixtures live in the tests that use them.
 
 A directory above that carries no file name is a module whose root is its
 `mod.rs`: an oversized `X.rs` became `X/mod.rs` plus submodules, which leaves

@@ -14,9 +14,9 @@ use futures::{stream::FuturesUnordered, StreamExt as _};
 use super::read::ReadLedger;
 use super::{CorpusLedger, Ingested, PassWork, Provisioned, RunPass, WriteLedger};
 use crate::bench::core::benchmark::EvalError;
-use crate::bench::report::shape::BenchmarkMeta;
 use crate::client::drain::ResolvedMetrics;
 use crate::engine::LatencyPass;
+use crate::report::shape::BenchmarkMeta;
 use crate::run::Phase;
 
 /// The pass with every conversation written, settled and read.

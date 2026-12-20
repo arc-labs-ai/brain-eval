@@ -5,7 +5,7 @@ use crate::bench::datasets::{
     paraphrase_stress::ParaphraseStressBenchmark, rule_execution::RuleExecutionBenchmark,
     smoke::SmokeBenchmark, supersession_stress::SupersessionStressBenchmark,
 };
-use crate::bench::report::{
+use crate::report::{
     beam_competitor_baselines, dmr_competitor_baselines, lexical_stress_competitor_baselines,
     locomo_competitor_baselines, longmemeval_s_competitor_baselines,
     paraphrase_stress_competitor_baselines, rule_execution_competitor_baselines,
@@ -46,7 +46,7 @@ pub fn resolve_benchmark(name: &str) -> Option<(Box<dyn Benchmark>, CompetitorBa
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::bench::report::{
+    use crate::report::{
         beam_competitor_baselines, rule_execution_competitor_baselines, smoke_competitor_baselines,
         CompetitorBaselines,
     };

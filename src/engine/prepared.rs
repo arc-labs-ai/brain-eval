@@ -9,7 +9,7 @@ use super::RunSettings;
 use crate::bench::core::benchmark::{Benchmark, EvalError};
 use crate::bench::core::instance::EvalInstance;
 use crate::bench::datasets::SelectedInstances;
-use crate::bench::report::shape::DatasetBundle;
+use crate::report::shape::DatasetBundle;
 
 /// Validated dataset section shared by preflight and every repetition.
 pub struct PreparedDataset {

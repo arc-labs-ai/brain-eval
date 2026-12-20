@@ -10,9 +10,9 @@ use brain_db_sdk::wire::types::RecallTraceLaneBudget;
 use super::read::lane_budget_lines;
 use super::render::answer_kind_name;
 use super::write::{describe_graph_facts, employment_link};
-use crate::bench::report::run_report::MemoryGraph;
 use crate::client::harness::answer_kind;
 use crate::client::harness::RecallOutcome;
+use crate::report::run_report::MemoryGraph;
 
 fn graph(from: Option<&str>, to: Option<&str>) -> MemoryGraph {
     MemoryGraph::from_wire(&brain_db_sdk::wire::types::GraphEnrichment {

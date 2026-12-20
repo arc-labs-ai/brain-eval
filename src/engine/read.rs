@@ -3,8 +3,8 @@
 
 use crate::bench::core::instance::EvalInstance;
 use crate::bench::core::outcome::QuestionResult;
-use crate::bench::report::run_report::{FailStage, PlanTrace, QuestionRecord, RetrievedMemory};
 use crate::client::harness::Premise;
+use crate::report::run_report::{FailStage, PlanTrace, QuestionRecord, RetrievedMemory};
 use brain_db_sdk::wire::types::RecallTrace;
 
 mod memory_list;

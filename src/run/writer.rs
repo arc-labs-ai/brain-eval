@@ -10,8 +10,8 @@ use tokio::sync::mpsc;
 use super::control::RunControl;
 use super::{now_ms, Event, RunFolder, RunId, RunState, SpaceKey};
 use crate::bench::datasets::ContentDigest;
-use crate::bench::report::run_report::QuestionRecord;
 use crate::config::{OutputEncoding, Redactor};
+use crate::report::run_report::QuestionRecord;
 
 mod owner;
 mod space;

@@ -5,12 +5,12 @@
 use super::sizing::execution_policies;
 use super::target::TargetSource;
 use super::{PoolLimits, RunSettings};
-use crate::bench::report::CompetitorBaselines;
 use crate::client::harness::{CheckedService, HarnessOptions};
 use crate::client::Secret;
 use crate::config::{ConfigError, RunConfig};
 use crate::domain::{Endpoint, KeyEnv, ModelId, ScoringMode, Trace};
 use crate::llm::{ProviderBaseUrl, ProviderBinding, ValidatedModel};
+use crate::report::CompetitorBaselines;
 
 /// A run's settings, scoring providers and target, resolved from its
 /// configuration without contacting a server.

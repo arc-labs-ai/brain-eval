@@ -56,7 +56,7 @@ the gap to the GPT-4 full-context baseline (0.58) is smaller than it looks.
 
 Quoting any single one of them as "our LoCoMo score" overstates what was
 measured. The repeated-run machinery that would put an interval on it
-(`BRAIN_EVAL_REPETITIONS`, `bench/report/stability.rs`) was not used — each row
+(`BRAIN_EVAL_REPETITIONS`, `report/stability.rs`) was not used — each row
 above is a separate single-repetition run. There is no `--repetitions` flag;
 repetition is environment-only.
 
@@ -109,7 +109,7 @@ over an index that was still being derived. Whether reads over a *settled* index
 are exact was not established — the server these ran against no longer exists,
 and separating drift from same-instant nondeterminism needs a repeated-read run
 on a quiescent corpus (`BRAIN_EVAL_REPETITIONS` with
-`BRAIN_EVAL_REPEAT_SCOPE=read`, which `bench/report/stability.rs` exists for
+`BRAIN_EVAL_REPEAT_SCOPE=read`, which `report/stability.rs` exists for
 and no run has used).
 
 There is also one genuine determinism bug on the read path, found while

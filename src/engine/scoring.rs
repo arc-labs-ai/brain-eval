@@ -3,12 +3,12 @@
 use super::scheduler::PoolLimits;
 use crate::bench::core::instance::EvalInstance;
 use crate::bench::core::outcome::{JudgeResult, SupportGrade};
-use crate::bench::report::shape::BenchmarkMeta;
 use crate::bench::synthesize::{synthesize_answer, SynthOutput};
 use crate::bench::Judge;
 use crate::client::harness::RecallOutcome;
 use crate::domain::QuestionType;
 use crate::llm::{LlmClientConfigError, ProviderBinding};
+use crate::report::shape::BenchmarkMeta;
 use crate::run::Journal;
 
 /// Wraps the optional `live-llm` answer synthesizer — the synthesis-side
@@ -184,17 +184,17 @@ impl Scoring {
 #[cfg(test)]
 mod judge_temperature_tests {
     use super::*;
-    use crate::bench::report::format::{
-        html::HtmlReporter, json::JsonReporter, run_json::JsonRunReporter, text::TextReporter,
-        Reporter,
-    };
-    use crate::bench::report::run_report::{
-        ReadReport, RunMetadata, RunMode, RunReport, RunScope, WriteReport,
-    };
-    use crate::bench::report::shape::BenchmarkReport;
     use crate::bench::score::metrics::compute_full_metrics;
     #[cfg(feature = "live-llm")]
     use crate::llm::{ValidatedModel, DEFAULT_OPENAI_MODEL};
+    use crate::report::format::{
+        html::HtmlReporter, json::JsonReporter, run_json::JsonRunReporter, text::TextReporter,
+        Reporter,
+    };
+    use crate::report::run_report::{
+        ReadReport, RunMetadata, RunMode, RunReport, RunScope, WriteReport,
+    };
+    use crate::report::shape::BenchmarkReport;
 
     #[test]
     fn report_temperature_follows_the_configured_judge() {

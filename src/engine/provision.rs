@@ -68,8 +68,8 @@ pub fn is_missing_llm_credential(error: &HarnessError) -> bool {
 #[cfg(test)]
 mod reused_corpus_tests {
     use super::*;
-    use crate::bench::report::shape::DatasetBundle;
     use crate::bench::space_manifest::CorpusSelector;
+    use crate::report::shape::DatasetBundle;
     use std::path::Path;
 
     fn bundle(sha: &str) -> DatasetBundle {

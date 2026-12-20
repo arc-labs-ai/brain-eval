@@ -2,7 +2,7 @@
 //! plus the prompt version recorded in every report.
 //!
 //! These live in their own always-compiled module (not behind
-//! `live-llm`) because the report's [`crate::bench::report::shape::BenchmarkMeta`]
+//! `live-llm`) because the report's [`crate::report::shape::BenchmarkMeta`]
 //! records the sha256 of the rendered templates even on heuristic runs.
 //! A silent edit to a prompt would otherwise let two runs claim the same
 //! methodology while grading differently — the hash makes the drift

@@ -12,8 +12,8 @@ use brain_db_sdk::wire::{
     Opcode,
 };
 use brain_eval::bench::core::outcome::QuestionResult;
-use brain_eval::bench::report::run_report::QuestionRecord;
-use brain_eval::bench::report::shape::ProtocolBlockReason;
+use brain_eval::report::run_report::QuestionRecord;
+use brain_eval::report::shape::ProtocolBlockReason;
 use serde_json::Value;
 use uuid::Uuid;
 

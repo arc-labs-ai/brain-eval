@@ -54,7 +54,7 @@
 //!
 //! `compute_full_metrics` includes every category in the denominator,
 //! matching the standard protocol. The discrepancy is documented in
-//! [`crate::bench::report::locomo_competitor_baselines`] so any report we
+//! [`crate::report::locomo_competitor_baselines`] so any report we
 //! publish ships the call-out alongside the numbers.
 //!
 //! ## File layout
@@ -94,8 +94,8 @@ use std::path::Path;
 use crate::bench::core::benchmark::{Benchmark, EvalError};
 use crate::bench::core::instance::EvalInstance;
 use crate::bench::datasets::EvidenceKind;
-use crate::bench::report::shape::DatasetBundle;
 use crate::bench::score::metrics::SignalMetric;
+use crate::report::shape::DatasetBundle;
 
 mod category;
 mod dates;

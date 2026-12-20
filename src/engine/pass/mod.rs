@@ -44,8 +44,8 @@ use super::{EvalRunner, PreparedDataset};
 use crate::bench::config::EvalArm;
 use crate::bench::core::benchmark::{Benchmark, EvalError};
 use crate::bench::core::instance::EvalInstance;
-use crate::bench::report::run_report::QuestionRecord;
 use crate::domain::TurnCap;
+use crate::report::run_report::QuestionRecord;
 use crate::run::{Phase, SpaceJournal};
 
 /// One pass of a run in phase `S`.

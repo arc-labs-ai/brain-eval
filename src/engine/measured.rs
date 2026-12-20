@@ -1,5 +1,5 @@
 use crate::bench::core::outcome::QuestionResult;
-use crate::bench::report::run_report::QuestionRecord;
+use crate::report::run_report::QuestionRecord;
 
 #[derive(Default)]
 pub struct MeasuredRows {

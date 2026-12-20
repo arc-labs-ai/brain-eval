@@ -7,11 +7,11 @@ use super::observed::ConversationObserver;
 use super::provision::is_missing_llm_credential;
 use crate::bench::core::instance::{EvalInstance, Session};
 use crate::bench::core::outcome::{AnswerKind, QuestionResult, Verdict};
-use crate::bench::report::run_report::QuestionRecord;
 use crate::client::drain::DeclaredStageLedger;
 use crate::client::harness::BrainEvalHarness;
 use crate::client::turn::TurnRecord;
 use crate::domain::TurnCap;
+use crate::report::run_report::QuestionRecord;
 use crate::run::SpaceJournal;
 use brain_db_sdk::wire::types::{WaitMode, WireMemoryId};
 

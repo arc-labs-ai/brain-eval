@@ -11,7 +11,6 @@ use tracing::warn;
 
 use super::{ConversationPlan, PassWork, PlannedSpace};
 use crate::bench::core::benchmark::EvalError;
-use crate::bench::report::run_report::QuestionRecord;
 use crate::client::harness::HarnessError;
 use crate::engine::access::ConversationAccess;
 use crate::engine::ingest::{failed_question_result, failed_record, ingest_sessions, ConvWrite};
@@ -20,6 +19,7 @@ use crate::engine::progress::ProgressState;
 use crate::engine::provision::delegated_credential_refusal;
 use crate::engine::scheduler::ConversationSlots;
 use crate::engine::target::SpaceSource;
+use crate::report::run_report::QuestionRecord;
 use crate::run::{Event, Failure, SpaceJournal, Unit, UnitState, NATIVE_SELECTOR};
 use brain_db_sdk::wire::types::WaitMode;
 

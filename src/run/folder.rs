@@ -8,7 +8,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use serde::{de::DeserializeOwned, Deserialize, Serialize};
 use uuid::Uuid;
 
-use crate::bench::report::shape::DatasetBundle;
+use crate::report::shape::DatasetBundle;
 
 mod open;
 

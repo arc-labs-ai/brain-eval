@@ -24,13 +24,13 @@ use super::settings::{find, ConfigError};
 use super::{resolve_benchmark, Redactor};
 use crate::bench::config::{EvalArm, ReporterKind};
 use crate::bench::core::benchmark::Benchmark;
-use crate::bench::report::CompetitorBaselines;
 use crate::domain::{
     HttpUrl, KeyEnv, Methodology, Namespace, Provider, ProviderSet, Provisioning, RepeatScope,
     Repetition, RepetitionError, RunTarget, ScoringError, ScoringMode, Selection, SelectionError,
     TargetError, Tolerance, Trace, TraceError, TraceSet,
 };
 use crate::engine::PoolConfig;
+use crate::report::CompetitorBaselines;
 
 /// The settings file read when no `config` setting names one.
 pub const PROJECT_FILE: &str = "brain-eval.toml";

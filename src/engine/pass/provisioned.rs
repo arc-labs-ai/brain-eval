@@ -9,12 +9,12 @@
 use super::{assembly_refused, CorpusLedger, PassRun, Planned, RunPass};
 use crate::bench::config::EvalArm;
 use crate::bench::core::benchmark::EvalError;
-use crate::bench::report::shape::BenchmarkMeta;
 use crate::bench::space_manifest::CorpusFingerprint;
 use crate::client::harness::CheckedService;
 use crate::engine::ingest::capped_writes;
 use crate::engine::progress::LiveProgress;
 use crate::engine::target::{PassScope, SpacePlan, SpaceSource, TargetSource};
+use crate::report::shape::BenchmarkMeta;
 use crate::run::{Event, Phase, RunId};
 
 /// How one conversation reaches its space, before the space is opened: the

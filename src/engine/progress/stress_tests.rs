@@ -10,8 +10,8 @@ use tracing_subscriber::prelude::*;
 use super::tests::{question_result, Scratch, WarningCount};
 use super::*;
 use crate::bench::core::outcome::Verdict;
-use crate::bench::report::run_report::{PlanTrace, RetrievedMemory};
 use crate::engine::ingest::failed_record;
+use crate::report::run_report::{PlanTrace, RetrievedMemory};
 
 async fn paths(progress: &LiveProgress) -> (PathBuf, PathBuf) {
     let owner = progress.owner.lock().await;

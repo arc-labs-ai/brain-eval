@@ -12,11 +12,11 @@ use std::path::{Path, PathBuf};
 
 use crate::bench::config::{EvalArm, RepeatScope, ReporterKind};
 use crate::bench::datasets::Admission;
-use crate::bench::report::run_report::{RunMode, RunScope};
-use crate::bench::report::shape::DatasetBundle;
 use crate::bench::space_manifest::{CorpusFingerprint, CorpusSelector};
 use crate::config::{ConfigError, RunConfig};
 use crate::domain::{self, Answerability, Limit, RunTarget, ScoringMode, Trace, TurnCap};
+use crate::report::run_report::{RunMode, RunScope};
+use crate::report::shape::DatasetBundle;
 
 /// The corpus a pass writes or reads.
 #[derive(Debug, Clone, PartialEq, Eq)]

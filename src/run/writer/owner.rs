@@ -9,8 +9,8 @@ use tokio::sync::mpsc;
 use tokio::task::JoinHandle;
 
 use super::{Journal, Observed, BATCH_SIZE, CHECKPOINT_INTERVAL, QUEUE_DEPTH};
-use crate::bench::report::BenchmarkReport;
 use crate::config::{OutputEncoding, Redactor};
+use crate::report::BenchmarkReport;
 use crate::run::control::RunControl;
 use crate::run::journal::MAX_RECORD_BYTES;
 use crate::run::{now_ms, Event, JournalRecord, RunFolder, RunSpec, RunState};

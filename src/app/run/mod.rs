@@ -10,13 +10,13 @@ use std::sync::Arc;
 
 use self::verify::verify_report;
 use crate::bench::core::benchmark::{Benchmark, EvalError};
-use crate::bench::report::shape::DatasetBundle;
-use crate::bench::report::BenchmarkReport;
 use crate::client::harness::CheckedService;
 use crate::config::RunConfig;
 use crate::engine::{
     checked_service, EvalRunner, PoolLimits, PreparedDataset, RunInputs, RunSettings,
 };
+use crate::report::shape::DatasetBundle;
+use crate::report::BenchmarkReport;
 use crate::run::{BuildIdentity, Event, Failure, Journal, Phase, RunFolder, RunSpec, RunWriter};
 
 /// `run`: start a durable run of `config`. Exit 0 when every selected

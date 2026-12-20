@@ -2,10 +2,10 @@
 
 use brain_db_sdk::wire::types::{StageKind, StageOutcome, WaitMode};
 
-use crate::bench::report::run_report::MemoryGraph;
 use crate::client::harness::{BrainEvalHarness, MemoryWriteLifecycle};
 use crate::client::turn::TurnRecord;
 use crate::engine::capture_conversation_graph;
+use crate::report::run_report::MemoryGraph;
 
 use super::render::{contains_token, plural, render_rows, token_in, StageRow};
 use super::{

@@ -12,8 +12,8 @@ use super::ProbeError;
 /// Counters are cumulative server-wide — exact for a fresh single-conversation
 /// run; a coarse upper bound across multiple conversations in one process.
 pub async fn extraction_health(addr: std::net::SocketAddr) -> String {
-    use crate::bench::report::run_report::ExtractionHealth;
     use crate::client::metrics::PrometheusMetrics;
+    use crate::report::run_report::ExtractionHealth;
     let Ok(m) = PrometheusMetrics::scrape(addr).await else {
         return String::new();
     };

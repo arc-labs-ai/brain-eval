@@ -16,9 +16,9 @@ use tracing::warn;
 use uuid::Uuid;
 
 use crate::bench::config::EvalArm;
-use crate::bench::report::run_report::QuestionRecord;
-use crate::bench::report::shape::BenchmarkMeta;
 use crate::config::{OutputEncoding, Redactor};
+use crate::report::run_report::QuestionRecord;
+use crate::report::shape::BenchmarkMeta;
 
 use model::{Counts, Model, TransitionError};
 

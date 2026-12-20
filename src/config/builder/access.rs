@@ -11,7 +11,6 @@ use uuid::Uuid;
 use super::{Connection, Execution, Files, IngestTuning, RunConfig};
 use crate::bench::config::{EvalArm, ReporterKind};
 use crate::bench::core::benchmark::Benchmark;
-use crate::bench::report::CompetitorBaselines;
 use crate::client::Secret;
 use crate::config::resolver::Provenance;
 use crate::config::Redactor;
@@ -20,6 +19,7 @@ use crate::domain::{
     Selection, TraceSet,
 };
 use crate::engine::PoolConfig;
+use crate::report::CompetitorBaselines;
 
 impl RunConfig {
     /// Where the run connects.

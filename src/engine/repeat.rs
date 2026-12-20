@@ -5,8 +5,8 @@ use super::assemble::publish_reports;
 use super::{EvalRunner, PreparedDataset};
 use crate::bench::config::{IngestWaitMode, RepeatScope};
 use crate::bench::core::benchmark::{Benchmark, EvalError};
-use crate::bench::report::run_report::RunReport;
-use crate::bench::report::shape::{BenchmarkReport, BenchmarkSeries};
+use crate::report::run_report::RunReport;
+use crate::report::shape::{BenchmarkReport, BenchmarkSeries};
 use crate::run::{Journal, Phase};
 
 impl EvalRunner {

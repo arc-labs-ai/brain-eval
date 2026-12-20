@@ -48,7 +48,7 @@ use serde::{Deserialize, Serialize};
 
 use brain_db_sdk::{derive_space_id, wire::types::WireUuid};
 
-use crate::bench::report::run_report::DrainBarrierStats;
+use crate::report::run_report::DrainBarrierStats;
 
 mod caveats;
 mod fingerprint;

@@ -3,9 +3,9 @@
 
 use super::{CorpusLedger, IngestOutcome, Ingested};
 use crate::bench::core::benchmark::EvalError;
-use crate::bench::report::run_report::QuestionRecord;
 use crate::bench::space_manifest::ConversationIngest;
 use crate::client::drain::{merge_declared_stages, DeclaredStageLedger};
+use crate::report::run_report::QuestionRecord;
 
 /// What the pass's ingests wrote, over every conversation: the write-side
 /// evidence of the run report and the rows of questions whose conversation

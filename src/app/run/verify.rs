@@ -1,13 +1,13 @@
 //! Whether a finished run is a benchmark result: every selected question
 //! completed, the fresh corpus drained, and the write evidence holds.
 
-use crate::bench::report::shape::RepetitionBlockReason;
-use crate::bench::report::BenchmarkReport;
 use crate::cli::print_summary;
 use crate::client::drain::DrainVerdict;
 use crate::config::RunConfig;
 use crate::domain::ScoringMode;
 use crate::engine::PreparedDataset;
+use crate::report::shape::RepetitionBlockReason;
+use crate::report::BenchmarkReport;
 
 /// Print the summary of `report` and refuse it unless it is a result.
 pub fn verify_report(
@@ -107,9 +107,9 @@ fn execution_failed(reason: &RepetitionBlockReason, mode: ExecutionMode) -> bool
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::bench::report::shape::BenchmarkMeta;
     use crate::bench::score::compute_full_metrics;
     use crate::client::drain::DrainBarrierStats;
+    use crate::report::shape::BenchmarkMeta;
 
     fn report(retrieval_errors: usize, drain: Option<DrainBarrierStats>) -> BenchmarkReport {
         let metrics = crate::bench::score::EvalMetrics {

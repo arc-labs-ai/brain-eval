@@ -93,7 +93,7 @@ mod tests {
     use super::super::fixtures::manifest;
     use super::super::ConversationIngest;
     use super::*;
-    use crate::bench::report::run_report::DrainBarrierStats;
+    use crate::report::run_report::DrainBarrierStats;
 
     // ---- ingest attestation ----
 

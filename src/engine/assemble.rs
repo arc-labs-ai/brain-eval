@@ -16,18 +16,18 @@ use crate::bench::core::benchmark::{Benchmark, EvalError};
 use crate::bench::core::instance::EvalInstance;
 use crate::bench::core::outcome::QuestionResult;
 use crate::bench::datasets::ContentDigest;
-use crate::bench::report::format::{
+use crate::bench::score::metrics::{compute_full_metrics, ConversationWriteCounts};
+use crate::config::{OutputEncoding, Redactor};
+use crate::report::format::{
     html::write_complete_page,
     text::{write_text_report, TextReporter},
 };
-use crate::bench::report::run_report::{
+use crate::report::run_report::{
     ConversationWrite, MemoryLifecycle, MemoryLifecycleStage, RunReport,
 };
-use crate::bench::report::shape::{
+use crate::report::shape::{
     BenchmarkReport, CapabilityBracketMetric, DatasetBundle, QuestionCounts,
 };
-use crate::bench::score::metrics::{compute_full_metrics, ConversationWriteCounts};
-use crate::config::{OutputEncoding, Redactor};
 use crate::run::Journal;
 use brain_db_sdk::wire::types::{StageKind, StageOutcome};
 
@@ -146,10 +146,10 @@ fn write_reports(
 #[cfg(test)]
 mod report_write_tests {
     use super::{publish_reports, BenchmarkReport, EvalError, RunReport};
-    use crate::bench::report::run_report::{
+    use crate::engine::settings::settings_fixture;
+    use crate::report::run_report::{
         PlanTrace, QuestionRecord, ReadReport, RunMetadata, WriteReport,
     };
-    use crate::engine::settings::settings_fixture;
 
     #[tokio::test]
     async fn html_write_failure_is_returned_after_remaining_reports_are_written() {
@@ -247,7 +247,7 @@ pub fn memory_lifecycle_report(
             .observed_completions
             .iter()
             .map(
-                |completion| crate::bench::report::run_report::ObservedStageCompletion {
+                |completion| crate::report::run_report::ObservedStageCompletion {
                     stage_kind: completion.stage_kind,
                     outcome: completion.outcome,
                     observed_at_unix_nanos: completion.observed_at_unix_nanos,
@@ -615,11 +615,11 @@ mod arm_tests {
     use super::{bracket_metric, bracket_retrieval_value, metrics_for_arm};
     use crate::bench::capability::Capability;
     use crate::bench::core::outcome::{AnswerKind, QuestionResult, Verdict};
-    use crate::bench::report::shape::{measured_at_or_below_floor, CapabilityBracketMetric};
     use crate::bench::score::metrics::{CapabilityCoverage, CapabilityMetrics};
     use crate::bench::score::retrieval::RetrievalStats;
     use crate::domain::QuestionType;
     use crate::engine::read::shuffled_index;
+    use crate::report::shape::{measured_at_or_below_floor, CapabilityBracketMetric};
 
     fn retrieval_question() -> QuestionResult {
         QuestionResult {

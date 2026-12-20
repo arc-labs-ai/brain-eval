@@ -10,9 +10,9 @@ use std::sync::Arc;
 
 use crate::bench::core::instance::EvalInstance;
 use crate::bench::datasets::EvidenceKind;
-use crate::bench::report::shape::DatasetBundle;
 use crate::bench::score::metrics::SignalMetric;
 use crate::llm::LlmClientConfigError;
+use crate::report::shape::DatasetBundle;
 
 /// Errors that surface during dataset loading or benchmark execution.
 #[derive(Debug, thiserror::Error)]

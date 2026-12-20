@@ -2,7 +2,7 @@
 //! to, and the memory block they are applied to.
 //!
 //! Always compiled, not behind `live-llm`, so that
-//! [`crate::bench::report::shape::BenchmarkMeta`] can record the template's
+//! [`crate::report::shape::BenchmarkMeta`] can record the template's
 //! version and sha256 on every run, heuristic ones included. Synthesis
 //! decides what the judge is handed, so two runs over the same corpus under
 //! different synthesis prompts are not the same measurement: 88 of 199

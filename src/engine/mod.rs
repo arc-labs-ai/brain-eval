@@ -52,12 +52,12 @@ use crate::bench::config::IngestWaitMode;
 use crate::bench::core::benchmark::{Benchmark, EvalError};
 use crate::bench::core::instance::EvalInstance;
 use crate::bench::core::outcome::{JudgeResult, SupportGrade};
-use crate::bench::report::baselines::CompetitorBaselines;
-use crate::bench::report::run_report::RunReport;
-use crate::bench::report::shape::BenchmarkReport;
 use crate::bench::synthesize::SynthOutput;
 use crate::client::harness::{CheckedService, RecallOutcome};
 use crate::config::Redactor;
+use crate::report::baselines::CompetitorBaselines;
+use crate::report::run_report::RunReport;
+use crate::report::shape::BenchmarkReport;
 use crate::run::{Event, Journal, Phase};
 
 /// Drives a benchmark to completion and produces a [`BenchmarkReport`].

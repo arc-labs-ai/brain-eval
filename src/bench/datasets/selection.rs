@@ -18,9 +18,9 @@ use std::path::Path;
 
 use crate::bench::core::benchmark::{Benchmark, EvalError};
 use crate::bench::core::instance::EvalInstance;
-use crate::bench::report::shape::DatasetBundle;
 use crate::bench::space_manifest::CorpusSelector;
 use crate::domain::{Answerability, TurnCap};
+use crate::report::shape::DatasetBundle;
 
 use super::evidence::{Evidence, EvidenceKind, Reach};
 

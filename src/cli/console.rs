@@ -1,7 +1,7 @@
 //! What a run writes to the terminal when it ends: the headline metrics.
 
-use crate::bench::report::BenchmarkReport;
 use crate::bench::score::metrics::EvalMetrics;
+use crate::report::BenchmarkReport;
 
 /// Print a finished report's benchmark name and headline metrics.
 pub fn print_summary(report: &BenchmarkReport) {

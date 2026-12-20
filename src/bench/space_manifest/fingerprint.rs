@@ -10,8 +10,8 @@
 use serde::{Deserialize, Serialize};
 
 use super::{CorpusMismatch, SpaceManifest};
-use crate::bench::report::shape::DatasetBundle;
 use crate::domain::{Answerability, TurnCap};
+use crate::report::shape::DatasetBundle;
 
 /// The knobs that decide WHICH instances an ingest covers.
 ///

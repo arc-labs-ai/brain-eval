@@ -84,7 +84,7 @@ use serde::de::{DeserializeOwned, Error, SeqAccess, Visitor};
 use serde::Deserializer;
 
 use crate::bench::core::benchmark::{Benchmark, EvalError};
-use crate::bench::report::shape::DatasetBundle;
+use crate::report::shape::DatasetBundle;
 use digest::DigestReader;
 
 /// Every benchmark this crate ships, in matrix order.

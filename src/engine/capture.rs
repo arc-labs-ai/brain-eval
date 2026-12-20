@@ -8,10 +8,10 @@ use std::collections::BTreeMap;
 
 use tracing::warn;
 
-use crate::bench::report::run_report::{
+use crate::client::harness::BrainEvalHarness;
+use crate::report::run_report::{
     GraphEntityView, GraphRelationView, GraphStatementView, MemoryGraph,
 };
-use crate::client::harness::BrainEvalHarness;
 use brain_db_sdk::wire::types::{
     permissions, ActAs, GraphEdge, GraphEdgeKindWire, GraphFetchRequest, GraphFetchResponseFrame,
     GraphNode, GraphNodeKindWire, ValidityFilterWire,

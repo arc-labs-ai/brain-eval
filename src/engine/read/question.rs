@@ -7,11 +7,11 @@ use crate::bench::config::EvalArm;
 use crate::bench::core::benchmark::EvalError;
 use crate::bench::core::instance::EvalInstance;
 use crate::bench::core::outcome::{AnswerKind, JudgeResult, QuestionResult, SupportGrade, Verdict};
-use crate::bench::report::run_report::{FailStage, RetrievedMemory};
 use crate::bench::synthesize::prompt::support_judge_context;
 use crate::bench::synthesize::SynthOutput;
 use crate::client::harness::RecallOutcome;
 use crate::engine::EvalRunner;
+use crate::report::run_report::{FailStage, RetrievedMemory};
 use crate::run::{Event, Failure, SpaceJournal, Unit};
 use brain_db_sdk::wire::types::AnswerShapeWire;
 

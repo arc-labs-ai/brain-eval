@@ -159,8 +159,8 @@ use std::path::Path;
 use crate::bench::core::benchmark::{Benchmark, EvalError};
 use crate::bench::core::instance::EvalInstance;
 use crate::bench::datasets::EvidenceKind;
-use crate::bench::report::shape::DatasetBundle;
 use crate::bench::score::metrics::SignalMetric;
+use crate::report::shape::DatasetBundle;
 
 mod sessions;
 mod types;

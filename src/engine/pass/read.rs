@@ -12,7 +12,6 @@ use super::{PassWork, Settled};
 use crate::bench::config::EvalArm;
 use crate::bench::core::benchmark::EvalError;
 use crate::bench::core::outcome::QuestionResult;
-use crate::bench::report::run_report::{ConversationWrite, MemoryExtraction, QuestionRecord};
 use crate::bench::score::metrics::ConversationWriteCounts;
 use crate::client::harness::BrainEvalHarness;
 use crate::engine::access::ConversationAccess;
@@ -24,6 +23,7 @@ use crate::engine::observed;
 use crate::engine::progress::ProgressState;
 use crate::engine::read::{run_question, shuffled_index, verify_memory_list, GradingSpend};
 use crate::engine::scheduler::SettledSpace;
+use crate::report::run_report::{ConversationWrite, MemoryExtraction, QuestionRecord};
 use crate::run::{Event, Failure, SpaceJournal, Unit};
 use futures::StreamExt as _;
 

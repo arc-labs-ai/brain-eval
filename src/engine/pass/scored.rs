@@ -11,20 +11,20 @@ use super::{assembly_refused, CorpusLedger, RunPass, WriteLedger};
 use crate::bench::config::EvalArm;
 use crate::bench::core::benchmark::EvalError;
 use crate::bench::core::outcome::QuestionResult;
-use crate::bench::report::run_report::{
-    ConversationWrite, ExtractionHealth, FailureAttribution, QuestionRecord, ReadReport,
-    RunMetadata, RunReport, WriteReport,
-};
-use crate::bench::report::shape::{
-    measured_at_or_below_floor, ArmReport, BenchmarkReport, CapabilityBracket, ContractEvidence,
-    DerivationObservations, IngestObservations, TaskCompleteness,
-};
 use crate::bench::score::metrics::compute_full_metrics;
 use crate::bench::score::stats::{aggregate_stage_latency, StageLatencySample};
 use crate::client::drain::observe_write_path_with_scrapes;
 use crate::engine::assemble::{
     bracket_metric, bracket_value, incomplete_derivation_counts, metrics_for_arm,
     restore_instance_order,
+};
+use crate::report::run_report::{
+    ConversationWrite, ExtractionHealth, FailureAttribution, QuestionRecord, ReadReport,
+    RunMetadata, RunReport, WriteReport,
+};
+use crate::report::shape::{
+    measured_at_or_below_floor, ArmReport, BenchmarkReport, CapabilityBracket, ContractEvidence,
+    DerivationObservations, IngestObservations, TaskCompleteness,
 };
 use crate::run::Phase;
 
@@ -293,11 +293,11 @@ fn attach_write_evidence(
 mod write_evidence_tests {
     use super::*;
     use crate::bench::config::RepeatScope;
-    use crate::bench::report::shape::RepetitionBlockReason;
     use crate::bench::space_manifest::{CorpusFingerprint, SpaceManifest};
     use crate::client::drain::{DrainBarrierStats, DrainVerdict};
     use crate::client::metrics::PrometheusMetrics;
     use crate::engine::target::CorpusRecorder;
+    use crate::report::shape::RepetitionBlockReason;
 
     #[test]
     fn summary_detailed_report_and_manifest_share_unobserved_drain_stats() {
