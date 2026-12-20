@@ -205,10 +205,12 @@ pub struct LlmSynthesizer {
 
 #[cfg(feature = "live-llm")]
 impl LlmSynthesizer {
-    /// Build from the environment. A valid model without a provider key returns `Ok(None)`.
+    /// Build from `env`. A valid model without a provider key returns `Ok(None)`.
     /// Model overridable via `BRAIN_EVAL_SYNTH_MODEL`.
-    pub fn from_env() -> Result<Option<Self>, LlmClientConfigError> {
-        Ok(LlmClient::from_env("BRAIN_EVAL_SYNTH_MODEL")?
+    pub fn from_environment(
+        env: &crate::client::Environment,
+    ) -> Result<Option<Self>, LlmClientConfigError> {
+        Ok(LlmClient::from_environment("BRAIN_EVAL_SYNTH_MODEL", env)?
             .map(|client| Self::with_client(std::sync::Arc::new(client))))
     }
 

@@ -20,9 +20,10 @@ use brain_eval::bench::probe::staged::{run_prepared_staged, PreparedStagedProbe}
 use brain_eval::blackbox::acceptance::{run_acceptance, AcceptanceConfig};
 use brain_eval::blackbox::scale::{prepare_reclaim_corpus, run_reclaim_latency};
 use brain_eval::blackbox::soak::{run_soak, SoakConfig};
-use brain_eval::client::metrics::metrics_addr_from_env;
+use brain_eval::client::metrics::metrics_addr;
 use brain_eval::client::server::finish_probe;
 use brain_eval::client::{admin::AdminClient, auth::KeyMinter, ServerHandle};
+use brain_eval::config::process_environment;
 
 use brain_eval::cli::{
     print_metrics, AcceptanceArgs, DatasetsArgs, ProbeArgs, ReclaimLatencyArgs, ReclaimMode,
@@ -37,7 +38,7 @@ use brain_eval::cli::{
 pub fn datasets_cmd(args: &DatasetsArgs) -> ExitCode {
     let datasets_dir = match args.datasets_dir() {
         Some(dir) => dir.to_owned(),
-        None => match brain_eval::engine::datasets_dir() {
+        None => match brain_eval::engine::datasets_dir(&process_environment()) {
             Ok(resolved) => resolved.path().to_owned(),
             Err(error) => {
                 eprintln!("error: dataset matrix failed: {error}");
@@ -78,6 +79,8 @@ pub fn datasets_cmd(args: &DatasetsArgs) -> ExitCode {
 pub async fn probe_cmd(args: &ProbeArgs) -> ExitCode {
     use brain_eval::client::DockerServerOpts;
 
+    let environment = process_environment();
+
     // Validate the benchmark name before booting anything.
     let bench: Option<Box<dyn Benchmark>> = match args.bench() {
         None => None,
@@ -95,7 +98,7 @@ pub async fn probe_cmd(args: &ProbeArgs) -> ExitCode {
     };
 
     let staged = match bench {
-        Some(benchmark) => match PreparedStagedProbe::from_env() {
+        Some(benchmark) => match PreparedStagedProbe::from_environment(&environment) {
             Ok(prepared) => Some((benchmark, prepared)),
             Err(error) => {
                 eprintln!("error: probe {error}");
@@ -114,7 +117,7 @@ pub async fn probe_cmd(args: &ProbeArgs) -> ExitCode {
     let (endpoint, minter, mut handle, metrics_addr) = match args.endpoint() {
         Some(ep) => {
             let metrics = SocketAddr::new(ep.ip(), args.metrics_port());
-            (ep, KeyMinter::from_external_env(ep), None, metrics)
+            (ep, KeyMinter::external(ep, &environment), None, metrics)
         }
         None => {
             println!("brain-eval :: booting brain:latest in Docker (--self-boot)…");
@@ -127,7 +130,7 @@ pub async fn probe_cmd(args: &ProbeArgs) -> ExitCode {
             let metrics: SocketAddr = "127.0.0.1:19091"
                 .parse()
                 .expect("invariant: literal metrics addr parses");
-            match ServerHandle::start_docker(opts).await {
+            match ServerHandle::start_docker(opts, &environment).await {
                 Ok(h) => (h.endpoint(), h.key_minter(), Some(h), metrics),
                 Err(e) => {
                     eprintln!("error: could not boot docker server: {e}");
@@ -298,7 +301,7 @@ pub async fn soak_cmd(args: &SoakArgs) -> ExitCode {
     }
     println!();
 
-    let server = ServerHandle::external(endpoint);
+    let server = ServerHandle::external(endpoint, &process_environment());
     match run_soak(&server, &cfg).await {
         Ok(report) => {
             print!("{}", report.to_text());
@@ -374,7 +377,8 @@ pub fn report_cmd(args: &ReportArgs) -> ExitCode {
 /// open-loop latency in one while Brain reclaims space.
 pub async fn reclaim_latency_cmd(options: &ReclaimLatencyArgs) -> ExitCode {
     let endpoint = options.endpoint();
-    let minter = KeyMinter::from_external_env(endpoint);
+    let environment = process_environment();
+    let minter = KeyMinter::external(endpoint, &environment);
     let space = match options.mode() {
         ReclaimMode::Prepare { memories, spaces } => {
             let space = uuid::Uuid::new_v4();
@@ -398,9 +402,9 @@ pub async fn reclaim_latency_cmd(options: &ReclaimLatencyArgs) -> ExitCode {
         ReclaimMode::Measure { recall_space } => recall_space,
     };
 
-    let admin = AdminClient::from_external_env(endpoint);
+    let admin = AdminClient::external(endpoint, &environment);
     let json = options.json();
-    let config = options.config(metrics_addr_from_env(endpoint));
+    let config = options.config(metrics_addr(endpoint, &environment));
     match run_reclaim_latency(endpoint, &minter, &admin, space, &config).await {
         Ok(report) => {
             if json {

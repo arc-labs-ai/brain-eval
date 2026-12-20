@@ -115,21 +115,6 @@ impl HarnessOptions {
         self.ingest_policy = Some(policy);
         self
     }
-
-    fn from_legacy_environment(mut read: impl FnMut(&str) -> Option<String>) -> Self {
-        let mut enabled = |name| {
-            read(name).is_none_or(|value| {
-                !matches!(
-                    value.trim().to_ascii_lowercase().as_str(),
-                    "0" | "false" | "no" | "off"
-                )
-            })
-        };
-        Self::new(
-            enabled("BRAIN_EVAL_WRITE_TRACE"),
-            enabled(ENV_STAGE_SUBSCRIBE),
-        )
-    }
 }
 
 enum HarnessIdentity {
@@ -169,9 +154,10 @@ impl ConversationIdentity {
 }
 
 impl HarnessIdentity {
-    fn ingest_options(&self, legacy: impl FnOnce() -> HarnessOptions) -> HarnessOptions {
+    /// A direct connection traces its writes and subscribes to stage events.
+    fn ingest_options(&self) -> HarnessOptions {
         match self {
-            Self::Direct(_) => legacy(),
+            Self::Direct(_) => HarnessOptions::new(true, true),
             Self::Delegated(_, options) => *options,
         }
     }

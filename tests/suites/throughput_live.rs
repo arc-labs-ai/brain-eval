@@ -41,7 +41,7 @@ async fn concurrent_throughput_no_errors() {
         ..DockerServerOpts::default()
     };
 
-    let server = ServerHandle::start_docker(opts)
+    let server = ServerHandle::start_docker(opts, &brain_eval::config::process_environment())
         .await
         .expect("full-stack server should boot and become healthy");
 

@@ -8,6 +8,7 @@ use std::collections::BTreeMap;
 use std::ffi::OsString;
 
 use super::{Layer, Origin, Raw};
+use crate::client::Environment;
 use crate::config::settings::{ConfigError, Setting, SETTINGS};
 
 type Reader = Box<dyn Fn(&str) -> Option<OsString>>;
@@ -65,6 +66,13 @@ impl EnvLayer {
     pub fn variable(&self, name: &str) -> Option<OsString> {
         (self.read)(name)
     }
+}
+
+/// The process environment, for the client constructors that read a
+/// variable: provider keys, admin plane coordinates and Docker passthrough.
+#[must_use]
+pub fn process_environment() -> Environment {
+    Environment::new(|name| std::env::var_os(name))
 }
 
 impl Layer for EnvLayer {

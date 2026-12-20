@@ -28,17 +28,20 @@ use std::time::Duration;
 /// Resolve the test server, using these ports when it boots a container.
 async fn server() -> ServerHandle {
     let tag = std::env::var("BRAIN_EVAL_IMAGE_TAG").unwrap_or_else(|_| "latest".to_string());
-    ServerHandle::from_env_or_docker(DockerServerOpts {
-        image_tag: tag,
-        container_name: "brain-eval-scale-smoke".to_string(),
-        data_port: 38134,
-        metrics_port: 39104,
-        // Distinct from the 19092 default, which collides with any other
-        // live container still up.
-        admin_port: 39134,
-        health_timeout: Duration::from_secs(180),
-        ..DockerServerOpts::default()
-    })
+    ServerHandle::from_env_or_docker(
+        DockerServerOpts {
+            image_tag: tag,
+            container_name: "brain-eval-scale-smoke".to_string(),
+            data_port: 38134,
+            metrics_port: 39104,
+            // Distinct from the 19092 default, which collides with any other
+            // live container still up.
+            admin_port: 39134,
+            health_timeout: Duration::from_secs(180),
+            ..DockerServerOpts::default()
+        },
+        &brain_eval::config::process_environment(),
+    )
     .await
     .expect("server should be reachable (external) or boot and become healthy (docker)")
 }

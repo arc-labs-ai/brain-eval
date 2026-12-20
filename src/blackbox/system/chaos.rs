@@ -68,9 +68,12 @@ async fn run(opts: DockerServerOpts) -> Result<ScenarioOutcome, VolumeScenarioEr
     for cycle in 0..CYCLES {
         // Boot on the persistent volume — after cycle 0 this replays the WAL
         // of every prior (crashed) cycle.
-        let server = ServerHandle::start_docker(opts.clone())
-            .await
-            .map_err(|error| VolumeScenarioError::boot(&format!("cycle {cycle}: boot"), error))?;
+        let server =
+            ServerHandle::start_docker(opts.clone(), &crate::config::process_environment())
+                .await
+                .map_err(|error| {
+                    VolumeScenarioError::boot(&format!("cycle {cycle}: boot"), error)
+                })?;
 
         let pre_write = async {
             if cycle == 0 {
@@ -129,7 +132,7 @@ async fn run(opts: DockerServerOpts) -> Result<ScenarioOutcome, VolumeScenarioEr
     }
 
     // Final restart: the last cycle's ACKs must survive too.
-    let server = ServerHandle::start_docker(opts.clone())
+    let server = ServerHandle::start_docker(opts.clone(), &crate::config::process_environment())
         .await
         .map_err(|error| VolumeScenarioError::boot("final boot", error))?;
     let survived = async {
@@ -280,7 +283,10 @@ mod tests {
         .await
         .expect("empty writer finished");
 
-        let server = ServerHandle::external(([127, 0, 0, 1], 8080).into());
+        let server = ServerHandle::external(
+            ([127, 0, 0, 1], 8080).into(),
+            &crate::client::Environment::empty(),
+        );
         let result = finish_crash(server, writer, 2)
             .await
             .map(|_| ScenarioOutcome::pass("chaos", "writes ACKed"));
@@ -317,7 +323,10 @@ mod tests {
         );
         started.await.expect("writer started");
 
-        let server = ServerHandle::external(([127, 0, 0, 1], 8080).into());
+        let server = ServerHandle::external(
+            ([127, 0, 0, 1], 8080).into(),
+            &crate::client::Environment::empty(),
+        );
         let result = tokio::time::timeout(Duration::from_secs(1), finish_crash(server, writer, 0))
             .await
             .expect("crash teardown finished");

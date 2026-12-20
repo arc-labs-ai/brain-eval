@@ -34,7 +34,7 @@ async fn soak_smoke_is_healthy() {
         ..DockerServerOpts::default()
     };
 
-    let server = ServerHandle::start_docker(opts)
+    let server = ServerHandle::start_docker(opts, &brain_eval::config::process_environment())
         .await
         .expect("full-stack server should boot and become healthy");
 

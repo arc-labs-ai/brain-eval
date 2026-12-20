@@ -31,7 +31,7 @@ impl PreparedJudge {
         match target {
             JudgeTarget::Heuristic => Ok(Self::Heuristic),
             #[cfg(feature = "live-llm")]
-            JudgeTarget::Llm => LlmJudge::from_env()
+            JudgeTarget::Llm => LlmJudge::from_environment(&brain_eval::config::process_environment())
                 .map_err(|error| error.to_string())?
                 .map(Self::Llm)
                 .ok_or_else(|| {
@@ -42,7 +42,10 @@ impl PreparedJudge {
                 }),
             #[cfg(not(feature = "live-llm"))]
             JudgeTarget::Llm => {
-                brain_eval::llm::model_from_env("BRAIN_EVAL_JUDGE_MODEL")
+                brain_eval::llm::model_from_environment(
+                    "BRAIN_EVAL_JUDGE_MODEL",
+                    &brain_eval::config::process_environment(),
+                )
                     .map_err(|error| error.to_string())?;
                 Err(
                     "this binary was built without the `live-llm` feature, so it contains no LLM judge to \

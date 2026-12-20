@@ -3,6 +3,7 @@
 use std::path::PathBuf;
 
 use crate::bench::core::benchmark::EvalError;
+use crate::client::Environment;
 
 /// The one environment variable that selects the datasets directory. Every
 /// entry point resolves it through [`datasets_dir`]; nothing else in the crate
@@ -43,8 +44,8 @@ impl std::fmt::Display for DatasetsDir {
     }
 }
 
-/// Resolve the datasets directory: `BRAIN_EVAL_DATASETS_DIR` when it is set to
-/// a non-empty value, else `$HOME/brain-eval-datasets`.
+/// Resolve the datasets directory from `env`: `BRAIN_EVAL_DATASETS_DIR` when it
+/// is set to a non-empty value, else `$HOME/brain-eval-datasets`.
 ///
 /// There is one resolution and every entry point uses it. There were four, and
 /// two of them disagreed on the same machine: with the variable unset
@@ -61,8 +62,11 @@ impl std::fmt::Display for DatasetsDir {
 /// [`EvalError::DatasetsDirNotSet`] when the variable is unset and no absolute
 /// home directory exists to default from — the only case left with no
 /// directory to name.
-pub fn datasets_dir() -> Result<DatasetsDir, EvalError> {
-    resolve_datasets_dir(std::env::var_os(DATASETS_DIR_VAR), std::env::home_dir())
+pub fn datasets_dir(env: &Environment) -> Result<DatasetsDir, EvalError> {
+    resolve_datasets_dir(
+        env.var_os(DATASETS_DIR_VAR),
+        env.var_os("HOME").map(PathBuf::from),
+    )
 }
 
 /// The resolution itself, over values rather than the process environment, so

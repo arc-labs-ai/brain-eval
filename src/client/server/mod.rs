@@ -45,7 +45,7 @@ use crate::client::auth::{
     ENV_NAMESPACE,
 };
 use crate::client::harness::{BrainEvalHarness, HarnessError};
-use crate::client::{CredentialError, CredentialRegistrar, NamespaceLlmCredential};
+use crate::client::{CredentialError, CredentialRegistrar, Environment, NamespaceLlmCredential};
 
 mod byok;
 mod docker;
@@ -84,6 +84,8 @@ pub struct ServerHandle {
     admin_secret: Secret,
     /// Tenant namespace minted keys bind to.
     namespace: String,
+    /// Where an external server's credential relay and provider key come from.
+    env: Environment,
 }
 
 /// Errors from managing a docker-backed server.
@@ -201,22 +203,24 @@ pub enum ServerError {
 impl ServerHandle {
     /// Use a server this process did not start. Dropping the handle does
     /// not stop it. The admin plane (for [`key_minter`](Self::key_minter)) is
-    /// resolved from the environment — see [`KeyMinter::from_external_env`].
+    /// resolved from `env` — see [`KeyMinter::external`].
     #[must_use]
-    pub fn external(endpoint: SocketAddr) -> Self {
-        let admin_port = std::env::var(ENV_ADMIN_PORT)
-            .ok()
+    pub fn external(endpoint: SocketAddr, env: &Environment) -> Self {
+        let admin_port = env
+            .var(ENV_ADMIN_PORT)
             .and_then(|value| value.parse().ok())
             .unwrap_or(DEFAULT_ADMIN_PORT);
         Self {
             endpoint,
             registrar: None,
-            metrics: crate::client::metrics::metrics_addr_from_env(endpoint),
+            metrics: crate::client::metrics::metrics_addr(endpoint, env),
             container: None,
             admin_port,
-            admin_secret: Secret::new(std::env::var(ENV_ADMIN_SECRET).unwrap_or_default()),
-            namespace: std::env::var(ENV_NAMESPACE)
-                .unwrap_or_else(|_| DEFAULT_NAMESPACE.to_owned()),
+            admin_secret: Secret::new(env.var(ENV_ADMIN_SECRET).unwrap_or_default()),
+            namespace: env
+                .var(ENV_NAMESPACE)
+                .unwrap_or_else(|| DEFAULT_NAMESPACE.to_owned()),
+            env: env.clone(),
         }
     }
 
@@ -232,16 +236,19 @@ impl ServerHandle {
     /// the operator already has up (`cargo run --bin brain-server`, the
     /// devcontainer, a deployment) without duplicating the branch in every
     /// test. `opts` is used only on the docker path.
-    pub async fn from_env_or_docker(opts: DockerServerOpts) -> Result<Self, ServerError> {
-        match std::env::var("BRAIN_EVAL_ENDPOINT") {
-            Ok(raw) if !raw.trim().is_empty() => {
+    pub async fn from_env_or_docker(
+        opts: DockerServerOpts,
+        env: &Environment,
+    ) -> Result<Self, ServerError> {
+        match env.var("BRAIN_EVAL_ENDPOINT") {
+            Some(raw) if !raw.trim().is_empty() => {
                 let addr = raw
                     .trim()
                     .parse::<SocketAddr>()
                     .map_err(|_| ServerError::BadEndpoint(raw))?;
-                Ok(Self::external(addr))
+                Ok(Self::external(addr, env))
             }
-            _ => Self::start_docker(opts).await,
+            _ => Self::start_docker(opts, env).await,
         }
     }
 
@@ -256,10 +263,14 @@ impl ServerHandle {
 
     /// Boot `brain:<tag>` in a container, wait for `healthy`, and return a
     /// handle whose [`endpoint`](Self::endpoint) is the data plane.
-    pub async fn start_docker(opts: DockerServerOpts) -> Result<Self, ServerError> {
-        let credential = NamespaceLlmCredential::from_env()?;
+    /// The provider keys and passthrough variables come from `env`.
+    pub async fn start_docker(
+        opts: DockerServerOpts,
+        env: &Environment,
+    ) -> Result<Self, ServerError> {
+        let credential = NamespaceLlmCredential::from_environment(env)?;
         let admin_secret = Secret::new(EVAL_ADMIN_SECRET);
-        let mut entries = embedding_env();
+        let mut entries = embedding_env(env);
         entries.push((
             "BRAIN__ADMIN__TOKEN".into(),
             admin_secret.expose_secret().to_owned(),
@@ -272,16 +283,19 @@ impl ServerHandle {
             admin_secret,
             DEFAULT_NAMESPACE.to_owned(),
             ProviderEnv::default(),
+            env,
         )
         .await
     }
 
     /// Start a server with a resolved provider binding and namespace.
-    /// A zero host port asks Docker for a free loopback port.
+    /// A zero host port asks Docker for a free loopback port; passthrough
+    /// variables come from `env`.
     pub async fn start_bound_docker(
         opts: DockerServerOpts,
         binding: DockerProviderBinding,
         namespace: String,
+        env: &Environment,
     ) -> Result<Self, ServerError> {
         let admin_secret = Secret::new(format!(
             "eval-{}{}",
@@ -310,6 +324,7 @@ impl ServerHandle {
                 embedding_base_url: embedding_url.as_deref(),
                 allow_loopback,
             },
+            env,
         )
         .await
     }
@@ -321,8 +336,9 @@ impl ServerHandle {
         admin_secret: Secret,
         namespace: String,
         provider: ProviderEnv<'_>,
+        env: &Environment,
     ) -> Result<Self, ServerError> {
-        let container = OwnedContainer::create(&opts, embedding_key_file, provider).await?;
+        let container = OwnedContainer::create(&opts, embedding_key_file, provider, env).await?;
         let mut handle = Self {
             endpoint: format!("127.0.0.1:{}", opts.data_port)
                 .parse()
@@ -337,6 +353,7 @@ impl ServerHandle {
             admin_port: opts.admin_port,
             admin_secret,
             namespace,
+            env: env.clone(),
         };
 
         let result = async {
@@ -504,7 +521,9 @@ impl ServerHandle {
         let minter = self.key_minter().with_namespace(namespace);
         if let Some(registrar) = &self.registrar {
             registrar.register(&minter).await?;
-        } else if let Some(registrar) = CredentialRegistrar::from_env(self.endpoint)? {
+        } else if let Some(registrar) =
+            CredentialRegistrar::from_environment(self.endpoint, &self.env)?
+        {
             registrar.register(&minter).await?;
         }
         Ok(minter)
@@ -666,7 +685,12 @@ mod teardown_tests {
                 .await
                 .expect("fake Docker call log");
             };
-            let new_handle = || ServerHandle::external(SocketAddr::from(([127, 0, 0, 1], 8080)));
+            let new_handle = || {
+                ServerHandle::external(
+                    SocketAddr::from(([127, 0, 0, 1], 8080)),
+                    &Environment::empty(),
+                )
+            };
             if matches!(case.as_str(), "volume-deadline" | "volume-busy") {
                 if case == "volume-busy" {
                     tracing_subscriber::fmt()
@@ -687,8 +711,11 @@ mod teardown_tests {
                 return;
             }
             if case == "boot" {
-                let Err(ServerError::BootCleanup { boot, cleanup }) =
-                    ServerHandle::start_docker(DockerServerOpts::default()).await
+                let Err(ServerError::BootCleanup { boot, cleanup }) = ServerHandle::start_docker(
+                    DockerServerOpts::default(),
+                    &Environment::from_pairs(&[("BRAIN__LLM__API_KEY", "fixture-llm-key")]),
+                )
+                .await
                 else {
                     panic!("expected both boot and cleanup failures");
                 };
@@ -702,9 +729,14 @@ mod teardown_tests {
 
             let mut handle = new_handle();
             handle.container = Some(
-                OwnedContainer::create(&DockerServerOpts::default(), None, ProviderEnv::default())
-                    .await
-                    .unwrap(),
+                OwnedContainer::create(
+                    &DockerServerOpts::default(),
+                    None,
+                    ProviderEnv::default(),
+                    &Environment::empty(),
+                )
+                .await
+                .unwrap(),
             );
             match case.as_str() {
                 "retry" => {
@@ -902,36 +934,8 @@ esac
 
     #[tokio::test]
     async fn docker_boot_refuses_a_missing_llm_key_before_invoking_docker() {
-        const CHILD: &str = "BRAIN_EVAL_TEST_MISSING_LLM_KEY";
-        if std::env::var_os(CHILD).is_none() {
-            let output = Command::new(std::env::current_exe().expect("locate test binary"))
-                .args([
-                    "--exact",
-                    concat!(
-                        module_path!(),
-                        "::docker_boot_refuses_a_missing_llm_key_before_invoking_docker"
-                    )
-                    .split_once("::")
-                    .expect("test path includes crate name")
-                    .1,
-                ])
-                .env(CHILD, "1")
-                .env_remove("BRAIN__LLM__API_KEY")
-                .env("PATH", "/dev/null")
-                .output()
-                .await
-                .expect("start isolated test");
-            assert!(
-                output.status.success(),
-                "isolated test failed ({}):\n{}\n{}",
-                output.status,
-                String::from_utf8_lossy(&output.stdout),
-                String::from_utf8_lossy(&output.stderr),
-            );
-            return;
-        }
         assert!(matches!(
-            ServerHandle::start_docker(DockerServerOpts::default()).await,
+            ServerHandle::start_docker(DockerServerOpts::default(), &Environment::empty()).await,
             Err(ServerError::Credential(CredentialError::MissingKey))
         ));
     }

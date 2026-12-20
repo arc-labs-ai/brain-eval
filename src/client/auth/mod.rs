@@ -14,11 +14,13 @@
 //! Two ways to obtain a minter:
 //! - [`ServerHandle::key_minter`](crate::client::server::ServerHandle::key_minter)
 //!   when the eval owns the booted (docker) or attached (external) server.
-//! - [`KeyMinter::from_external_env`] when a scenario only has the data-plane
+//! - [`KeyMinter::external`] when a scenario only has the data-plane
 //!   `SocketAddr` and reads the admin plane location + secret from the
 //!   environment.
 
 use std::net::SocketAddr;
+
+use crate::client::Environment;
 
 /// Environment variable holding the admin bearer secret for an external
 /// server. Required to mint against a server the eval did not boot.
@@ -145,21 +147,21 @@ impl KeyMinter {
         }
     }
 
-    /// Build a minter for an external (already-running) server from the
-    /// environment. The admin base is the data-plane IP plus
+    /// Build a minter for an external (already-running) server from `env`. The admin base is the data-plane IP plus
     /// [`ENV_ADMIN_PORT`] (default [`DEFAULT_ADMIN_PORT`]); the secret is
     /// [`ENV_ADMIN_SECRET`] (absent ⇒ minting unavailable); the namespace is
     /// [`ENV_NAMESPACE`] (default [`DEFAULT_NAMESPACE`]).
     #[must_use]
-    pub fn from_external_env(data_plane: SocketAddr) -> Self {
-        let admin_port = std::env::var(ENV_ADMIN_PORT)
-            .ok()
+    pub fn external(data_plane: SocketAddr, env: &Environment) -> Self {
+        let admin_port = env
+            .var(ENV_ADMIN_PORT)
             .and_then(|p| p.parse::<u16>().ok())
             .unwrap_or(DEFAULT_ADMIN_PORT);
         let admin_base = format!("http://{}:{admin_port}", data_plane.ip());
-        let admin_secret = std::env::var(ENV_ADMIN_SECRET).unwrap_or_default();
-        let namespace =
-            std::env::var(ENV_NAMESPACE).unwrap_or_else(|_| DEFAULT_NAMESPACE.to_string());
+        let admin_secret = env.var(ENV_ADMIN_SECRET).unwrap_or_default();
+        let namespace = env
+            .var(ENV_NAMESPACE)
+            .unwrap_or_else(|| DEFAULT_NAMESPACE.to_string());
         Self::new(admin_base, admin_secret, namespace)
     }
 
@@ -334,9 +336,9 @@ mod tests {
     }
 
     #[test]
-    fn from_external_env_uses_endpoint_ip() {
-        // No env set in this test process: defaults apply, secret empty.
-        let m = KeyMinter::from_external_env("10.0.0.5:8080".parse().unwrap());
+    fn an_external_minter_uses_the_endpoint_ip() {
+        // No env set: defaults apply, secret empty.
+        let m = KeyMinter::external("10.0.0.5:8080".parse().unwrap(), &Environment::empty());
         assert_eq!(
             m.admin_base,
             format!("http://10.0.0.5:{DEFAULT_ADMIN_PORT}")

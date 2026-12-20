@@ -90,9 +90,10 @@ fn server_opts() -> DockerServerOpts {
 #[tokio::test(flavor = "current_thread")]
 #[ignore = "external mode requires BRAIN_EVAL_ENDPOINT and its admin secret; Docker mode requires brain:latest, brain-models, and both provider keys"]
 async fn ingest_recall_judge_round_trip() {
-    let server = ServerHandle::from_env_or_docker(server_opts())
-        .await
-        .expect("server should be reachable (external) or boot and become healthy (docker)");
+    let server =
+        ServerHandle::from_env_or_docker(server_opts(), &brain_eval::config::process_environment())
+            .await
+            .expect("server should be reachable (external) or boot and become healthy (docker)");
 
     let harness = server
         .connect()

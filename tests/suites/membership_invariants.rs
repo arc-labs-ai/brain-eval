@@ -33,19 +33,22 @@ async fn server_for(
     admin_port: u16,
 ) -> ServerHandle {
     let tag = std::env::var("BRAIN_EVAL_IMAGE_TAG").unwrap_or_else(|_| "latest".to_string());
-    ServerHandle::from_env_or_docker(DockerServerOpts {
-        image_tag: tag,
-        container_name: format!("brain-eval-membership-{name}"),
-        data_port,
-        metrics_port,
-        // Distinct admin port too. `DockerServerOpts::default()` pins 19092,
-        // so leaving it defaulted collides with any other live test whose
-        // container is still up — the failure is a docker bind error, not
-        // anything about the invariant under test.
-        admin_port,
-        health_timeout: Duration::from_secs(180),
-        ..DockerServerOpts::default()
-    })
+    ServerHandle::from_env_or_docker(
+        DockerServerOpts {
+            image_tag: tag,
+            container_name: format!("brain-eval-membership-{name}"),
+            data_port,
+            metrics_port,
+            // Distinct admin port too. `DockerServerOpts::default()` pins 19092,
+            // so leaving it defaulted collides with any other live test whose
+            // container is still up — the failure is a docker bind error, not
+            // anything about the invariant under test.
+            admin_port,
+            health_timeout: Duration::from_secs(180),
+            ..DockerServerOpts::default()
+        },
+        &brain_eval::config::process_environment(),
+    )
     .await
     .expect("server should be reachable (external) or boot and become healthy (docker)")
 }

@@ -10,6 +10,7 @@ use super::byok::{LOOPBACK_CONFIDENTIAL_ENV, RELAY_PORT};
 use super::opts::{MODELS_MOUNT, RERANK_DIR_ENV, XDG_ENV};
 use super::secrets::SecretEnvFile;
 use super::{DockerServerOpts, ServerError};
+use crate::client::Environment;
 
 const REMOVE_TIMEOUT: Duration = Duration::from_secs(5);
 
@@ -186,8 +187,9 @@ impl OwnedContainer {
         opts: &DockerServerOpts,
         secret_file: Option<SecretEnvFile>,
         provider: ProviderEnv<'_>,
+        env: &Environment,
     ) -> Result<Self, ServerError> {
-        let args = docker_create_args(opts, secret_file.as_ref(), provider);
+        let args = docker_create_args(opts, secret_file.as_ref(), provider, env);
         // Keep the create owner alive until Docker returns the container ID,
         // even if the awaiting task or its runtime is gone.
         let (send, receive) = tokio::sync::oneshot::channel();
@@ -319,10 +321,12 @@ fn remove_in_background(args: &[&str]) {
 const SECRET_ENV: [&str; 1] = ["BRAIN_EMBED_OPENAI_KEY"];
 const PASSTHROUGH_ENV: [&str; 2] = ["BRAIN__LLM__MODEL", "BRAIN_LOG"];
 
-pub fn embedding_env() -> Vec<(String, String)> {
+/// The embedding provider key `env` holds, for the container's secret
+/// env-file.
+pub fn embedding_env(env: &Environment) -> Vec<(String, String)> {
     let mut secret_env: Vec<(String, String)> = Vec::new();
     for key in SECRET_ENV {
-        if let Ok(v) = std::env::var(key) {
+        if let Some(v) = env.var(key) {
             if !v.is_empty() {
                 secret_env.push((key.to_string(), v));
             }
@@ -335,6 +339,7 @@ fn docker_create_args(
     opts: &DockerServerOpts,
     embedding_key_file: Option<&SecretEnvFile>,
     provider: ProviderEnv<'_>,
+    env: &Environment,
 ) -> Vec<String> {
     let data_map = loopback_mapping(opts.data_port, 8080);
     let metrics_map = loopback_mapping(opts.metrics_port, 9091);
@@ -361,7 +366,7 @@ fn docker_create_args(
     // Pass nonempty `BRAIN__LLM__MODEL` and `BRAIN_LOG` values via `-e`.
     let mut extra_env: Vec<String> = Vec::new();
     for key in PASSTHROUGH_ENV {
-        if let Ok(v) = std::env::var(key) {
+        if let Some(v) = env.var(key) {
             if !v.is_empty() {
                 extra_env.push(format!("{key}={v}"));
             }
@@ -471,6 +476,7 @@ mod forwarded_env_tests {
             &DockerServerOpts::default(),
             Some(&env_file),
             ProviderEnv::default(),
+            &Environment::empty(),
         );
         assert!(args
             .windows(2)
@@ -515,6 +521,7 @@ mod forwarded_env_tests {
                 embedding_base_url: Some("http://127.0.0.1:18765/v1"),
                 allow_loopback: true,
             },
+            &Environment::empty(),
         );
         for mapping in ["127.0.0.1::8080", "127.0.0.1::9091", "127.0.0.1::9092"] {
             assert!(args.windows(2).any(|pair| pair == ["-p", mapping]));
@@ -556,6 +563,7 @@ mod forwarded_env_tests {
                         &DockerServerOpts::default(),
                         None,
                         ProviderEnv::default(),
+                        &Environment::empty(),
                     )
                     .await
                 });

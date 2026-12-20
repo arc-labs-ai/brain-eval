@@ -8,7 +8,7 @@
 //! reason.
 //!
 //! Compiled only under the `live-llm` feature; without a provider key
-//! [`LlmJudge::from_env`] returns `Ok(None)` for a valid model and the
+//! [`LlmJudge::from_environment`] returns `Ok(None)` for a valid model and the
 //! runner uses the heuristic judge. Invalid configuration returns an error.
 //! A failed call (or unparseable reply) falls back to the
 //! heuristic for that one question and emits a one-time warning so
@@ -24,6 +24,7 @@ use crate::bench::score::judge::judge_answer_heuristic;
 use crate::bench::score::judge_prompt::{
     verdict_type_guidance, JUDGE_PROMPT_VERSION, SUPPORT_PROMPT_TEMPLATE, VERDICT_PROMPT_TEMPLATE,
 };
+use crate::client::Environment;
 use crate::domain::QuestionType;
 use crate::llm::{LlmClient, LlmClientConfigError, ProviderBinding};
 
@@ -101,10 +102,10 @@ pub struct LlmJudge {
 }
 
 impl LlmJudge {
-    /// Build from the environment. A valid model without a provider key returns `Ok(None)`.
+    /// Build from `env`. A valid model without a provider key returns `Ok(None)`.
     /// The model is overridable via `BRAIN_EVAL_JUDGE_MODEL`.
-    pub fn from_env() -> Result<Option<Self>, LlmClientConfigError> {
-        Ok(LlmClient::from_env("BRAIN_EVAL_JUDGE_MODEL")?
+    pub fn from_environment(env: &Environment) -> Result<Option<Self>, LlmClientConfigError> {
+        Ok(LlmClient::from_environment("BRAIN_EVAL_JUDGE_MODEL", env)?
             .map(|client| Self::with_client(Arc::new(client))))
     }
 
@@ -662,58 +663,41 @@ pub mod tests {
         assert!(logs.contains("HTTP 401"));
     }
 
-    // Each case runs in its own process so it can exercise the production
-    // environment readers without changing the test harness environment.
     #[test]
     fn evaluator_model_configuration() {
-        use std::process::Command;
-
-        const CASE: &str = "BRAIN_EVAL_MODEL_TEST_CASE";
-        const TEST: &str = "bench::score::llm_judge::tests::evaluator_model_configuration";
-        if let Ok(case) = std::env::var(CASE) {
-            check_evaluator_model_configuration(&case);
-            return;
-        }
-
-        for (case, judge, synth) in [
-            ("judge", "gpt-5-2025-08-07", "gpt-6.2-sol"),
-            ("synth", "gpt-6.2-sol", "gpt-4o-mini"),
-            ("missing-key", "gpt-6.2-sol", "claude-sonnet-4-6"),
-        ] {
-            let output = Command::new(std::env::current_exe().unwrap())
-                .args(["--exact", TEST, "--nocapture"])
-                .env(CASE, case)
-                .env("BRAIN_EVAL_JUDGE_MODEL", judge)
-                .env("BRAIN_EVAL_SYNTH_MODEL", synth)
-                .env_remove("BRAIN__LLM__API_KEY")
-                .env_remove("BRAIN__LLM__MODEL")
-                .output()
-                .unwrap();
-            let stdout = String::from_utf8_lossy(&output.stdout);
-            assert!(
-                output.status.success() && stdout.contains("1 passed"),
-                "{case}: {stdout}{}",
-                String::from_utf8_lossy(&output.stderr)
-            );
-        }
-    }
-
-    fn check_evaluator_model_configuration(case: &str) {
         use crate::bench::synthesize::LlmSynthesizer;
         use crate::bench::Judge;
 
-        if case == "missing-key" {
-            assert!(matches!(Judge::from_env(), Ok(Judge::Heuristic)));
-            assert!(matches!(LlmSynthesizer::from_env(), Ok(None)));
-            return;
-        }
+        let missing_key = Environment::from_pairs(&[
+            ("BRAIN_EVAL_JUDGE_MODEL", "gpt-6.2-sol"),
+            ("BRAIN_EVAL_SYNTH_MODEL", "claude-sonnet-4-6"),
+        ]);
+        assert!(matches!(
+            Judge::from_environment(&missing_key),
+            Ok(Judge::Heuristic)
+        ));
+        assert!(matches!(
+            LlmSynthesizer::from_environment(&missing_key),
+            Ok(None)
+        ));
 
-        let result = if case == "judge" {
-            Judge::from_env().map(|_| ())
-        } else {
-            LlmSynthesizer::from_env().map(|_| ())
-        };
-        assert!(matches!(result, Err(LlmClientConfigError::Model(_))));
+        let judge = Environment::from_pairs(&[
+            ("BRAIN_EVAL_JUDGE_MODEL", "gpt-5-2025-08-07"),
+            ("BRAIN_EVAL_SYNTH_MODEL", "gpt-6.2-sol"),
+        ]);
+        assert!(matches!(
+            Judge::from_environment(&judge).map(|_| ()),
+            Err(LlmClientConfigError::Model(_))
+        ));
+
+        let synth = Environment::from_pairs(&[
+            ("BRAIN_EVAL_JUDGE_MODEL", "gpt-6.2-sol"),
+            ("BRAIN_EVAL_SYNTH_MODEL", "gpt-4o-mini"),
+        ]);
+        assert!(matches!(
+            LlmSynthesizer::from_environment(&synth).map(|_| ()),
+            Err(LlmClientConfigError::Model(_))
+        ));
     }
 
     #[test]

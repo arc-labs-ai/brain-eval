@@ -19,6 +19,8 @@ use std::ops::Range;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
 
+use crate::client::Environment;
+
 /// Environment variable overriding the Prometheus `/metrics` listener port
 /// for an external server. Defaults to [`DEFAULT_METRICS_PORT`].
 pub const ENV_METRICS_PORT: &str = "BRAIN_EVAL_METRICS_PORT";
@@ -27,11 +29,11 @@ pub const ENV_METRICS_PORT: &str = "BRAIN_EVAL_METRICS_PORT";
 pub const DEFAULT_METRICS_PORT: u16 = 9091;
 
 /// Resolve the `/metrics` address for an external server: the data-plane IP
-/// plus [`ENV_METRICS_PORT`] (default [`DEFAULT_METRICS_PORT`]).
+/// plus [`ENV_METRICS_PORT`] in `env` (default [`DEFAULT_METRICS_PORT`]).
 #[must_use]
-pub fn metrics_addr_from_env(data_plane: SocketAddr) -> SocketAddr {
-    let port = std::env::var(ENV_METRICS_PORT)
-        .ok()
+pub fn metrics_addr(data_plane: SocketAddr, env: &Environment) -> SocketAddr {
+    let port = env
+        .var(ENV_METRICS_PORT)
         .and_then(|p| p.parse::<u16>().ok())
         .unwrap_or(DEFAULT_METRICS_PORT);
     SocketAddr::new(data_plane.ip(), port)
@@ -832,7 +834,7 @@ brain_arena_slots_used{shard=\"0\"} 25
     #[test]
     fn metrics_addr_uses_env_port_default() {
         // No env set: default metrics port applies.
-        let a = metrics_addr_from_env("127.0.0.1:9090".parse().unwrap());
+        let a = metrics_addr("127.0.0.1:9090".parse().unwrap(), &Environment::empty());
         assert_eq!(a.port(), DEFAULT_METRICS_PORT);
         assert_eq!(a.ip().to_string(), "127.0.0.1");
     }

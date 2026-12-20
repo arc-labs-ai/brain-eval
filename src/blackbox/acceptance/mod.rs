@@ -286,7 +286,7 @@ fn scale_gates(report: &ScaleReport) -> Vec<Gate> {
 
 /// Run the acceptance suite and return the gated report.
 pub async fn run_acceptance(cfg: AcceptanceConfig) -> AcceptanceReport {
-    let server = ServerHandle::external(cfg.endpoint);
+    let server = ServerHandle::external(cfg.endpoint, &crate::config::process_environment());
     let mut gates = Vec::new();
 
     // --- scale: per-verb latency (perf gates) ------------------------

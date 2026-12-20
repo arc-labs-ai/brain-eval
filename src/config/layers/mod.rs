@@ -8,7 +8,7 @@ mod profile;
 mod toml;
 
 pub use self::cli::CliLayer;
-pub use self::env::EnvLayer;
+pub use self::env::{process_environment, EnvLayer};
 pub use self::profile::{current_prompts, ProfileLayer};
 pub use self::toml::TomlLayer;
 

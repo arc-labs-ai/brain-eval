@@ -42,7 +42,7 @@ async fn run_restart_recovery(
     const N: usize = 25;
 
     // --- boot #1, write N memories ------------------------------------
-    let server1 = ServerHandle::start_docker(opts.clone())
+    let server1 = ServerHandle::start_docker(opts.clone(), &crate::config::process_environment())
         .await
         .map_err(|error| VolumeScenarioError::boot("first boot", error))?;
 
@@ -77,7 +77,7 @@ async fn run_restart_recovery(
     tokio::time::sleep(Duration::from_secs(1)).await;
 
     // --- boot #2 on the same volume -----------------------------------
-    let server2 = ServerHandle::start_docker(opts.clone())
+    let server2 = ServerHandle::start_docker(opts.clone(), &crate::config::process_environment())
         .await
         .map_err(|error| VolumeScenarioError::boot("restart boot", error))?;
 
@@ -152,7 +152,7 @@ async fn run_graceful_drain(
 ) -> Result<ScenarioOutcome, VolumeScenarioError> {
     const N: usize = 25;
 
-    let server1 = ServerHandle::start_docker(opts.clone())
+    let server1 = ServerHandle::start_docker(opts.clone(), &crate::config::process_environment())
         .await
         .map_err(|error| VolumeScenarioError::boot("first boot", error))?;
 
@@ -192,7 +192,7 @@ async fn run_graceful_drain(
     })?;
     tokio::time::sleep(Duration::from_secs(1)).await;
 
-    let server2 = ServerHandle::start_docker(opts.clone())
+    let server2 = ServerHandle::start_docker(opts.clone(), &crate::config::process_environment())
         .await
         .map_err(|error| VolumeScenarioError::boot("restart boot", error))?;
 

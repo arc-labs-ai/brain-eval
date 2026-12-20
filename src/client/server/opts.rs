@@ -1,10 +1,9 @@
 //! Docker-backed server configuration and model discovery paths.
 
-use std::env::{self, VarError};
 use std::time::Duration;
 
 use crate::client::llm_credential::ProviderEndpoint;
-use crate::client::{NamespaceLlmCredential, Secret};
+use crate::client::{Environment, NamespaceLlmCredential, Secret};
 
 /// A Docker provider binding is invalid or missing a credential.
 #[derive(Debug, thiserror::Error)]
@@ -50,8 +49,9 @@ pub struct DockerProviderBinding {
 }
 
 impl DockerProviderBinding {
-    /// Resolve the named environment variables and validate the provider URLs.
-    pub fn from_env(
+    /// Resolve the named variables in `env` and validate the provider URLs.
+    pub fn from_environment(
+        env: &Environment,
         embedding_key_env: &str,
         llm_key_env: &str,
         model: Option<&str>,
@@ -65,12 +65,12 @@ impl DockerProviderBinding {
         }
         let embedding_url = provider_url(embedding_url, "--embedding-base-url")?;
         let llm_url = provider_url(llm_url, "--llm-base-url")?;
-        let embedding_key = bound_key(embedding_key_env, "--embed-key-env", 1)?;
-        let llm_key = bound_key(llm_key_env, "--llm-key-env", 8)?;
+        let embedding_key = bound_key(env, embedding_key_env, "--embed-key-env", 1)?;
+        let llm_key = bound_key(env, llm_key_env, "--llm-key-env", 8)?;
         Ok(Self {
             embedding_key,
             embedding_url,
-            credential: NamespaceLlmCredential::with_binding(llm_key, model, llm_url),
+            credential: NamespaceLlmCredential::with_binding(llm_key, model, llm_url, env),
         })
     }
 
@@ -115,6 +115,7 @@ fn provider_url(
 }
 
 fn bound_key(
+    env: &Environment,
     name: &str,
     option: &'static str,
     minimum: usize,
@@ -132,14 +133,14 @@ fn bound_key(
         name: name.to_owned(),
         minimum,
     };
-    let value = match env::var(name) {
-        Ok(value) if !value.is_empty() => value,
-        Ok(_) | Err(VarError::NotPresent) => {
+    let value = match env.var_utf8(name) {
+        Ok(Some(value)) if !value.is_empty() => value,
+        Ok(_) => {
             return Err(DockerProviderBindingError::MissingKey {
                 name: name.to_owned(),
             });
         }
-        Err(VarError::NotUnicode(_)) => return Err(invalid_key()),
+        Err(_) => return Err(invalid_key()),
     };
     if value.len() < minimum || value.chars().any(|c| c.is_whitespace() || c.is_control()) {
         return Err(invalid_key());
@@ -256,14 +257,15 @@ mod provider_binding_tests {
 
     #[test]
     fn invalid_environment_names_report_only_the_option() {
-        let error = bound_key("raw-value", "--embed-key-env", 1).unwrap_err();
+        let error =
+            bound_key(&Environment::empty(), "raw-value", "--embed-key-env", 1).unwrap_err();
         assert_eq!(
             error.to_string(),
             "--embed-key-env requires an environment variable name"
         );
         let missing = format!("BRAIN_EVAL_TEST_MISSING_{}", uuid::Uuid::now_v7().simple());
         assert_eq!(
-            bound_key(&missing, "--llm-key-env", 8)
+            bound_key(&Environment::empty(), &missing, "--llm-key-env", 8)
                 .unwrap_err()
                 .to_string(),
             format!("{missing} must be set")
@@ -272,34 +274,18 @@ mod provider_binding_tests {
 
     #[test]
     fn binds_the_named_keys_to_distinct_provider_requests() {
-        const CHILD: &str = "BRAIN_EVAL_TEST_DOCKER_BINDING_CHILD";
         const EMBED_ENV: &str = "BRAIN_EVAL_TEST_DOCKER_EMBED_KEY";
         const LLM_ENV: &str = "BRAIN_EVAL_TEST_DOCKER_LLM_KEY";
         const BAD_ENV: &str = "BRAIN_EVAL_TEST_DOCKER_BAD_KEY";
         const EMBED_KEY: &str = "synthetic-embedding-key";
         const LLM_KEY: &str = "synthetic-llm-key";
         const BAD_KEY: &str = "synthetic key with spaces";
-        if env::var_os(CHILD).is_none() {
-            let output = std::process::Command::new(std::env::current_exe().unwrap())
-                .args([
-                    "--exact",
-                    "client::server::opts::provider_binding_tests::binds_the_named_keys_to_distinct_provider_requests",
-                ])
-                .env(CHILD, "1")
-                .env(EMBED_ENV, EMBED_KEY)
-                .env(LLM_ENV, LLM_KEY)
-                .env(BAD_ENV, BAD_KEY)
-                .output()
-                .unwrap();
-            assert!(
-                output.status.success()
-                    && String::from_utf8_lossy(&output.stdout).contains("1 passed"),
-                "isolated provider binding test failed"
-            );
-            return;
-        }
-
-        let invalid = bound_key(BAD_ENV, "--llm-key-env", 8).unwrap_err();
+        let env = Environment::from_pairs(&[
+            (EMBED_ENV, EMBED_KEY),
+            (LLM_ENV, LLM_KEY),
+            (BAD_ENV, BAD_KEY),
+        ]);
+        let invalid = bound_key(&env, BAD_ENV, "--llm-key-env", 8).unwrap_err();
         assert!(matches!(
             invalid,
             DockerProviderBindingError::InvalidKey { .. }
@@ -307,7 +293,8 @@ mod provider_binding_tests {
         assert!(invalid.to_string().contains(BAD_ENV));
         assert!(!format!("{invalid:?}").contains(BAD_KEY));
 
-        let binding = DockerProviderBinding::from_env(
+        let binding = DockerProviderBinding::from_environment(
+            &env,
             EMBED_ENV,
             LLM_ENV,
             Some("claude-test"),

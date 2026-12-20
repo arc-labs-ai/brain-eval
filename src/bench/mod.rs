@@ -37,7 +37,7 @@ mod grading {
     /// idiomatic Rust shape for that is an enum (static dispatch, native
     /// `async fn`) rather than a `dyn` trait object, which `async fn` can't
     /// back without an extra dependency. The `#[cfg(feature = "live-llm")]`
-    /// juggling is confined to the variant and [`Judge::from_env`], so callers
+    /// juggling is confined to the variant and [`Judge::from_environment`], so callers
     /// (the dataset [`crate::engine`] and the [`crate::bench::probe`]
     /// staged probe) grade uniformly and never see the feature flag.
     ///
@@ -52,13 +52,15 @@ mod grading {
 
     impl Judge {
         /// Validate the configured model and select the available grader.
-        pub fn from_env() -> Result<Self, crate::llm::LlmClientConfigError> {
+        pub fn from_environment(
+            env: &crate::client::Environment,
+        ) -> Result<Self, crate::llm::LlmClientConfigError> {
             #[cfg(feature = "live-llm")]
-            if let Some(llm) = super::score::llm_judge::LlmJudge::from_env()? {
+            if let Some(llm) = super::score::llm_judge::LlmJudge::from_environment(env)? {
                 return Ok(Self::Llm(llm));
             }
             #[cfg(not(feature = "live-llm"))]
-            crate::llm::model_from_env("BRAIN_EVAL_JUDGE_MODEL")?;
+            crate::llm::model_from_environment("BRAIN_EVAL_JUDGE_MODEL", env)?;
             Ok(Self::Heuristic)
         }
 

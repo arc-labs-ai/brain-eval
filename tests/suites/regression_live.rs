@@ -79,7 +79,7 @@ async fn recall_quality_no_regression() {
         ..DockerServerOpts::default()
     };
 
-    let server = ServerHandle::from_env_or_docker(opts)
+    let server = ServerHandle::from_env_or_docker(opts, &brain_eval::config::process_environment())
         .await
         .expect("server should be reachable (external) or boot and become healthy (docker)");
 

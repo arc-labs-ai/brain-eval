@@ -33,47 +33,40 @@ use crate::bench::synthesize::synthesize_answer;
 use crate::bench::Judge;
 use crate::client::auth::KeyMinter;
 use crate::client::harness::BrainEvalHarness;
+use crate::client::Environment;
 
 use super::{answer_kind_name, export_graph, render_recall_trace, ProbeError};
 
 /// Number of top memories `synthesize_answer` folds into the answer.
 const EPISODIC_CAP: usize = 10;
 
-/// A staged probe judge resolved before benchmark or server work.
+/// A staged probe's judge and environment, resolved before benchmark or
+/// server work.
 pub struct PreparedStagedProbe {
     judge: Judge,
+    /// The one question whose every read stage is dumped
+    /// (`BRAIN_EVAL_FOCUS_QID`).
+    focus_qid: Option<String>,
+    /// Where the report text is written (`BRAIN_EVAL_OUTPUT_DIR`, default
+    /// `./reports`).
+    output_dir: String,
+    env: Environment,
 }
 
 impl PreparedStagedProbe {
-    /// Resolve the judge from Eval's environment and refuse invalid configuration.
-    pub fn from_env() -> Result<Self, ProbeError> {
-        let judge = Judge::from_env().map_err(ProbeError::JudgeConfiguration)?;
-        Ok(Self { judge })
+    /// Resolve the judge, the focus question and the report directory from
+    /// `env`, refusing an invalid judge configuration.
+    pub fn from_environment(env: &Environment) -> Result<Self, ProbeError> {
+        let judge = Judge::from_environment(env).map_err(ProbeError::JudgeConfiguration)?;
+        Ok(Self {
+            judge,
+            focus_qid: env.var("BRAIN_EVAL_FOCUS_QID"),
+            output_dir: env
+                .var("BRAIN_EVAL_OUTPUT_DIR")
+                .unwrap_or_else(|| "./reports".to_string()),
+            env: env.clone(),
+        })
     }
-}
-
-/// Run the staged analysis over `benchmark`, capped at `max_questions`
-/// (`None` = all). Returns `true` iff every read passed — but the value
-/// of this run is the per-stage report, not the pass/fail bit.
-pub async fn run_staged(
-    minter: &KeyMinter,
-    endpoint: std::net::SocketAddr,
-    metrics_addr: Option<std::net::SocketAddr>,
-    reuse_space: Option<[u8; 16]>,
-    benchmark: &dyn Benchmark,
-    max_questions: Option<usize>,
-) -> Result<bool, ProbeError> {
-    let prepared = PreparedStagedProbe::from_env()?;
-    run_prepared_staged(
-        prepared,
-        minter,
-        endpoint,
-        metrics_addr,
-        reuse_space,
-        benchmark,
-        max_questions,
-    )
-    .await
 }
 
 /// Run staged analysis with the judge resolved during preflight.
@@ -86,7 +79,12 @@ pub async fn run_prepared_staged(
     benchmark: &dyn Benchmark,
     max_questions: Option<usize>,
 ) -> Result<bool, ProbeError> {
-    let PreparedStagedProbe { judge } = prepared;
+    let PreparedStagedProbe {
+        judge,
+        focus_qid,
+        output_dir,
+        env,
+    } = prepared;
     println!(
         "brain-eval :: staged probe — per-stage want-vs-got over `{}`",
         benchmark.id()
@@ -104,7 +102,7 @@ pub async fn run_prepared_staged(
     // read the same corpus.
     let datasets_dir = if benchmark.requires_datasets_dir() {
         let resolved =
-            crate::engine::datasets_dir().map_err(|e| ProbeError::Load(e.to_string()))?;
+            crate::engine::datasets_dir(&env).map_err(|e| ProbeError::Load(e.to_string()))?;
         println!("  datasets : {resolved}");
         resolved.path().to_path_buf()
     } else {
@@ -123,8 +121,6 @@ pub async fn run_prepared_staged(
     let mut agg = ReadRollup::default();
     let mut total_durable = 0usize;
     let mut total_turns = 0usize;
-    // Focused single-question tracer: dump every read stage for one question.
-    let focus_qid = std::env::var("BRAIN_EVAL_FOCUS_QID").ok();
 
     for (conv, insts) in &groups {
         if max_questions.is_some_and(|m| asked >= m) {
@@ -269,7 +265,7 @@ pub async fn run_prepared_staged(
     report.push_str(&rollup);
     report.push('\n');
 
-    write_report(benchmark.id(), &report);
+    write_report(&output_dir, benchmark.id(), &report);
 
     Ok(agg.correct == agg.total && agg.total > 0)
 }
@@ -567,12 +563,10 @@ fn truncate(s: &str, n: usize) -> String {
     }
 }
 
-/// Write the report text under `BRAIN_EVAL_OUTPUT_DIR` (default `./reports`).
-/// Best-effort — a write failure is logged, not fatal, so the run's stdout
-/// still stands.
-fn write_report(bench_id: &str, body: &str) {
-    let dir = std::env::var("BRAIN_EVAL_OUTPUT_DIR").unwrap_or_else(|_| "./reports".to_string());
-    if std::fs::create_dir_all(&dir).is_err() {
+/// Write the report text under `dir`. Best-effort — a write failure is
+/// logged, not fatal, so the run's stdout still stands.
+fn write_report(dir: &str, bench_id: &str, body: &str) {
+    if std::fs::create_dir_all(dir).is_err() {
         return;
     }
     let path = format!("{dir}/{bench_id}-staged.txt");
@@ -590,47 +584,15 @@ mod tests {
     #[cfg(feature = "live-llm")]
     #[test]
     fn staged_probe_refuses_invalid_judge_configuration() {
-        use crate::bench::datasets::smoke::SmokeBenchmark;
         use crate::llm::{LlmClientConfigError, ModelPolicyError};
-        use std::process::Command;
 
-        const CASE: &str = "BRAIN_EVAL_STAGED_POLICY_TEST";
-        const TEST: &str =
-            "bench::probe::staged::tests::staged_probe_refuses_invalid_judge_configuration";
-        if std::env::var_os(CASE).is_some() {
-            let endpoint = ([127, 0, 0, 1], 0).into();
-            let minter = KeyMinter::from_external_env(endpoint);
-            let runtime = tokio::runtime::Builder::new_current_thread()
-                .enable_all()
-                .build()
-                .unwrap();
-            let result = runtime.block_on(run_staged(
-                &minter,
-                endpoint,
-                None,
-                None,
-                &SmokeBenchmark,
-                Some(1),
-            ));
-            assert!(matches!(
-                result,
-                Err(ProbeError::JudgeConfiguration(LlmClientConfigError::Model(
-                    ModelPolicyError::InvalidModel
-                )))
-            ));
-            return;
-        }
-
-        let output = Command::new(std::env::current_exe().unwrap())
-            .args(["--exact", TEST, "--nocapture"])
-            .env(CASE, "1")
-            .env("BRAIN_EVAL_JUDGE_MODEL", "gpt-4o-mini")
-            .env_remove("BRAIN__LLM__API_KEY")
-            .output()
-            .unwrap();
-        let stdout = String::from_utf8_lossy(&output.stdout);
-        assert!(output.status.success() && stdout.contains("1 passed"));
-        assert!(!stdout.contains("brain-eval :: staged probe"));
+        let env = Environment::from_pairs(&[("BRAIN_EVAL_JUDGE_MODEL", "gpt-4o-mini")]);
+        assert!(matches!(
+            PreparedStagedProbe::from_environment(&env),
+            Err(ProbeError::JudgeConfiguration(LlmClientConfigError::Model(
+                ModelPolicyError::InvalidModel
+            )))
+        ));
     }
 
     #[tokio::test]

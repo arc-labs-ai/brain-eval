@@ -88,11 +88,6 @@ fn valid_gpt6(model: &str) -> bool {
         && suffix.is_none_or(valid_suffix)
 }
 
-/// Validate the shared evaluator model selection or use the OpenAI default.
-pub fn configured_model() -> Result<ValidatedModel, ModelPolicyError> {
-    resolve_model(None, |key| std::env::var_os(key))
-}
-
 pub fn resolve_model(
     override_env: Option<&str>,
     read_env: impl Fn(&str) -> Option<OsString>,

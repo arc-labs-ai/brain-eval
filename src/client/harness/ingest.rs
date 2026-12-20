@@ -373,9 +373,7 @@ impl BrainEvalHarness {
         }
 
         let delegated = matches!(&self.identity, HarnessIdentity::Delegated(..));
-        let options = self.identity.ingest_options(|| {
-            HarnessOptions::from_legacy_environment(|name| std::env::var(name).ok())
-        });
+        let options = self.identity.ingest_options();
         let policy = options.ingest_policy.unwrap_or_default();
         let mut request = options.stage_subscription_request(&self.identity);
         let replay_capacity = observer.history_capacity();
@@ -733,7 +731,7 @@ mod observation_tests {
     use brain_db_sdk::wire::types::{EncodeTraceArtifacts, EncodeTraceDedup, SourceContext};
 
     use super::*;
-    use crate::client::harness::{ConversationIdentity, ENV_STAGE_SUBSCRIBE};
+    use crate::client::harness::ConversationIdentity;
 
     fn user_turn() -> TurnRecord {
         TurnRecord {
@@ -807,8 +805,7 @@ mod observation_tests {
                 ConversationIdentity::new("eval", "conversation".into()).unwrap(),
                 HarnessOptions::new(write_trace, stage_subscribe),
             );
-            let options =
-                identity.ingest_options(|| panic!("delegated ingest read legacy settings"));
+            let options = identity.ingest_options();
             assert_eq!(options.captured_trace(Some(&trace)).is_some(), write_trace);
             let turn = user_turn();
             let encode = encode_request(&turn, &identity, WaitMode::Ack, false);
@@ -835,33 +832,17 @@ mod observation_tests {
     }
 
     #[test]
-    fn direct_ingest_uses_legacy_defaults_and_overrides() {
+    fn direct_ingest_traces_writes_and_subscribes_to_its_space() {
         let identity = HarnessIdentity::Direct([0; 16]);
-        let defaults =
-            identity.ingest_options(|| HarnessOptions::from_legacy_environment(|_| None));
-        assert!(defaults.write_trace);
-        let request = defaults.stage_subscription_request(&identity).unwrap();
+        let options = identity.ingest_options();
+        assert!(options.write_trace);
+        let request = options.stage_subscription_request(&identity).unwrap();
         assert!(request.act_as.is_none());
         assert_eq!(request.filter.spaces, Some(vec![identity.space_id()]));
-
-        for disabled in ["0", " FALSE ", "No", "off"] {
-            for disabled_key in ["BRAIN_EVAL_WRITE_TRACE", ENV_STAGE_SUBSCRIBE] {
-                let options = identity.ingest_options(|| {
-                    HarnessOptions::from_legacy_environment(|name| {
-                        (name == disabled_key).then(|| disabled.to_owned())
-                    })
-                });
-                assert_eq!(options.write_trace, disabled_key == ENV_STAGE_SUBSCRIBE);
-                for configured in [WaitMode::Ack, WaitMode::Derived] {
-                    let encode = encode_request(&user_turn(), &identity, configured, false);
-                    assert_eq!(encode.wait, configured);
-                    assert!(encode.act_as.is_none());
-                }
-                assert_eq!(
-                    options.stage_subscription_request(&identity).is_some(),
-                    disabled_key != ENV_STAGE_SUBSCRIBE,
-                );
-            }
+        for configured in [WaitMode::Ack, WaitMode::Derived] {
+            let encode = encode_request(&user_turn(), &identity, configured, false);
+            assert_eq!(encode.wait, configured);
+            assert!(encode.act_as.is_none());
         }
     }
 }

@@ -18,7 +18,8 @@ pub use builder::{
     PROJECT_FILE,
 };
 pub use layers::{
-    current_prompts, CliLayer, Defaults, EnvLayer, Layer, Origin, ProfileLayer, Raw, TomlLayer,
+    current_prompts, process_environment, CliLayer, Defaults, EnvLayer, Layer, Origin,
+    ProfileLayer, Raw, TomlLayer,
 };
 pub use redact::{OutputEncoding, RedactedWriter, Redactor};
 pub use resolver::{Entry, Provenance, Resolved, Resolver};

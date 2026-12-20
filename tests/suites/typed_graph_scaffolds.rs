@@ -49,9 +49,10 @@ fn server_opts() -> DockerServerOpts {
 #[tokio::test]
 #[ignore = "live test with BRAIN_EVAL_ENDPOINT or Docker fallback (see module docs)"]
 async fn typed_graph_scaffolds_observe() {
-    let server = ServerHandle::from_env_or_docker(server_opts())
-        .await
-        .expect("server should be reachable (external) or boot and become healthy (docker)");
+    let server =
+        ServerHandle::from_env_or_docker(server_opts(), &brain_eval::config::process_environment())
+            .await
+            .expect("server should be reachable (external) or boot and become healthy (docker)");
 
     let outcomes = run_typed_graph_scaffolds(&server).await;
     assert!(!outcomes.is_empty(), "expected scaffolds to run");

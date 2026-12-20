@@ -40,9 +40,12 @@ fn retrieval_at_1(stats: Option<&RetrievalStats>) -> f64 {
 #[tokio::test]
 #[ignore = "requires an external brain-server or Docker fallback with the model volume and both provider keys"]
 async fn shuffled_retrieval_is_at_floor_and_below_measured() {
-    let server = ServerHandle::from_env_or_docker(server_opts("mutation", 38110, 39210, 39220))
-        .await
-        .expect("server should be reachable (external) or boot and become healthy (docker)");
+    let server = ServerHandle::from_env_or_docker(
+        server_opts("mutation", 38110, 39210, 39220),
+        &brain_eval::config::process_environment(),
+    )
+    .await
+    .expect("server should be reachable (external) or boot and become healthy (docker)");
     let binding = server
         .service_binding()
         .await
@@ -136,9 +139,12 @@ async fn memory_count(client: &brain_db_sdk::BrainClient) -> usize {
 #[tokio::test]
 #[ignore = "requires a running brain-server; set BRAIN_EVAL_ENDPOINT"]
 async fn encode_retry_storm_is_idempotent_by_idempotency_key() {
-    let server = ServerHandle::from_env_or_docker(server_opts("idempotency", 38111, 39211, 39221))
-        .await
-        .expect("server should be reachable (external) or boot and become healthy (docker)");
+    let server = ServerHandle::from_env_or_docker(
+        server_opts("idempotency", 38111, 39211, 39221),
+        &brain_eval::config::process_environment(),
+    )
+    .await
+    .expect("server should be reachable (external) or boot and become healthy (docker)");
     let space_id = *uuid::Uuid::new_v4().as_bytes();
     let harness = server
         .connect_fresh(space_id)

@@ -56,7 +56,7 @@ async fn run(
     n: usize,
     max_bytes_per_memory: Option<f64>,
 ) -> Result<ScenarioOutcome, VolumeScenarioError> {
-    let server = ServerHandle::start_docker(opts)
+    let server = ServerHandle::start_docker(opts, &crate::config::process_environment())
         .await
         .map_err(|error| VolumeScenarioError::boot("boot", error))?;
 

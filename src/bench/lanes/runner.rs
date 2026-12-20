@@ -16,6 +16,7 @@ use crate::bench::lanes::gold::{
 };
 use crate::bench::lanes::metrics::{lane_metrics, metric_spread, LaneMetrics, MetricSpread};
 use crate::client::harness::{BrainEvalHarness, HarnessError};
+use crate::client::Environment;
 
 /// Which ranked list a figure was scored over.
 ///
@@ -315,15 +316,21 @@ pub async fn memories_by_text(
 /// # Errors
 /// Returns the reason the dataset could not be read, the space held no recognisable
 /// conversation, or a RECALL failed.
+/// The admin plane and credential relay come from `env`.
 pub async fn run_lanes(
     config: &LanesConfig,
+    env: &Environment,
 ) -> Result<(LanesReport, Vec<QuestionObservation>), String> {
     let depth = usize::try_from(config.top_k)
         .map_err(|_| "top_k does not fit the scoring depth type".to_owned())?;
-    let harness =
-        BrainEvalHarness::connect_in_namespace(config.endpoint, config.space_id, &config.namespace)
-            .await
-            .map_err(|e| e.to_string())?;
+    let harness = BrainEvalHarness::connect_in_namespace(
+        config.endpoint,
+        config.space_id,
+        &config.namespace,
+        env,
+    )
+    .await
+    .map_err(|e| e.to_string())?;
     let memories = memories_by_text(&harness)
         .await
         .map_err(|e| e.to_string())?;

@@ -21,6 +21,7 @@
 pub mod admin;
 pub mod auth;
 pub mod drain;
+mod environment;
 pub mod gateway;
 pub mod harness;
 mod limits;
@@ -31,6 +32,7 @@ pub mod turn;
 
 pub use admin::{AdminClient, AdminError, AdminResponse};
 pub use auth::{KeyMinter, MintError, Secret};
+pub use environment::Environment;
 pub use harness::{BrainEvalHarness, HarnessError, IngestOutcome, RecallOutcome};
 pub use limits::{clamp_top_k, MAX_RECALL_RESULTS};
 pub use llm_credential::{

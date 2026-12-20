@@ -11,9 +11,10 @@ use brain_eval::cli::LanesArgs;
 
 /// Run the lanes measurement `args` describe.
 pub async fn lanes_cmd(args: &LanesArgs) -> ExitCode {
+    let environment = brain_eval::config::process_environment();
     let dataset = match args.dataset() {
         Some(path) => path.to_owned(),
-        None => match brain_eval::engine::datasets_dir() {
+        None => match brain_eval::engine::datasets_dir(&environment) {
             Ok(directory) => directory.path().join("locomo/locomo10.json"),
             Err(error) => return fail(&error.to_string(), 1),
         },
@@ -29,7 +30,7 @@ pub async fn lanes_cmd(args: &LanesArgs) -> ExitCode {
         max_questions: args.max_questions(),
         label: args.label().to_owned(),
     };
-    let (report, observations) = match run_lanes(&config).await {
+    let (report, observations) = match run_lanes(&config, &environment).await {
         Ok(result) => result,
         Err(error) => return fail(&error, 1),
     };

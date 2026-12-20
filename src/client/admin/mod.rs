@@ -20,6 +20,7 @@
 use std::net::SocketAddr;
 
 use crate::client::auth::{Secret, DEFAULT_ADMIN_PORT, ENV_ADMIN_PORT, ENV_ADMIN_SECRET};
+use crate::client::Environment;
 
 /// Errors from an admin-plane request.
 #[derive(Debug, thiserror::Error)]
@@ -82,18 +83,18 @@ impl AdminClient {
         }
     }
 
-    /// Build a client for an external (already-running) server from the
-    /// environment, sharing [`KeyMinter`](crate::client::auth::KeyMinter)'s
+    /// Build a client for an external (already-running) server from `env`,
+    /// sharing [`KeyMinter`](crate::client::auth::KeyMinter)'s
     /// contract: the admin base is the data-plane IP plus [`ENV_ADMIN_PORT`]
     /// (default [`DEFAULT_ADMIN_PORT`]); the secret is [`ENV_ADMIN_SECRET`].
     #[must_use]
-    pub fn from_external_env(data_plane: SocketAddr) -> Self {
-        let admin_port = std::env::var(ENV_ADMIN_PORT)
-            .ok()
+    pub fn external(data_plane: SocketAddr, env: &Environment) -> Self {
+        let admin_port = env
+            .var(ENV_ADMIN_PORT)
             .and_then(|p| p.parse::<u16>().ok())
             .unwrap_or(DEFAULT_ADMIN_PORT);
         let base = format!("http://{}:{admin_port}", data_plane.ip());
-        let secret = std::env::var(ENV_ADMIN_SECRET).unwrap_or_default();
+        let secret = env.var(ENV_ADMIN_SECRET).unwrap_or_default();
         Self::new(base, secret)
     }
 
@@ -195,9 +196,9 @@ mod tests {
     use super::*;
 
     #[test]
-    fn from_external_env_uses_endpoint_ip() {
+    fn an_external_client_uses_the_endpoint_ip() {
         // No env set: defaults apply, secret empty ⇒ requests would NoSecret.
-        let c = AdminClient::from_external_env("10.0.0.7:8080".parse().unwrap());
+        let c = AdminClient::external("10.0.0.7:8080".parse().unwrap(), &Environment::empty());
         assert_eq!(c.base, format!("http://10.0.0.7:{DEFAULT_ADMIN_PORT}"));
         assert!(!c.has_secret());
     }

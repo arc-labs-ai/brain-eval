@@ -15,9 +15,9 @@ mod usage;
 #[cfg(test)]
 mod proxy_tests;
 
-pub use provider::{configured_model, ModelPolicyError, ValidatedModel, DEFAULT_OPENAI_MODEL};
+pub use provider::{ModelPolicyError, ValidatedModel, DEFAULT_OPENAI_MODEL};
 
-use crate::client::ProviderDialect;
+use crate::client::{Environment, ProviderDialect};
 use crate::run::{Event, Journal};
 pub use usage::{TokenUsage, UsageTally};
 
@@ -31,10 +31,14 @@ const REQUEST_TIMEOUT: Duration = Duration::from_secs(60);
 const STREAM_ATTEMPT_DEADLINE: Duration = Duration::from_secs(15 * 60);
 const MAX_JSON_RESPONSE_BYTES: usize = 16 * 1024 * 1024;
 
-/// Validate an Eval model slot using its override, then `BRAIN__LLM__MODEL`,
-/// then the OpenAI default. A present blank or non-Unicode value is rejected.
-pub fn model_from_env(model_override_env: &str) -> Result<ValidatedModel, ModelPolicyError> {
-    provider::resolve_model(Some(model_override_env), |key| std::env::var_os(key))
+/// Validate an Eval model slot using its override in `env`, then
+/// `BRAIN__LLM__MODEL`, then the OpenAI default. A present blank or
+/// non-Unicode value is rejected.
+pub fn model_from_environment(
+    model_override_env: &str,
+    env: &Environment,
+) -> Result<ValidatedModel, ModelPolicyError> {
+    provider::resolve_model(Some(model_override_env), |key| env.var_os(key))
 }
 
 /// A completion: the model's reply plus what producing it cost.
@@ -216,9 +220,12 @@ pub enum LlmClientConfigError {
 
 impl LlmClient {
     /// Validate the model override or shared selection before reading the key.
-    /// A valid selection with no `BRAIN__LLM__API_KEY` returns `Ok(None)`.
-    pub fn from_env(model_override_env: &str) -> Result<Option<Self>, LlmClientConfigError> {
-        Self::from_env_with(model_override_env, |key| std::env::var_os(key))
+    /// A valid selection with no `BRAIN__LLM__API_KEY` in `env` returns `Ok(None)`.
+    pub fn from_environment(
+        model_override_env: &str,
+        env: &Environment,
+    ) -> Result<Option<Self>, LlmClientConfigError> {
+        Self::from_env_with(model_override_env, |key| env.var_os(key))
     }
 
     fn from_env_with(

@@ -37,7 +37,7 @@ async fn start_docker_boots_a_usable_server() {
         ..DockerServerOpts::default()
     };
 
-    let server = ServerHandle::start_docker(opts)
+    let server = ServerHandle::start_docker(opts, &brain_eval::config::process_environment())
         .await
         .expect("server should boot and become healthy");
     let relay_endpoint = server

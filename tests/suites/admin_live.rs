@@ -41,9 +41,10 @@ fn server_opts() -> DockerServerOpts {
 #[tokio::test]
 #[ignore = "external mode requires BRAIN_EVAL_ENDPOINT and reachable admin and metrics planes; Docker mode requires brain:latest, brain-models, and both provider keys"]
 async fn admin_scenarios_against_external_server() {
-    let server = ServerHandle::from_env_or_docker(server_opts())
-        .await
-        .expect("server should be reachable (external) or boot and become healthy (docker)");
+    let server =
+        ServerHandle::from_env_or_docker(server_opts(), &brain_eval::config::process_environment())
+            .await
+            .expect("server should be reachable (external) or boot and become healthy (docker)");
 
     let outcomes = run_admin_scenarios(&server).await;
 

@@ -48,8 +48,8 @@ different synthesized answer, 17 verdicts flipped, and only 1 of those 17 had
 identical retrieval. So roughly four of every fifty retrieved memories churn
 between runs, and that is enough to move the headline by points: **a 1–2 point
 difference between two runs is inside the noise** and cannot be attributed to a
-code change without repetitions (`BRAIN_EVAL_REPETITIONS` /
-`BRAIN_EVAL_REPEAT_SCOPE`, and `BRAIN_EVAL_STABILITY_TOLERANCE` to fail the run
+code change without repetitions (`--repetitions` / `--repeat-scope`, and
+`--tolerance` to fail the run
 rather than publish a figure that moved). The variance is in retrieval, not in
 the judge. [`reports/README.md`](reports/README.md) carries the full diff.
 
@@ -125,12 +125,12 @@ prerequisite. If Brain refuses ENCODE with its typed missing-credential error,
 Eval stops and directs you to the operator. The no-write preflight cannot
 establish provider credential presence.
 [Schema check](src/client/harness/connect.rs#L89),
-[credential refusal](src/bench/runner/provision.rs#L188).
+[credential refusal](src/engine/provision.rs).
 
 The benchmark uses the SDK data plane for benchmark operations and writes
 report artifacts locally. Admin key minting (`BRAIN_EVAL_ADMIN_SECRET`,
 `BRAIN_EVAL_ADMIN_PORT`), image tags, model volumes, and container lifecycle
-settings belong to the direct-auth diagnostics and live test harnesses.
+settings belong to the diagnostic verbs and live test harnesses (see [Environment variables](#environment-variables)).
 [Direct connection](src/client/harness/connect.rs#L171).
 
 ## Judges
@@ -954,47 +954,45 @@ before. So a module path quoted anywhere in this file — `bench::synthesize`,
 `bench::score::meta_judge`, `crate::bench::score::metrics::SignalMetric` — is
 still correct even where it no longer names a file.
 
-## Environment variables for direct-auth commands and tests
+## Environment variables
 
-For the `run` resolver and its defaults, see [Quick start](#quick-start) and
-`brain-eval run --help`. The table below describes the library entry points
-the live test suites drive; the diagnostic and qualification verbs take flags
-(`brain-eval diag probe --help`, `brain-eval system --help`).
+**Run settings.** `run`, `plan run` and the inspections take every setting from
+the [settings table](src/config/settings.rs): a flag, the variable
+`BRAIN_EVAL_<KEY>` (the key in upper case, dots as underscores — `read.top_k` is
+`BRAIN_EVAL_READ_TOP_K`), a TOML key, a profile or the default, in that order.
+`brain-eval run --help` lists each flag with its variable and default, and
+`brain-eval plan run` prints every resolved value with its source. Secrets are
+bound by variable **name** (`brain.data_token_env`, `providers.openai.key_env`, …) and read
+only when the run needs them.
 
-| Variable | Default | Purpose |
-|---|---|---|
-| `BRAIN_EVAL_ENDPOINT` | `127.0.0.1:9090` | Brain-server endpoint. |
-| `BRAIN_EVAL_DATASETS_DIR` | `$HOME/brain-eval-datasets` | Root containing `dmr/dmr.jsonl`, etc. One resolution for every entry point, each of which prints the directory it used — see [Dataset layout](#dataset-layout). An empty value reads as unset. |
-| `BRAIN_EVAL_MAX_QUESTIONS` | _(unset = all)_ | Smoke-mode cap. |
-| `BRAIN_EVAL_TOP_K` | `100` | `top_k` (max_results) passed to RECALL. Formal leaderboard runs use `100`. Clamped to the server's ceiling of `1000`; a larger value logs a warning and runs at `1000`. The server clamps an over-cap value silently rather than refusing it, so an unclamped request would label `recall@k` / `nDCG@k` with a cut-off that was never applied. `0` means "use the server default". |
-| `BRAIN_EVAL_RETRIEVAL_ONLY` | _(unset = off)_ | Truthy (`1`/`true`) skips answer synthesis and both judges — zero LLM calls per question. Verdicts come back `NotJudged`, accuracy is scored over graded questions only, and the retrieval metrics (recall@k, nDCG@k, MRR) carry the signal. See [Retrieval-only runs](#retrieval-only-runs). |
-| `BRAIN_EVAL_ARMS` | `measured` | Comma-separated retrieval arms: `none` (floor), `oracle` (ceiling), and `shuffled` (wrong-memory mutation), alongside the always-present measured arm. |
-| `BRAIN_EVAL_OUTPUT_DIR` | `target/eval-reports` | Where reports land. |
-| `BRAIN_EVAL_FORMATS` | `json,text,html` | Comma list of `json` / `text` (or `txt`) / `html`. Unrecognised names are dropped, and a list that names nothing recognised falls back to all three rather than writing no report. HTML is the self-contained shareable report with detailed run evidence; `*.run.json` remains the exhaustive machine-readable sidecar and is written regardless of this setting. |
-| `BRAIN_EVAL_QUESTION_TYPES` | _(unset = all)_ | Comma list restricting the run to specific question-type tags (e.g. `single_hop`). |
-| `BRAIN_EVAL_PERSIST_SPACES` | _(unset)_ | Write the per-conversation `space_id` manifest here during an ingesting run. The manifest carries a corpus fingerprint (benchmark, namespace, dataset-file hash, instance selector, instance count, ingest repetitions), and the write is refused without one — as is overwriting a path that already holds a manifest for a different corpus, so give each corpus its own path. Publication runs off the async worker. Success confirms the complete snapshot was synced; an error can occur after rename, so a new snapshot may already be visible without confirmed durability. Reserved `.brn0-pub-` artifact names in the destination directory are not valid manifest destinations. |
-| `BRAIN_EVAL_READ_ONLY_SPACES` | _(unset)_ | Skip ingest; reconnect to the spaces in this manifest and only retrieve/judge. **The manifest's corpus fingerprint is checked against this run's inputs first, and the run is refused if it does not match**; missing or null fingerprints are refused while loading the manifest. A *changed* fingerprint is refused outright, with the differing field and both values named; re-ingest the corpus under a new `BRAIN_EVAL_PERSIST_SPACES` path rather than deleting the old manifest, which is the only record of what its spaces hold. |
-| `BRAIN_EVAL_REPETITIONS` | `3` | Number of stability repetitions. With `BRAIN_EVAL_REPEAT_SCOPE=read`, ingest runs once and later repetitions reuse the same spaces. Set to `1` for the historical single-run behaviour. |
-| `BRAIN_EVAL_REPEAT_SCOPE` | `read` | Stability scope: `read` is the fast inner loop over one ingest and does **not** cover ingest-induced variance; `full` repeats ingest and read, so it includes that variance and is the scope required for a quotable figure. `full` writes a fresh corpus for each repetition. |
-| `BRAIN_EVAL_STABILITY_TOLERANCE` | `0` | Maximum allowed spread (max − min) for each headline and per-capability figure. A larger spread labels the figure **UNSTABLE**, refuses to publish it as a result, and exits non-zero. |
-| `BRAIN_EVAL_ADMIN_SECRET` | _(unset)_ | Admin bearer secret — **required** to mint data-plane keys against an **external** server; must equal the server's own `BRAIN__ADMIN__TOKEN` (the docker-boot harness sets this itself). See [Authentication](#authentication-mandatory). |
-| `BRAIN_EVAL_ADMIN_PORT` | `9092` | Admin listener port on the endpoint host. |
-| `BRAIN_EVAL_NAMESPACE` | `eval` | Tenant namespace minted keys bind to. |
-| `BRAIN_EVAL_DRAIN_ADMIN_PORT` | `9091` | Brain metrics listener port used by direct-auth drain diagnostics. |
-| `BRAIN_EVAL_INGEST_WAIT` | `ack` | Wait setting for direct diagnostic entry points. The delegated `run` command always uses durable ACK. |
-| `BRAIN_EVAL_FULL_TRACE` | _(unset = off)_ | A truthy value records the structured measured RECALL trace and a paginated GRAPH_FETCH export for each conversation in `*.run.json`. |
-| `BRAIN_EVAL_WRITE_TRACE` | _(unset = on)_ | Default ON. Retains each encode's client issue/return timestamps, text hash, server trace timeline, and total latency in `*.run.json`; stage distributions include median, p95, failures, and timeouts. Set falsey to avoid this trace payload. |
-| `BRAIN_EVAL_STAGE_SUBSCRIBE` | _(unset = on)_ | Opens an exact-space SUBSCRIBE stream during ingest. The report records lifecycle transitions by ENCODE LSN and checks terminal outcomes against SPACE_STATUS. Lagged streams resume from the journal cursor. |
-| `BRAIN_EVAL_JUDGE_MODEL` | _(unset)_ | Judge model override. Live calls accept GPT-6 IDs for OpenAI and Claude IDs for Anthropic. Falls back to `BRAIN__LLM__MODEL`, then `gpt-6.2-sol`. See [Judges](#judges). |
-| `BRAIN_EVAL_SYNTH_MODEL` | _(unset)_ | Answer synthesizer model override. Uses the same GPT-6 and Claude policy and fallback order as the judge. |
-| `BRAIN__LLM__API_KEY` | _(unset)_ | Required for Docker namespace credential registration before writes, independently of `live-llm`. The harness registers it through a loopback relay. The optional judge and synthesizer also read it and fall back to heuristics without it. External servers require a registered credential for each namespace. |
-| `BRAIN__LLM__MODEL` | `gpt-6.2-sol` (Eval judge and synthesis) | Shared fallback when an Eval model override is unset. Requires a GPT-6 or Claude ID for Eval. Legacy Docker namespace credential registration reads the same variable and independently defaults to `gpt-4o-mini`. See [namespace credential binding](src/client/llm_credential.rs#L151). |
-| `BRAIN_EVAL_CONCURRENCY` | `8` | How many conversations the runner drives at once. One cap on connections, in-flight server requests and concurrent judge calls, so it is also the LLM rate-limit control. `1` is strictly sequential; `0` or an unparseable value reads as unset. |
-| `BRAIN_EVAL_ONLY_CONVERSATION` | _(unset = all)_ | Restrict the run to one `conversation_id`, applied before grouping so only that conversation's haystack is ingested. |
-| `BRAIN_EVAL_VERIFY_MEMORY_LIST` | _(unset = off)_ | Truthy enables a list-only diagnostic. After ingestion, `MEMORY_LIST` enumerates each conversation's stored memories, prints their count, and checks that the count is above zero. This mode skips per-question retrieval and grading. |
-| `BRAIN_EVAL_METRICS_PORT` | `9091` | `/metrics` port used when resolving an external server's metrics address (the same listener `BRAIN_EVAL_DRAIN_ADMIN_PORT` names for the drain check). The `system reclaim-latency` flag `--metrics-endpoint` overrides the address. |
-| `BRAIN_EVAL_IMAGE_TAG` | `latest` | Which `brain:<tag>` image the container-booting suites under `tests/suites/` start. Read only by those suites, not by a benchmark run. |
-| `RUST_LOG` | `info` | Tracing verbosity (installed by the binary at startup). |
+**Client variables.** The diagnostic and qualification verbs (`datasets`,
+`diag probe`, `diag lanes`, `diag judge`, `system …`) and the live suites under
+`tests/suites/` connect through the client layer, which reads these variables
+through one [`Environment`](src/client/environment.rs) value handed to each
+constructor:
+
+| Variable | Default | Read by | Purpose |
+|---|---|---|---|
+| `BRAIN_EVAL_ENDPOINT` | _(unset = boot Docker)_ | live suites | Attach to this already-running server instead of booting `brain:<tag>`. |
+| `BRAIN_EVAL_ADMIN_SECRET` | _(unset)_ | external servers | Admin bearer secret for minting keys; must equal the server's `BRAIN__ADMIN__TOKEN`. See [Authentication](#authentication-mandatory). |
+| `BRAIN_EVAL_ADMIN_PORT` | `9092` | external servers | Admin listener port on the endpoint host. |
+| `BRAIN_EVAL_NAMESPACE` | `eval` | external servers | Namespace minted keys bind to. |
+| `BRAIN_EVAL_METRICS_PORT` | `9091` | external servers | `/metrics` port on the endpoint host. `system reclaim-latency --metrics-endpoint` overrides the address. |
+| `BRAIN_EVAL_CREDENTIAL_PORT` | _(unset)_ | external servers | Published port of a credential relay; when set, a namespace minter registers `BRAIN__LLM__API_KEY` through it. |
+| `BRAIN_EVAL_DATASETS_DIR` | `$HOME/brain-eval-datasets` | `datasets`, `diag probe`, `diag lanes` | Dataset root when no `--datasets-dir` is given. An empty value reads as unset. `run` takes `data.dir` instead. |
+| `BRAIN_EVAL_JUDGE_MODEL` | `BRAIN__LLM__MODEL`, then `gpt-6.2-sol` | `diag probe`, `diag judge` | Judge model. See [Judges](#judges). |
+| `BRAIN_EVAL_FOCUS_QID` | _(unset)_ | `diag probe <bench>` | Dump every read stage for this one question. |
+| `BRAIN_EVAL_OUTPUT_DIR` | `./reports` | `diag probe <bench>` | Where the staged probe writes its report text. |
+| `BRAIN__LLM__API_KEY` | _(unset)_ | Docker boot, judges | Registered as the namespace credential through the loopback relay before any write; the probe's LLM judge also reads it and falls back to the heuristic without it. |
+| `BRAIN__LLM__MODEL` | `gpt-4o-mini` (credential) | Docker boot, judges | Model registered with the namespace credential, passed into the container, and the judge's fallback model. |
+| `BRAIN_EMBED_OPENAI_KEY` | _(unset)_ | Docker boot | Embedding provider key, written to the container's secret env-file. |
+| `BRAIN_LOG` | _(unset)_ | Docker boot | Passed into the container. |
+| `BRAIN_EVAL_IMAGE_TAG` | `latest` | live suites | Which `brain:<tag>` image the container-booting suites start. |
+| `RUST_LOG` | `info` | the binary | Tracing verbosity. |
+
+A direct (admin-minted) connection always records the write trace and
+subscribes to stage events; a `run` chooses both through `trace`
+(`write`, `stages`).
 
 ## Dataset layout
 

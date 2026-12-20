@@ -28,10 +28,10 @@
 //! # async fn run() -> Result<(), Box<dyn std::error::Error>> {
 //! use brain_eval::bench::datasets::smoke::SmokeBenchmark;
 //! use brain_eval::client::ServerHandle;
-//! use brain_eval::config::RunConfig;
+//! use brain_eval::config::{process_environment, RunConfig};
 //! use brain_eval::engine::{checked_service, EvalRunner, RunInputs};
 //!
-//! let server = ServerHandle::external("127.0.0.1:9090".parse()?);
+//! let server = ServerHandle::external("127.0.0.1:9090".parse()?, &process_environment());
 //! let config = RunConfig::for_server(&server.service_binding().await?)
 //!     .set("select.limit", "all")
 //!     .build()?;
