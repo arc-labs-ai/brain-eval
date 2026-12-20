@@ -35,24 +35,29 @@
 //!   hard) needs the admin restore op, which is not on the SDK surface; the
 //!   observable FORGET visibility + retention is asserted instead.
 //!
-//! Kept as one file rather than split per scenario (as [`super::typed_graph`]
-//! is): the three scenarios below share real code — the request builders and
-//! the `poll_recall_present`/`recall_contains` helpers at the bottom — so a
-//! per-scenario split would need its own shared submodule anyway, without
-//! shrinking any single scenario's logic.
+//! Split per scenario (as [`super::typed_graph`] is); the request builders and
+//! the `poll_recall_present`/`recall_contains` helpers the three scenarios
+//! share live in this module.
 
 use std::time::{Duration, Instant};
 
 use brain_db_sdk::wire::types::{
-    EdgeKindWire, EncodeRequest, ErrorCategoryWire, ForgetMode, ForgetRequest, LinkRequest,
+    EdgeKindWire, EncodeRequest, ForgetMode, ForgetRequest, LinkRequest,
 };
-use brain_db_sdk::BrainError;
-use brain_db_sdk::CallOptions;
 
 use super::ScenarioOutcome;
-use crate::blackbox::marker::short_hex;
 use crate::client::harness::{BrainEvalHarness, HarnessError};
 use crate::client::server::ServerHandle;
+
+mod idempotency;
+mod slot_version;
+#[cfg(test)]
+mod tests;
+mod tombstone;
+
+use idempotency::idempotency_by_key;
+use slot_version::slot_version_stale_id;
+use tombstone::tombstone_visibility;
 
 /// The slot-version field occupies bits 32..64 of the 16-byte `MemoryId`
 /// (big-endian: `shard(16) | slot(48) | version(32) | reserved(32)`), so
@@ -70,307 +75,6 @@ pub async fn run_invariant_scenarios(server: &ServerHandle) -> Vec<ScenarioOutco
         tombstone_visibility(server).await,
         slot_version_stale_id(server).await,
     ]
-}
-
-// ===========================================================================
-// #5 — idempotency by key.
-// ===========================================================================
-
-const IDEMPOTENCY: &str = "inv_idempotency_by_key";
-
-async fn idempotency_by_key(server: &ServerHandle) -> ScenarioOutcome {
-    match run_idempotency(server).await {
-        Ok(o) => o,
-        Err(e) => ScenarioOutcome::fail(IDEMPOTENCY, format!("sdk error: {e}")),
-    }
-}
-
-async fn run_idempotency(server: &ServerHandle) -> Result<ScenarioOutcome, HarnessError> {
-    let h = server.connect().await?;
-    let suffix = short_hex(h.space_id());
-    let options = CallOptions::for_retry();
-    let text = format!("Idempotent memory {suffix} alpha");
-
-    // Disable content deduplication so only the idempotency key can replay a write.
-    let request = EncodeRequest {
-        allow_duplicates: true,
-        ..encode_req(&text)
-    };
-    let m1 = h.client().encode(&request, &options).await?.value.memory_id;
-    let m2 = h.client().encode(&request, &options).await?.value.memory_id;
-    if m1 != m2 {
-        h.close().await?;
-        return Ok(ScenarioOutcome::fail(
-            IDEMPOTENCY,
-            format!("replay of idempotency_key returned a different MemoryId ({m1:#x} vs {m2:#x})"),
-        ));
-    }
-
-    // Same idempotency_key + different params → Conflict.
-    let other = format!("Idempotent memory {suffix} BETA-different-params");
-    let changed = EncodeRequest {
-        text: other,
-        ..request
-    };
-    let conflict = h.client().encode(&changed, &options).await;
-    h.close().await?;
-
-    match conflict {
-        Err(BrainError::Server {
-            category: ErrorCategoryWire::Conflict,
-            ..
-        }) => Ok(ScenarioOutcome::pass(
-            IDEMPOTENCY,
-            format!(
-                "invariant #5: same idempotency_key + same params replayed MemoryId {m1:#x}; \
-                 same idempotency_key + different params rejected Conflict"
-            ),
-        )),
-        Err(BrainError::Server { category, .. }) => Ok(ScenarioOutcome::fail(
-            IDEMPOTENCY,
-            format!(
-                "idempotency_key reuse with different params returned {category:?}, expected Conflict"
-            ),
-        )),
-        Err(e) => Ok(ScenarioOutcome::fail(
-            IDEMPOTENCY,
-            format!("idempotency_key reuse with different params errored (not a Conflict): {e}"),
-        )),
-        Ok(resp) => Ok(ScenarioOutcome::fail(
-            IDEMPOTENCY,
-            format!(
-                "idempotency_key reuse with different params was ACCEPTED (MemoryId {:#x}); \
-                 expected Conflict",
-                resp.value.memory_id
-            ),
-        )),
-    }
-}
-
-// ===========================================================================
-// #6 — tombstone before reclamation.
-// ===========================================================================
-
-const TOMBSTONE: &str = "inv_tombstone_visibility";
-
-async fn tombstone_visibility(server: &ServerHandle) -> ScenarioOutcome {
-    match run_tombstone(server).await {
-        Ok(o) => o,
-        Err(e) => ScenarioOutcome::fail(TOMBSTONE, format!("sdk error: {e}")),
-    }
-}
-
-async fn run_tombstone(server: &ServerHandle) -> Result<ScenarioOutcome, HarnessError> {
-    let h = server.connect().await?;
-    let suffix = short_hex(h.space_id());
-
-    // --- soft FORGET --------------------------------------------------
-    let soft_token = format!("Zoltraxian{suffix}");
-    let soft_text = format!("The {soft_token} ledger records tide-gate maintenance windows.");
-    let soft_id = h
-        .client()
-        .encode(&encode_req(&soft_text), &CallOptions::default())
-        .await?
-        .value
-        .memory_id;
-
-    if !poll_recall_present(&h, &soft_token, soft_id).await? {
-        h.close().await?;
-        return Ok(ScenarioOutcome::fail(
-            TOMBSTONE,
-            "soft-case memory never surfaced in RECALL (baseline) — cannot test exclusion",
-        ));
-    }
-
-    let f1 = h
-        .client()
-        .forget(
-            &forget_req(soft_id, ForgetMode::Soft),
-            &CallOptions::default(),
-        )
-        .await?
-        .value;
-    if f1.was_already_forgotten {
-        h.close().await?;
-        return Ok(ScenarioOutcome::fail(
-            TOMBSTONE,
-            "first soft FORGET reported was_already_forgotten=true",
-        ));
-    }
-
-    if recall_contains(&h, &soft_token, soft_id).await? {
-        h.close().await?;
-        return Ok(ScenarioOutcome::fail(
-            TOMBSTONE,
-            "soft-forgotten memory still surfaced in RECALL",
-        ));
-    }
-
-    // The record is retained during the grace window: a re-FORGET still
-    // resolves it and reports it as already forgotten (not NotFound, not
-    // reclaimed).
-    let f2 = h
-        .client()
-        .forget(
-            &forget_req(soft_id, ForgetMode::Soft),
-            &CallOptions::default(),
-        )
-        .await?
-        .value;
-    if !f2.was_already_forgotten {
-        h.close().await?;
-        return Ok(ScenarioOutcome::fail(
-            TOMBSTONE,
-            "re-FORGET of a soft-tombstoned memory did not report was_already_forgotten \
-             (record not retained during grace)",
-        ));
-    }
-
-    // --- hard FORGET --------------------------------------------------
-    let hard_token = format!("Brontaxis{suffix}");
-    let hard_text = format!("The {hard_token} manifest lists deep-vault rotation keys.");
-    let hard_id = h
-        .client()
-        .encode(&encode_req(&hard_text), &CallOptions::default())
-        .await?
-        .value
-        .memory_id;
-
-    if !poll_recall_present(&h, &hard_token, hard_id).await? {
-        h.close().await?;
-        return Ok(ScenarioOutcome::fail(
-            TOMBSTONE,
-            "hard-case memory never surfaced in RECALL (baseline) — cannot test exclusion",
-        ));
-    }
-
-    h.client()
-        .forget(
-            &forget_req(hard_id, ForgetMode::Hard),
-            &CallOptions::default(),
-        )
-        .await?;
-
-    if recall_contains(&h, &hard_token, hard_id).await? {
-        h.close().await?;
-        return Ok(ScenarioOutcome::fail(
-            TOMBSTONE,
-            "hard-forgotten memory still surfaced in RECALL",
-        ));
-    }
-
-    h.close().await?;
-    Ok(ScenarioOutcome::pass(
-        TOMBSTONE,
-        "invariant #6: soft FORGET tombstones + excludes from RECALL with the record retained \
-         during grace (re-FORGET → was_already_forgotten); hard FORGET excludes from RECALL",
-    ))
-}
-
-// ===========================================================================
-// #4 — slot version on MemoryId.
-// ===========================================================================
-
-const SLOT_VERSION: &str = "inv_slot_version_stale_id";
-
-async fn slot_version_stale_id(server: &ServerHandle) -> ScenarioOutcome {
-    match run_slot_version(server).await {
-        Ok(o) => o,
-        Err(e) => ScenarioOutcome::fail(SLOT_VERSION, format!("sdk error: {e}")),
-    }
-}
-
-async fn run_slot_version(server: &ServerHandle) -> Result<ScenarioOutcome, HarnessError> {
-    let h = server.connect().await?;
-    let suffix = short_hex(h.space_id());
-
-    // A real source and a real target; LINK resolves both by full MemoryId
-    // key. The metadata table is keyed by the whole 16-byte id (version
-    // included), so a version-bumped target is simply an absent key.
-    let source = h
-        .client()
-        .encode(
-            &encode_req(&format!("Slot version source {suffix}")),
-            &CallOptions::default(),
-        )
-        .await?
-        .value
-        .memory_id;
-    let target = h
-        .client()
-        .encode(
-            &encode_req(&format!("Slot version target {suffix}")),
-            &CallOptions::default(),
-        )
-        .await?
-        .value
-        .memory_id;
-
-    // Same shard + slot as `target`, version bumped by one → a reference no
-    // slot ever served. The lookup must reject it (NotFound), not resolve to
-    // the live row at that slot.
-    let stale = target.wrapping_add(VERSION_UNIT);
-    if stale == target {
-        h.close().await?;
-        return Ok(ScenarioOutcome::fail(
-            SLOT_VERSION,
-            "version bump did not change the MemoryId",
-        ));
-    }
-
-    // Probe via LINK, whose target resolution errors NotFound on an absent
-    // id. (FORGET is the wrong probe: a missing target is a deliberate
-    // wire-level no-op there — `was_already_forgotten=true`, not NotFound.)
-    let stale_res = h
-        .client()
-        .link(&link_req(source, stale), &CallOptions::default())
-        .await;
-    // Sanity: the real target id links fine — proves `source` is valid and
-    // only the bumped version is what made `stale` resolve to nothing.
-    let real_res = h
-        .client()
-        .link(&link_req(source, target), &CallOptions::default())
-        .await;
-    h.close().await?;
-
-    match stale_res {
-        Err(BrainError::Server {
-            category: ErrorCategoryWire::NotFound,
-            ..
-        }) => {}
-        Ok(_) => {
-            return Ok(ScenarioOutcome::fail(
-                SLOT_VERSION,
-                format!("stale-version target {stale:#x} was ACCEPTED — no slot-version check"),
-            ));
-        }
-        Err(BrainError::Server { category, .. }) => {
-            return Ok(ScenarioOutcome::fail(
-                SLOT_VERSION,
-                format!("stale-version target returned {category:?}, expected NotFound"),
-            ));
-        }
-        Err(e) => {
-            return Ok(ScenarioOutcome::fail(
-                SLOT_VERSION,
-                format!("stale-version target errored (not NotFound): {e}"),
-            ));
-        }
-    }
-
-    match real_res {
-        Ok(_) => Ok(ScenarioOutcome::pass(
-            SLOT_VERSION,
-            format!(
-                "invariant #4: LINK to stale-version target {stale:#x} → NotFound while the \
-                 base id {target:#x} links — the slot version discriminates"
-            ),
-        )),
-        Err(e) => Ok(ScenarioOutcome::fail(
-            SLOT_VERSION,
-            format!("base target MemoryId {target:#x} unexpectedly failed LINK: {e}"),
-        )),
-    }
 }
 
 // ===========================================================================
@@ -438,34 +142,4 @@ async fn recall_contains(
 ) -> Result<bool, HarnessError> {
     let out = h.recall(cue, 20).await?;
     Ok(out.memories.iter().any(|m| m.memory_id == target))
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn version_bump_changes_only_the_version_field() {
-        // Base id with shard/slot set, version 0, reserved 0.
-        let shard: u128 = 0x0007 << 112;
-        let slot: u128 = 0x0000_0000_002A << 64;
-        let base = shard | slot;
-        let bumped = base.wrapping_add(VERSION_UNIT);
-        // Version field (bits 32..64) went 0 → 1.
-        assert_eq!((bumped >> 32) & 0xFFFF_FFFF, 1);
-        // Shard, slot, and reserved are untouched.
-        assert_eq!(bumped >> 112, 0x0007);
-        assert_eq!((bumped >> 64) & 0xFFFF_FFFF_FFFF, 0x2A);
-        assert_eq!(bumped & 0xFFFF_FFFF, 0);
-        assert_ne!(base, bumped);
-    }
-
-    #[test]
-    fn scenario_names_are_distinct() {
-        let names = [IDEMPOTENCY, TOMBSTONE, SLOT_VERSION];
-        let mut sorted: Vec<&str> = names.to_vec();
-        sorted.sort_unstable();
-        sorted.dedup();
-        assert_eq!(sorted.len(), names.len());
-    }
 }
