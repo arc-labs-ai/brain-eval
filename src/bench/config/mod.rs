@@ -350,6 +350,15 @@ impl DelegatedRunConfig {
         Ok(Self(self.0.with_full_trace(full_trace)))
     }
 
+    /// Write these report formats and run these retrieval arms, the
+    /// measured arm first.
+    #[must_use]
+    pub fn with_outputs(mut self, reporters: Vec<ReporterKind>, arms: Vec<EvalArm>) -> Self {
+        self.0.reporters = reporters;
+        self.0.arms = arms;
+        self
+    }
+
     /// Switch to memory-list verification without grading questions.
     #[must_use]
     pub fn with_memory_list_verification(mut self, enabled: bool) -> Self {

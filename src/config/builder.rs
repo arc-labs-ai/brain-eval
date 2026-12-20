@@ -4,6 +4,7 @@
 //! A [`RunConfig`] is built only here, so its values were validated together.
 
 mod access;
+mod outputs;
 mod steps;
 
 use std::fmt::Display;
@@ -14,7 +15,6 @@ use std::str::FromStr;
 use std::sync::Arc;
 
 use ::toml::Value;
-use reqwest::Url;
 use uuid::Uuid;
 
 use super::layers::{current_prompts, CliLayer, EnvLayer, Origin, ProfileLayer, Raw, TomlLayer};
@@ -22,13 +22,14 @@ use super::resolver::{Provenance, Resolved, Resolver};
 use super::secrets::{SecretBinder, Secrets};
 use super::settings::{find, ConfigError};
 use super::{resolve_benchmark, Redactor};
+use crate::bench::config::{EvalArm, ReporterKind};
 use crate::bench::core::benchmark::Benchmark;
 use crate::bench::report::CompetitorBaselines;
 use crate::bench::runner::PoolConfig;
 use crate::domain::{
-    KeyEnv, Methodology, Namespace, Provider, ProviderSet, Provisioning, RepeatScope, Repetition,
-    RepetitionError, RunTarget, ScoringError, ScoringMode, Selection, SelectionError, TargetError,
-    Tolerance, Trace, TraceError, TraceSet,
+    HttpUrl, KeyEnv, Methodology, Namespace, Provider, ProviderSet, Provisioning, RepeatScope,
+    Repetition, RepetitionError, RunTarget, ScoringError, ScoringMode, Selection, SelectionError,
+    TargetError, Tolerance, Trace, TraceError, TraceSet,
 };
 
 /// The settings file read when no `config` setting names one.
@@ -59,8 +60,8 @@ pub struct Connection {
     namespace: Namespace,
     service_space: Uuid,
     data_token_env: KeyEnv,
-    gateway_url: Url,
-    metrics_url: Option<Url>,
+    gateway_url: HttpUrl,
+    metrics_url: Option<HttpUrl>,
     require_schema: bool,
 }
 
@@ -70,6 +71,7 @@ pub struct Files {
     datasets_dir: Option<PathBuf>,
     output_dir: PathBuf,
     runs_dir: PathBuf,
+    formats: Vec<ReporterKind>,
 }
 
 /// How writes are admitted and awaited.
@@ -77,15 +79,16 @@ pub struct Files {
 pub struct IngestTuning {
     window: Option<NonZeroUsize>,
     terminal_timeout_secs: NonZeroU32,
-    bounds_url: Option<Url>,
+    bounds_url: Option<HttpUrl>,
     bounds_token_env: Option<KeyEnv>,
 }
 
-/// How much work runs at once.
-#[derive(Clone, Copy)]
+/// How much work runs at once, and which retrieval arms run.
+#[derive(Clone)]
 pub struct Execution {
     pools: PoolConfig,
     fallback: NonZeroUsize,
+    arms: Vec<EvalArm>,
     question_error_limit: Option<NonZeroUsize>,
 }
 
@@ -124,27 +127,80 @@ pub fn resolve_run(
     env: &EnvLayer,
     project: Option<&Path>,
 ) -> Result<RunConfig, ConfigError> {
-    let boot = Resolver::new(cli, env, None, None).lookup("config")?;
-    let file = match &boot {
-        Some(path) => Some(PathBuf::from(single(path, "config")?)),
-        None => match project {
-            Some(project) if TomlLayer::exists(project)? => Some(project.to_path_buf()),
-            _ => None,
-        },
-    };
-    let toml = file.as_deref().map(TomlLayer::load).transpose()?;
-    let profile = Resolver::new(cli, env, toml.as_ref(), None)
+    let file = settings_file(cli, env, project)?;
+    let toml = file
+        .as_ref()
+        .map(|(path, _)| TomlLayer::load(path))
+        .transpose()?;
+    let config = file.map(|(path, origin)| (Value::String(path.display().to_string()), origin));
+    resolve_layers(cli, env, toml.as_ref(), config)
+}
+
+/// Resolve a run from a recorded settings file alone: no command-line value
+/// and no setting variable applies; secrets are read through `env`.
+///
+/// # Errors
+/// As [`resolve_run`].
+pub fn resolve_recorded(toml: &TomlLayer, env: &EnvLayer) -> Result<RunConfig, ConfigError> {
+    resolve_layers(&CliLayer::default(), env, Some(toml), None)
+}
+
+/// The root of the durable run folders: `output.runs_dir` from the command
+/// line, the environment or the settings file, else its default.
+///
+/// # Errors
+/// Refuses an unreadable settings file and an invalid value.
+pub fn runs_dir(
+    cli: &CliLayer,
+    env: &EnvLayer,
+    project: Option<&Path>,
+) -> Result<PathBuf, ConfigError> {
+    let toml = settings_file(cli, env, project)?
+        .map(|(path, _)| TomlLayer::load(&path))
+        .transpose()?;
+    let resolved = Resolver::new(cli, env, toml.as_ref(), None)
+        .lookup("output.runs_dir")?
+        .ok_or_else(|| ConfigError::new("output.runs_dir", "is required"))?;
+    Ok(PathBuf::from(single(&resolved, "output.runs_dir")?))
+}
+
+/// The settings file the `config` setting names, else `project` when it
+/// exists, with the origin of the choice.
+fn settings_file(
+    cli: &CliLayer,
+    env: &EnvLayer,
+    project: Option<&Path>,
+) -> Result<Option<(PathBuf, Origin)>, ConfigError> {
+    if let Some(path) = Resolver::new(cli, env, None, None).lookup("config")? {
+        return Ok(Some((
+            PathBuf::from(single(&path, "config")?),
+            path.origin().clone(),
+        )));
+    }
+    match project {
+        Some(project) if TomlLayer::exists(project)? => {
+            Ok(Some((project.to_path_buf(), Origin::Default)))
+        }
+        _ => Ok(None),
+    }
+}
+
+fn resolve_layers(
+    cli: &CliLayer,
+    env: &EnvLayer,
+    toml: Option<&TomlLayer>,
+    config: Option<(Value, Origin)>,
+) -> Result<RunConfig, ConfigError> {
+    let profile = Resolver::new(cli, env, toml, None)
         .lookup("profile")?
         .map(|name| ProfileLayer::named(single(&name, "profile")?))
         .transpose()?;
     let mut builder = Builder {
-        resolver: Resolver::new(cli, env, toml.as_ref(), profile.as_ref()),
+        resolver: Resolver::new(cli, env, toml, profile.as_ref()),
         env,
         provenance: Provenance::default(),
     };
-    if let Some(file) = &file {
-        let origin = boot.map_or(Origin::Default, |path| path.origin().clone());
-        let path = Value::String(file.display().to_string());
+    if let Some((path, origin)) = config {
         builder.provenance.record("config", path, origin);
     }
     builder.build(profile.as_ref())
@@ -235,6 +291,7 @@ impl Builder<'_> {
             text.parse::<NonZeroUsize>()
                 .map_err(|_| "requires a positive number")
         })?;
+        self.live_llm_gate()?;
         let providers = self.providers()?;
         let scoring = self.scoring(&providers, &target, &repetition)?;
         let traces = self

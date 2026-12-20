@@ -9,6 +9,7 @@ use reqwest::Url;
 use uuid::Uuid;
 
 use super::{Connection, Execution, Files, IngestTuning, RunConfig};
+use crate::bench::config::{EvalArm, ReporterKind};
 use crate::bench::core::benchmark::Benchmark;
 use crate::bench::report::CompetitorBaselines;
 use crate::bench::runner::PoolConfig;
@@ -16,8 +17,8 @@ use crate::client::Secret;
 use crate::config::resolver::Provenance;
 use crate::config::Redactor;
 use crate::domain::{
-    KeyEnv, Methodology, Namespace, ProviderSet, Repetition, RunTarget, ScoringMode, Selection,
-    TraceSet,
+    HttpUrl, KeyEnv, Methodology, Namespace, ProviderSet, Repetition, RunTarget, ScoringMode,
+    Selection, TraceSet,
 };
 
 impl RunConfig {
@@ -171,14 +172,14 @@ impl Connection {
 
     /// The dashboard gateway.
     #[must_use]
-    pub const fn gateway_url(&self) -> &Url {
+    pub const fn gateway_url(&self) -> &HttpUrl {
         &self.gateway_url
     }
 
     /// The metrics scrape URL.
     #[must_use]
-    pub const fn metrics_url(&self) -> Option<&Url> {
-        self.metrics_url.as_ref()
+    pub fn metrics_url(&self) -> Option<&Url> {
+        self.metrics_url.as_ref().map(HttpUrl::as_url)
     }
 
     /// Whether preflight requires the namespace schema.
@@ -206,6 +207,12 @@ impl Files {
     pub fn runs_dir(&self) -> &Path {
         &self.runs_dir
     }
+
+    /// The report formats written.
+    #[must_use]
+    pub fn formats(&self) -> &[ReporterKind] {
+        &self.formats
+    }
 }
 
 impl IngestTuning {
@@ -224,8 +231,8 @@ impl IngestTuning {
 
     /// Where Brain advertises its bounds.
     #[must_use]
-    pub const fn bounds_url(&self) -> Option<&Url> {
-        self.bounds_url.as_ref()
+    pub fn bounds_url(&self) -> Option<&Url> {
+        self.bounds_url.as_ref().map(HttpUrl::as_url)
     }
 
     /// Variable holding the bounds token.
@@ -246,6 +253,12 @@ impl Execution {
     #[must_use]
     pub const fn fallback(&self) -> NonZeroUsize {
         self.fallback
+    }
+
+    /// The retrieval arms run: the measured arm first, then the controls.
+    #[must_use]
+    pub fn arms(&self) -> &[EvalArm] {
+        &self.arms
     }
 
     /// Question errors tolerated before the run stops.

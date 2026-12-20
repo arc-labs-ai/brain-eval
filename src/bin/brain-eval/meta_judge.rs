@@ -5,6 +5,7 @@ use std::process::ExitCode;
 
 #[cfg(feature = "live-llm")]
 use brain_eval::bench::score::llm_judge::LlmJudge;
+use brain_eval::cli::{JudgeArgs, JudgeTarget};
 
 use crate::not_a_result_exit;
 
@@ -19,21 +20,6 @@ use crate::not_a_result_exit;
 #[cfg(feature = "live-llm")]
 const META_JUDGE_CONCURRENCY: usize = 4;
 
-const META_JUDGE_USAGE: &str = "usage: brain-eval meta-judge <gold.jsonl> [--heuristic] [--json]\n\
-     \x20            [--min-agreement F --min-kappa F --max-bias F]";
-
-/// Which judge a `meta-judge` run measures.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum MetaJudgeTarget {
-    /// The configured LLM judge — the one whose verdicts headline the reports,
-    /// and therefore the one whose agreement with humans is unmeasured until
-    /// this command is run. Needs `--features live-llm` and a provider key.
-    Llm,
-    /// The heuristic judge. Offline, free, always available — so this is the
-    /// path that exercises the command without spending anything.
-    Heuristic,
-}
-
 enum PreparedJudge {
     Heuristic,
     #[cfg(feature = "live-llm")]
@@ -41,27 +27,27 @@ enum PreparedJudge {
 }
 
 impl PreparedJudge {
-    fn prepare(target: MetaJudgeTarget) -> Result<Self, String> {
+    fn prepare(target: JudgeTarget) -> Result<Self, String> {
         match target {
-            MetaJudgeTarget::Heuristic => Ok(Self::Heuristic),
+            JudgeTarget::Heuristic => Ok(Self::Heuristic),
             #[cfg(feature = "live-llm")]
-            MetaJudgeTarget::Llm => LlmJudge::from_env()
+            JudgeTarget::Llm => LlmJudge::from_env()
                 .map_err(|error| error.to_string())?
                 .map(Self::Llm)
                 .ok_or_else(|| {
                     "no LLM judge is configured: set BRAIN__LLM__API_KEY (and optionally \
-                     BRAIN_EVAL_JUDGE_MODEL), or pass --heuristic to meta-evaluate the heuristic judge \
+                     BRAIN_EVAL_JUDGE_MODEL), or pass --judge heuristic to meta-evaluate the heuristic judge \
                      offline"
                         .to_owned()
                 }),
             #[cfg(not(feature = "live-llm"))]
-            MetaJudgeTarget::Llm => {
+            JudgeTarget::Llm => {
                 brain_eval::llm::model_from_env("BRAIN_EVAL_JUDGE_MODEL")
                     .map_err(|error| error.to_string())?;
                 Err(
                     "this binary was built without the `live-llm` feature, so it contains no LLM judge to \
                      measure. Rebuild with `cargo build --bin brain-eval --features live-llm`, or pass \
-                     --heuristic to meta-evaluate the heuristic judge offline."
+                     --judge heuristic to meta-evaluate the heuristic judge offline."
                         .to_owned(),
                 )
             }
@@ -69,171 +55,54 @@ impl PreparedJudge {
     }
 }
 
-impl MetaJudgeTarget {
-    /// Can this judge emit `Verdict::Partial` at all?
-    ///
-    /// Neither can: the `v3` LLM verdict prompt returns correct or incorrect,
-    /// and the heuristic judge's half-credit bucket was removed once it was
-    /// measured (landing in it moved the odds ~9 points against a 67% base
-    /// rate, while 0.5 asserts 50%). So a gold `partial` label caps exact
-    /// agreement against *either* target.
-    ///
-    /// A predicate rather than an unconditional branch, because the thing the
-    /// ceiling depends on is the judge's verdict range, not which judge it is —
-    /// a three-way judge would have to flip this, not find the branch.
-    const fn is_binary(self) -> bool {
-        match self {
-            Self::Llm | Self::Heuristic => true,
-        }
-    }
-}
-
-/// Pass/fail thresholds for a run. All three or none: `JudgeMetaReport::passes`
-/// takes all three and there is no defensible default for any of them, so
-/// filling in the two a caller omitted would be inventing a bar.
-#[derive(Debug, Clone, Copy, PartialEq)]
-struct MetaJudgeGate {
-    min_agreement: f64,
-    min_kappa: f64,
-    max_bias: f64,
-}
-
-/// Parsed `meta-judge` arguments.
-#[derive(Debug, Clone, PartialEq)]
-struct MetaJudgeArgs {
-    gold_path: String,
-    target: MetaJudgeTarget,
-    json: bool,
-    gate: Option<MetaJudgeGate>,
-}
-
-/// Parse `meta-judge`'s arguments. Pure, so the flag handling is testable
-/// without a gold file or a key.
+/// Whether `target` can emit only correct or incorrect, never partial.
 ///
-/// Stricter than the other subcommands' flag parsing: an unknown flag is an
-/// error rather than being ignored. `meta-judge` has one positional argument,
-/// and silently ignoring `--min-kappa=0.6` (say, misspelled) would report an
-/// ungated run as a passing one.
-fn parse_meta_judge_args(rest: &[String]) -> Result<MetaJudgeArgs, String> {
-    const THRESHOLD_FLAGS: [&str; 3] = ["--min-agreement", "--min-kappa", "--max-bias"];
-
-    let mut gold_path: Option<String> = None;
-    let mut target = MetaJudgeTarget::Llm;
-    let mut json = false;
-    let mut thresholds: [Option<f64>; 3] = [None; 3];
-
-    let mut index = 0;
-    while index < rest.len() {
-        let arg = rest[index].as_str();
-        index += 1;
-        match arg {
-            "--heuristic" => target = MetaJudgeTarget::Heuristic,
-            "--llm" => target = MetaJudgeTarget::Llm,
-            "--json" => json = true,
-            _ => {
-                let (name, inline) = match arg.split_once('=') {
-                    Some((name, value)) => (name, Some(value.to_owned())),
-                    None => (arg, None),
-                };
-                if let Some(slot) = THRESHOLD_FLAGS.iter().position(|flag| *flag == name) {
-                    let raw = match inline {
-                        Some(value) => value,
-                        None => {
-                            let next = rest
-                                .get(index)
-                                .ok_or_else(|| format!("{name} needs a value"))?;
-                            index += 1;
-                            next.clone()
-                        }
-                    };
-                    let value: f64 = raw
-                        .parse()
-                        .map_err(|_| format!("{name}: `{raw}` is not a number"))?;
-                    thresholds[slot] = Some(value);
-                } else if arg.starts_with("--") {
-                    return Err(format!(
-                        "unknown flag `{arg}` (meta-judge grades a file; it needs no server)"
-                    ));
-                } else if gold_path.is_some() {
-                    return Err(format!(
-                        "unexpected argument `{arg}`: one gold file at a time"
-                    ));
-                } else {
-                    gold_path = Some(arg.to_owned());
-                }
-            }
-        }
+/// Neither judge can: the `v3` LLM verdict prompt returns correct or
+/// incorrect, and the heuristic judge has no half-credit bucket. So a gold
+/// `partial` label caps exact agreement against either target. The ceiling
+/// depends on the judge's verdict range, not on which judge it is.
+const fn is_binary(target: JudgeTarget) -> bool {
+    match target {
+        JudgeTarget::Llm | JudgeTarget::Heuristic => true,
     }
-
-    let gold_path = gold_path.ok_or_else(|| "a gold label file is required".to_owned())?;
-    let gate = match thresholds {
-        [Some(min_agreement), Some(min_kappa), Some(max_bias)] => Some(MetaJudgeGate {
-            min_agreement,
-            min_kappa,
-            max_bias,
-        }),
-        [None, None, None] => None,
-        _ => {
-            return Err(
-                "the gate needs all three of --min-agreement, --min-kappa and --max-bias; \
-                 there is no defensible default for the ones left out"
-                    .to_owned(),
-            )
-        }
-    };
-
-    Ok(MetaJudgeArgs {
-        gold_path,
-        target,
-        json,
-        gate,
-    })
 }
 
-/// `brain-eval meta-judge <gold.jsonl>` — run the judge over a human-labeled
+/// `brain-eval diag judge <gold.jsonl>` — run the judge over a human-labeled
 /// set and report how far it agrees.
 ///
 /// This measures the judge, not the system: no server, no dataset, no ingest.
 /// Every accuracy figure this rig publishes is the judge's opinion, and until
 /// this command has been run over real human labels there is no evidence that
 /// opinion tracks a human's.
-pub async fn meta_judge_cmd(rest: &[String]) -> ExitCode {
+pub async fn meta_judge_cmd(args: &JudgeArgs) -> ExitCode {
     use brain_eval::bench::score::meta_judge::{meta_evaluate, GoldItem, LabeledVerdict};
 
-    let args = match parse_meta_judge_args(rest) {
-        Ok(args) => args,
-        Err(error) => {
-            eprintln!("error: meta-judge: {error}");
-            eprintln!("{META_JUDGE_USAGE}");
-            return ExitCode::from(2);
-        }
-    };
-
-    let judge = match PreparedJudge::prepare(args.target) {
+    let gold_path = args.gold().display().to_string();
+    let judge = match PreparedJudge::prepare(args.target()) {
         Ok(judge) => judge,
         Err(error) => {
-            eprintln!("error: meta-judge: {error}");
+            eprintln!("error: diag judge: {error}");
             return ExitCode::from(1);
         }
     };
 
-    let text = match std::fs::read_to_string(&args.gold_path) {
+    let text = match std::fs::read_to_string(args.gold()) {
         Ok(text) => text,
         Err(error) => {
-            eprintln!("error: meta-judge: cannot read {}: {error}", args.gold_path);
+            eprintln!("error: diag judge: cannot read {}: {error}", gold_path);
             return ExitCode::from(1);
         }
     };
     let items: Vec<GoldItem> = match brain_eval::bench::score::meta_judge::parse_gold_set(&text) {
         Ok(items) => items,
         Err(error) => {
-            eprintln!("error: meta-judge: {}: {error}", args.gold_path);
+            eprintln!("error: diag judge: {}: {error}", gold_path);
             return ExitCode::from(1);
         }
     };
 
     println!("brain-eval :: judge meta-evaluation");
-    println!("  gold file : {} ({} items)", args.gold_path, items.len());
+    println!("  gold file : {} ({} items)", gold_path, items.len());
     println!();
 
     let (judge_id, judge_verdicts, heuristic_fallbacks) = match judge {
@@ -249,17 +118,17 @@ pub async fn meta_judge_cmd(rest: &[String]) -> ExitCode {
         .collect();
     let Some(report) = meta_evaluate(&labels) else {
         eprintln!(
-            "error: meta-judge: no gradable pairs — the judge returned no verdict for any item"
+            "error: diag judge: no gradable pairs — the judge returned no verdict for any item"
         );
         return ExitCode::from(1);
     };
 
-    if args.json {
+    if args.json() {
         // The interval travels with the rate in JSON too: a consumer that gets
         // only `exact_agreement` has no way to tell a 3-item run from a
         // 300-item one, which is the misuse the text output guards against.
         let payload = serde_json::json!({
-            "gold_file": args.gold_path,
+            "gold_file": gold_path,
             "judge": judge_id,
             "heuristic_fallbacks": heuristic_fallbacks,
             "report": report,
@@ -268,13 +137,13 @@ pub async fn meta_judge_cmd(rest: &[String]) -> ExitCode {
         match serde_json::to_string_pretty(&payload) {
             Ok(json) => println!("{json}"),
             Err(error) => {
-                eprintln!("error: meta-judge: cannot serialize the report: {error}");
+                eprintln!("error: diag judge: cannot serialize the report: {error}");
                 return ExitCode::from(1);
             }
         }
     } else {
         print!("{}", report.to_text(&judge_id));
-        print!("{}", meta_judge_caveats(&report, args.target));
+        print!("{}", meta_judge_caveats(&report, args.target()));
     }
 
     // A fallback means some verdicts came from the heuristic judge, not the
@@ -288,7 +157,7 @@ pub async fn meta_judge_cmd(rest: &[String]) -> ExitCode {
         ));
     }
 
-    match args.gate {
+    match args.gate() {
         None => ExitCode::SUCCESS,
         Some(gate) => {
             if report.passes(gate.min_agreement, gate.min_kappa, gate.max_bias) {
@@ -296,7 +165,7 @@ pub async fn meta_judge_cmd(rest: &[String]) -> ExitCode {
                 ExitCode::SUCCESS
             } else {
                 eprintln!(
-                    "meta-judge: FAIL — agreement {:.4} (>= {:.4}), kappa {:.4} (>= {:.4}), \
+                    "diag judge: FAIL — agreement {:.4} (>= {:.4}), kappa {:.4} (>= {:.4}), \
                      |bias| {:.4} (<= {:.4})",
                     report.exact_agreement,
                     gate.min_agreement,
@@ -325,7 +194,7 @@ pub async fn meta_judge_cmd(rest: &[String]) -> ExitCode {
 /// context.
 fn meta_judge_caveats(
     report: &brain_eval::bench::score::meta_judge::JudgeMetaReport,
-    target: MetaJudgeTarget,
+    target: JudgeTarget,
 ) -> String {
     use brain_eval::bench::core::outcome::Verdict;
 
@@ -353,7 +222,7 @@ fn meta_judge_caveats(
     // Both judges are binary — correct or incorrect, never partial — so a gold
     // `partial` cannot be matched exactly however good the judge is. Reported
     // as a ceiling rather than left to be mistaken for judge error.
-    if target.is_binary() {
+    if is_binary(target) {
         let partials = report.gold_label_count(Verdict::Partial);
         if partials > 0 {
             #[allow(clippy::cast_precision_loss)]
@@ -433,10 +302,6 @@ async fn llm_verdicts(
 mod tests {
     use super::*;
 
-    fn argv(args: &[&str]) -> Vec<String> {
-        args.iter().map(|a| (*a).to_owned()).collect()
-    }
-
     #[cfg(unix)]
     #[test]
     fn explicit_heuristic_ignores_invalid_model() {
@@ -447,12 +312,14 @@ mod tests {
         const TEST: &str = "meta_judge::tests::explicit_heuristic_ignores_invalid_model";
         if std::env::var_os(CHILD).is_some() {
             assert_eq!(
-                crate::dispatch(&argv(&[
-                    "meta-judge",
+                crate::dispatch_args(&[
+                    "diag",
+                    "judge",
                     "/dev/stdin",
-                    "--heuristic",
+                    "--judge",
+                    "heuristic",
                     "--json"
-                ])),
+                ]),
                 ExitCode::SUCCESS
             );
             return;
@@ -478,92 +345,6 @@ mod tests {
             stdout.contains("1 passed") && stdout.contains("\"judge\": \"heuristic\""),
             "{stdout}"
         );
-    }
-
-    #[test]
-    fn meta_judge_usage_is_reachable_from_the_help_text() {
-        // The usage block is the only discovery path for a subcommand.
-        assert!(META_JUDGE_USAGE.contains("meta-judge"));
-    }
-
-    #[test]
-    fn meta_judge_args_defaults_to_the_llm_judge() {
-        let args = parse_meta_judge_args(&argv(&["gold/labels.jsonl"])).expect("one path");
-        assert_eq!(args.gold_path, "gold/labels.jsonl");
-        assert_eq!(args.target, MetaJudgeTarget::Llm);
-        assert!(!args.json);
-        assert!(args.gate.is_none(), "no gate unless asked for");
-    }
-
-    #[test]
-    fn meta_judge_args_parse_flags_in_either_form() {
-        let args = parse_meta_judge_args(&argv(&[
-            "--heuristic",
-            "g.jsonl",
-            "--json",
-            "--min-agreement=0.8",
-            "--min-kappa",
-            "0.6",
-            "--max-bias=0.05",
-        ]))
-        .expect("well-formed");
-        assert_eq!(args.gold_path, "g.jsonl");
-        assert_eq!(args.target, MetaJudgeTarget::Heuristic);
-        assert!(args.json);
-        let gate = args.gate.expect("all three thresholds given");
-        assert!((gate.min_agreement - 0.8).abs() < 1e-9);
-        assert!((gate.min_kappa - 0.6).abs() < 1e-9);
-        assert!((gate.max_bias - 0.05).abs() < 1e-9);
-    }
-
-    #[test]
-    fn meta_judge_args_reject_a_partial_gate() {
-        // Filling in the two thresholds a caller omitted would invent a bar
-        // and report an ungated run as a pass.
-        let error = parse_meta_judge_args(&argv(&["g.jsonl", "--min-agreement", "0.8"]))
-            .expect_err("partial gate");
-        assert!(error.contains("all three"), "{error}");
-    }
-
-    #[test]
-    fn meta_judge_args_reject_bad_input() {
-        assert!(parse_meta_judge_args(&[])
-            .expect_err("no path")
-            .contains("gold label file"));
-        assert!(parse_meta_judge_args(&argv(&["a.jsonl", "b.jsonl"]))
-            .expect_err("two paths")
-            .contains("one gold file"));
-        // An unknown flag must not be silently ignored.
-        assert!(
-            parse_meta_judge_args(&argv(&["g.jsonl", "--endpoint=1.2.3.4:9090"]))
-                .expect_err("no endpoint for meta-judge")
-                .contains("unknown flag")
-        );
-        assert!(parse_meta_judge_args(&argv(&["g.jsonl", "--min-kappa"]))
-            .expect_err("flag without value")
-            .contains("needs a value"));
-        assert!(
-            parse_meta_judge_args(&argv(&["g.jsonl", "--max-bias", "soon"]))
-                .expect_err("not a number")
-                .contains("not a number")
-        );
-    }
-
-    #[test]
-    fn meta_judge_threshold_value_is_not_mistaken_for_the_path() {
-        // `0.8` is a bare token that follows a flag — taking the first
-        // non-`--` argument as the path would read the gold file as "0.8".
-        let args = parse_meta_judge_args(&argv(&[
-            "--min-agreement",
-            "0.8",
-            "--min-kappa",
-            "0.6",
-            "--max-bias",
-            "0.05",
-            "gold.jsonl",
-        ]))
-        .expect("well-formed");
-        assert_eq!(args.gold_path, "gold.jsonl");
     }
 
     /// Build a report from gold/judge verdict pairs.
@@ -594,7 +375,7 @@ mod tests {
             (Partial, Partial),
             (Incorrect, Incorrect),
         ]);
-        let text = meta_judge_caveats(&report, MetaJudgeTarget::Heuristic);
+        let text = meta_judge_caveats(&report, JudgeTarget::Heuristic);
         assert!(!text.contains("±"), "no symmetric half-width: {text}");
         assert!(
             !text.contains("0.0000]"),
@@ -612,7 +393,7 @@ mod tests {
         use brain_eval::bench::core::outcome::Verdict::{Correct, Incorrect};
 
         let report = meta_report(&[(Correct, Incorrect)]);
-        let text = meta_judge_caveats(&report, MetaJudgeTarget::Llm);
+        let text = meta_judge_caveats(&report, JudgeTarget::Llm);
         assert!(text.contains("agreement 0.0000"), "{text}");
         assert!(
             !text.contains("[0.0000, 0.0000]") && !text.contains("±"),
@@ -628,7 +409,7 @@ mod tests {
         use brain_eval::bench::core::outcome::Verdict::{Correct, Incorrect, Partial};
 
         let report = meta_report(&[(Correct, Correct), (Partial, Correct), (Partial, Incorrect)]);
-        for target in [MetaJudgeTarget::Heuristic, MetaJudgeTarget::Llm] {
+        for target in [JudgeTarget::Heuristic, JudgeTarget::Llm] {
             let text = meta_judge_caveats(&report, target);
             // 2 of 3 gold labels are `partial`, so exact agreement <= 1/3.
             assert!(
@@ -648,7 +429,7 @@ mod tests {
 
         let report = meta_report(&[(Partial, Partial), (Partial, NotJudged)]);
         assert_eq!(report.n, 1);
-        let text = meta_judge_caveats(&report, MetaJudgeTarget::Llm);
+        let text = meta_judge_caveats(&report, JudgeTarget::Llm);
         assert!(
             text.contains("1 of 1 graded gold labels are `partial`"),
             "{text}"

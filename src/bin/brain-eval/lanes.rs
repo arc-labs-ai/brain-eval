@@ -1,72 +1,33 @@
-//! `brain-eval lanes` — retrieval-only per-lane measurement over an
+//! `brain-eval diag lanes` — retrieval-only per-lane measurement over an
 //! already-ingested space.
 
-use std::path::PathBuf;
 use std::process::ExitCode;
 
 use brain_db_sdk::wire::types::WireUuid;
 use brain_eval::bench::lanes::{
     run_lanes, LanesConfig, LanesReport, MetricSpread, QuestionObservation, ScoredList,
 };
+use brain_eval::cli::LanesArgs;
 
-/// Run the lanes measurement from the trailing command-line args.
-pub async fn lanes_cmd(rest: &[String], endpoint: std::net::SocketAddr) -> ExitCode {
-    let space = match value_flag(rest, "--space") {
-        Ok(Some(value)) => match uuid::Uuid::parse_str(&value) {
-            Ok(uuid) => WireUuid::from(*uuid.as_bytes()),
-            Err(error) => return fail(&format!("invalid --space `{value}`: {error}"), 2),
-        },
-        Ok(None) => return fail("missing required flag --space", 2),
-        Err(error) => return fail(&error, 2),
-    };
-    let namespace = match value_flag(rest, "--namespace") {
-        Ok(Some(value)) => value,
-        Ok(None) => std::env::var("BRAIN_EVAL_NAMESPACE").unwrap_or_else(|_| "eval".to_owned()),
-        Err(error) => return fail(&error, 2),
-    };
-    let dataset = match value_flag(rest, "--dataset") {
-        Ok(Some(value)) => PathBuf::from(value),
-        Ok(None) => match brain_eval::bench::datasets_dir() {
+/// Run the lanes measurement `args` describe.
+pub async fn lanes_cmd(args: &LanesArgs) -> ExitCode {
+    let dataset = match args.dataset() {
+        Some(path) => path.to_owned(),
+        None => match brain_eval::bench::datasets_dir() {
             Ok(directory) => directory.path().join("locomo/locomo10.json"),
             Err(error) => return fail(&error.to_string(), 1),
         },
-        Err(error) => return fail(&error, 2),
     };
-    let top_k = match parsed_value(rest, "--top-k", 10_u32) {
-        Ok(value) => value,
-        Err(error) => return fail(&error, 2),
-    };
-    let repetitions = match parsed_value(rest, "--repeat", 3_usize) {
-        Ok(0) => return fail("--repeat must be greater than zero", 2),
-        Ok(value) => value,
-        Err(error) => return fail(&error, 2),
-    };
-    let max_questions = match optional_value::<usize>(rest, "--max-questions") {
-        Ok(value) => value,
-        Err(error) => return fail(&error, 2),
-    };
-    let label = match value_flag(rest, "--label") {
-        Ok(Some(value)) => value,
-        Ok(None) => "unlabelled".to_owned(),
-        Err(error) => return fail(&error, 2),
-    };
-    let output_dir = match value_flag(rest, "--out") {
-        Ok(Some(value)) => PathBuf::from(value),
-        Ok(None) => std::env::var("BRAIN_EVAL_OUTPUT_DIR")
-            .map_or_else(|_| PathBuf::from("."), PathBuf::from),
-        Err(error) => return fail(&error, 2),
-    };
-    // The dispatch has already resolved `--endpoint`, `BRAIN_EVAL_ENDPOINT`
-    // and the default into `endpoint`.
+    let output_dir = args.out().to_owned();
     let config = LanesConfig {
-        endpoint,
-        namespace,
-        space_id: space,
+        endpoint: args.endpoint(),
+        namespace: args.namespace().to_owned(),
+        space_id: WireUuid::from(args.space().into_bytes()),
         dataset,
-        top_k,
-        repetitions,
-        max_questions,
-        label,
+        top_k: args.top_k(),
+        repetitions: args.repeat(),
+        max_questions: args.max_questions(),
+        label: args.label().to_owned(),
     };
     let (report, observations) = match run_lanes(&config).await {
         Ok(result) => result,
@@ -98,40 +59,6 @@ fn fail(message: &str, code: u8) -> ExitCode {
     eprintln!("error: {message}");
     ExitCode::from(code)
 }
-fn value_flag(rest: &[String], flag: &str) -> Result<Option<String>, String> {
-    let prefix = format!("{flag}=");
-    let mut iter = rest.iter();
-    while let Some(arg) = iter.next() {
-        if let Some(value) = arg.strip_prefix(&prefix) {
-            return Ok(Some(value.to_owned()));
-        } else if arg == flag {
-            return iter
-                .next()
-                .cloned()
-                .ok_or_else(|| format!("missing value for {flag}"))
-                .map(Some);
-        }
-    }
-    Ok(None)
-}
-fn optional_value<T: std::str::FromStr>(rest: &[String], flag: &str) -> Result<Option<T>, String>
-where
-    T::Err: std::fmt::Display,
-{
-    value_flag(rest, flag)?.map_or(Ok(None), |value| {
-        value
-            .parse()
-            .map(Some)
-            .map_err(|error| format!("invalid {flag} `{value}`: {error}"))
-    })
-}
-fn parsed_value<T: std::str::FromStr>(rest: &[String], flag: &str, default: T) -> Result<T, String>
-where
-    T::Err: std::fmt::Display,
-{
-    Ok(optional_value(rest, flag)?.unwrap_or(default))
-}
-
 fn write_outputs(
     json_path: &std::path::Path,
     jsonl_path: &std::path::Path,

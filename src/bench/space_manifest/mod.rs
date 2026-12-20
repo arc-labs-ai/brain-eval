@@ -393,7 +393,7 @@ impl SpaceManifest {
         Ok(())
     }
 
-    /// Load a manifest written by a prior `--persist-spaces` run.
+    /// Load a manifest written by a prior `--record <manifest>` run.
     ///
     /// # Errors
     ///

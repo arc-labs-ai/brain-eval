@@ -134,7 +134,7 @@ pub async fn run_prepared_staged(
         // space), so the reuse id must match the run that wrote the data.
         let space_id = reuse_space.unwrap_or_else(|| *uuid::Uuid::new_v4().as_bytes());
         // Print the space id so a write-then-keep run surfaces the id needed
-        // for a later reads-only reuse (BRAIN_EVAL_REUSE_SPACE=<id>).
+        // for a later reads-only reuse (`diag probe --reuse-space <id>`).
         println!(
             "  space    : {}",
             uuid::Uuid::from_bytes(space_id).hyphenated()

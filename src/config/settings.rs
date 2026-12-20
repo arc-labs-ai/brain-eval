@@ -185,14 +185,18 @@ macro_rules! table {
     };
 }
 
-// key, cli flag, TOML path, kind, flag, domain value, default, help
+// key, cli flag, TOML path, kind, flag, domain value, default, help.
+// `bench` is the positional BENCH argument and the provider settings are
+// given together as `--provider NAME=URL,key_env=VAR`, so neither has a flag
+// of its own.
 table! {
     "config", Some("config"), None, Text, Plain, "PathBuf", None, "TOML file of settings (default ./brain-eval.toml when present)";
     "profile", Some("profile"), Some("profile"), Text, Plain, "ProfilePin", None, "methodology profile pinning models, top_k and dataset digests (round11)";
-    "bench", Some("bench"), Some("bench"), Text, Plain, "Benchmark", Some("smoke"), "benchmark to run";
+    "bench", None, Some("bench"), Text, Plain, "Benchmark", Some("smoke"), "benchmark to run (the BENCH argument)";
     "data.dir", Some("datasets-dir"), Some("data.dir"), Text, Plain, "PathBuf", None, "dataset directory (default $HOME/brain-eval-datasets when the benchmark needs one)";
     "output.dir", Some("output-dir"), Some("output.dir"), Text, Plain, "PathBuf", Some("eval-reports"), "report directory";
     "output.runs_dir", Some("runs-dir"), Some("output.runs_dir"), Text, Plain, "PathBuf", Some("runs"), "durable run folders";
+    "output.formats", Some("formats"), Some("output.formats"), List, Plain, "ReportFormats", Some("json,text,html"), "report formats: json, text, html";
     "brain.endpoint", Some("endpoint"), Some("brain.endpoint"), Text, Plain, "SocketAddr", None, "Brain data-plane IP:port (required)";
     "brain.namespace", Some("namespace"), Some("brain.namespace"), Text, Plain, "Namespace", None, "namespace the service delegation acts in (required)";
     "brain.service_space", Some("service-space"), Some("brain.service_space"), Text, Plain, "Uuid", None, "service space selector, a non-nil UUID (required)";
@@ -218,16 +222,17 @@ table! {
     "scoring.mode", Some("scoring"), Some("scoring.mode"), Text, Plain, "ScoringMode", Some("full"), "full | retrieval | list";
     "scoring.judge", Some("judge"), Some("scoring.judge"), Text, Profile, "ModelId", None, "judge model (default the evaluator default, called only with an endpoint)";
     "scoring.synth", Some("synth"), Some("scoring.synth"), Text, Profile, "ModelId", None, "synthesis model (default as for the judge)";
-    "providers.proxy.base_url", Some("proxy-base-url"), Some("providers.proxy.base_url"), Text, Plain, "ProviderBaseUrl", None, "proxy serving both dialects";
-    "providers.proxy.key_env", Some("proxy-key-env"), Some("providers.proxy.key_env"), Text, Secret, "KeyEnv", None, "variable holding the proxy key";
-    "providers.openai.base_url", Some("openai-base-url"), Some("providers.openai.base_url"), Text, Plain, "ProviderBaseUrl", None, "OpenAI base (default the OpenAI API)";
-    "providers.openai.key_env", Some("openai-key-env"), Some("providers.openai.key_env"), Text, Secret, "KeyEnv", None, "variable holding the OpenAI key";
-    "providers.anthropic.base_url", Some("anthropic-base-url"), Some("providers.anthropic.base_url"), Text, Plain, "ProviderBaseUrl", None, "Anthropic base (default the Anthropic API)";
-    "providers.anthropic.key_env", Some("anthropic-key-env"), Some("providers.anthropic.key_env"), Text, Secret, "KeyEnv", None, "variable holding the Anthropic key";
+    "providers.proxy.base_url", None, Some("providers.proxy.base_url"), Text, Plain, "ProviderBaseUrl", None, "proxy serving both dialects";
+    "providers.proxy.key_env", None, Some("providers.proxy.key_env"), Text, Secret, "KeyEnv", None, "variable holding the proxy key";
+    "providers.openai.base_url", None, Some("providers.openai.base_url"), Text, Plain, "ProviderBaseUrl", None, "OpenAI base (default the OpenAI API)";
+    "providers.openai.key_env", None, Some("providers.openai.key_env"), Text, Secret, "KeyEnv", None, "variable holding the OpenAI key";
+    "providers.anthropic.base_url", None, Some("providers.anthropic.base_url"), Text, Plain, "ProviderBaseUrl", None, "Anthropic base (default the Anthropic API)";
+    "providers.anthropic.key_env", None, Some("providers.anthropic.key_env"), Text, Secret, "KeyEnv", None, "variable holding the Anthropic key";
     "read.top_k", Some("top-k"), Some("read.top_k"), Integer, Profile, "NonZeroUsize", Some("10"), "memories recalled per question";
     "repeat.count", Some("repetitions"), Some("repeat.count"), Integer, Plain, "Repetition", Some("1"), "observations of the result";
     "repeat.scope", Some("repeat-scope"), Some("repeat.scope"), Text, Plain, "RepeatScope", Some("read"), "read | full";
     "repeat.tolerance", Some("tolerance"), Some("repeat.tolerance"), Float, Plain, "Tolerance", Some("0"), "accuracy spread the stability gate accepts";
+    "run.arms", Some("arms"), Some("run.arms"), List, Plain, "ControlArms", None, "control arms run beside the measured one: none, oracle, shuffled";
     "run.question_error_limit", Some("question-error-limit"), Some("run.question_error_limit"), Integer, Plain, "NonZeroUsize", None, "stop after this many question errors";
     "scheduler.fallback", Some("concurrency"), Some("scheduler.fallback"), Integer, Plain, "NonZeroUsize", None, "permits for unset pools (default machine parallelism)";
     "scheduler.spaces_writing", None, Some("scheduler.spaces_writing"), Integer, Plain, "NonZeroUsize", None, "spaces ingesting at once";

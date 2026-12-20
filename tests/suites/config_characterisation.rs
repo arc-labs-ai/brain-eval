@@ -11,7 +11,6 @@
 //! such case is refused with exit 2, and its facts and hash are not checked.
 
 use std::fs;
-use std::num::NonZeroUsize;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
 
@@ -21,7 +20,7 @@ use uuid::Uuid;
 // ---------------------------------------------------------------- Spelling --
 
 /// Arguments that resolve a run plan offline.
-pub const PLAN_COMMAND: &[&str] = &["run", "--dry-run"];
+pub const PLAN_COMMAND: &[&str] = &["plan", "run", "--json"];
 
 /// Connection settings shared by cases that do not supply their own.
 pub const CONNECTION: &[&str] = &[
@@ -29,32 +28,44 @@ pub const CONNECTION: &[&str] = &[
     "127.0.0.1:9",
     "--namespace",
     "eval-ns",
-    "--service-space-id",
+    "--service-space",
     "15a99947-619a-4e8d-b116-0a02e1283ab1",
     "--data-token-env",
     "BRAIN_EVAL_FIXTURE_DATA_TOKEN",
 ];
 
 /// Refusal of an active scoring slot in a build without `live-llm`.
-pub const SCORING_FEATURE_REFUSAL: &str = "error: judge_model requires the live-llm build feature";
+pub const SCORING_FEATURE_REFUSAL: &str =
+    "error: scoring.judge requires the live-llm build feature";
 
-const ROUND11_TOML: &str = r#"endpoint = "127.0.0.1:9"
+const ROUND11_TOML: &str = r#"bench = "locomo"
+trace = ["write", "stages", "full"]
+
+[brain]
+endpoint = "127.0.0.1:9"
 namespace = "eval-ns"
-service_space_id = "15a99947-619a-4e8d-b116-0a02e1283ab1"
+service_space = "15a99947-619a-4e8d-b116-0a02e1283ab1"
 data_token_env = "BRAIN_EVAL_FIXTURE_DATA_TOKEN"
-provisioning = "dashboard"
 gateway_url = "http://127.0.0.1:8080"
 metrics_url = "http://127.0.0.1:9091/metrics"
-dataset = "locomo"
-datasets_dir = "datasets"
-only_conversation = "conv-42"
-all_questions = true
+
+[target]
+kind = "fresh:dashboard"
+namespace_key_env = "BRAIN_EVAL_NAMESPACE_KEY"
+
+[data]
+dir = "datasets"
+
+[select]
+conversation = "conv-42"
+limit = "all"
+
+[output]
 runs_dir = "eval-runs"
-output_dir = "reports"
-proxy_key_env = "BRAIN_EVAL_FIXTURE_PROXY_KEY"
-write_trace = true
-stage_subscribe = true
-full_trace = true
+dir = "reports"
+
+[providers.proxy]
+key_env = "BRAIN_EVAL_FIXTURE_PROXY_KEY"
 "#;
 
 const SCHEDULER_TOML: &str = r#"[scheduler]
@@ -102,8 +113,8 @@ const CASES: &[Case] = &[
         args: &[
             "--profile",
             "round11",
-            "--proxy-base-url",
-            "http://127.0.0.1:4000/v1",
+            "--provider",
+            "proxy=http://127.0.0.1:4000/v1",
         ],
         env: &[("BRAIN_EVAL_NAMESPACE_KEY", FIXTURE_NAMESPACE_KEY)],
         toml: Some(ROUND11_TOML),
@@ -117,10 +128,8 @@ const CASES: &[Case] = &[
             "round11",
             "--top-k",
             "5",
-            "--proxy-base-url",
-            "http://127.0.0.1:4000/v1",
-            "--proxy-key-env",
-            "BRAIN_EVAL_FIXTURE_PROXY_KEY",
+            "--provider",
+            "proxy=http://127.0.0.1:4000/v1,key_env=BRAIN_EVAL_FIXTURE_PROXY_KEY",
         ],
         env: &[],
         toml: None,
@@ -130,17 +139,14 @@ const CASES: &[Case] = &[
     Case {
         name: "retrieval-provider-slots",
         args: &[
-            "--retrieval-only",
-            "--judge-model",
+            "--scoring",
+            "retrieval",
+            "--judge",
             "claude-sonnet-4-6",
-            "--proxy-base-url",
-            "http://127.0.0.1:4000/v1",
-            "--proxy-key-env",
-            "BRAIN_EVAL_FIXTURE_PROXY_KEY",
-            "--openai-base-url",
-            "http://127.0.0.1:4001/v1",
-            "--anthropic-key-env",
-            "BRAIN_EVAL_FIXTURE_ANTHROPIC_KEY",
+            "--provider",
+            "anthropic=http://127.0.0.1:4000/v1,key_env=BRAIN_EVAL_FIXTURE_ANTHROPIC_KEY",
+            "--provider",
+            "openai=http://127.0.0.1:4001/v1,key_env=BRAIN_EVAL_FIXTURE_PROXY_KEY",
         ],
         env: &[],
         toml: None,
@@ -150,16 +156,12 @@ const CASES: &[Case] = &[
     Case {
         name: "scored-provider-slots",
         args: &[
-            "--judge-model",
+            "--judge",
             "claude-sonnet-4-6",
-            "--proxy-base-url",
-            "http://127.0.0.1:4000/v1",
-            "--proxy-key-env",
-            "BRAIN_EVAL_FIXTURE_PROXY_KEY",
-            "--openai-base-url",
-            "http://127.0.0.1:4001/v1",
-            "--anthropic-key-env",
-            "BRAIN_EVAL_FIXTURE_ANTHROPIC_KEY",
+            "--provider",
+            "anthropic=http://127.0.0.1:4000/v1,key_env=BRAIN_EVAL_FIXTURE_ANTHROPIC_KEY",
+            "--provider",
+            "openai=http://127.0.0.1:4001/v1,key_env=BRAIN_EVAL_FIXTURE_PROXY_KEY",
         ],
         env: &[],
         toml: None,
@@ -170,12 +172,12 @@ const CASES: &[Case] = &[
         name: "selection-from-env",
         args: &["dmr", "--top-k", "7"],
         env: &[
-            ("BRAIN_EVAL_QUESTION_IDS", "q-1,q-2"),
-            ("BRAIN_EVAL_QUESTION_TYPE", "single_hop,multi_hop"),
-            ("BRAIN_EVAL_OFFSET", "2"),
-            ("BRAIN_EVAL_MAX_QUESTIONS", "9"),
-            ("BRAIN_EVAL_TOP_K", "3"),
-            ("BRAIN_EVAL_DATASETS_DIR", "datasets"),
+            ("BRAIN_EVAL_SELECT_IDS", "q-1,q-2"),
+            ("BRAIN_EVAL_SELECT_TYPES", "single_hop,multi_hop"),
+            ("BRAIN_EVAL_SELECT_OFFSET", "2"),
+            ("BRAIN_EVAL_SELECT_LIMIT", "9"),
+            ("BRAIN_EVAL_READ_TOP_K", "3"),
+            ("BRAIN_EVAL_DATA_DIR", "datasets"),
         ],
         toml: None,
         own_connection: false,
@@ -184,13 +186,13 @@ const CASES: &[Case] = &[
     Case {
         name: "fresh-recorded-repetitions",
         args: &[
-            "--persist-spaces",
+            "--record",
             "spaces.json",
             "--repetitions",
             "3",
             "--repeat-scope",
             "read",
-            "--stability-tolerance",
+            "--tolerance",
             "0.5",
         ],
         env: &[],
@@ -201,11 +203,12 @@ const CASES: &[Case] = &[
     Case {
         name: "replay-manifest",
         args: &[
-            "--read-only-spaces",
-            "spaces.json",
+            "--target",
+            "replay:spaces.json",
             "--repetitions",
             "2",
-            "--retrieval-only",
+            "--scoring",
+            "retrieval",
         ],
         env: &[],
         toml: None,
@@ -214,12 +217,7 @@ const CASES: &[Case] = &[
     },
     Case {
         name: "recorded-namespace",
-        args: &[
-            "--read",
-            "namespace=eval-ns",
-            "--only-conversation",
-            "conv-1",
-        ],
+        args: &["--target", "recorded:eval-ns", "--conversation", "conv-1"],
         env: &[],
         toml: None,
         own_connection: false,
@@ -228,20 +226,25 @@ const CASES: &[Case] = &[
     Case {
         name: "existing-space",
         args: &[
-            "--read",
-            "namespace=eval-ns;space=agent-space",
-            "--only-conversation",
+            "--target",
+            "existing:eval-ns/agent-space",
+            "--space-key-env",
+            "BRAIN_EVAL_FIXTURE_SPACE_KEY",
+            "--ingest",
+            "none",
+            "--conversation",
             "conv-1",
-            "--all-questions",
+            "--limit",
+            "all",
         ],
-        env: &[],
+        env: &[("BRAIN_EVAL_FIXTURE_SPACE_KEY", FIXTURE_DATA_TOKEN)],
         toml: None,
         own_connection: false,
         scored: false,
     },
     Case {
         name: "list-only-ingest",
-        args: &["--verify-memory-list", "--persist-spaces", "spaces.json"],
+        args: &["--scoring", "list", "--record", "spaces.json"],
         env: &[],
         toml: None,
         own_connection: false,
@@ -254,11 +257,11 @@ const CASES: &[Case] = &[
             "7",
             "--question-error-limit",
             "2",
-            "--write-trace=false",
-            "--stage-subscribe=false",
-            "--full-trace",
-            "--retrieval-only",
-            "--require-namespace-schema",
+            "--trace",
+            "full",
+            "--scoring",
+            "retrieval",
+            "--require-schema",
             "--metrics-url",
             "http://127.0.0.1:9091/metrics",
             "--runs-dir",
@@ -273,124 +276,102 @@ const CASES: &[Case] = &[
     },
 ];
 
-/// Reduce today's offline plan to facts that do not depend on its spelling.
+/// Reduce the offline plan to facts that do not depend on its spelling.
 fn plan_facts(plan: &Value) -> Value {
-    let text = |key: &str| plan[key].as_str().map(str::to_owned);
-    let flag = |key: &str| plan[key].as_bool().expect("boolean plan field");
-    let target = if let Some(manifest) = text("read_only_spaces") {
-        json!({ "kind": "replay", "manifest": manifest })
-    } else if let Some(read) = text("read") {
-        let part = |name: &str| {
-            read.split(';')
-                .find_map(|pair| pair.strip_prefix(name)?.strip_prefix('='))
-                .map(str::to_owned)
-        };
-        let namespace = part("namespace").or_else(|| text("namespace"));
-        match part("space") {
-            Some(space) => json!({ "kind": "existing", "namespace": namespace, "space": space }),
-            None => json!({ "kind": "recorded", "namespace": namespace }),
-        }
-    } else {
-        json!({
-            "kind": "fresh",
-            "provisioning": plan["provisioning"],
-            "gateway_url": plan["gateway_url"],
-            "record": plan["persist_spaces"],
+    let settings: Map<String, Value> = plan["settings"]
+        .as_array()
+        .expect("plan settings")
+        .iter()
+        .map(|row| {
+            let key = row["key"].as_str().expect("setting key").to_owned();
+            (key, row.clone())
         })
+        .collect();
+    let value = |key: &str| settings[key]["value"].clone();
+    // A credential variable renders as `env:NAME (set|unused)`.
+    let variable = |key: &str| match value(key) {
+        Value::String(text) => text
+            .strip_prefix("env:")
+            .and_then(|rest| rest.split(' ').next())
+            .map_or(Value::String(text.clone()), |name| json!(name)),
+        other => other,
     };
-    let mode = if flag("verify_memory_list") {
-        "list_only"
-    } else if flag("retrieval_only") {
-        "retrieval"
+    let mut target = plan["target"].as_object().expect("plan target").clone();
+    target.remove("ingest");
+    let mode = match plan["scoring"].as_str() {
+        Some("list") => "list_only",
+        Some(mode) => mode,
+        None => panic!("plan scoring"),
+    };
+    let fallback = if settings["scheduler.fallback"]["origin"] == "default" {
+        json!("machine")
     } else {
-        "full"
+        value("scheduler.fallback")
     };
-    let slot = |slot: &Value| {
-        json!({
-            "model": slot["model"],
-            "provider": slot["provider"],
-            "base_url": slot["base_url"],
-            "key_env": slot["key_env"],
-            "enabled": slot["enabled"],
-        })
-    };
-    let trace: Vec<&str> = [
-        ("write", "write_trace"),
-        ("stages", "stage_subscribe"),
-        ("full", "full_trace"),
-    ]
-    .into_iter()
-    .filter(|(_, key)| flag(key))
-    .map(|(name, _)| name)
-    .collect();
-    let machine = std::thread::available_parallelism().map_or(1, NonZeroUsize::get);
-    let fallback = match plan["concurrency"].as_u64() {
-        Some(count) if count == machine as u64 => json!("machine"),
-        _ => plan["concurrency"].clone(),
-    };
-    let limit = if flag("all_questions") {
-        json!("all")
-    } else {
-        plan["max_questions"].clone()
+    let limit = match value("select.limit") {
+        Value::String(text) => text
+            .parse::<u64>()
+            .map_or(json!(text), |count| json!(count)),
+        other => other,
     };
     json!({
         "connection": {
-            "endpoint": plan["endpoint"],
-            "namespace": plan["namespace"],
-            "service_space": plan["service_space_id"],
-            "data_token_env": plan["data_token_env"],
-            "metrics_url": plan["metrics_url"],
-            "require_schema": plan["require_namespace_schema"],
+            "endpoint": value("brain.endpoint"),
+            "namespace": value("brain.namespace"),
+            "service_space": value("brain.service_space"),
+            "data_token_env": variable("brain.data_token_env"),
+            "metrics_url": value("brain.metrics_url"),
+            "require_schema": value("brain.require_schema"),
         },
-        "profile": plan["methodology"]["profile"],
+        "profile": value("profile"),
         "target": target,
         "ingest": {
-            "wait": plan["ingest_wait"],
-            "window": plan["ingest"]["window"],
-            "terminal_timeout_secs": plan["ingest"]["terminal_timeout_secs"],
-            "bounds_url": plan["ingest"]["bounds_url"],
-            "bounds_token_env": plan["ingest"]["bounds_token_env"],
+            "wait": "ack",
+            "window": value("ingest.window"),
+            "terminal_timeout_secs": value("ingest.terminal_timeout_secs"),
+            "bounds_url": value("ingest.bounds_url"),
+            "bounds_token_env": variable("ingest.bounds_token_env"),
         },
         "selection": {
-            "benchmark": plan["dataset"],
-            "conversation": plan["only_conversation"],
-            "ids": plan["question_ids"],
-            "types": plan["question_type"],
-            "offset": plan["offset"],
+            "benchmark": value("bench"),
+            "conversation": value("select.conversation"),
+            "ids": value("select.ids"),
+            "types": value("select.types"),
+            "offset": value("select.offset"),
             "limit": limit,
         },
         "scoring": {
             "mode": mode,
-            "judge": slot(&plan["judge"]),
-            "synth": slot(&plan["synth"]),
+            "judge": plan["scorers"]["judge"],
+            "synth": plan["scorers"]["synth"],
         },
         "repetition": {
-            "count": plan["repetitions"],
-            "scope": plan["repeat_scope"],
-            "tolerance": plan["stability_tolerance"],
+            "count": value("repeat.count"),
+            "scope": value("repeat.scope"),
+            "tolerance": value("repeat.tolerance"),
         },
         "pools": {
-            "spaces_writing": plan["scheduler"]["spaces_writing"],
-            "settle": plan["scheduler"]["settle"],
-            "brain_reads": plan["scheduler"]["brain_reads"],
-            "llm": plan["scheduler"]["llm"],
-            "provider_rpm": plan["scheduler"]["provider_rpm"],
-            "provider_tpm": plan["scheduler"]["provider_tpm"],
-            "latency_samples": plan["scheduler"]["latency_samples"],
+            "spaces_writing": value("scheduler.spaces_writing"),
+            "settle": value("scheduler.settle"),
+            "brain_reads": value("scheduler.brain_reads"),
+            "llm": value("scheduler.llm"),
+            "provider_rpm": value("scheduler.provider_rpm"),
+            "provider_tpm": value("scheduler.provider_tpm"),
+            "latency_samples": value("scheduler.latency_samples"),
             "fallback": fallback,
-            "question_error_limit": plan["question_error_limit"],
+            "question_error_limit": value("run.question_error_limit"),
         },
-        "top_k": plan["top_k"],
-        "trace": trace,
+        "top_k": value("read.top_k"),
+        "trace": value("trace"),
         "files": {
-            "datasets_dir": plan["datasets_dir"],
-            "output_dir": plan["output_dir"],
-            "runs_dir": plan["runs_dir"],
+            "datasets_dir": value("data.dir"),
+            "output_dir": value("output.dir"),
+            "runs_dir": value("output.runs_dir"),
         },
     })
 }
 
-/// Today's methodology hash in the offline plan.
+/// The methodology hash in the offline plan.
 fn plan_profile_hash(plan: &Value) -> Value {
     plan["profile_sha256"].clone()
 }

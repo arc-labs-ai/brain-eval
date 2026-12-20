@@ -1,5 +1,6 @@
-//! The system subcommands: `matrix`, `probe`, `acceptance`, `soak`,
-//! and `summary`.
+//! The verbs besides run, plan and the run inspections: `datasets`,
+//! `report`, `diag probe`, `system acceptance`, `system soak` and
+//! `system reclaim-latency`.
 //!
 //! Every suite in `blackbox` returns its report and this module turns that
 //! report into an exit code, so the gate a command enforces is stated in the
@@ -19,27 +20,33 @@ use brain_eval::bench::probe::staged::{run_prepared_staged, PreparedStagedProbe}
 use brain_eval::blackbox::acceptance::{run_acceptance, AcceptanceConfig};
 use brain_eval::blackbox::scale::{prepare_reclaim_corpus, run_reclaim_latency};
 use brain_eval::blackbox::soak::{run_soak, SoakConfig};
+use brain_eval::client::metrics::metrics_addr_from_env;
 use brain_eval::client::server::finish_probe;
 use brain_eval::client::{admin::AdminClient, auth::KeyMinter, ServerHandle};
 
-use crate::args::{resolve_endpoint, ReclaimLatencyArgs, ReclaimMode};
-use crate::console::print_metrics;
+use brain_eval::cli::{
+    print_metrics, AcceptanceArgs, DatasetsArgs, ProbeArgs, ReclaimLatencyArgs, ReclaimMode,
+    ReportArgs, SoakArgs,
+};
 
-/// `brain-eval matrix` — inspect every dataset without a server or ingestion.
+/// `brain-eval datasets` — inspect every dataset without a server or ingestion.
 ///
 /// An `UNAVAILABLE` row names the path it looked at, so the resolved root is
 /// printed above the table: a row is only evidence of a missing dataset once
 /// the reader knows which directory was consulted.
-pub fn matrix_cmd() -> ExitCode {
-    let datasets_dir = match brain_eval::bench::datasets_dir() {
-        Ok(resolved) => resolved,
-        Err(error) => {
-            eprintln!("error: dataset matrix failed: {error}");
-            return ExitCode::from(1);
-        }
+pub fn datasets_cmd(args: &DatasetsArgs) -> ExitCode {
+    let datasets_dir = match args.datasets_dir() {
+        Some(dir) => dir.to_owned(),
+        None => match brain_eval::bench::datasets_dir() {
+            Ok(resolved) => resolved.path().to_owned(),
+            Err(error) => {
+                eprintln!("error: dataset matrix failed: {error}");
+                return ExitCode::from(1);
+            }
+        },
     };
-    println!("datasets: {datasets_dir}");
-    match brain_eval::bench::datasets::matrix::inspect(datasets_dir.path()) {
+    println!("datasets: {}", datasets_dir.display());
+    match brain_eval::bench::datasets::matrix::inspect(&datasets_dir) {
         Ok(rows) => {
             print!("{}", brain_eval::bench::datasets::matrix::render(&rows));
             ExitCode::SUCCESS
@@ -51,40 +58,33 @@ pub fn matrix_cmd() -> ExitCode {
     }
 }
 
-/// `brain-eval probe` — one controlled write + one controlled read, with
-/// a stage-by-stage "what we wanted vs what we got" table. The system
-/// smoke test before a full eval: confirms the pipeline works end to end
-/// and that the per-stage journal (`brain_debug::stage`) is wired.
-/// `probe` — targets an already-running server by default (DEFAULT_ENDPOINT
-/// `127.0.0.1:9090`, i.e. the `just docker-serve` Brain on the persistent
-/// `brain-data` volume; override with `--endpoint` / `BRAIN_EVAL_ENDPOINT`).
-/// External servers must have LLM credentials registered for the namespaces
-/// the run writes to. Use `--self-boot` / `BRAIN_EVAL_SELF_BOOT=1` to boot a
-/// throwaway `brain:latest` container. Set `BRAIN_EMBED_OPENAI_KEY` for
-/// embeddings and `BRAIN__LLM__API_KEY` for namespace registration.
-/// [`ServerHandle::start_docker`] registers the LLM key through an in-container
-/// loopback relay on one extra published port. The key stays out of the
-/// container's environment and launch arguments.
-/// A self-booted probe exits 1 if removal cannot be confirmed.
-/// `BRAIN_EVAL_KEEP_SERVER` leaves the container available for reuse.
+/// `brain-eval diag probe` — one controlled write and one controlled read,
+/// with a stage-by-stage "what we wanted vs what we got" table: the system
+/// smoke test before a full eval.
 ///
-/// `benchmark = None` → single controlled write+read (a correctness gate).
-/// `Some(name)` → staged per-stage run; the report is the deliverable, so
-/// it exits 0 whatever the per-question verdicts. `BRAIN_EVAL_MAX_QUESTIONS`
-/// caps it (the runner ingests a conversation before asking its questions
-/// and stops at the cap). A file-backed benchmark resolves its datasets
-/// directory exactly as a benchmark run does, so a probe and a run read the
-/// same corpus.
-pub async fn probe_cmd(benchmark: Option<&str>, external_endpoint: Option<SocketAddr>) -> ExitCode {
+/// It targets a running server (`--endpoint`, default `127.0.0.1:9090`),
+/// whose namespaces must have LLM credentials registered. `--self-boot`
+/// boots a throwaway `brain:latest` container instead; it needs
+/// `BRAIN_EMBED_OPENAI_KEY` for embeddings and `BRAIN__LLM__API_KEY` for
+/// namespace registration, which [`ServerHandle::start_docker`] registers
+/// through an in-container loopback relay, never the container environment.
+/// A self-booted probe exits 1 if removal cannot be confirmed;
+/// `--keep-server` leaves the container running for reuse.
+///
+/// Without BENCH it is a single controlled write and read (a correctness
+/// gate). With BENCH it is a staged per-stage run whose report is the
+/// deliverable, so it exits 0 whatever the per-question verdicts;
+/// `--max-questions` caps it.
+pub async fn probe_cmd(args: &ProbeArgs) -> ExitCode {
     use brain_eval::client::DockerServerOpts;
 
     // Validate the benchmark name before booting anything.
-    let bench: Option<Box<dyn Benchmark>> = match benchmark {
+    let bench: Option<Box<dyn Benchmark>> = match args.bench() {
         None => None,
         Some("smoke") => Some(Box::new(SmokeBenchmark)),
         Some("locomo") => Some(Box::new(LocomoBenchmark)),
         Some("beam") => Some(Box::new(BeamBenchmark)),
-        Some("longmemeval-s" | "longmemeval" | "lme") => Some(Box::new(LongMemEvalS)),
+        Some("longmemeval-s") => Some(Box::new(LongMemEvalS)),
         Some("dmr") => Some(Box::new(DmrBenchmark)),
         Some(other) => {
             eprintln!(
@@ -105,32 +105,15 @@ pub async fn probe_cmd(benchmark: Option<&str>, external_endpoint: Option<Socket
         None => None,
     };
 
-    // Reads-only reuse: BRAIN_EVAL_REUSE_SPACE=<uuid> targets an
-    // already-ingested space (skip the write). Pair with --endpoint against
-    // a kept server.
-    let reuse_space: Option<[u8; 16]> = std::env::var("BRAIN_EVAL_REUSE_SPACE")
-        .ok()
-        .and_then(|s| uuid::Uuid::parse_str(s.trim()).ok())
-        .map(uuid::Uuid::into_bytes);
-    // Keep a self-booted server up afterward (so a later reads-only run can
-    // reuse the ingest) instead of tearing it down.
-    let keep = matches!(
-        std::env::var("BRAIN_EVAL_KEEP_SERVER").ok().as_deref(),
-        Some("1" | "true" | "yes" | "on")
-    );
+    let reuse_space = args.reuse_space();
+    let keep = args.keep_server();
 
     // Resolve the server: external (named) or self-boot Docker. Also the
     // metrics-plane address, used to drain the async write pipeline before
     // reading.
-    let (endpoint, minter, mut handle, metrics_addr) = match external_endpoint {
+    let (endpoint, minter, mut handle, metrics_addr) = match args.endpoint() {
         Some(ep) => {
-            // Metrics plane defaults to 9091 on the same host; override with
-            // BRAIN_EVAL_DRAIN_ADMIN_PORT (mirrors the dataset runner).
-            let port = std::env::var("BRAIN_EVAL_DRAIN_ADMIN_PORT")
-                .ok()
-                .and_then(|p| p.parse::<u16>().ok())
-                .unwrap_or(9091);
-            let metrics = SocketAddr::new(ep.ip(), port);
+            let metrics = SocketAddr::new(ep.ip(), args.metrics_port());
             (ep, KeyMinter::from_external_env(ep), None, metrics)
         }
         None => {
@@ -168,9 +151,7 @@ pub async fn probe_cmd(benchmark: Option<&str>, external_endpoint: Option<Socket
     let result = match staged {
         None => brain_eval::bench::probe::run_probe(&minter, endpoint).await,
         Some((benchmark, prepared)) => {
-            let max_q = std::env::var("BRAIN_EVAL_MAX_QUESTIONS")
-                .ok()
-                .and_then(|s| s.parse().ok());
+            let max_q = args.max_questions();
             run_prepared_staged(
                 prepared,
                 &minter,
@@ -188,9 +169,9 @@ pub async fn probe_cmd(benchmark: Option<&str>, external_endpoint: Option<Socket
         println!();
         println!("server kept for reuse (data lives only while it runs):");
         println!(
-            "  reads-only re-run: BRAIN_EVAL_REUSE_SPACE=<space printed above> \\
-    BRAIN_EVAL_ADMIN_SECRET=eval-admin-secret BRAIN_EVAL_ADMIN_PORT=19092 \\
-    BRAIN_EVAL_DRAIN_ADMIN_PORT=19091 … probe <bench> --endpoint 127.0.0.1:18080"
+            "  reads-only re-run: BRAIN_EVAL_ADMIN_SECRET=eval-admin-secret BRAIN_EVAL_ADMIN_PORT=19092 \\
+    brain-eval diag probe <bench> --endpoint 127.0.0.1:18080 --metrics-port 19091 \\
+    --reuse-space <space printed above>"
         );
         println!("  stop when done:    docker rm -fv brain-eval-server");
     }
@@ -198,7 +179,7 @@ pub async fn probe_cmd(benchmark: Option<&str>, external_endpoint: Option<Socket
     finish_probe(if keep { None } else { handle }, result, is_staged).await
 }
 
-/// Select the acceptance config: `--full`/`--scale` picks the
+/// Select the acceptance config: `--full` picks the
 /// reference-hardware full-scale config (1M memories, with the storage and
 /// chaos gates wired on); the default is the dev-box smoke config. Split out
 /// so the flag→config mapping is unit-testable without a live server.
@@ -210,14 +191,15 @@ fn acceptance_config(endpoint: SocketAddr, full: bool) -> AcceptanceConfig {
     }
 }
 
-/// `brain-eval acceptance` — run the v1.0 acceptance suite and gate on it.
-/// Correctness gates must pass everywhere; performance gates are
-/// informational off reference hardware. `BRAIN_EVAL_RESTART_RECOVERY=1`
-/// adds the (slower, docker-booting) restart-recovery gate. `--full`
-/// (alias `--scale`) selects the reference-hardware full-scale config,
-/// which additionally reaches the storage-footprint and kill-during-write
-/// chaos gates — far too heavy for an emulated dev container.
-pub async fn acceptance_cmd(endpoint: SocketAddr, full: bool) -> ExitCode {
+/// `brain-eval system acceptance` — run the v1.0 acceptance suite and gate
+/// on it. Correctness gates must pass everywhere; performance gates are
+/// informational off reference hardware. `--restart-recovery` adds the
+/// (slower, docker-booting) restart-recovery gate. `--full` selects the
+/// reference-hardware full-scale config, which additionally reaches the
+/// storage-footprint and kill-during-write chaos gates — far too heavy for
+/// an emulated dev container.
+pub async fn acceptance_cmd(args: &AcceptanceArgs) -> ExitCode {
+    let (endpoint, full) = (args.endpoint(), args.full());
     println!(
         "brain-eval :: v1.0 acceptance{}",
         if full { " (full-scale)" } else { "" }
@@ -226,10 +208,9 @@ pub async fn acceptance_cmd(endpoint: SocketAddr, full: bool) -> ExitCode {
     println!();
 
     let mut cfg = acceptance_config(endpoint, full);
-    // The env var opts smoke into the restart-recovery gate; it must not
-    // turn OFF the gate that `full_scale` already enables.
-    cfg.run_restart_recovery = cfg.run_restart_recovery
-        || std::env::var("BRAIN_EVAL_RESTART_RECOVERY").as_deref() == Ok("1");
+    // The flag opts smoke into the restart-recovery gate; it never turns
+    // off the gate that `full_scale` already enables.
+    cfg.run_restart_recovery = cfg.run_restart_recovery || args.restart_recovery();
 
     let report = run_acceptance(cfg).await;
     print!("{}", report.to_text());
@@ -249,7 +230,7 @@ pub async fn acceptance_cmd(endpoint: SocketAddr, full: bool) -> ExitCode {
     }
 }
 
-/// The `--full` / `BRAIN_EVAL_SOAK_SECS` → [`SoakConfig`] mapping. Split out
+/// The `--full` / `--secs` → [`SoakConfig`] mapping. Split out
 /// so the selection is unit-testable without a live server, as
 /// [`acceptance_config`] is.
 ///
@@ -274,23 +255,21 @@ fn planned_samples(cfg: &SoakConfig) -> u64 {
     cfg.duration.as_secs() / cfg.sample_every.as_secs().max(1)
 }
 
-/// `brain-eval soak` — sustained workload + drift sampling.
+/// `brain-eval system soak` — sustained workload + drift sampling.
 ///
-/// `--full` (alias `--reference`) selects the 48 h reference-hardware
+/// `--full` selects the 48 h reference-hardware
 /// config: the committed recall@1 floor, the ≤10%-over-48h RSS target, and
 /// 5-minute sampling. The default is the dev-box smoke, whose floor and
 /// tolerances are calibrated for a five-second run and gate nothing over a
 /// long one.
 ///
-/// `BRAIN_EVAL_SOAK_SECS` overrides the selected config's duration, so the
+/// `--secs` overrides the selected config's duration, so the
 /// strict thresholds can be exercised briefly. The drift and leak guards
 /// compare samples against each other and report PASS when a run gave them
 /// too few to compare, so a shortened reference run says on stdout how many
 /// samples it will take and that a pass is not a stability result.
-pub async fn soak_cmd(endpoint: SocketAddr, reference: bool) -> ExitCode {
-    let secs: Option<u64> = std::env::var("BRAIN_EVAL_SOAK_SECS")
-        .ok()
-        .and_then(|s| s.parse().ok());
+pub async fn soak_cmd(args: &SoakArgs) -> ExitCode {
+    let (endpoint, reference, secs) = (args.endpoint(), args.full(), args.secs());
     let cfg = soak_config(reference, secs);
     let samples = planned_samples(&cfg);
 
@@ -337,16 +316,13 @@ pub async fn soak_cmd(endpoint: SocketAddr, reference: bool) -> ExitCode {
     }
 }
 
-/// `brain-eval summary <partial.jsonl>` — recompute the full metrics
+/// `brain-eval report <partial.jsonl>` — recompute the full metrics
 /// from a streamed per-question results file. The runner streams every
 /// graded question to `<output_dir>/<id>-<ts>.partial.jsonl` as it goes,
 /// so even an interrupted run leaves a complete record to summarize.
-pub fn summary_cmd(rest: &[String]) -> ExitCode {
-    let Some(path) = rest.iter().find(|a| !a.starts_with("--")) else {
-        eprintln!("usage: brain-eval summary <partial.jsonl>");
-        return ExitCode::from(2);
-    };
-    let text = match std::fs::read_to_string(path) {
+pub fn report_cmd(args: &ReportArgs) -> ExitCode {
+    let path = args.partial().display();
+    let text = match std::fs::read_to_string(args.partial()) {
         Ok(t) => t,
         Err(e) => {
             eprintln!("error: cannot read {path}: {e}");
@@ -376,7 +352,7 @@ pub fn summary_cmd(rest: &[String]) -> ExitCode {
     // conversation shared by 199 questions reported `total_attempted: 83381`.
     // There is no per-conversation record in this file to pass instead.
     let metrics = brain_eval::bench::score::metrics::compute_full_metrics(&results, &[]);
-    println!("=== summary :: {path} ===");
+    println!("=== report :: {path} ===");
     println!(
         "parsed    : {} graded questions ({unparseable} unparseable lines skipped)",
         results.len()
@@ -394,39 +370,10 @@ pub fn summary_cmd(rest: &[String]) -> ExitCode {
     ExitCode::SUCCESS
 }
 
-/// Usage for the reclaim command, including all resolved defaults.
-pub fn reclaim_usage() -> &'static str {
-    "usage: brain-eval reclaim-latency [--endpoint HOST:PORT] \
-             (--prepare [--memories N] [--spaces K] | --recall-space UUID [options])\n\
-             Preparation defaults: --memories 200000 --spaces 8\n\
-             Rates (requests/s): --recall-rate 100 --encode-rate 0\n\
-             An encode-on run measures write latency and never passes.\n\
-             Durations (seconds): --warmup-secs 60 --baseline-secs 120 --reclaim-secs 120 \
-             --cooldown-secs 60 --reclaim-every-secs 1 --metrics-timeout-secs 30\n\
-             --reclaim-every-secs also sets the late-start limit for the reclaim phase's opening metrics snapshot.\n\
-             Total in-flight limit (also capped per connection): --max-in-flight 64\n\
-             Other options: --max-p99-ratio 1.2 \
-             --json\n\
-             --metrics-endpoint HOST:PORT (default: data-plane IP and BRAIN_EVAL_METRICS_PORT, or port 9091)"
-}
-
-pub async fn reclaim_latency_cmd(args: &[String]) -> ExitCode {
-    if args
-        .iter()
-        .any(|arg| matches!(arg.as_str(), "--help" | "-h"))
-    {
-        println!("{}", reclaim_usage());
-        return ExitCode::SUCCESS;
-    }
-
-    let options = match ReclaimLatencyArgs::parse(args) {
-        Ok(options) => options,
-        Err(error) => {
-            eprintln!("error: {error}");
-            return ExitCode::from(2);
-        }
-    };
-    let endpoint = resolve_endpoint(options.endpoint());
+/// `brain-eval system reclaim-latency` — prepare a recall corpus, or measure
+/// open-loop latency in one while Brain reclaims space.
+pub async fn reclaim_latency_cmd(options: &ReclaimLatencyArgs) -> ExitCode {
+    let endpoint = options.endpoint();
     let minter = KeyMinter::from_external_env(endpoint);
     let space = match options.mode() {
         ReclaimMode::Prepare { memories, spaces } => {
@@ -453,7 +400,7 @@ pub async fn reclaim_latency_cmd(args: &[String]) -> ExitCode {
 
     let admin = AdminClient::from_external_env(endpoint);
     let json = options.json();
-    let config = options.into_config(endpoint);
+    let config = options.config(metrics_addr_from_env(endpoint));
     match run_reclaim_latency(endpoint, &minter, &admin, space, &config).await {
         Ok(report) => {
             if json {
@@ -483,7 +430,7 @@ pub async fn reclaim_latency_cmd(args: &[String]) -> ExitCode {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::DEFAULT_ENDPOINT;
+    use brain_eval::cli::DEFAULT_ENDPOINT;
 
     fn ep() -> SocketAddr {
         DEFAULT_ENDPOINT

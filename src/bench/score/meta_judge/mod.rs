@@ -29,7 +29,7 @@
 //! re-run over the same items to have anything to compare. Only the `gold` field
 //! is withheld from the judge — that withholding is the measurement.
 //!
-//! The command that drives this is `brain-eval meta-judge <gold.jsonl>`; see the
+//! The command that drives this is `brain-eval diag judge <gold.jsonl>`; see the
 //! README's "Judge meta-evaluation" section for the file format and for what an
 //! agreement figure on N items does and does not license.
 

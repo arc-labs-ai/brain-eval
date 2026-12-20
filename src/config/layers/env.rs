@@ -28,6 +28,17 @@ impl EnvLayer {
         Self::new(|name| std::env::var_os(name))
     }
 
+    /// Read secret variables from the process environment and no setting
+    /// variable: a resumed run takes its settings only from the file it
+    /// recorded.
+    #[must_use]
+    pub fn process_secrets() -> Self {
+        Self {
+            values: BTreeMap::new(),
+            read: Box::new(|name| std::env::var_os(name)),
+        }
+    }
+
     /// Capture the setting variables `read` returns.
     ///
     /// # Errors

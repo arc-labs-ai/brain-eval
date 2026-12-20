@@ -55,7 +55,7 @@ the judge. [`reports/README.md`](reports/README.md) carries the full diff.
 
 **And the judge itself is unvalidated.** Every accuracy figure in this repo is
 one judge's opinion; its agreement with labels a human wrote has never been
-measured. `brain-eval meta-judge` is that measurement, and no gold set exists in
+measured. `brain-eval diag judge` is that measurement, and no gold set exists in
 this repo to run it against — read
 [Judge meta-evaluation](#judge-meta-evaluation) before quoting any number here.
 
@@ -139,10 +139,10 @@ The heuristic judge uses case-insensitive reference containment for a binary
 verdict. For live answer judging and synthesis, install with
 `--features live-llm` and configure the Eval provider bindings below. The
 default model when live scoring is configured is `gpt-6.2-sol`. Set
-`judge_model` and `synth_model` independently. Eval's model policy accepts
+`--judge` and `--synth` (`[scoring] judge` and `synth`) independently. Eval's model policy accepts
 GPT-6 OpenAI model IDs and Claude IDs, and the model determines the protocol.
 [Model policy](src/llm/provider.rs#L8),
-[scoring bindings](src/bin/brain-eval/run_config.rs#L354),
+[scoring bindings](src/domain/scoring.rs),
 [runner scoring](src/bench/runner/mod.rs#L211).
 
 | Model | Request relative to a `/v1` base | Authentication |
@@ -155,15 +155,14 @@ Each client sends and parses its protocol's payload.
 [OpenAI requests](src/llm/openai.rs#L10),
 [Anthropic requests](src/llm/anthropic.rs#L14).
 
-Set `proxy_base_url` to the shared API base (for example,
-`https://proxy.example.com/v1`) and `proxy_key_env` to the credential's
-environment variable name. Use `openai_base_url` and `openai_key_env` or
-`anthropic_base_url` and `anthropic_key_env` to override the corresponding
-shared setting for one protocol. The client uses the provider's public base
-when neither URL is set. Use an HTTP(S) base URL without an operation suffix,
-embedded credentials, query, or fragment.
-[URL validation](src/bin/brain-eval/run_config.rs#L282),
-[provider override resolution](src/bin/brain-eval/run_config.rs#L367).
+Bind the shared API base with `--provider proxy=https://proxy.example.com/v1,key_env=VAR`
+(`[providers.proxy] base_url` and `key_env`), naming the credential's
+environment variable. `--provider openai=…` or `--provider anthropic=…`
+overrides the shared binding for one protocol. The client uses the provider's
+public base when no URL is set. Use an HTTP(S) base URL without an operation
+suffix, embedded credentials, query, or fragment.
+[URL validation](src/domain/url.rs),
+[provider resolution](src/domain/provider.rs).
 
 ## Judge meta-evaluation
 
@@ -174,7 +173,7 @@ a historical score like LoCoMo `0.6734` on `conv-26` records what
 `llm:openai:gpt-4o-mini@v3` thought, and nothing is known about how far
 that tracks a human.
 
-`brain-eval meta-judge` is the measurement.
+`brain-eval diag judge` is the measurement.
 [`bench::score::meta_judge`](src/bench/score/meta_judge/mod.rs) computes the
 statistics; this command supplies the labels and the judge run.
 
@@ -188,27 +187,27 @@ itself.
 
 ```bash
 # The judge that produces headline numbers (needs the feature + a key).
-cargo run --features live-llm --bin brain-eval -- meta-judge gold/locomo-conv26-human.jsonl
+cargo run --features live-llm --bin brain-eval -- diag judge gold/locomo-conv26-human.jsonl
 
 # The heuristic judge: offline, free, no key — and worth knowing, because it
 # is what every failed LLM judge call silently falls back to.
-cargo run --bin brain-eval -- meta-judge gold/locomo-conv26-human.jsonl --heuristic
+cargo run --bin brain-eval -- diag judge gold/locomo-conv26-human.jsonl --judge heuristic
 
 # Machine-readable, and gated for CI (all three thresholds or none).
-cargo run --features live-llm --bin brain-eval -- meta-judge gold/set.jsonl \
+cargo run --features live-llm --bin brain-eval -- diag judge gold/set.jsonl \
   --json --min-agreement 0.80 --min-kappa 0.60 --max-bias 0.05
 ```
 
 No server, no dataset, no ingest: the command reads a file and calls a
 judge. Preconditions are reported, not panicked on — a binary built without
-`live-llm` says so and points at `--heuristic`; a missing
+`live-llm` says so and points at `--judge heuristic`; a missing
 `BRAIN__LLM__API_KEY` says that instead. Exit codes: `0` success (gate
 passed, or no gate asked for), `1` a precondition or a failed gate, `2` bad
 arguments. LLM judging runs 4 calls in flight; a 50-item set is one judge
 call per item, i.e. the cost of 50 graded questions.
 
 If any LLM judge call fails or returns an unparseable reply, `LlmJudge`
-substitutes a heuristic grade for that item. `meta-judge` reports the count
+substitutes a heuristic grade for that item. `diag judge` reports the count
 and **exits non-zero**: some verdicts then came from a different judge than
 the one in the header, so the agreement figure is not that judge's and must
 not be quoted as it.
@@ -402,7 +401,7 @@ them on identical retrieval, see [Comparability limit](#comparability-limit) —
 so taking the LLM out of the loop removes the synthesis and judging layers
 stacked on top of it, not the churn itself.
 
-`--retrieval-only` (or `BRAIN_EVAL_RETRIEVAL_ONLY=true`) takes the LLM out of the loop: no answer
+`--scoring retrieval` (or `BRAIN_EVAL_SCORING_MODE=retrieval`) takes the LLM out of the loop: no answer
 synthesis, no answer judge, no support judge. Three LLM calls per question
 become zero, so a run is free and fast, and no part of the figure is a model's
 opinion. **Retrieval itself is untouched** — same RECALL, same ranking, same
@@ -411,7 +410,7 @@ digit: the churn measured above is in that untouched path, so repetitions still
 earn their place here.
 
 ```bash
-brain-eval run --config eval.toml --dataset dmr --retrieval-only
+brain-eval run dmr --config eval.toml --scoring retrieval
 ```
 
 What changes in the report:
@@ -454,42 +453,60 @@ process through `EVAL_DATA_TOKEN` using your secret manager or shell
 environment.
 
 ```toml
+bench = "smoke"
+
+[brain]
 endpoint = "127.0.0.1:9090"
 namespace = "eval"
-service_space_id = "12345678-1234-4abc-8def-123456789abc"
+service_space = "12345678-1234-4abc-8def-123456789abc"
 data_token_env = "EVAL_DATA_TOKEN"
-dataset = "smoke"
 metrics_url = "http://127.0.0.1:9091/metrics"
-max_questions = 3
+
+[select]
+limit = "3"
+
+[read]
 top_k = 10
-output_dir = "./eval-reports"
+
+[output]
+dir = "./eval-reports"
 ```
 
 ```bash
-brain-eval run --config eval.toml --validate-config
-brain-eval run --config eval.toml --dry-run --max-questions 1
+brain-eval plan run --config eval.toml
+brain-eval plan run --config eval.toml --limit 1 --json
 brain-eval run --config eval.toml
 ```
 
 Settings resolve once in **CLI > environment > TOML > profile > defaults** order.
-Use `--config` or `BRAIN_EVAL_CONFIG` to pick the file. For example,
-`--top-k 5` takes precedence over `BRAIN_EVAL_TOP_K=8` and `top_k = 10`.
-Unknown TOML keys and command options fail validation. Ingest uses durable
-ACK, with background completion observed separately. Use underscores in TOML
-keys and uppercase underscores after
-`BRAIN_EVAL_` in environment overrides. Put only environment variable
-**names** in token and key bindings. Keep secret values in the process
-environment and out of TOML, command arguments, URLs, logs, and reports.
-[Config resolution](src/config/resolve.rs).
+Use `--config` or `BRAIN_EVAL_CONFIG` to pick the file; `./brain-eval.toml` is
+read when present. For example, `--top-k 5` takes precedence over
+`BRAIN_EVAL_READ_TOP_K=8` and `[read] top_k = 10`. Every setting's environment
+variable is `BRAIN_EVAL_` followed by its key in upper case with dots as
+underscores; `brain-eval run --help` lists each flag with its variable and
+default. Unknown TOML keys, unknown options and a setting given twice on the
+command line are refused. Ingest uses durable ACK, with background completion
+observed separately. Put only environment variable **names** in token and key
+bindings. Keep secret values in the process environment and out of TOML,
+command arguments, URLs, logs, and reports.
+[Settings table](src/config/settings.rs), [resolver](src/config/resolver.rs).
 
-Dashboard provisioning uses `BRAIN_EVAL_NAMESPACE_KEY` with `space:create`
-and provider-credential permissions. Set `gateway_url` if the product gateway
-is away from loopback port 8080. Eval uses that key to create a dashboard space
+`--target` says where questions are asked: `fresh` (the default) ingests a new
+corpus through the delegated service path, `fresh:dashboard` provisions it
+through the product gateway, `replay:<manifest>` re-reads the spaces a fresh
+run recorded with `--record <manifest>`, and `recorded:<namespace>` reads the
+spaces already recorded for the run namespace. `existing:<ns>/<space>`,
+`--ingest turns:<N>` and `--answerable` are part of the grammar and are
+refused by `run` until the runner supports them.
+
+Dashboard provisioning (`--target fresh:dashboard`) uses the key in the
+variable named by `--namespace-key-env`, with `space:create` and
+provider-credential permissions. Set `--gateway-url` if the product gateway is
+away from loopback port 8080. Eval uses that key to create a dashboard space
 per conversation. It registers the namespace provider through the gateway if
-the namespace has no credential, using `OPENAI_PROXY_BASE_URL` and
-`OPENAI_PROXY_API_KEY`. Native ingestion, lifecycle subscriptions, and reads
-still require the configured data-plane token. Set `provisioning = "service"`
-to use the delegated service path for CI.
+the namespace has no credential, using the `proxy` provider
+(`--provider proxy=URL,key_env=VAR`). Native ingestion, lifecycle
+subscriptions, and reads still require the configured data-plane token.
 
 Configure independent worker limits under `[scheduler]` using
 `spaces_writing`, `settle`, `brain_reads`, and `llm`. Brain-facing defaults
@@ -509,16 +526,15 @@ checkpoint. `brain-eval resume RUN-ID` verifies the saved config and dataset
 digests and reuses durable write and question evidence. Supply the original
 credential environment variables and retain the run directory and spaces.
 
-Both offline flags validate the endpoint, model selections, URLs, active
-credential bindings, run bounds, and dataset selection syntax, then print a
-redacted plan. Invalid config returns a nonzero status with a field
-diagnostic. These flags need the referenced token and any active provider
-keys in the environment. They return before Tokio, network access, and
-dataset loading. A normal run connects and checks delegation first, then
-loads the dataset and checks question membership before any benchmark
-writes or report publication.
-[Offline dispatch](src/bin/brain-eval/main.rs#L69),
-[run ordering](src/bin/brain-eval/run.rs#L57).
+`brain-eval plan run …` validates the endpoint, model selections, URLs,
+active credential bindings, run bounds, and dataset selection syntax, then
+prints the redacted plan: every setting with its source, and the profile hash
+(`--json` for machine-readable output). Invalid config exits 2 naming the
+setting. It needs the referenced token and any active provider keys in the
+environment, and returns before network access and dataset loading. A normal
+run connects and checks delegation first, then loads the dataset and checks
+question membership before any benchmark writes or report publication.
+[Plan](src/app/plan.rs), [run ordering](src/app/run/mod.rs).
 
 To use a shared proxy for live scoring, install with
 `cargo install --locked --path . --features live-llm`, supply the key in
@@ -526,13 +542,17 @@ To use a shared proxy for live scoring, install with
 served by your proxy.
 
 ```toml
-judge_model = "gpt-6.2-sol"
-synth_model = "claude-sonnet-4-6"
-proxy_base_url = "https://proxy.example.com/v1"
-proxy_key_env = "EVAL_PROXY_KEY"
+[scoring]
+judge = "gpt-6.2-sol"
+synth = "claude-sonnet-4-6"
+
+[providers.proxy]
+base_url = "https://proxy.example.com/v1"
+key_env = "EVAL_PROXY_KEY"
 ```
 
-Run the same validation and execution commands. See [Judges](#judges) for
+The command-line form is `--provider proxy=https://proxy.example.com/v1,key_env=EVAL_PROXY_KEY`,
+repeatable for `proxy`, `openai` and `anthropic`. Run the same plan and run commands. See [Judges](#judges) for
 per-provider overrides. These settings configure Eval's calls only.
 
 Before issuing the first question for a conversation, Eval waits for Brain's
@@ -558,17 +578,17 @@ operator-provisioned identity and metrics URL from `eval.toml`.
 ```bash
 export BRAIN_EVAL_DATASETS_DIR="$HOME/brain-eval-datasets"
 ./scripts/fetch-datasets.sh
-brain-eval run --config eval.toml --dataset locomo --max-questions 10 \
-  --output-dir ./eval-reports/locomo
-brain-eval run --config eval.toml --dataset longmemeval-s --max-questions 10 \
-  --output-dir ./eval-reports/longmemeval
+brain-eval run locomo --config eval.toml --datasets-dir "$BRAIN_EVAL_DATASETS_DIR" \
+  --limit 10 --output-dir ./eval-reports/locomo
+brain-eval run longmemeval-s --config eval.toml --datasets-dir "$BRAIN_EVAL_DATASETS_DIR" \
+  --limit 10 --output-dir ./eval-reports/longmemeval
 ```
 
 [`scripts/README.md`](scripts/README.md) covers what the fetch script does and
 does not download, and the BEAM conversion.
 
-For a full pass, replace `--max-questions 10` with `--all-questions`.
-Set `full_trace = true` to save the measured RECALL’s structured trace in the
+For a full pass, replace `--limit 10` with `--limit all`.
+Add `full` to the trace (`--trace write,stages,full`) to save the measured RECALL’s structured trace in the
 `*.run.json` sidecar. It includes retriever lanes and statement-sourced
 promotions. Returned memories carry matched statement text, subject, and event
 time when Brain supplies them.
@@ -631,11 +651,11 @@ A question whose last state was active has an unknown outcome.
 
 To recompute metrics from the available summary rows, use the `partial_path`
 ending in `.partial.jsonl` printed for that repetition.
-[Summary reader](src/bin/brain-eval/commands.rs#L387).
+[Report reader](src/bin/brain-eval/commands.rs).
 
 ```sh
 partial='path printed by Eval ending in .partial.jsonl'
-brain-eval summary "$partial"
+brain-eval report "$partial"
 ```
 
 The event and partial-summary files describe progress within one repetition.
@@ -652,19 +672,19 @@ evidence. Eval writes those final artifacts to the configured output directory.
 ### Select a dataset section
 
 ```bash
-brain-eval run --config eval.toml --dataset locomo \
-  --datasets-dir "$HOME/brain-eval-datasets" --only-conversation conv-30 \
-  --offset 5 --max-questions 3
+brain-eval run locomo --config eval.toml \
+  --datasets-dir "$HOME/brain-eval-datasets" --conversation conv-30 \
+  --offset 5 --limit 3
 ```
 
 The conversation, exact question IDs, and normalized question types are
-intersected. Pass comma-separated IDs to `--question-ids` and types to
-`--question-type`. Each requested ID must match within those filters.
-Matching questions retain dataset order. `--offset` skips matches,
-`--max-questions` limits the remainder, and `--all-questions` selects every
-remaining match. `--concurrency` limits active conversations.
+intersected. Pass comma-separated IDs to `--ids` and types to `--types`.
+Each requested ID must match within those filters. Matching questions retain
+dataset order. `--offset` skips matches, and `--limit` keeps at most that many
+of the remainder (`all` keeps every match). `--concurrency` limits active
+conversations.
 [Selection](src/bench/runner/selection.rs#L1),
-[CLI options](src/bin/brain-eval/run_args.rs#L22).
+[CLI options](src/cli/run_args.rs).
 
 ### Offline dataset matrix
 
@@ -675,7 +695,7 @@ instance counts and question types, marks missing optional datasets as
 reachable:
 
 ```bash
-BRAIN_EVAL_DATASETS_DIR="$HOME/brain-eval-datasets" cargo run --bin brain-eval -- matrix
+cargo run --bin brain-eval -- datasets --datasets-dir "$HOME/brain-eval-datasets"
 ```
 
 The command covers smoke, lexical-stress, paraphrase-stress,
@@ -749,14 +769,14 @@ Use the external server authentication settings above. Prepare a corpus across
 eight spaces, with every second memory in each space hard-forgotten.
 
 ```sh
-brain-eval reclaim-latency --prepare --memories 4000 --spaces 8
+brain-eval system reclaim-latency --prepare --memories 4000 --spaces 8
 ```
 
 Prepare prints the recall space before loading begins and again on success.
 Pass that UUID to the measurement command.
 
 ```sh
-brain-eval reclaim-latency --recall-space UUID --recall-rate 100 --json
+brain-eval system reclaim-latency --recall-space UUID --recall-rate 100 --json
 ```
 
 The report measures latency from the scheduled send time and includes late
@@ -786,14 +806,20 @@ top of it (`bench/`, `blackbox/`):
 brain-eval/
 ├── src/
 │   ├── lib.rs                     — module declarations + crate-level docs
-│   ├── bin/brain-eval/            — CLI entrypoint: per-dataset benchmarks
-│   │   │                             plus the acceptance / soak / summary
-│   │   │                             system commands
-│   │   ├── main.rs                — subcommand dispatch + benchmark resolution
-│   │   ├── args.rs                — flags; endpoint + dataset-dir resolution
-│   │   ├── commands.rs            — probe / acceptance / soak / matrix / summary
-│   │   ├── console.rs             — cost preface, metric summary, usage text
-│   │   └── meta_judge.rs          — the meta-judge command
+│   ├── bin/brain-eval/            — CLI entrypoint: parses the verb, dispatches
+│   │   ├── main.rs                — verb dispatch, exit codes, runtime
+│   │   ├── commands.rs            — datasets / report / diag probe / system verbs
+│   │   ├── lanes.rs               — diag lanes
+│   │   └── meta_judge.rs          — diag judge
+│   ├── cli/                       — the clap command tree; run flags come from
+│   │                                 the settings table
+│   ├── app/                       — one use case per verb: plan, run, resume,
+│   │                                 and the run inspections
+│   ├── config/                    — settings table, layers, resolver, RunConfig,
+│   │                                 redacted plan view
+│   ├── domain/                    — run target, selection, scoring, repetition,
+│   │                                 trace and methodology values
+│   ├── engine/                    — run-time sizing from Brain's bounds
 │   │
 │   ├── client/                    — shared adapter layer: connects to and
 │   │   │                             drives a brain-server. Used by both
@@ -816,7 +842,7 @@ brain-eval/
 │   │   │                            gates its reuse
 │   │   ├── synthesize/            — top-K → candidate answer
 │   │   ├── capability/            — the capability axes a benchmark reaches
-│   │   ├── probe/                 — brain-eval probe: one write, one read,
+│   │   ├── probe/                 — brain-eval diag probe: one write, one read,
 │   │   │                            every stage want-vs-got
 │   │   ├── runner/                — EvalRunner orchestration: provision,
 │   │   │                            ingest, read, capture, guards, progress
@@ -866,7 +892,7 @@ brain-eval/
 │   │       ├── paraphrase_stress.rs — compiled-in generated no-overlap triples + distractors
 │   │       ├── supersession_stress.rs — compiled-in generated OLD→NEW updates
 │   │       ├── rule_execution.rs  — compiled-in seeded rules + same-topic distractors
-│   │       ├── matrix.rs          — the offline inventory behind brain-eval matrix
+│   │       ├── matrix.rs          — the offline inventory behind brain-eval datasets
 │   │       └── pin.rs             — dataset version pinning + contamination guards
 │   │
 │   ├── blackbox/                  — surface (B): whole-server black-box suites
@@ -931,8 +957,9 @@ still correct even where it no longer names a file.
 ## Environment variables for direct-auth commands and tests
 
 For the `run` resolver and its defaults, see [Quick start](#quick-start) and
-`brain-eval run --help`. The table below describes the separate legacy entry
-points.
+`brain-eval run --help`. The table below describes the library entry points
+the live test suites drive; the diagnostic and qualification verbs take flags
+(`brain-eval diag probe --help`, `brain-eval system --help`).
 
 | Variable | Default | Purpose |
 |---|---|---|
@@ -958,19 +985,14 @@ points.
 | `BRAIN_EVAL_FULL_TRACE` | _(unset = off)_ | A truthy value records the structured measured RECALL trace and a paginated GRAPH_FETCH export for each conversation in `*.run.json`. |
 | `BRAIN_EVAL_WRITE_TRACE` | _(unset = on)_ | Default ON. Retains each encode's client issue/return timestamps, text hash, server trace timeline, and total latency in `*.run.json`; stage distributions include median, p95, failures, and timeouts. Set falsey to avoid this trace payload. |
 | `BRAIN_EVAL_STAGE_SUBSCRIBE` | _(unset = on)_ | Opens an exact-space SUBSCRIBE stream during ingest. The report records lifecycle transitions by ENCODE LSN and checks terminal outcomes against SPACE_STATUS. Lagged streams resume from the journal cursor. |
-| `BRAIN_EVAL_RESTART_RECOVERY` | _(unset)_ | `1` enables restart-recovery for the smoke `brain-eval acceptance` configuration. `--full` already includes it. The Docker gates use `brain:latest`, the `brain-models` volume, `BRAIN_EMBED_OPENAI_KEY`, and `BRAIN__LLM__API_KEY`. |
-| `BRAIN_EVAL_SOAK_SECS` | `5` | Soak run duration for `brain-eval soak`. |
 | `BRAIN_EVAL_JUDGE_MODEL` | _(unset)_ | Judge model override. Live calls accept GPT-6 IDs for OpenAI and Claude IDs for Anthropic. Falls back to `BRAIN__LLM__MODEL`, then `gpt-6.2-sol`. See [Judges](#judges). |
 | `BRAIN_EVAL_SYNTH_MODEL` | _(unset)_ | Answer synthesizer model override. Uses the same GPT-6 and Claude policy and fallback order as the judge. |
 | `BRAIN__LLM__API_KEY` | _(unset)_ | Required for Docker namespace credential registration before writes, independently of `live-llm`. The harness registers it through a loopback relay. The optional judge and synthesizer also read it and fall back to heuristics without it. External servers require a registered credential for each namespace. |
 | `BRAIN__LLM__MODEL` | `gpt-6.2-sol` (Eval judge and synthesis) | Shared fallback when an Eval model override is unset. Requires a GPT-6 or Claude ID for Eval. Legacy Docker namespace credential registration reads the same variable and independently defaults to `gpt-4o-mini`. See [namespace credential binding](src/client/llm_credential.rs#L151). |
 | `BRAIN_EVAL_CONCURRENCY` | `8` | How many conversations the runner drives at once. One cap on connections, in-flight server requests and concurrent judge calls, so it is also the LLM rate-limit control. `1` is strictly sequential; `0` or an unparseable value reads as unset. |
-| `BRAIN_EVAL_ONLY_CONVERSATION` | _(unset = all)_ | Restrict the run to one `conversation_id`, applied before grouping so only that conversation's haystack is ingested. The `--only-conversation <id>` flag overrides it. |
-| `BRAIN_EVAL_VERIFY_MEMORY_LIST` | _(unset = off)_ | Truthy enables a list-only diagnostic. After ingestion, `MEMORY_LIST` enumerates each conversation's stored memories, prints their count, and checks that the count is above zero. This mode skips per-question retrieval and grading. The `--verify-memory-list` flag also enables it. |
-| `BRAIN_EVAL_METRICS_PORT` | `9091` | `/metrics` port used when resolving an external server's metrics address (the same listener `BRAIN_EVAL_DRAIN_ADMIN_PORT` names for the drain check). The `reclaim-latency` flag `--metrics-endpoint` overrides the address. |
-| `BRAIN_EVAL_SELF_BOOT` | _(unset = off)_ | `brain-eval probe` only: truthy boots a throwaway `brain:latest` container instead of connecting to `BRAIN_EVAL_ENDPOINT`. Its data lives on an anonymous volume that vanishes on teardown, which is why it is opt-in. `--self-boot` does the same. |
-| `BRAIN_EVAL_KEEP_SERVER` | _(unset = off)_ | `probe` only: leave a self-booted container running afterwards so a later reads-only run can reuse its ingest. Remove it with `docker rm -fv brain-eval-server`. |
-| `BRAIN_EVAL_REUSE_SPACE` | _(unset)_ | `probe` only: a space uuid to read against instead of ingesting. Must be a space the same `(namespace, space)` pair already wrote. |
+| `BRAIN_EVAL_ONLY_CONVERSATION` | _(unset = all)_ | Restrict the run to one `conversation_id`, applied before grouping so only that conversation's haystack is ingested. |
+| `BRAIN_EVAL_VERIFY_MEMORY_LIST` | _(unset = off)_ | Truthy enables a list-only diagnostic. After ingestion, `MEMORY_LIST` enumerates each conversation's stored memories, prints their count, and checks that the count is above zero. This mode skips per-question retrieval and grading. |
+| `BRAIN_EVAL_METRICS_PORT` | `9091` | `/metrics` port used when resolving an external server's metrics address (the same listener `BRAIN_EVAL_DRAIN_ADMIN_PORT` names for the drain check). The `system reclaim-latency` flag `--metrics-endpoint` overrides the address. |
 | `BRAIN_EVAL_IMAGE_TAG` | `latest` | Which `brain:<tag>` image the container-booting suites under `tests/suites/` start. Read only by those suites, not by a benchmark run. |
 | `RUST_LOG` | `info` | Tracing verbosity (installed by the binary at startup). |
 
@@ -981,7 +1003,7 @@ Every loader expects a file under `$BRAIN_EVAL_DATASETS_DIR/<dataset>/`.
 **That root has one resolution, shared by every entry point**:
 `BRAIN_EVAL_DATASETS_DIR` when it is set to a non-empty value, else
 `$HOME/brain-eval-datasets` (no leading dot). A dataset benchmark,
-`brain-eval matrix` and `brain-eval probe <benchmark>` all call
+`brain-eval datasets` and `brain-eval diag probe <benchmark>` all call
 `brain_eval::bench::datasets_dir`, and each prints the directory it resolved
 and whether the variable or the default chose it, because a number is only
 meaningful alongside the corpus it was read from. The only refusal left is an
@@ -993,7 +1015,7 @@ to the working directory, which is how `probe` came to read a different corpus
 than a benchmark run against the same files.
 
 There were four resolutions and two of them disagreed on the same machine: with
-the variable unset, `brain-eval matrix` found the BEAM dataset while
+the variable unset, the dataset matrix found the BEAM dataset while
 `brain-eval beam` answered `dataset directory is not configured`. A single
 reader of the variable is pinned by a test, so a second resolution cannot be
 added without failing the build.

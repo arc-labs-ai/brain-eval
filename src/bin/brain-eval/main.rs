@@ -1,358 +1,131 @@
-//! `brain-eval` — run a benchmark against a live `brain-server`.
+//! `brain-eval` — evaluate a Brain server against a benchmark.
 //!
 //! ```text
-//! brain-eval smoke                       # zero-config Recall@1 canary
-//! brain-eval smoke --endpoint 127.0.0.1:9090
-//! brain-eval dmr                         # file-backed; see BRAIN_EVAL_DATASETS_DIR
-//! brain-eval longmemeval-s
-//! brain-eval locomo
+//! brain-eval plan run smoke --endpoint 127.0.0.1:9090 --namespace eval \
+//!     --service-space <uuid> --data-token-env BRAIN_EVAL_DATA_TOKEN
+//! brain-eval run locomo --profile round11 --target fresh:dashboard
+//! brain-eval status
+//! brain-eval diag probe smoke --self-boot
 //! ```
 //!
-//! Env vars (parsed by [`RunConfig::from_env`]) still apply:
-//! `BRAIN_EVAL_ENDPOINT`, `BRAIN_EVAL_MAX_QUESTIONS`, `BRAIN_EVAL_TOP_K`,
-//! `BRAIN_EVAL_OUTPUT_DIR`, `BRAIN_EVAL_FORMATS`. An explicit
-//! `--endpoint` flag overrides `BRAIN_EVAL_ENDPOINT`.
+//! `brain-eval --help` lists every verb; each verb's `--help` lists its
+//! flags, their `BRAIN_EVAL_*` variables and defaults, offline.
 
-mod args;
 mod commands;
-mod console;
 mod lanes;
 mod meta_judge;
-mod run;
 
-use std::net::SocketAddr;
 use std::process::ExitCode;
-use std::sync::Arc;
 
-use brain_eval::bench::core::benchmark::{Benchmark, EvalError};
-use brain_eval::bench::{EvalRunner, RunConfig};
-use brain_eval::config::{resolve, resolve_benchmark, Redactor, RUN_USAGE};
+use brain_eval::app;
+use brain_eval::cli::{self, Command, DiagCommand, SystemCommand};
 
-use crate::args::{
-    parse_bool_flag, parse_endpoint_flag, parse_only_conversation_flag, resolve_endpoint,
-};
 use crate::commands::{
-    acceptance_cmd, matrix_cmd, probe_cmd, reclaim_latency_cmd, soak_cmd, summary_cmd,
+    acceptance_cmd, datasets_cmd, probe_cmd, reclaim_latency_cmd, report_cmd, soak_cmd,
 };
-use crate::console::{print_cost_preface, print_summary, print_usage};
 use crate::meta_judge::meta_judge_cmd;
 
-pub const DEFAULT_ENDPOINT: &str = "127.0.0.1:9090";
-
 fn main() -> ExitCode {
-    let args: Vec<String> = std::env::args().skip(1).collect();
-    dispatch(&args)
+    dispatch(cli::parse())
 }
 
-fn dispatch(args: &[String]) -> ExitCode {
-    if let [command, input @ ..] = args {
-        if let Some(result) = brain_eval::cli::inspect(command, input) {
-            return match result {
-                Ok(()) => ExitCode::SUCCESS,
-                Err(error) => {
-                    eprintln!("error: {error}");
-                    ExitCode::from(1)
-                }
-            };
+/// Run one verb. Usage and configuration errors exit 2, failed or
+/// unresultable runs 1, an interrupted run 130.
+fn dispatch(command: Command) -> ExitCode {
+    match command {
+        Command::Plan(plan) => app::plan(&plan),
+        Command::Run(args) => match app::resolve(&args) {
+            Ok(config) => {
+                let working_dir = match std::env::current_dir() {
+                    Ok(dir) => dir,
+                    Err(error) => {
+                        eprintln!("error: the working directory is unreadable: {error}");
+                        return ExitCode::from(1);
+                    }
+                };
+                app::init_tracing(config.redactor().clone());
+                block_on(app::run(config, &working_dir))
+            }
+            Err(error) => {
+                eprintln!("error: {error}");
+                ExitCode::from(2)
+            }
+        },
+        Command::Resume(args) => match app::resolve_resume(&args) {
+            Ok((config, folder)) => {
+                app::init_tracing(config.redactor().clone());
+                block_on(app::resume(config, folder))
+            }
+            Err(error) => {
+                eprintln!("error: {error}");
+                ExitCode::from(2)
+            }
+        },
+        Command::Runs(args) => inspected(app::inspect::runs(&args)),
+        Command::Status(args) => inspected(app::inspect::status(&args)),
+        Command::Watch(args) => inspected(app::inspect::watch(&args)),
+        Command::Cancel(args) => inspected(app::inspect::cancel(&args)),
+        Command::Compare(args) => inspected(app::inspect::compare(&args)),
+        Command::Report(args) => report_cmd(&args),
+        Command::Datasets(args) => datasets_cmd(&args),
+        Command::Diag(diag) => {
+            init_plain_tracing();
+            match diag {
+                DiagCommand::Probe(args) => block_on(probe_cmd(&args)),
+                DiagCommand::Lanes(args) => block_on(lanes::lanes_cmd(&args)),
+                DiagCommand::Judge(args) => block_on(meta_judge_cmd(&args)),
+            }
+        }
+        Command::System(system) => {
+            init_plain_tracing();
+            match system {
+                SystemCommand::Acceptance(args) => block_on(acceptance_cmd(&args)),
+                SystemCommand::Soak(args) => block_on(soak_cmd(&args)),
+                SystemCommand::ReclaimLatency(args) => block_on(reclaim_latency_cmd(&args)),
+            }
         }
     }
-    let plan = match args {
-        [command, input @ ..] if command == "run" => {
-            if matches!(input, [flag] if matches!(flag.as_str(), "--help" | "-h")) {
-                print!("{}", RUN_USAGE);
-                return ExitCode::SUCCESS;
-            }
-            match resolve(input) {
-                Ok(plan) if plan.offline() => {
-                    println!("{}", plan.safe_projection());
-                    return ExitCode::SUCCESS;
-                }
-                Ok(plan) => Some((plan, None)),
-                Err(error) => {
-                    eprintln!("error: {error}\nSee brain-eval run --help.");
-                    return ExitCode::from(2);
-                }
-            }
-        }
-        [command, input @ ..] if command == "resume" => {
-            if matches!(input, [flag] if matches!(flag.as_str(), "--help" | "-h")) {
-                println!("Usage: brain-eval resume RUN-ID [--runs-dir DIR]");
-                return ExitCode::SUCCESS;
-            }
-            let resume = brain_eval::cli::resume_folder(input)
-                .map_err(|error| error.to_string())
-                .and_then(|folder| {
-                    brain_eval::config::resolve_resume(&folder).map(|plan| (plan, Some(folder)))
-                });
-            match resume {
-                Ok(plan) => Some(plan),
-                Err(error) => return not_a_result_exit(&error),
-            }
-        }
-        _ => None,
-    };
+}
 
-    init_tracing(
-        plan.as_ref()
-            .map(|(plan, _)| plan.redactor().clone())
-            .unwrap_or_default(),
-    );
+/// Parse `args` (without the program name) and run the verb; for tests.
+#[cfg(test)]
+fn dispatch_args(args: &[&str]) -> ExitCode {
+    use clap::Parser as _;
 
-    let rt = match tokio::runtime::Builder::new_multi_thread()
+    let argv = std::iter::once("brain-eval").chain(args.iter().copied());
+    match cli::Cli::try_parse_from(argv) {
+        Ok(parsed) => dispatch(parsed.into_command()),
+        Err(error) => {
+            eprintln!("{error}");
+            ExitCode::from(2)
+        }
+    }
+}
+
+fn inspected(result: std::io::Result<()>) -> ExitCode {
+    match result {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(error) => {
+            eprintln!("error: {error}");
+            ExitCode::from(1)
+        }
+    }
+}
+
+/// Diagnostics and qualification verbs carry no run secrets; their
+/// subscriber redacts nothing.
+fn init_plain_tracing() {
+    app::init_tracing(brain_eval::config::Redactor::default());
+}
+
+fn block_on(future: impl std::future::Future<Output = ExitCode>) -> ExitCode {
+    match tokio::runtime::Builder::new_multi_thread()
         .enable_all()
         .build()
     {
-        Ok(rt) => rt,
-        Err(e) => {
-            eprintln!("error: failed to build tokio runtime: {e}");
-            return ExitCode::from(1);
-        }
-    };
-    let status = match plan {
-        Some((plan, resume)) => rt.block_on(run::run_command(plan, resume)),
-        None => rt.block_on(dispatch_async(args)),
-    };
-    if status == ExitCode::from(130) {
-        rt.shutdown_background();
-    }
-    status
-}
-
-/// Install the tracing subscriber. Without this, every `tracing::warn!`/
-/// `info!`/`debug!` call in the library is silently dropped by the
-/// default no-op dispatcher — this is the one place that turns those
-/// calls into actual diagnostics. Writes to stderr so it never interleaves
-/// with the report output on stdout. `RUST_LOG` controls verbosity
-/// (defaults to `info` when unset or invalid).
-fn init_tracing(redactor: Redactor) {
-    struct DiagnosticWriter<'a>(&'a Redactor);
-
-    impl std::io::Write for DiagnosticWriter<'_> {
-        fn write(&mut self, buffer: &[u8]) -> std::io::Result<usize> {
-            let message = self.0.diagnostic(&String::from_utf8_lossy(buffer));
-            std::io::Write::write_all(&mut std::io::stderr().lock(), message.as_bytes())?;
-            Ok(buffer.len())
-        }
-
-        fn flush(&mut self) -> std::io::Result<()> {
-            std::io::Write::flush(&mut std::io::stderr().lock())
-        }
-    }
-
-    struct DiagnosticOutput(Redactor);
-    impl<'a> tracing_subscriber::fmt::MakeWriter<'a> for DiagnosticOutput {
-        type Writer = DiagnosticWriter<'a>;
-
-        fn make_writer(&'a self) -> Self::Writer {
-            DiagnosticWriter(&self.0)
-        }
-    }
-
-    use tracing_subscriber::{fmt, EnvFilter};
-
-    let filter = EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("info"));
-    fmt()
-        .with_env_filter(filter)
-        .with_writer(DiagnosticOutput(redactor))
-        .init();
-}
-
-/// A subcommand that is not a dataset benchmark.
-///
-/// Split out of [`dispatch_async`]'s dispatch so the name → command mapping is a
-/// unit-testable function rather than a `match` arm reachable only by running
-/// the whole binary. A command that is wired but unreachable (the state
-/// `meta-judge` was in: implemented, re-exported, and callable from nowhere)
-/// is the failure this guards against.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum SystemCommand {
-    /// Stage-by-stage want-vs-got probe.
-    Probe,
-    /// v1.0 acceptance suite.
-    Acceptance,
-    /// Open-loop recall/encode latency during reclamation.
-    ReclaimLatency,
-    /// Sustained-workload soak.
-    Soak,
-    /// Offline dataset matrix.
-    Matrix,
-    /// Recompute metrics from a streamed partial-results file.
-    Summary,
-    /// Meta-evaluate a judge against a gold label set.
-    MetaJudge,
-    /// Retrieval-only per-lane measurement over an ingested space.
-    Lanes,
-}
-
-/// Classify a subcommand name. `None` ⇒ treat it as a benchmark name.
-fn system_command(name: &str) -> Option<SystemCommand> {
-    Some(match name {
-        "probe" => SystemCommand::Probe,
-        "acceptance" => SystemCommand::Acceptance,
-        "soak" => SystemCommand::Soak,
-        "reclaim-latency" => SystemCommand::ReclaimLatency,
-        "matrix" | "dataset-matrix" => SystemCommand::Matrix,
-        "summary" | "report" => SystemCommand::Summary,
-        "meta-judge" | "judge-meta" => SystemCommand::MetaJudge,
-        "lanes" => SystemCommand::Lanes,
-        _ => return None,
-    })
-}
-
-async fn dispatch_async(args: &[String]) -> ExitCode {
-    if args.is_empty() || matches!(args[0].as_str(), "-h" | "--help" | "help") {
-        print_usage();
-        println!("{}", commands::reclaim_usage());
-        return ExitCode::SUCCESS;
-    }
-
-    match args[0].as_str() {
-        "--version" | "-V" if args.len() == 1 => {
-            println!("brain-eval {}", env!("CARGO_PKG_VERSION"));
-            return ExitCode::SUCCESS;
-        }
-        _ => {}
-    }
-
-    let benchmark_name = args[0].as_str();
-    let endpoint_override = parse_endpoint_flag(&args[1..]);
-
-    // System / offline commands that don't run a dataset eval.
-    match system_command(benchmark_name) {
-        Some(SystemCommand::ReclaimLatency) => return reclaim_latency_cmd(&args[1..]).await,
-        Some(SystemCommand::Probe) => {
-            // `probe` alone → single controlled pair; `probe <benchmark>` →
-            // staged per-stage run over that benchmark.
-            let staged = args.get(1).filter(|a| !a.starts_with("--")).cloned();
-            // Connect to a running server by default (the `just docker-serve`
-            // Brain on the persistent `brain-data` volume, at DEFAULT_ENDPOINT
-            // 127.0.0.1:9090, or `--endpoint` / BRAIN_EVAL_ENDPOINT). Spinning
-            // up a throwaway `brain:latest` container writes to an anonymous
-            // volume that vanishes on teardown, so it is now opt-in only —
-            // `--self-boot` or BRAIN_EVAL_SELF_BOOT=1 — never the default.
-            let self_boot = parse_bool_flag(&args[1..], "--self-boot")
-                || matches!(
-                    std::env::var("BRAIN_EVAL_SELF_BOOT").ok().as_deref(),
-                    Some("1" | "true" | "yes" | "on")
-                );
-            let external_endpoint = if self_boot {
-                None
-            } else {
-                Some(resolve_endpoint(endpoint_override))
-            };
-            return probe_cmd(staged.as_deref(), external_endpoint).await;
-        }
-        Some(SystemCommand::Acceptance) => {
-            let full =
-                parse_bool_flag(&args[1..], "--full") || parse_bool_flag(&args[1..], "--scale");
-            return acceptance_cmd(resolve_endpoint(endpoint_override), full).await;
-        }
-        Some(SystemCommand::Soak) => {
-            // Same flag as `acceptance`: `--full` selects the
-            // reference-hardware config rather than the dev-box smoke.
-            let reference =
-                parse_bool_flag(&args[1..], "--full") || parse_bool_flag(&args[1..], "--reference");
-            return soak_cmd(resolve_endpoint(endpoint_override), reference).await;
-        }
-        Some(SystemCommand::Matrix) => return matrix_cmd(),
-        // Recompute a full report from a streamed partial-results file —
-        // recovers metrics from a run that was interrupted mid-flight.
-        Some(SystemCommand::Summary) => return summary_cmd(&args[1..]),
-        // Measure the judge itself against human labels. No server, no
-        // dataset — just a gold file and the judge under test.
-        Some(SystemCommand::MetaJudge) => return meta_judge_cmd(&args[1..]).await,
-        Some(SystemCommand::Lanes) => {
-            return lanes::lanes_cmd(&args[1..], resolve_endpoint(endpoint_override)).await
-        }
-        None => {}
-    }
-
-    // Resolve the benchmark + its competitor table.
-    let (benchmark, competitors) = match resolve_benchmark(benchmark_name) {
-        Some(pair) => pair,
-        None => {
-            eprintln!("error: unknown benchmark '{benchmark_name}'");
-            print_usage();
-            println!("{}", commands::reclaim_usage());
-            return ExitCode::from(2);
-        }
-    };
-
-    // Build config: env first, then apply the --endpoint override.
-    let default_endpoint: SocketAddr = match DEFAULT_ENDPOINT.parse() {
-        Ok(a) => a,
-        Err(e) => {
-            eprintln!("error: bad default endpoint: {e}");
-            return ExitCode::from(1);
-        }
-    };
-    let mut config = match RunConfig::from_env(default_endpoint) {
-        Ok(c) => c,
-        Err(e) => {
-            eprintln!("error: bad BRAIN_EVAL_ENDPOINT: {e}");
-            return ExitCode::from(1);
-        }
-    };
-    if let Some(ep) = endpoint_override {
-        config.endpoint = ep;
-    }
-    // `--only-conversation <id>` / `--verify-memory-list` override the
-    // env-derived config, so the flag wins over BRAIN_EVAL_*.
-    if let Some(id) = parse_only_conversation_flag(&args[1..]) {
-        config.only_conversation = Some(id);
-    }
-    if parse_bool_flag(&args[1..], "--verify-memory-list") {
-        config.verify_memory_list = true;
-    }
-
-    let runner = EvalRunner::new(config.clone(), competitors);
-    if let Err(error) = runner.check_scoring_configuration() {
-        eprintln!("error: {error}");
-        return ExitCode::from(1);
-    }
-    let benchmark: Arc<dyn Benchmark> = Arc::from(benchmark);
-    let dataset = match run::prepare_dataset(&benchmark, &config).await {
-        Ok(dataset) => dataset,
-        Err(EvalError::NotAResult(message)) => return not_a_result_exit(&message),
+        Ok(runtime) => runtime.block_on(future),
         Err(error) => {
-            eprintln!("error: dataset selection failed: {error}");
-            return ExitCode::from(1);
-        }
-    };
-
-    println!(
-        "brain-eval :: {} ({})",
-        benchmark.display_name(),
-        benchmark.id()
-    );
-    println!("  endpoint : {}", config.endpoint);
-    // Which directory answered, and whether anything selected it — the run
-    // reports its corpus before it reports a number.
-    if let Some(path) = dataset.datasets_path() {
-        println!("  datasets : {}", path.display());
-    }
-    print_cost_preface(&dataset, &config);
-    println!();
-
-    match runner.run_prepared(benchmark.as_ref(), &dataset).await {
-        Ok(report) => {
-            print_summary(&report);
-            let all_ingests_failed = report.meta.task_completeness.ingest_failed_conversations > 0
-                && report.meta.task_completeness.failed == report.meta.instance_count;
-            if all_ingests_failed {
-                not_a_result_exit(
-                    "every conversation ingest failed; accuracy is unavailable and the run is not a result",
-                )
-            } else if report.is_unstable() {
-                eprintln!("error: stability gate failed; unstable figures must not be quoted");
-                ExitCode::from(1)
-            } else {
-                ExitCode::SUCCESS
-            }
-        }
-        Err(EvalError::NotAResult(message)) => not_a_result_exit(&message),
-        Err(e) => {
-            eprintln!("error: eval run failed: {e}");
+            eprintln!("error: the async runtime failed to start: {error}");
             ExitCode::from(1)
         }
     }
@@ -367,117 +140,33 @@ pub fn not_a_result_exit(message: &str) -> ExitCode {
 
 #[cfg(test)]
 mod tests {
-    use super::*;
-    use brain_eval::bench::report::{
-        beam_competitor_baselines, rule_execution_competitor_baselines, smoke_competitor_baselines,
-        CompetitorBaselines,
-    };
-
     #[test]
-    fn bare_benchmark_non_scoring_modes_ignore_model_environment() {
-        use std::process::Command;
-
-        const CASE: &str = "BRAIN_EVAL_CLI_NON_SCORING_TEST_CASE";
-        const TEST: &str = "tests::bare_benchmark_non_scoring_modes_ignore_model_environment";
-        const INVALID: &str = "gpt-5-private-model-marker";
-        if let Ok(mode) = std::env::var(CASE) {
-            let mut args = vec![
-                "smoke",
-                "--endpoint",
-                "127.0.0.1:0",
-                "--only-conversation",
-                "missing-conversation-for-scoring-policy-test",
-            ];
-            if mode == "memory-list" {
-                args.push("--verify-memory-list");
-            }
-            let args = args.into_iter().map(str::to_owned).collect::<Vec<_>>();
-            assert_eq!(super::dispatch(&args), ExitCode::from(1));
-            return;
-        }
-
-        for mode in ["retrieval-only", "memory-list"] {
-            for use_overrides in [true, false] {
-                let mut command = Command::new(std::env::current_exe().unwrap());
-                command
-                    .args(["--exact", TEST, "--nocapture"])
-                    .env_clear()
-                    .env(CASE, mode)
-                    .env("BRAIN__LLM__MODEL", INVALID);
-                if mode == "retrieval-only" {
-                    command.env("BRAIN_EVAL_RETRIEVAL_ONLY", "1");
-                }
-                if use_overrides {
-                    command
-                        .env("BRAIN_EVAL_JUDGE_MODEL", INVALID)
-                        .env("BRAIN_EVAL_SYNTH_MODEL", INVALID);
-                }
-                let output = command.output().unwrap();
-                let stdout = String::from_utf8_lossy(&output.stdout);
-                let stderr = String::from_utf8_lossy(&output.stderr);
-                assert!(output.status.success() && stdout.contains("1 passed"));
-                assert!(stderr.contains("no questions selected from"), "{mode}");
-                assert!(!stderr.contains("Eval requires a GPT-6 OpenAI model ID"));
-                assert!(!stderr.contains(INVALID) && !stdout.contains(INVALID));
-                assert!(!stdout.contains("brain-eval ::"));
-            }
-        }
-    }
-
-    #[test]
-    fn run_args_reject_invalid_models_before_work() {
-        use std::process::Command;
+    fn diagnostics_reject_invalid_models_before_work() {
+        use std::process::{Command, ExitCode};
 
         const CASE: &str = "BRAIN_EVAL_CLI_POLICY_TEST_CASE";
-        const TEST: &str = "tests::run_args_reject_invalid_models_before_work";
+        const TEST: &str = "tests::diagnostics_reject_invalid_models_before_work";
         const INVALID: &str = "gpt-5-private-model-marker";
         if let Ok(case) = std::env::var(CASE) {
             let args: &[&str] = match case.as_str() {
-                "run-judge" | "run-synth" => &[
-                    "run",
-                    "smoke",
-                    "--dry-run",
-                    "--endpoint",
-                    "127.0.0.1:9090",
-                    "--namespace",
-                    "eval",
-                    "--service-space-id",
-                    "00000000-0000-0000-0000-000000000001",
-                    "--data-token-env",
-                    "BRAIN_EVAL_TEST_DATA_TOKEN",
-                    "--retrieval-only",
-                    if case == "run-judge" {
-                        "--judge-model=gpt-5-private-model-marker"
-                    } else {
-                        "--synth-model=gpt-5-private-model-marker"
-                    },
-                ],
-                "benchmark" => &["smoke", "--endpoint", "127.0.0.1:0"],
-                "probe-self-boot" => &["probe", "smoke", "--self-boot"],
-                "probe-endpoint" => &["probe", "smoke", "--endpoint", "127.0.0.1:0"],
-                "meta-judge" => &["meta-judge", "missing-gold-for-policy-test.jsonl"],
+                "probe-self-boot" => &["diag", "probe", "smoke", "--self-boot"],
+                "probe-endpoint" => &["diag", "probe", "smoke", "--endpoint", "127.0.0.1:0"],
+                "judge" => &["diag", "judge", "missing-gold-for-policy-test.jsonl"],
                 _ => panic!("unknown test case"),
             };
-            let args = args.iter().map(|arg| (*arg).to_owned()).collect::<Vec<_>>();
-            let status = if case.starts_with("run-") { 2 } else { 1 };
-            assert_eq!(super::dispatch(&args), ExitCode::from(status));
+            assert_eq!(super::dispatch_args(args), ExitCode::from(1));
             return;
         }
 
         for (case, judge, synth) in [
-            ("run-judge", "gpt-6.2-sol", "gpt-6.2-sol"),
-            ("run-synth", "gpt-6.2-sol", "gpt-6.2-sol"),
-            ("benchmark", INVALID, "gpt-6.2-sol"),
-            ("benchmark", "gpt-6.2-sol", INVALID),
             ("probe-self-boot", INVALID, "gpt-6.2-sol"),
             ("probe-endpoint", INVALID, "gpt-6.2-sol"),
-            ("meta-judge", INVALID, "gpt-6.2-sol"),
+            ("judge", INVALID, "gpt-6.2-sol"),
         ] {
             let output = Command::new(std::env::current_exe().unwrap())
                 .args(["--exact", TEST, "--nocapture"])
                 .env_clear()
                 .env(CASE, case)
-                .env("BRAIN_EVAL_TEST_DATA_TOKEN", "fixture-token")
                 .env("BRAIN_EVAL_JUDGE_MODEL", judge)
                 .env("BRAIN_EVAL_SYNTH_MODEL", synth)
                 .env("PATH", "")
@@ -503,124 +192,6 @@ mod tests {
                 !stderr.contains(INVALID) && !stdout.contains(INVALID),
                 "{case}"
             );
-            assert!(!stdout.contains("brain-eval "), "{case}");
         }
-    }
-
-    #[test]
-    fn meta_judge_is_dispatched_and_benchmarks_are_not_system_commands() {
-        // The gap this closes: the meta-judge machinery existed and no name
-        // reached it.
-        assert_eq!(system_command("meta-judge"), Some(SystemCommand::MetaJudge));
-        assert_eq!(system_command("judge-meta"), Some(SystemCommand::MetaJudge));
-        // The pre-existing system commands still classify the same way.
-        assert_eq!(system_command("probe"), Some(SystemCommand::Probe));
-        assert_eq!(
-            system_command("acceptance"),
-            Some(SystemCommand::Acceptance)
-        );
-        assert_eq!(system_command("soak"), Some(SystemCommand::Soak));
-        assert_eq!(system_command("matrix"), Some(SystemCommand::Matrix));
-        assert_eq!(
-            system_command("dataset-matrix"),
-            Some(SystemCommand::Matrix)
-        );
-        assert_eq!(system_command("summary"), Some(SystemCommand::Summary));
-        assert_eq!(system_command("report"), Some(SystemCommand::Summary));
-        assert_eq!(system_command("lanes"), Some(SystemCommand::Lanes));
-        // A dataset benchmark must fall through to the benchmark table.
-        assert_eq!(system_command("locomo"), None);
-        assert_eq!(system_command("smoke"), None);
-        assert_eq!(system_command("meta"), None);
-    }
-
-    #[test]
-    fn every_advertised_benchmark_resolves_to_an_implementation() {
-        use crate::console::{advertised_benchmarks, USAGE};
-
-        // The gap this closes: `beam` was printed under `benchmarks:` and
-        // appeared in no dispatch, so the one command the help text promised
-        // exited 2.
-        for name in advertised_benchmarks(USAGE) {
-            assert!(
-                resolve_benchmark(name).is_some(),
-                "usage advertises benchmark '{name}', which the dispatch does not resolve: \
-                 `brain-eval {name}` exits 2 with \"unknown benchmark\""
-            );
-            // A benchmark name must not also classify as a system command;
-            // system commands are dispatched first and the table is never
-            // reached.
-            assert_eq!(
-                system_command(name),
-                None,
-                "'{name}' is advertised as a benchmark but dispatches as a system command"
-            );
-        }
-        assert!(resolve_benchmark("beam").is_some());
-        assert!(resolve_benchmark("no-such-benchmark").is_none());
-    }
-
-    /// `beam` was dispatched with `smoke_competitor_baselines`. Both tables
-    /// are empty, so nothing in a report moved — but the two are empty for
-    /// unrelated reasons, and the one the dispatch cited was the wrong one:
-    /// the smoke corpus is Brain's own synthetic canary, while BEAM is a
-    /// published benchmark whose published figures are simply not traceable.
-    /// Every other file-backed dataset names its own table, and that name is
-    /// where the reason lives.
-    #[test]
-    fn beam_dispatches_its_own_competitor_table() {
-        let (_, beam) = resolve_benchmark("beam").expect("beam resolves");
-        assert!(
-            std::ptr::fn_addr_eq(beam, beam_competitor_baselines as CompetitorBaselines),
-            "`beam` must dispatch beam_competitor_baselines"
-        );
-        assert!(
-            !std::ptr::fn_addr_eq(beam, smoke_competitor_baselines as CompetitorBaselines),
-            "`beam` is borrowing the smoke corpus's competitor table, and with it the \
-             rationale that the corpus is Brain's own fixture"
-        );
-        assert!(beam().is_empty(), "no BEAM figure here is traceable");
-    }
-
-    /// `rule-execution` was dispatched with `smoke_competitor_baselines` too.
-    /// Both tables are empty, so nothing in a report moved — but the smoke
-    /// table's doc names the smoke corpus, and rule-execution is a different
-    /// fixture with a different reason for having no published number.
-    #[test]
-    fn rule_execution_dispatches_its_own_competitor_table() {
-        let (_, rules) = resolve_benchmark("rule-execution").expect("rule-execution resolves");
-        assert!(
-            std::ptr::fn_addr_eq(
-                rules,
-                rule_execution_competitor_baselines as CompetitorBaselines
-            ),
-            "`rule-execution` must dispatch rule_execution_competitor_baselines"
-        );
-        assert!(
-            !std::ptr::fn_addr_eq(rules, smoke_competitor_baselines as CompetitorBaselines),
-            "`rule-execution` is borrowing the smoke corpus's competitor table, and with it \
-             the rationale that the corpus is Brain's own smoke fixture"
-        );
-        assert!(
-            rules().is_empty(),
-            "a compiled-in fixture has no published number"
-        );
-    }
-}
-
-#[cfg(test)]
-mod integration_routing_tests {
-    use super::*;
-
-    #[test]
-    fn command_routing_reclaim_and_beam_keep_separate_paths() {
-        assert_eq!(
-            system_command("reclaim-latency"),
-            Some(SystemCommand::ReclaimLatency)
-        );
-        assert_eq!(system_command("beam"), None);
-        assert!(resolve_benchmark("beam").is_some());
-        assert!(commands::reclaim_usage().contains("--recall-space"));
-        assert!(commands::reclaim_usage().contains("--max-p99-ratio 1.2"));
     }
 }

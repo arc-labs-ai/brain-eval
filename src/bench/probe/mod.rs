@@ -1,4 +1,4 @@
-//! `brain-eval probe` — one write, one read, every stage.
+//! `brain-eval diag probe` — one write, one read, every stage.
 //!
 //! This is the diagnostic sibling of the dataset benchmarks. Instead of
 //! grading hundreds of questions, it drives a **single controlled ENCODE

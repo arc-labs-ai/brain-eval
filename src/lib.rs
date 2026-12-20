@@ -64,12 +64,16 @@ pub mod client;
 /// the `live-llm` judge, and answer synthesis paths.
 pub mod llm;
 
-/// Offline run inspection commands.
+/// One use case per verb: plan, run, resume and the run inspections.
+pub mod app;
+/// The command line: verbs and their flags.
 pub mod cli;
 /// Layered configuration for the evaluator CLI.
 pub mod config;
 /// Run domain values: target, selection, scoring, repetition, trace and
 /// methodology.
 pub mod domain;
+/// Run-time sizing decisions that need I/O.
+pub mod engine;
 /// Durable evaluation run identity, journal, and snapshots.
 pub mod run;

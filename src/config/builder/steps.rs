@@ -1,23 +1,21 @@
 //! One step per group of settings, each turning its settings into domain
 //! values.
 
-use std::net::{IpAddr, SocketAddr};
+use std::net::SocketAddr;
 use std::num::{NonZeroU32, NonZeroUsize};
-use std::path::PathBuf;
 use std::str::FromStr;
 
 use ::toml::{Table, Value};
-use reqwest::Url;
 use uuid::Uuid;
 
-use super::{Builder, Connection, Execution, Files, IngestTuning};
+use super::{Builder, Connection, Execution, IngestTuning};
 use crate::bench::runner::PoolConfig;
 use crate::client::auth::DEFAULT_ADMIN_PORT;
 use crate::client::harness::IngestPolicy;
 use crate::config::layers::Origin;
 use crate::config::settings::ConfigError;
 use crate::domain::{
-    Answerability, ConversationId, Dialect, Endpoint, IdSet, IngestScope, KeyEnv, Limit,
+    Answerability, ConversationId, Dialect, Endpoint, HttpUrl, IdSet, IngestScope, KeyEnv, Limit,
     ManifestPath, ModelChoice, ModelId, Models, Namespace, Provider, ProviderBaseUrl, ProviderSet,
     Provisioning, Repetition, Role, RunTarget, Scorers, ScoringMode, Selection, SpaceRef, TurnCap,
     TypeSet, Window,
@@ -50,35 +48,9 @@ impl Builder<'_> {
                     .ok_or("requires a non-nil UUID")
             })?,
             data_token_env: self.required("brain.data_token_env", KeyEnv::from_str)?,
-            gateway_url: self.required("brain.gateway_url", http_url)?,
-            metrics_url: self.parse("brain.metrics_url", http_url)?,
+            gateway_url: self.required("brain.gateway_url", HttpUrl::from_str)?,
+            metrics_url: self.parse("brain.metrics_url", HttpUrl::from_str)?,
             require_schema: self.required("brain.require_schema", bool::from_str)?,
-        })
-    }
-
-    pub fn files(&mut self, needs_datasets: bool) -> Result<Files, ConfigError> {
-        let datasets_dir = match self.parse("data.dir", |text| Ok::<_, &str>(text.into()))? {
-            Some(dir) => Some(dir),
-            None if needs_datasets => {
-                let home = self
-                    .env
-                    .variable("HOME")
-                    .map(PathBuf::from)
-                    .filter(|path| path.is_absolute())
-                    .ok_or_else(|| {
-                        ConfigError::new("data.dir", "is required when HOME is unavailable")
-                    })?;
-                let dir = home.join("brain-eval-datasets");
-                self.derived("data.dir", Value::String(dir.display().to_string()));
-                Some(dir)
-            }
-            None => None,
-        };
-        let path = |text: &str| Ok::<PathBuf, &str>(text.into());
-        Ok(Files {
-            datasets_dir,
-            output_dir: self.required("output.dir", path)?,
-            runs_dir: self.required("output.runs_dir", path)?,
         })
     }
 
@@ -166,7 +138,7 @@ impl Builder<'_> {
                 let scope = scope.ok_or_else(|| {
                     ConfigError::new("ingest", "none requires an existing target")
                 })?;
-                if !https_or_loopback(&connection.gateway_url)
+                if !connection.gateway_url.https_or_loopback()
                     && matches!(provisioning, Provisioning::Dashboard { .. })
                 {
                     return Err(ConfigError::new(
@@ -209,6 +181,31 @@ impl Builder<'_> {
                 "requires fresh[:service|dashboard], existing:<namespace>/<space>, recorded:<namespace> or replay:<manifest>",
             )),
         }
+    }
+
+    /// In a build without `live-llm`, a fully scored run that names a model
+    /// or a provider is refused before either is checked: no model could be
+    /// called.
+    pub fn live_llm_gate(&self) -> Result<(), ConfigError> {
+        if cfg!(feature = "live-llm") {
+            return Ok(());
+        }
+        let full = self
+            .resolver
+            .lookup("scoring.mode")?
+            .is_some_and(|mode| mode.value().text() == Some("full"));
+        let mut named = ["scoring.judge", "scoring.synth"].into_iter().chain(
+            [Provider::Proxy, Provider::OpenAi, Provider::Anthropic]
+                .into_iter()
+                .flat_map(|provider| [provider.base_setting(), provider.key_setting()]),
+        );
+        if full && named.any(|key| matches!(self.resolver.lookup(key), Ok(Some(_)))) {
+            return Err(ConfigError::new(
+                "scoring.judge",
+                "requires the live-llm build feature",
+            ));
+        }
+        Ok(())
     }
 
     pub fn providers(&mut self) -> Result<ProviderSet, ConfigError> {
@@ -264,18 +261,6 @@ impl Builder<'_> {
         let judge = self.model("scoring.judge", Role::Judge)?;
         let synth = self.model("scoring.synth", Role::Synth)?;
         if mode == "full" {
-            let calls = |choice: &ModelChoice| match choice {
-                ModelChoice::Explicit(_) => true,
-                ModelChoice::Default(model) => providers.for_model(model).is_some(),
-            };
-            for (setting, choice) in [("scoring.judge", &judge), ("scoring.synth", &synth)] {
-                if calls(choice) && !cfg!(feature = "live-llm") {
-                    return Err(ConfigError::new(
-                        setting,
-                        "requires the live-llm build feature",
-                    ));
-                }
-            }
             return Ok(ScoringMode::full(Scorers::resolve(
                 judge, synth, providers,
             )?));
@@ -314,10 +299,11 @@ impl Builder<'_> {
             }
         };
         let bounds_token_env = self.parse("ingest.bounds_token_env", KeyEnv::from_str)?;
-        let mut bounds_url = self.parse("ingest.bounds_url", http_url)?;
+        let mut bounds_url = self.parse("ingest.bounds_url", HttpUrl::from_str)?;
         if bounds_url.is_none() && bounds_token_env.is_some() {
             let admin = SocketAddr::new(endpoint.ip(), DEFAULT_ADMIN_PORT);
-            let url = Url::parse(&format!("http://{admin}/v1/bounds"))
+            let url = format!("http://{admin}/v1/bounds")
+                .parse::<HttpUrl>()
                 .map_err(|_| ConfigError::new("ingest.bounds_url", "cannot be derived"))?;
             self.derived("ingest.bounds_url", Value::String(url.to_string()));
             bounds_url = Some(url);
@@ -363,46 +349,8 @@ impl Builder<'_> {
         Ok(Execution {
             pools,
             fallback,
+            arms: self.arms()?,
             question_error_limit: self.number("run.question_error_limit")?,
         })
     }
-}
-
-/// An HTTP(S) URL with a host and without credentials, query, fragment or
-/// port zero.
-fn http_url(text: &str) -> Result<Url, &'static str> {
-    const REFUSAL: &str = "requires an HTTP(S) URL without userinfo, query, or fragment";
-    let (_, rest) = text.split_once("://").ok_or(REFUSAL)?;
-    let authority = rest.split(['/', '?', '#']).next().unwrap_or_default();
-    if authority.is_empty()
-        || authority.contains('@')
-        || text.contains('\\')
-        || text.chars().any(char::is_whitespace)
-    {
-        return Err(REFUSAL);
-    }
-    let url = Url::parse(text).map_err(|_| REFUSAL)?;
-    if !matches!(url.scheme(), "http" | "https")
-        || !url.has_host()
-        || !url.username().is_empty()
-        || url.password().is_some()
-        || url.port() == Some(0)
-        || url.query().is_some()
-        || url.fragment().is_some()
-    {
-        return Err(REFUSAL);
-    }
-    Ok(url)
-}
-
-/// HTTPS, or HTTP to `localhost` or a loopback address.
-fn https_or_loopback(url: &Url) -> bool {
-    url.scheme() == "https"
-        || url.host_str().is_some_and(|host| {
-            host == "localhost"
-                || host
-                    .trim_matches(['[', ']'])
-                    .parse::<IpAddr>()
-                    .is_ok_and(|ip| ip.is_loopback())
-        })
 }

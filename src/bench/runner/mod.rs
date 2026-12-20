@@ -940,7 +940,7 @@ impl EvalRunner {
             ));
         }
 
-        // Read-only mode: reconnect to the spaces a prior `--persist-spaces`
+        // Read-only mode: reconnect to the spaces a prior `--record`
         // run recorded and SKIP ingest entirely, so the read path can be
         // re-measured against the already-populated store with no write cost.
         // Read-target mode: read the operator-named spaces with no manifest
@@ -2455,8 +2455,8 @@ impl std::fmt::Display for DatasetsDir {
 ///
 /// There is one resolution and every entry point uses it. There were four, and
 /// two of them disagreed on the same machine: with the variable unset
-/// `brain-eval matrix` found a dataset under `$HOME/brain-eval-datasets` while
-/// `brain-eval beam` refused outright, and `brain-eval probe <benchmark>`
+/// `brain-eval datasets` found a dataset under `$HOME/brain-eval-datasets` while
+/// `brain-eval beam` refused outright, and `brain-eval diag probe <benchmark>`
 /// defaulted the directory to the empty string and so looked in the working
 /// directory. Refusing protects nothing a default does not: an operator who
 /// points the variable at the wrong corpus is never refused either, which is
@@ -2568,8 +2568,8 @@ mod datasets_dir_tests {
     }
 
     /// With the variable unset, a dataset benchmark refused with
-    /// `DatasetsDirNotSet` while `brain-eval matrix` read
-    /// `$HOME/brain-eval-datasets` and `brain-eval probe <benchmark>` read the
+    /// `DatasetsDirNotSet` while `brain-eval datasets` read
+    /// `$HOME/brain-eval-datasets` and `brain-eval diag probe <benchmark>` read the
     /// working directory — three answers on one machine, in one shell, against
     /// one set of files.
     ///
@@ -2642,8 +2642,8 @@ mod datasets_dir_tests {
         }
     }
 
-    /// Every entry point — `EvalRunner::run`, `brain-eval matrix`,
-    /// `brain-eval probe <benchmark>` and each dataset benchmark — must reach
+    /// Every entry point — `EvalRunner::run`, `brain-eval datasets`,
+    /// `brain-eval diag probe <benchmark>` and each dataset benchmark — must reach
     /// the datasets directory through [`super::datasets_dir`]. Four separate
     /// readers of the variable is what let two of them disagree, and a fifth
     /// added later would not show up in any behavioural test, because each

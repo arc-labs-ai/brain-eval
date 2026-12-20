@@ -11,6 +11,7 @@ mod scoring;
 mod selection;
 mod target;
 mod trace;
+mod url;
 
 pub use methodology::{Methodology, ProfilePin, PromptPins};
 pub use names::{KeyEnv, ManifestPath, NameError, Namespace, SpaceName};
@@ -25,3 +26,4 @@ pub use target::{
     SpaceRef, TargetError, TurnCap,
 };
 pub use trace::{Trace, TraceError, TraceSet};
+pub use url::{HttpUrl, HttpUrlError};

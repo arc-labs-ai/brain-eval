@@ -3,8 +3,8 @@
 //! `tests/fixtures/plan/refusals.json` names, for each refusal, the exit code
 //! and the refused setting in domain terms (`target.record`, `scoring.list_only`).
 //! A change to the command-line or configuration spelling edits only the
-//! section marked "Spelling" below: the refusal inputs and the field each
-//! domain setting is spelled as in today's diagnostics.
+//! section marked "Spelling" below: the refusal inputs and the settings each
+//! domain setting is spelled as in the diagnostics.
 
 use std::fs;
 use std::path::Path;
@@ -15,15 +15,17 @@ use super::config_characterisation::{Case, PlanSandbox};
 
 // ---------------------------------------------------------------- Spelling --
 
-/// How today's diagnostics name each refused setting.
-const SETTING_SPELLING: &[(&str, &str)] = &[
-    ("target.record", "persist_spaces"),
-    ("target.replay", "read_only_spaces"),
-    ("target.read", "read"),
-    ("scoring.list_only", "verify_memory_list"),
-    ("scoring.judge_model", "judge_model"),
-    ("providers.openai.key_env", "openai_key_env"),
-    ("trace.stages", "stage_subscribe"),
+/// The settings a diagnostic may name for each refused domain setting. A
+/// read target and a replay manifest are both spelled `target`; a read
+/// target combined with a manifest record is refused on either setting.
+const SETTING_SPELLING: &[(&str, &[&str])] = &[
+    ("target.record", &["target.record"]),
+    ("target.replay", &["target"]),
+    ("target.read", &["target", "target.record"]),
+    ("scoring.list_only", &["scoring.mode"]),
+    ("scoring.judge_model", &["scoring.judge"]),
+    ("providers.openai.key_env", &["providers.openai.key_env"]),
+    ("trace.stages", &["trace"]),
 ];
 
 const fn refusal(name: &'static str, args: &'static [&'static str]) -> Case {
@@ -40,29 +42,24 @@ const fn refusal(name: &'static str, args: &'static [&'static str]) -> Case {
 const REFUSALS: &[Case] = &[
     refusal(
         "record-with-replay",
-        &["--persist-spaces", "a.json", "--read-only-spaces", "b.json"],
+        &["--target", "replay:b.json", "--record", "a.json"],
     ),
     refusal(
         "read-with-record",
-        &["--read", "namespace=eval-ns", "--persist-spaces", "a.json"],
+        &["--target", "recorded:eval-ns", "--record", "a.json"],
     ),
     refusal(
         "read-with-replay",
-        &[
-            "--read",
-            "namespace=eval-ns",
-            "--read-only-spaces",
-            "b.json",
-        ],
+        &["--target", "recorded:eval-ns", "--target", "replay:b.json"],
     ),
     refusal(
         "read-repeated",
-        &["--read", "namespace=eval-ns", "--repetitions", "2"],
+        &["--target", "recorded:eval-ns", "--repetitions", "2"],
     ),
     refusal(
         "record-full-scope-repeated",
         &[
-            "--persist-spaces",
+            "--record",
             "a.json",
             "--repetitions",
             "2",
@@ -73,50 +70,60 @@ const REFUSALS: &[Case] = &[
     refusal(
         "replay-full-scope-repeated",
         &[
-            "--read-only-spaces",
-            "b.json",
+            "--target",
+            "replay:b.json",
             "--repetitions",
             "2",
             "--repeat-scope",
             "full",
         ],
     ),
-    refusal("list-only-without-record", &["--verify-memory-list"]),
+    refusal("list-only-without-record", &["--scoring", "list"]),
     refusal(
         "list-only-with-replay",
-        &["--verify-memory-list", "--read-only-spaces", "b.json"],
+        &["--scoring", "list", "--target", "replay:b.json"],
     ),
     refusal(
         "list-only-with-read",
-        &["--verify-memory-list", "--read", "namespace=eval-ns"],
+        &["--scoring", "list", "--target", "recorded:eval-ns"],
     ),
     refusal(
         "list-only-repeated",
         &[
-            "--verify-memory-list",
-            "--persist-spaces",
+            "--scoring",
+            "list",
+            "--record",
             "a.json",
             "--repetitions",
             "2",
         ],
     ),
-    refusal("scored-fresh-without-stages", &["--stage-subscribe=false"]),
-    refusal("read-space-without-conversation", &["--read", "space=s"]),
-    refusal("read-other-namespace", &["--read", "namespace=other"]),
+    refusal("scored-fresh-without-stages", &["--trace", "write"]),
+    refusal(
+        "read-space-without-conversation",
+        &[
+            "--target",
+            "existing:eval-ns/s",
+            "--space-key-env",
+            "BRAIN_EVAL_FIXTURE_DATA_TOKEN",
+        ],
+    ),
+    refusal("read-other-namespace", &["--target", "recorded:other"]),
     refusal(
         "scoring-without-key",
-        &["--proxy-base-url", "http://127.0.0.1:4000/v1"],
+        &["--provider", "openai=http://127.0.0.1:4000/v1"],
     ),
 ];
 
-/// The first diagnostic line today names the refused setting first.
+/// The first diagnostic line names the refused setting first.
 fn names_setting(stderr: &str, setting: &str) -> bool {
-    let field = SETTING_SPELLING
+    SETTING_SPELLING
         .iter()
         .find(|(domain, _)| *domain == setting)
         .unwrap_or_else(|| panic!("no spelling for {setting}"))
-        .1;
-    stderr.starts_with(&format!("error: {field} "))
+        .1
+        .iter()
+        .any(|field| stderr.starts_with(&format!("error: {field} ")))
 }
 
 // ------------------------------------------------------------- Harness --

@@ -156,7 +156,7 @@ impl AcceptanceConfig {
     /// A small, fast configuration for a dev-box smoke of the orchestrator.
     ///
     /// The three server-owning gates are off by default but fully
-    /// configured, so turning one on — `BRAIN_EVAL_RESTART_RECOVERY=1` turns
+    /// configured, so turning one on — `system acceptance --restart-recovery` turns
     /// on restart-recovery — runs it rather than failing a correctness gate
     /// on a missing volume. Ports and container names are distinct from
     /// [`full_scale`](Self::full_scale)'s so a smoke and a reference run can
