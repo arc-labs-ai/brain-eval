@@ -14,13 +14,7 @@ use crate::bench::core::benchmark::EvalError;
 use crate::client::harness::CheckedService;
 use crate::run::Journal;
 
-use super::product::space_slug;
-
-/// A space earlier runs of this suite recorded for a conversation.
-struct Recorded {
-    name: String,
-    selector: String,
-}
+use crate::engine::target::{recorded_spaces as recorded, space_exists as exists};
 
 /// One selector per conversation, in conversation order.
 pub async fn resolve(
@@ -44,8 +38,11 @@ pub async fn resolve(
             Err(_) => recorded(namespace, benchmark, conversation, journal)
                 .await?
                 .into_iter()
-                .find(|candidate| candidate.name == space)
-                .map_or_else(|| space.to_owned(), |candidate| candidate.selector),
+                .find(|candidate| candidate.name() == space)
+                .map_or_else(
+                    || space.to_owned(),
+                    |candidate| candidate.selector().to_owned(),
+                ),
         };
         if !exists(service, &selector).await? {
             return Err(EvalError::Pipeline(format!(
@@ -58,7 +55,7 @@ pub async fn resolve(
     for conversation in conversations {
         let mut held = Vec::new();
         for candidate in recorded(namespace, benchmark, conversation, journal).await? {
-            if exists(service, &candidate.selector).await? {
+            if exists(service, candidate.selector()).await? {
                 held.push(candidate);
             }
         }
@@ -66,9 +63,10 @@ pub async fn resolve(
             [one] => {
                 println!(
                     "eval: read target {target} — conversation {conversation} reads {} ({})",
-                    one.name, one.selector
+                    one.name(),
+                    one.selector()
                 );
-                selectors.insert((*conversation).clone(), one.selector.clone());
+                selectors.insert((*conversation).clone(), one.selector().to_owned());
             }
             [] => {
                 return Err(EvalError::Pipeline(format!(
@@ -79,7 +77,7 @@ pub async fn resolve(
             several => {
                 let names = several
                     .iter()
-                    .map(|candidate| format!("{} ({})", candidate.name, candidate.selector))
+                    .map(|candidate| format!("{} ({})", candidate.name(), candidate.selector()))
                     .collect::<Vec<_>>()
                     .join(", ");
                 return Err(EvalError::Pipeline(format!(
@@ -91,48 +89,4 @@ pub async fn resolve(
         }
     }
     Ok(selectors)
-}
-
-/// The distinct spaces earlier runs recorded for a conversation, oldest run first.
-async fn recorded(
-    namespace: &str,
-    benchmark: &str,
-    conversation: &str,
-    journal: Option<&Journal>,
-) -> Result<Vec<Recorded>, EvalError> {
-    let journal = journal.ok_or_else(|| {
-        EvalError::Pipeline("a read target needs the durable runs directory".into())
-    })?;
-    let mut runs = journal
-        .recorded_selectors(namespace, conversation)
-        .await
-        .map_err(EvalError::Io)?;
-    runs.sort_by_key(|(run, _)| *run);
-    let mut found: Vec<Recorded> = Vec::with_capacity(runs.len());
-    for (run, selector) in runs {
-        if found.iter().any(|candidate| candidate.selector == selector) {
-            continue;
-        }
-        found.push(Recorded {
-            name: space_slug(benchmark, conversation, 1, run),
-            selector,
-        });
-    }
-    Ok(found)
-}
-
-async fn exists(service: &CheckedService, selector: &str) -> Result<bool, EvalError> {
-    let harness = service
-        .connect_conversation(selector.to_owned())
-        .await
-        .map_err(EvalError::Harness)?;
-    let exists = harness.space_exists().await;
-    if let Err(error) = harness.close().await {
-        tracing::debug!(%error, "read target probe close failed");
-    }
-    exists.map_err(|error| {
-        EvalError::Pipeline(format!(
-            "read target: checking space '{selector}' failed: {error}"
-        ))
-    })
 }

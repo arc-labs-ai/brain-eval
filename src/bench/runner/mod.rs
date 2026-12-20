@@ -23,13 +23,12 @@ mod manifest_publication;
 mod measured;
 mod observed;
 mod pressure;
-mod product;
 mod progress;
-pub use product::ProductNamespace;
 mod provision;
 mod selection;
 
-use manifest_publication::ManifestPublisher;
+pub use manifest_publication::{ManifestPublisher, PublicationReceipt};
+pub use provision::{load_delegated_manifest, save_space_manifest};
 mod read;
 mod read_target;
 mod scheduler;
@@ -55,8 +54,8 @@ use self::ingest::{failed_question_result, failed_record, ingest_sessions, ConvW
 use self::measured::MeasuredRows;
 use self::progress::{LiveProgress, ProgressState};
 use self::provision::{
-    delegated_credential_refusal, ensure_namespace_credential, load_delegated_manifest,
-    load_space_manifest, mint_or_cached, missing_llm_credential_message, save_space_manifest,
+    delegated_credential_refusal, ensure_namespace_credential, load_space_manifest, mint_or_cached,
+    missing_llm_credential_message,
 };
 use self::read::{shuffled_index, verify_memory_list, GradingSpend};
 use self::selection::SelectedInstances;
@@ -86,6 +85,7 @@ use crate::client::drain::{
     drain_write_path_declared, merge_declared_stages, observe_write_path_with_scrapes,
     DeclaredStageLedger, DRAIN_MAX_WAIT,
 };
+use crate::client::gateway::ProductNamespace;
 use crate::client::harness::{BrainEvalHarness, CheckedService, HarnessError, RecallOutcome};
 use crate::client::metrics::PrometheusMetrics;
 use brain_db_sdk::wire::types::WaitMode;
@@ -1138,8 +1138,12 @@ impl EvalRunner {
                             selector: selector.to_owned(),
                         }
                     } else if let (Some(namespace), Some(run_id)) = (&self.product, corpus_id) {
-                        let slug =
-                            product::space_slug(benchmark.id(), conv_key, pass.get(), run_id);
+                        let slug = crate::engine::target::space_slug(
+                            benchmark.id(),
+                            conv_key,
+                            pass.get(),
+                            run_id,
+                        );
                         if slug.len() > 63 || !product_slugs.insert(slug.clone()) {
                             return Err(EvalError::Pipeline(format!("conversation {conv_key} cannot be assigned a unique product space slug")));
                         }

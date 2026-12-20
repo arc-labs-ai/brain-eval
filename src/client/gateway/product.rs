@@ -3,13 +3,13 @@
 
 use std::time::Duration;
 
-use reqwest::{Client, Response, StatusCode, Url};
+use reqwest::{Client, StatusCode, Url};
 use serde::Deserialize;
 
-use crate::bench::datasets::ContentDigest;
 use crate::client::Secret;
-use crate::llm::ProviderBaseUrl;
-use crate::run::RunId;
+use crate::domain::ProviderBaseUrl;
+
+use super::{bounded_body, http_client, other_status, BodyError};
 
 /// Gateway adapter for a dashboard-owned namespace.
 #[derive(Clone)]
@@ -27,12 +27,7 @@ impl ProductNamespace {
         namespace_key: Secret,
         proxy: Option<(ProviderBaseUrl, Secret)>,
     ) -> Result<Self, String> {
-        let client = Client::builder()
-            .no_proxy()
-            .redirect(reqwest::redirect::Policy::none())
-            .timeout(Duration::from_secs(30))
-            .build()
-            .map_err(|_| "could not configure the product gateway client")?;
+        let client = http_client().map_err(|_| "could not configure the product gateway client")?;
         Ok(Self {
             client,
             gateway,
@@ -69,7 +64,7 @@ impl ProductNamespace {
             return Err(other_status("namespace provider lookup", &response));
         }
         let (base, key) = self.proxy.as_ref().ok_or(
-            "the namespace has no provider credential; set OPENAI_PROXY_BASE_URL and OPENAI_PROXY_API_KEY",
+            "the namespace has no provider credential; configure providers.proxy to register one",
         )?;
         let response = self
             .client
@@ -94,7 +89,7 @@ impl ProductNamespace {
         let url = self.gateway.join("/v1/spaces").expect("validated gateway");
         let deadline = tokio::time::Instant::now() + Duration::from_secs(30);
         let mut retry = Duration::from_millis(100);
-        let mut response = loop {
+        let response = loop {
             let response = self
                 .client
                 .post(url.clone())
@@ -143,18 +138,10 @@ impl ProductNamespace {
         struct Space {
             space_id: uuid::Uuid,
         }
-        const MAX_SPACE_RESPONSE: usize = 64 * 1024;
-        let mut body = Vec::new();
-        while let Some(chunk) = response
-            .chunk()
-            .await
-            .map_err(|_| "invalid product space response")?
-        {
-            if chunk.len() > MAX_SPACE_RESPONSE - body.len() {
-                return Err("product space response exceeds size limit".into());
-            }
-            body.extend_from_slice(&chunk);
-        }
+        let body = bounded_body(response).await.map_err(|error| match error {
+            BodyError::Read => "invalid product space response",
+            BodyError::TooLarge => "product space response exceeds size limit",
+        })?;
         let space: Space =
             serde_json::from_slice(&body).map_err(|_| "invalid product space response")?;
         if space.space_id.is_nil() {
@@ -164,90 +151,9 @@ impl ProductNamespace {
     }
 }
 
-fn other_status(operation: &str, response: &Response) -> String {
-    format!("{operation} returned HTTP {}", response.status().as_u16())
-}
-
-pub fn space_slug(suite: &str, conversation: &str, pass: usize, run_id: RunId) -> String {
-    const GATEWAY_SLUG_BYTES: usize = 63;
-    let run_id = run_id.to_string().replace('-', "");
-    let run_id = if pass == 1 {
-        run_id
-    } else {
-        format!("{run_id}-p{pass}")
-    };
-    let stem = conversation;
-    let prefix = format!("eval-{suite}-");
-    let capacity = GATEWAY_SLUG_BYTES.saturating_sub(prefix.len() + run_id.len() + 1);
-    let valid = |byte: u8| {
-        byte.is_ascii_lowercase() || byte.is_ascii_digit() || matches!(byte, b'-' | b'.' | b'_')
-    };
-    const HASHED: &str = ".h-";
-    let name = if stem.len() <= capacity
-        && stem.bytes().all(valid)
-        && !stem.is_empty()
-        && !stem.starts_with(HASHED)
-    {
-        stem.to_owned()
-    } else {
-        let digest = ContentDigest::from_bytes(stem.as_bytes()).into_hex();
-        let suffix = &digest[..capacity.saturating_sub(HASHED.len()).min(12)];
-        let label = stem
-            .bytes()
-            .filter(|byte| valid(*byte))
-            .take(capacity.saturating_sub(HASHED.len() + suffix.len() + 1))
-            .map(char::from)
-            .collect::<String>();
-        if label.is_empty() {
-            format!("{HASHED}{suffix}")
-        } else {
-            format!("{HASHED}{label}-{suffix}")
-        }
-    };
-    format!("{prefix}{name}-{run_id}")
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn product_slugs_keep_the_run_identity_and_distinguish_normalized_conversations() {
-        let id = "019bbaee-53f0-7f58-abc3-aba9a9bcaa76".parse().unwrap();
-        assert_eq!(
-            space_slug("locomo", "conv-42", 1, id),
-            "eval-locomo-conv-42-019bbaee53f07f58abc3aba9a9bcaa76"
-        );
-        let hashed = space_slug("beam", "foo?", 1, id);
-        let name = hashed
-            .strip_prefix("eval-beam-")
-            .unwrap()
-            .strip_suffix("-019bbaee53f07f58abc3aba9a9bcaa76")
-            .unwrap();
-        assert_ne!(hashed, space_slug("beam", name, 1, id));
-        let one = space_slug(
-            "longmemeval-s",
-            "conversation-with-a-long-x-identifier",
-            1,
-            id,
-        );
-        let two = space_slug(
-            "longmemeval-s",
-            "conversation-with-a-long-y-identifier",
-            1,
-            id,
-        );
-        assert!(one.len() <= 63);
-        assert_ne!(one, two);
-        assert_ne!(
-            space_slug("locomo", "foo-p2", 1, id),
-            space_slug("locomo", "foo", 2, id)
-        );
-        assert_ne!(
-            space_slug("locomo", "conv-42", 1, id),
-            space_slug("locomo", "conv-42", 2, id)
-        );
-    }
 
     #[tokio::test]
     async fn product_path_registers_absent_credentials_and_creates_the_named_space() {
@@ -258,7 +164,8 @@ mod tests {
             base,
             Secret::new("synthetic-namespace-key"),
             Some((
-                ProviderBaseUrl::parse("https://proxy.example/v1").unwrap(),
+                ProviderBaseUrl::parse("https://proxy.example/v1", crate::domain::Provider::Proxy)
+                    .unwrap(),
                 Secret::new("synthetic-provider-key"),
             )),
         )

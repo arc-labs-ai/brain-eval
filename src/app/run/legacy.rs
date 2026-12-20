@@ -3,14 +3,15 @@
 //! an existing-space target, a turn cap and answerable-only scoring.
 
 use crate::bench::config::{DelegatedRunConfig, DelegatedRunSettings, IngestWaitMode, ReadTarget};
-use crate::bench::runner::ProductNamespace;
+use crate::client::gateway::ProductNamespace;
 use crate::client::harness::HarnessOptions;
 use crate::client::Secret;
 use crate::config::{ConfigError, RunConfig};
 use crate::domain::{
-    Answerability, Endpoint, KeyEnv, Limit, ModelId, Provider, Provisioning, RepeatScope,
-    RunTarget, ScoringMode, Trace, TurnCap,
+    Answerability, Endpoint, KeyEnv, Limit, ModelId, RepeatScope, RunTarget, ScoringMode, Trace,
+    TurnCap,
 };
+use crate::engine::target::product_namespace;
 use crate::llm::{ProviderBaseUrl, ProviderBinding, ValidatedModel};
 
 /// What the runner needs beyond the configuration itself.
@@ -170,7 +171,7 @@ pub fn runner_inputs(config: &RunConfig) -> Result<RunnerInputs, ConfigError> {
         config: runner,
         judge,
         synth,
-        product: product(config)?,
+        product: product_namespace(config)?,
     })
 }
 
@@ -207,29 +208,4 @@ fn binding(
     ProviderBinding::from_base(model, &base, key.expose_secret())
         .map(Some)
         .map_err(|error| refuse(&error))
-}
-
-/// The dashboard provisioner, with the proxy it registers for the
-/// namespace, of a dashboard-provisioned fresh run.
-fn product(config: &RunConfig) -> Result<Option<ProductNamespace>, ConfigError> {
-    let RunTarget::Fresh(fresh) = config.target() else {
-        return Ok(None);
-    };
-    let Provisioning::Dashboard { namespace_key } = fresh.provisioning() else {
-        return Ok(None);
-    };
-    let key = secret(config, "target.namespace_key_env", namespace_key)?.clone();
-    let proxy = config
-        .providers()
-        .get(Provider::Proxy)
-        .map(|proxy| {
-            let setting = Provider::Proxy.key_setting();
-            let base = base_url(Provider::Proxy.base_setting(), proxy.base().as_str())?;
-            Ok::<_, ConfigError>((base, secret(config, setting, proxy.key())?.clone()))
-        })
-        .transpose()?;
-    let gateway = config.connection().gateway_url().as_url().clone();
-    ProductNamespace::new(gateway, key, proxy)
-        .map(Some)
-        .map_err(|error| ConfigError::new("brain.gateway_url", error))
 }

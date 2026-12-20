@@ -13,12 +13,15 @@
 //!   applied before recording the configured request depth.
 //! - [`metrics`] — Prometheus `/metrics` scraping.
 //! - [`server`]  — Docker-managed `brain-server` lifecycle.
+//! - [`gateway`] — the hosted gateway: dashboard provisioning and space-key
+//!   verification.
 //! - [`turn`]    — [`turn::TurnRecord`], the one conversation turn every
 //!   surface writes into the harness.
 
 pub mod admin;
 pub mod auth;
 pub mod drain;
+pub mod gateway;
 pub mod harness;
 mod limits;
 mod llm_credential;
