@@ -6,7 +6,7 @@ use crate::bench::report::BenchmarkReport;
 use crate::cli::print_summary;
 use crate::client::drain::DrainVerdict;
 use crate::config::RunConfig;
-use crate::domain::{RunTarget, ScoringMode};
+use crate::domain::ScoringMode;
 use crate::engine::PreparedDataset;
 
 /// Print the summary of `report` and refuse it unless it is a result.
@@ -16,9 +16,10 @@ pub fn verify_report(
     report: &BenchmarkReport,
 ) -> Result<(), String> {
     print_summary(report);
-    let mode = match config.target() {
-        RunTarget::Recorded(_) | RunTarget::Replay(_) => ExecutionMode::ExternalReplay,
-        RunTarget::Fresh(_) | RunTarget::Existing(_) => ExecutionMode::Ingest,
+    let mode = if config.target().ingest().is_some() {
+        ExecutionMode::Ingest
+    } else {
+        ExecutionMode::ExternalReplay
     };
     match config.scoring() {
         ScoringMode::ListOnly(_) if report.per_question.is_empty() => Ok(()),

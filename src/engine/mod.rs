@@ -39,8 +39,6 @@ pub use scheduler::{PoolConfig, PoolLimits};
 pub use sizing::execution_policies;
 
 use std::collections::BTreeMap;
-use std::num::NonZeroUsize;
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -51,15 +49,14 @@ use self::assemble::{
     bracket_metric, bracket_value, incomplete_derivation_counts, memory_lifecycle_report,
     metrics_for_arm, restore_instance_order,
 };
-use self::ingest::{failed_question_result, failed_record, ingest_sessions, ConvWrite};
+use self::ingest::{failed_question_result, failed_record};
 use self::manifest_publication::ManifestPublisher;
 use self::measured::MeasuredRows;
-use self::pass::{ConversationPlan, CorpusLedger, PlannedSpace, Provisioned, RunPass};
+use self::pass::{CorpusLedger, Ingested, PassWork, Provisioned, RunPass, Settlement, WriteLedger};
 use self::progress::ProgressState;
-use self::provision::{delegated_credential_refusal, missing_llm_credential_message};
 use self::read::{shuffled_index, verify_memory_list, GradingSpend};
 use self::scoring::Scoring;
-use self::target::{SpaceSource, TargetSource};
+use self::target::TargetSource;
 use crate::bench::config::{DelegatedRunConfig, EvalArm, IngestWaitMode, RunConfig};
 use crate::bench::core::benchmark::{Benchmark, EvalError};
 use crate::bench::core::instance::EvalInstance;
@@ -75,18 +72,13 @@ use crate::bench::report::shape::{
 };
 use crate::bench::score::metrics::{compute_full_metrics, ConversationWriteCounts};
 use crate::bench::score::stats::{aggregate_stage_latency, StageLatencySample};
-use crate::bench::space_manifest::ConversationIngest;
 use crate::bench::synthesize::SynthOutput;
-use crate::client::drain::{
-    drain_write_path_declared, merge_declared_stages, observe_write_path_with_scrapes,
-    DeclaredStageLedger, DRAIN_MAX_WAIT,
-};
-use crate::client::harness::{CheckedService, HarnessError, RecallOutcome};
+use crate::client::drain::{drain_write_path_declared, observe_write_path_with_scrapes};
+use crate::client::harness::{CheckedService, RecallOutcome};
 use crate::client::metrics::PrometheusMetrics;
 use crate::config::Redactor;
 use crate::llm::{LlmClientConfigError, ProviderBinding};
-use crate::run::{Event, Failure, Journal, Phase, Unit, UnitState};
-use brain_db_sdk::wire::types::WaitMode;
+use crate::run::{Event, Failure, Journal, Phase, Unit};
 
 /// Drives a benchmark to completion and produces a [`BenchmarkReport`].
 pub struct EvalRunner {
@@ -313,9 +305,7 @@ impl EvalRunner {
             drain_metrics_addr,
         } = provisioned;
         let instances = dataset.instances();
-        let concurrency = run.concurrency();
         let pass = run.pass();
-        let encode_wait = WaitMode::Ack;
         let delegated = self.access.delegated();
         let groups = dataset.groups();
 
@@ -325,384 +315,33 @@ impl EvalRunner {
         let mut conversation_writes: Vec<ConversationWrite> = Vec::new();
         let mut conversation_write_counts: Vec<ConversationWriteCounts> =
             Vec::with_capacity(groups.len());
-        let mut ingest_failed_conversations = 0usize;
-        let mut ingest_failure_cause: Option<String> = None;
         let mut question_records: Vec<QuestionRecord> = Vec::with_capacity(instances.len());
-        // What this run's writes declared outstanding at ENCODE and how much
-        // of it the completion stream reported, accumulated over every
-        // conversation for the write-path diagnostic.
-        let mut declared_stages = Some(DeclaredStageLedger::default());
-
-        // What phase 1 (connect + ingest) hands to phase 2 (read back and
-        // judge). The connection is deliberately NOT carried: phase 2
-        // reconnects on the cached token, so a run of N conversations never
-        // holds N sockets at once.
-        struct Prepared<'a> {
-            conv_key: String,
-            idxs: Vec<usize>,
-            access: ConversationAccess<'a>,
-            cw: ConvWrite,
-            settlement: tokio::sync::OwnedSemaphorePermit,
-        }
-        // Whether any conversation actually wrote. A read-only run ingests
-        // nothing, so it has no write-side extraction health to scrape.
-        let mut ingested_any = false;
-
         if !is_read_only {
             self.phase(Phase::Writing).await?;
         }
 
-        // ---- phase 1: connect + ingest, bounded-concurrently ----
-        //
-        // Each conversation writes into its own `SpaceId`, so no ingest can
-        // observe another's data and they may overlap freely. Sessions
-        // WITHIN a conversation stay strictly ordered: they share one space,
-        // and a stateful predicate's "newer value supersedes the older" is
-        // defined by write order — the supersession benchmark exists to
-        // check exactly that, so parallelising there would be measuring a
-        // race instead.
-        struct IngestOutcome<'a> {
-            conv_key: String,
-            idxs: Vec<usize>,
-            access: Option<ConversationAccess<'a>>,
-            cw: ConvWrite,
-            failure: Option<String>,
-            server_version: Option<String>,
-            failed_records: Vec<QuestionRecord>,
-            settlement: Option<tokio::sync::OwnedSemaphorePermit>,
-        }
-
-        let limits = self.pools.unwrap_or_else(|| {
-            PoolConfig::default().resolve(
-                NonZeroUsize::new(concurrency).unwrap_or(NonZeroUsize::MIN),
-                None,
-            )
-        });
-        let scheduler =
-            scheduler::Scheduler::new(limits, self.config.question_error_limit.is_some());
-        let scheduler = &scheduler;
-        let admission = pressure::WriteAdmission::new(scheduler.writes());
-        let admission = &admission;
-        let latency_targets = if self.journal.is_some() && !self.config.verify_memory_list {
-            latency::sample_questions(instances.len(), limits.latency_samples())
-                .collect::<std::collections::BTreeSet<_>>()
-        } else {
-            Default::default()
-        };
-        let latency_targets = &latency_targets;
-        let progress_ref = &progress;
-        let question_errors = AtomicUsize::new(0);
-        let record_question_error = |record: &QuestionRecord| -> Result<(), EvalError> {
-            if let Some(limit) = self.config.question_error_limit {
-                if (record.result.ingestion_failed || record.result.retrieval_failed)
-                    && question_errors.fetch_add(1, Ordering::Relaxed) + 1 >= limit.get()
-                {
-                    return Err(EvalError::Pipeline(format!(
-                        "stopped after {limit} question errors; see the live progress and logs"
-                    )));
-                }
-            }
-            Ok(())
-        };
-        let first_ack = tokio::sync::Semaphore::new(0);
-        if !delegated || is_read_only {
-            first_ack.close();
-        }
-        let first_ack = &first_ack;
-        let ingest_conversation = |(
-            ordinal,
-            ConversationPlan {
-                conv_key,
-                idxs,
-                space,
-            },
-        )| async move {
-            if ordinal != 0 {
-                let _ = first_ack.acquire().await;
-            }
-            let slots =
-                scheduler::ConversationSlots::new(scheduler, admission, admission.enter().await);
-            let phase = if is_read_only {
-                ProgressState::CheckingAccess
-            } else {
-                ProgressState::Ingesting
-            };
-            progress_ref.advance(&idxs, phase).await;
-            let journal = self
-                .journal
-                .as_ref()
-                .map(|journal| journal.space(pass, &conv_key));
-            if let Some(journal) = &journal {
-                journal
-                    .record(|space| Event::UnitStarted {
-                        space,
-                        unit: Unit::Provision,
-                    })
-                    .await?;
-            }
-
-            let provisioned = journal
-                .as_ref()
-                .is_some_and(|journal| journal.previous(Unit::Provision) == Some(UnitState::Done));
-            let (access, creates) = match space {
-                PlannedSpace::Target { service, plan } => {
-                    let RunAccess::Delegated { target, .. } = &self.access else {
-                        unreachable!("a target plan belongs to a delegated run");
-                    };
-                    let opened = target.open(plan, journal.as_ref()).await?;
-                    let creates = opened.creates();
-                    let selector = opened.selector().to_owned();
-                    (
-                        Ok(ConversationAccess::Delegated { service, selector }),
-                        creates,
-                    )
-                }
-                PlannedSpace::Direct(access) => (access, !is_read_only),
-            };
-            if let (Some(journal), Ok(ConversationAccess::Delegated { selector, .. })) =
-                (&journal, &access)
-            {
-                let name = crate::run::NATIVE_SELECTOR.to_owned();
-                if let Some(previous) = journal.find::<String>(name.clone()).await? {
-                    if previous != *selector {
-                        return Err(EvalError::Pipeline(format!(
-                            "conversation {conv_key} selector differs from the original attempt"
-                        )));
-                    }
-                } else {
-                    journal.save(name, selector.clone()).await?;
-                }
-            }
-            let (access, cw, failure, server_version) = match access {
-                Err(reason) => (None, ConvWrite::skipped(), Some(reason.to_owned()), None),
-                Ok(access) => match access.connect(self.config.endpoint).await {
-                    Err(error) if delegated => {
-                        if let Some(journal) = &journal {
-                            journal.fail(Unit::Provision, Failure::Provision).await?;
-                        }
-                        return Err(EvalError::Harness(error));
-                    }
-                    Err(error) => {
-                        warn!(conversation = %conv_key, %error, "harness connect failed");
-                        (
-                            None,
-                            ConvWrite::skipped(),
-                            Some(format!("connect failed: {error}")),
-                            None,
-                        )
-                    }
-                    Ok(harness) => {
-                        let creation = if !creates || provisioned {
-                            Ok(false)
-                        } else {
-                            harness.create_space().await
-                        };
-                        let cw = if is_read_only || creation.is_err() {
-                            ConvWrite::skipped()
-                        } else {
-                            if let Some(journal) = &journal {
-                                journal
-                                    .record(|space| Event::UnitDone {
-                                        space,
-                                        unit: Unit::Provision,
-                                    })
-                                    .await?;
-                            }
-                            let cached = match &journal {
-                                Some(journal) if journal.resuming() => {
-                                    journal.find("ingest.json".into()).await?
-                                }
-                                _ => None,
-                            };
-                            if let Some(cached) = cached {
-                                cached
-                            } else {
-                                let ingest = ingest_sessions(
-                                    &harness,
-                                    &instances[idxs[0]],
-                                    encode_wait,
-                                    journal.as_ref(),
-                                    (ordinal == 0).then_some(first_ack),
-                                    &slots,
-                                )
-                                .await;
-                                if ingest.missing_llm_credential() {
-                                    return Err(if delegated {
-                                        delegated_credential_refusal(&self.config.namespace)
-                                    } else {
-                                        EvalError::NotAResult(missing_llm_credential_message(
-                                            &self.config.namespace,
-                                        ))
-                                    });
-                                }
-                                let writes = ConvWrite::from_ingest(ingest);
-                                if let Some(journal) = journal.as_ref().filter(|_| {
-                                    !writes.ingest_failed()
-                                        && !writes.completion_observation_incomplete()
-                                }) {
-                                    let writes =
-                                        journal.save_evidence("ingest.json".into(), writes).await?;
-                                    journal
-                                        .record(|space| Event::UnitDone {
-                                            space,
-                                            unit: Unit::Ingest,
-                                        })
-                                        .await?;
-                                    writes
-                                } else {
-                                    writes
-                                }
-                            }
-                        };
-                        let server_version = Some(harness.server_id().to_owned());
-                        if let Err(error) = harness.close().await {
-                            if delegated {
-                                return Err(EvalError::Harness(error));
-                            }
-                            warn!(%error, "harness close failed");
-                        }
-                        match creation {
-                            Ok(_) => (Some(access), cw, None, server_version),
-                            Err(error) => {
-                                if let HarnessError::SpaceCreate(source) = &error {
-                                    if source.is_overloaded() {
-                                        admission.overload(source.retry_after());
-                                    }
-                                }
-                                warn!(conversation = %conv_key, %error, "space creation failed");
-                                (None, cw, Some(error.to_string()), server_version)
-                            }
-                        }
-                    }
-                },
-            };
-            if let Some(journal) = &journal {
-                if access.is_none() || failure.is_some() {
-                    journal.fail(Unit::Provision, Failure::Provision).await?;
-                } else if is_read_only {
-                    journal
-                        .record(|space| Event::UnitDone {
-                            space,
-                            unit: Unit::Provision,
-                        })
-                        .await?;
-                }
-            }
-            let failed_records = if access.is_none() || failure.is_some() {
-                let reason = failure.as_deref().unwrap_or("conversation unavailable");
-                let mut records = Vec::with_capacity(idxs.len());
-                for &idx in &idxs {
-                    let record = failed_record(failed_question_result(
-                        &instances[idx],
-                        reason.to_owned(),
-                        true,
-                    ));
-                    observed::question_finished(
-                        journal.as_ref(),
-                        idx,
-                        &record.result,
-                        Some(Failure::Provision),
-                    )
-                    .await?;
-                    let record = progress_ref.finish(idx, record).await;
-                    record_question_error(&record)?;
-                    records.push(record);
-                }
-                records
-            } else {
-                progress_ref
-                    .advance(&idxs, ProgressState::AwaitingRead)
-                    .await;
-                Vec::new()
-            };
-            if ordinal == 0 {
-                first_ack.close();
-            }
-            let settlement = if access.is_some() && failure.is_none() {
-                Some(slots.into_settlement().await)
-            } else {
-                None
-            };
-            Ok(IngestOutcome {
-                conv_key,
-                idxs,
-                access,
-                cw,
-                failure,
-                server_version,
-                failed_records,
-                settlement,
-            })
-        };
+        let work = PassWork::new(
+            run,
+            progress,
+            (is_read_only, foreign_spaces),
+            (full_trace, progress_arm),
+        );
+        let work = &work;
+        let scheduler = work.scheduler();
+        let admission = work.admission();
+        let progress_ref = work.progress();
+        let record_question_error = |record: &QuestionRecord| work.record_question_error(record);
+        let full_trace = work.full_trace();
+        let progress_arm = work.progress_arm();
 
         use futures::{stream::FuturesUnordered, StreamExt as _};
-        let mut remaining = planned.into_iter().enumerate().map(ingest_conversation);
+        let mut remaining = planned
+            .into_iter()
+            .enumerate()
+            .map(|(ordinal, plan)| plan.ingest(work, ordinal));
         let ingesting_run = !is_read_only;
-        let mut discovered_version = None;
-        let mut lifecycle_observed = None;
-        let mut prepare = |outcome: Result<IngestOutcome<'run>, EvalError>| -> Result<Option<Prepared<'run>>, EvalError> {
-            let mut o = outcome?;
-            if !is_read_only && o.cw.attempted() > 0 {
-                lifecycle_observed = Some(lifecycle_observed.unwrap_or(true) && o.cw.stage_events_subscribed());
-            }
-            if discovered_version.is_none() {
-                discovered_version = o.server_version.take();
-            }
-            // A space id is recorded BEFORE the first write, so on its own it
-            // says only "a space was minted for this key": a conversation
-            // whose writes all failed leaves exactly the same manifest entry
-            // as one that stored every turn. Record what the ingest achieved
-            // next to it, so a later read-only run can tell the two apart.
-            //
-            // Guarded on an already-recorded space because `record_ingest`
-            // for a key with no space id is a manifest `validate()` refusal:
-            // a conversation whose data-plane mint failed never got one.
-            if !is_read_only {
-                persist.record_written(
-                    &o.conv_key,
-                    o.access.as_ref(),
-                    ConversationIngest {
-                        attempted: o.cw.attempted(),
-                        stored: o.cw.stored(),
-                        failed: o.cw.ingest_failed() || o.failure.is_some(),
-                    },
-                )?;
-            }
-            declared_stages =
-                merge_declared_stages(declared_stages.take(), o.cw.take_declared_stages());
-            match (o.access, o.failure) {
-                (Some(access), None) => {
-                    if !is_read_only {
-                        ingested_any = true;
-                    }
-                    Ok(Some(Prepared {
-                        conv_key: o.conv_key,
-                        idxs: o.idxs,
-                        access,
-                        cw: o.cw,
-                        settlement: o.settlement.expect("accepted ingest owns its settlement permit"),
-                    }))
-                }
-                (_, failure) => {
-                    if !is_read_only {
-                        ingest_failed_conversations += 1;
-                        if ingest_failure_cause.is_none() {
-                            ingest_failure_cause = failure.clone();
-                        }
-                    }
-                    for record in o.failed_records {
-                        question_results.push(record.result.clone());
-                        question_records.push(record);
-                    }
-                    Ok(None)
-                }
-            }
-        };
-
-        let settling_started = AtomicBool::new(false);
-        let settling_started = &settling_started;
-        let reading_started = AtomicBool::new(false);
-        let reading_started = &reading_started;
+        let mut written = WriteLedger::new();
+        let mut prepare = |outcome| written.admit(outcome, &mut persist, is_read_only);
 
         struct GroupOutcome<'run> {
             latency: Vec<(usize, ConversationAccess<'run>)>,
@@ -719,14 +358,30 @@ impl EvalRunner {
             grading: GradingSpend,
         }
 
-        let evaluate = |pre: Prepared<'run>| async move {
-            let conv_key = pre.conv_key.as_str();
-            let journal = self
-                .journal
-                .as_ref()
-                .map(|journal| journal.space(pass, conv_key));
-            let idxs = pre.idxs.as_slice();
-            let cw = pre.cw;
+        let evaluate = |pre: Ingested<'run>| async move {
+            let settled = match pre.settle(work).await? {
+                Settlement::Settled(settled) => settled,
+                Settlement::Unreachable { cw, skipped } => {
+                    return Ok::<_, EvalError>(GroupOutcome {
+                        latency: Vec::new(),
+                        conversation_write: None,
+                        write_counts: ConversationWriteCounts {
+                            latency_ms: cw.latency_ms(),
+                            attempted: cw.attempted(),
+                            stored: cw.stored(),
+                            deduplicated: cw.deduplicated(),
+                        },
+                        measured: MeasuredRows::default(),
+                        skipped_records: skipped,
+                        arm_results: BTreeMap::new(),
+                        grading: GradingSpend::default(),
+                    });
+                }
+            };
+            let (conv_key, idxs, access, cw, harness, write_settlement, journal) =
+                settled.into_parts();
+            let conv_key = conv_key.as_str();
+            let idxs = idxs.as_slice();
             let mut out = GroupOutcome {
                 latency: Vec::new(),
                 conversation_write: None,
@@ -741,123 +396,6 @@ impl EvalRunner {
                 arm_results: BTreeMap::new(),
                 grading: GradingSpend::default(),
             };
-
-            let harness = match pre.access.connect(self.config.endpoint).await {
-                Ok(h) => h,
-                Err(error) if delegated => return Err(EvalError::Harness(error)),
-                Err(e) => {
-                    warn!(
-                        conversation = %conv_key,
-                        error = %e,
-                        "read-back reconnect failed; recording every question in this group as failed",
-                    );
-                    for &idx in idxs {
-                        let r = failed_question_result(
-                            &instances[idx],
-                            format!("read-back reconnect failed: {e}"),
-                            false,
-                        );
-                        progress_ref.advance(&[idx], ProgressState::Reading).await;
-                        let record = progress_ref.finish(idx, failed_record(r)).await;
-                        record_question_error(&record)?;
-                        out.skipped_records.push((idx, record));
-                    }
-                    return Ok::<_, EvalError>(out);
-                }
-            };
-
-            if !settling_started.swap(true, Ordering::Relaxed) {
-                self.phase(Phase::Settling).await?;
-            }
-            let already_settled = journal
-                .as_ref()
-                .is_some_and(|journal| journal.previous(Unit::Settle) == Some(UnitState::Done));
-            // A read target reads whatever the named space holds: failed
-            // writes there are a data-quality note on each question record,
-            // not a barrier.
-            let status_only_diagnostic = foreign_spaces
-                || (self.config.retrieval_only && !is_read_only && !cw.stage_events_subscribed());
-            let write_settlement = if !cw.ingest_failed() && !already_settled {
-                let target = cw
-                    .memory_lifecycles()
-                    .iter()
-                    .map(|write| write.lsn)
-                    .max()
-                    .filter(|&lsn| lsn != 0);
-                let all_terminals_observed = cw
-                    .memory_lifecycles()
-                    .iter()
-                    .all(|write| write.lsn == 0 || write.terminal().is_some());
-                if let Some(journal) = &journal {
-                    journal
-                        .record(|space| Event::UnitStarted {
-                            space,
-                            unit: Unit::Settle,
-                        })
-                        .await?;
-                }
-                let wait = harness
-                    .wait_for_question_context(target, DRAIN_MAX_WAIT)
-                    .await;
-                if cw.completion_observation_incomplete() && !all_terminals_observed {
-                    if let Some(journal) = &journal {
-                        journal.fail(Unit::Settle, Failure::Settlement).await?;
-                    }
-                    return Err(EvalError::Pipeline(format!(
-                        "conversation {conv_key} has writes without terminal lifecycle evidence",
-                    )));
-                }
-                if let Some(journal) = &journal {
-                    match &wait {
-                        Ok(status) if status_only_diagnostic => {
-                            if status.failed_writes != 0 {
-                                journal
-                                    .save("diagnostic-status.json".into(), status.clone())
-                                    .await?;
-                            }
-                            journal
-                                .record(|space| Event::DiagnosticSpaceDrained { space })
-                                .await?;
-                        }
-                        Ok(status)
-                            if status.failed_writes == 0
-                                && status.settled_through_lsn
-                                    >= target.unwrap_or(status.accepted_write_lsn) =>
-                        {
-                            journal
-                                .record(|space| Event::SpaceSettled { space })
-                                .await?;
-                        }
-                        _ => journal.fail(Unit::Settle, Failure::Settlement).await?,
-                    }
-                }
-                let status = wait.map_err(|source| EvalError::Settlement {
-                    conversation: conv_key.to_owned(),
-                    source,
-                })?;
-                (status.failed_writes != 0).then_some(status)
-            } else if let Some(journal) = journal
-                .as_ref()
-                .filter(|_| already_settled && status_only_diagnostic)
-            {
-                journal.find("diagnostic-status.json".into()).await?
-            } else {
-                None
-            };
-
-            drop(pre.settlement);
-            if let (true, Some(status)) = (foreign_spaces, &write_settlement) {
-                println!(
-                    "eval: read target data-quality note — conversation {conv_key} space has \
-                     {} failed writes; reading it as is",
-                    status.failed_writes
-                );
-            }
-            if delegated && !status_only_diagnostic && write_settlement.is_some() {
-                return Err(EvalError::Pipeline(format!(
-                    "conversation {conv_key} has failed writes at the settlement barrier",
-                )));
-            }
 
             let settled = (!cw.ingest_failed()).then(|| scheduler::SettledSpace::new(&harness));
             // ---- MEMORY_LIST verification (opt-in) ----
@@ -875,9 +413,7 @@ impl EvalRunner {
 
             // ---- per-question retrieval + judging ----
             if !self.config.verify_memory_list {
-                if journal.is_some() && !reading_started.swap(true, Ordering::Relaxed) {
-                    self.phase(Phase::Reading).await?;
-                }
+                work.reading().await?;
                 let question = |&idx: &usize| {
                     let cw = &cw;
                     let settled = settled.as_ref();
@@ -979,8 +515,8 @@ impl EvalRunner {
                     let (idx, measured, skipped, arms, grading) = question?;
                     out.grading.merge(grading);
                     if let Some((record, result)) = measured {
-                        if latency_targets.contains(&idx) && !result.retrieval_failed {
-                            out.latency.push((idx, pre.access.clone()));
+                        if work.samples_latency(idx) && !result.retrieval_failed {
+                            out.latency.push((idx, access.clone()));
                         }
                         out.measured.push(idx, record, result);
                     }
@@ -1140,6 +676,19 @@ impl EvalRunner {
                 arm_results.entry(arm).or_default().extend(results);
             }
         }
+        let WriteLedger {
+            declared_stages,
+            ingested_any,
+            failed_conversations: ingest_failed_conversations,
+            failure_cause: ingest_failure_cause,
+            lifecycle_observed,
+            server_version: discovered_version,
+            failed_records,
+        } = written;
+        for record in failed_records {
+            question_results.push(record.result.clone());
+            question_records.push(record);
+        }
         if meta.server_version.starts_with("unknown") {
             meta = meta
                 .with_server_version(discovered_version)
@@ -1170,7 +719,7 @@ impl EvalRunner {
             } else {
                 None
             };
-        progress.finish_publication().await;
+        progress_ref.finish_publication().await;
         self.phase(Phase::Scoring).await?;
         conversation_writes.sort_by(|a, b| a.conversation_id.cmp(&b.conversation_id));
         let mut measured_metrics = (!measured.is_empty())

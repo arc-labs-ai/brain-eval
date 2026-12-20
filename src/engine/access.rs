@@ -2,8 +2,9 @@
 
 use std::sync::Arc;
 
-use super::target::TargetSource;
+use super::target::{SpaceSource, TargetSource};
 use crate::client::harness::{BrainEvalHarness, CheckedService, HarnessError};
+use crate::domain::TurnCap;
 
 /// The run's connection: admin-minted keys, or the checked service
 /// delegation acting in the spaces its target names.
@@ -27,6 +28,16 @@ impl RunAccess {
     /// Whether the run acts through the service delegation.
     pub const fn delegated(&self) -> bool {
         matches!(self, Self::Delegated { .. })
+    }
+
+    /// How many turns of each conversation the run ingests.
+    pub fn turn_cap(&self) -> TurnCap {
+        match self {
+            Self::Delegated { target, .. } => {
+                target.ingest().map_or(TurnCap::All, |scope| scope.turns())
+            }
+            Self::Direct => TurnCap::All,
+        }
     }
 }
 

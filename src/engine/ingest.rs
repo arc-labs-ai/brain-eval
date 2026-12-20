@@ -5,11 +5,13 @@ use tracing::warn;
 
 use super::observed::ConversationObserver;
 use super::provision::is_missing_llm_credential;
-use crate::bench::core::instance::EvalInstance;
+use crate::bench::core::instance::{EvalInstance, Session};
 use crate::bench::core::outcome::{AnswerKind, QuestionResult, Verdict};
 use crate::bench::report::run_report::QuestionRecord;
 use crate::client::drain::DeclaredStageLedger;
 use crate::client::harness::BrainEvalHarness;
+use crate::client::turn::TurnRecord;
+use crate::domain::TurnCap;
 use crate::run::SpaceJournal;
 use brain_db_sdk::wire::types::{WaitMode, WireMemoryId};
 
@@ -40,25 +42,64 @@ impl IngestAggregate {
     }
 }
 
-#[allow(clippy::too_many_arguments)]
+/// The turns of `sessions` a cap ingests, session by session in ingest
+/// order: every turn through the Nth encode-eligible one under
+/// `TurnCap::First(N)`, every turn under `TurnCap::All`. Turns that are not
+/// encode-eligible are never written, so the cap counts only eligible ones.
+pub fn capped_sessions(sessions: &[Session], cap: TurnCap) -> Vec<&[TurnRecord]> {
+    let TurnCap::First(limit) = cap else {
+        return sessions
+            .iter()
+            .map(|session| session.turns.as_slice())
+            .collect();
+    };
+    let mut left = limit.get();
+    let mut capped = Vec::with_capacity(sessions.len());
+    for session in sessions {
+        if left == 0 {
+            break;
+        }
+        let mut end = session.turns.len();
+        for (at, turn) in session.turns.iter().enumerate() {
+            if turn.is_encode_eligible() {
+                left -= 1;
+                if left == 0 {
+                    end = at + 1;
+                    break;
+                }
+            }
+        }
+        capped.push(&session.turns[..end]);
+    }
+    capped
+}
+
+/// The encode-eligible turns a cap ingests from `sessions`.
+pub fn capped_writes(sessions: &[Session], cap: TurnCap) -> usize {
+    capped_sessions(sessions, cap)
+        .into_iter()
+        .flatten()
+        .filter(|turn| turn.is_encode_eligible())
+        .count()
+}
+
+/// Write one conversation's sessions in order, up to the turn cap.
 pub async fn ingest_sessions(
     harness: &BrainEvalHarness,
     inst: &EvalInstance,
-    wait: WaitMode,
+    (wait, cap): (WaitMode, TurnCap),
     journal: Option<&SpaceJournal>,
     first_ack: Option<&tokio::sync::Semaphore>,
     slots: &super::scheduler::ConversationSlots<'_>,
 ) -> IngestAggregate {
+    let sessions = capped_sessions(&inst.sessions, cap);
     let (out, errors) = match harness
         .replay_conversation(
-            inst.sessions.iter().map(|session| session.turns.as_slice()),
+            sessions.iter().copied(),
             wait,
             &ConversationObserver::new(
                 journal,
-                inst.sessions
-                    .iter()
-                    .map(|session| session.turns.len())
-                    .sum(),
+                sessions.iter().map(|turns| turns.len()).sum(),
                 first_ack,
                 slots,
             ),
@@ -342,5 +383,55 @@ mod tests {
         let mut write = ConvWrite::from_ingest(aggregate(Some(ledger)));
         assert_eq!(write.take_declared_stages(), Some(ledger));
         assert_eq!(write.take_declared_stages(), None);
+    }
+
+    fn turn(role: &str, content: &str) -> TurnRecord {
+        TurnRecord {
+            session_id: 0,
+            role: role.to_owned(),
+            content: content.to_owned(),
+            source_context: None,
+        }
+    }
+
+    fn session(turns: Vec<TurnRecord>) -> Session {
+        Session {
+            session_id: "s".to_owned(),
+            turns,
+        }
+    }
+
+    /// The cap counts the turns that are written: assistant and blank turns
+    /// pass through but never use up the cap, and the cut falls right after
+    /// the Nth written turn, even across sessions.
+    #[test]
+    fn a_turn_cap_ingests_exactly_the_first_n_written_turns_in_order() {
+        let sessions = vec![
+            session(vec![
+                turn("user", "a"),
+                turn("assistant", "b"),
+                turn("user", " "),
+            ]),
+            session(vec![
+                turn("user", "c"),
+                turn("user", "d"),
+                turn("user", "e"),
+            ]),
+            session(vec![turn("user", "f")]),
+        ];
+        let first = |n: usize| TurnCap::First(std::num::NonZeroUsize::new(n).unwrap());
+        let texts = |cap| {
+            capped_sessions(&sessions, cap)
+                .into_iter()
+                .map(|turns| turns.iter().map(|t| t.content.as_str()).collect::<Vec<_>>())
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(texts(first(1)), vec![vec!["a"]]);
+        assert_eq!(texts(first(2)), vec![vec!["a", "b", " "], vec!["c"]]);
+        assert_eq!(texts(first(3)), vec![vec!["a", "b", " "], vec!["c", "d"]]);
+        assert_eq!(capped_writes(&sessions, first(3)), 3);
+        assert_eq!(capped_writes(&sessions, first(99)), 5);
+        assert_eq!(capped_writes(&sessions, TurnCap::All), 5);
+        assert_eq!(texts(TurnCap::All).len(), 3);
     }
 }

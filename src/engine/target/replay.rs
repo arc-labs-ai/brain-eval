@@ -60,6 +60,7 @@ impl SpaceSource for ReplaySource {
         Ok(PreparedSpaces {
             spaces,
             caveats: manifest.reuse_caveats(),
+            held: None,
         })
     }
 }

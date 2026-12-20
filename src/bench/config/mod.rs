@@ -143,6 +143,10 @@ pub struct RunConfig {
     pub ingest_wait: IngestWaitMode,
     /// Terminal question errors allowed before stopping a run early.
     pub question_error_limit: Option<std::num::NonZeroUsize>,
+    /// How many turns of each selected conversation are ingested.
+    pub turn_cap: crate::domain::TurnCap,
+    /// Whether only questions the ingested turns answer are scored.
+    pub answerable: crate::domain::Answerability,
     /// Number of repetitions the stability gate observes.
     /// `BRAIN_EVAL_REPETITIONS`.
     ///
@@ -281,6 +285,18 @@ impl DelegatedRunConfig {
     #[must_use]
     pub fn with_question_error_limit(mut self, limit: Option<std::num::NonZeroUsize>) -> Self {
         self.0.question_error_limit = limit;
+        self
+    }
+
+    /// Ingest up to `turns` of each conversation and score per `answerable`.
+    #[must_use]
+    pub fn with_admission(
+        mut self,
+        turns: crate::domain::TurnCap,
+        answerable: crate::domain::Answerability,
+    ) -> Self {
+        self.0.turn_cap = turns;
+        self.0.answerable = answerable;
         self
     }
 
@@ -457,6 +473,8 @@ impl RunConfig {
             concurrency: DEFAULT_CONCURRENCY,
             ingest_wait: IngestWaitMode::default(),
             question_error_limit: None,
+            turn_cap: crate::domain::TurnCap::All,
+            answerable: crate::domain::Answerability::Any,
             repetitions: DEFAULT_REPETITIONS,
             stability_tolerance: DEFAULT_STABILITY_TOLERANCE,
             repeat_scope: RepeatScope::default(),
@@ -545,6 +563,12 @@ impl RunConfig {
     #[must_use]
     pub fn question_offset(&self) -> usize {
         self.question_offset
+    }
+
+    /// Which filter-matched questions are scored, given the turns ingested.
+    #[must_use]
+    pub const fn admission(&self) -> crate::bench::datasets::Admission {
+        crate::bench::datasets::Admission::new(self.turn_cap, self.answerable)
     }
 
     /// A [`KeyMinter`] for this run's endpoint, namespace, and admin plane.
@@ -697,6 +721,8 @@ impl RunConfig {
             concurrency,
             ingest_wait,
             question_error_limit: None,
+            turn_cap: crate::domain::TurnCap::All,
+            answerable: crate::domain::Answerability::Any,
             repetitions,
             stability_tolerance,
             repeat_scope,

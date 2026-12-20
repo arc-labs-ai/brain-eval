@@ -9,6 +9,7 @@ use std::path::Path;
 use std::process::ExitCode;
 use std::sync::Arc;
 
+pub use self::legacy::runner_config;
 use self::legacy::{harness_options, runner_inputs, RunnerInputs};
 use self::verify::verify_report;
 use crate::bench::core::benchmark::{Benchmark, EvalError};

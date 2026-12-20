@@ -118,6 +118,7 @@ fn window_filters_first_preserving_order_complete_history_and_counts() {
             question_ids: Some(&ids),
             offset: 1,
             max_questions: Some(2),
+            ..CorpusSelector::default()
         },
         Admission::EVERY,
     )

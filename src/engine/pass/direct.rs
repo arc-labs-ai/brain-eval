@@ -39,6 +39,7 @@ pub async fn direct_corpus<'run>(
             foreign_spaces: false,
             ledger,
             reused: None,
+            held: None,
         };
         return Ok((spaces, Vec::new()));
     };
@@ -74,6 +75,7 @@ pub async fn direct_corpus<'run>(
         foreign_spaces: false,
         ledger,
         reused: Some(manifest),
+        held: None,
     };
     Ok((spaces, caveats))
 }

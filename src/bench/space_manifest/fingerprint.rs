@@ -12,6 +12,7 @@ use serde::{Deserialize, Serialize};
 use super::{CorpusMismatch, SpaceManifest};
 use crate::bench::config::RunConfig;
 use crate::bench::report::shape::DatasetBundle;
+use crate::domain::{Answerability, TurnCap};
 
 /// The knobs that decide WHICH instances an ingest covers.
 ///
@@ -31,6 +32,12 @@ pub struct CorpusSelector<'a> {
     pub question_ids: Option<&'a [String]>,
     /// Number of filtered questions to skip in source order.
     pub offset: usize,
+    /// How many turns of each conversation are ingested. A capped corpus
+    /// holds a prefix of each conversation, so it never stands in for an
+    /// uncapped one.
+    pub turns: TurnCap,
+    /// Whether only questions the ingested turns answer are selected.
+    pub answerable: Answerability,
 }
 
 impl<'a> CorpusSelector<'a> {
@@ -43,6 +50,8 @@ impl<'a> CorpusSelector<'a> {
             only_conversation: config.only_conversation.as_deref(),
             question_ids: config.question_ids(),
             offset: config.question_offset(),
+            turns: config.turn_cap,
+            answerable: config.answerable,
         }
     }
 
@@ -57,7 +66,7 @@ impl<'a> CorpusSelector<'a> {
                 items
             })
         };
-        format!(
+        let mut identity = format!(
             "section={}",
             serde_json::json!([
                 sorted(self.question_types),
@@ -66,7 +75,14 @@ impl<'a> CorpusSelector<'a> {
                 sorted(self.question_ids),
                 self.offset,
             ])
-        )
+        );
+        if let TurnCap::First(turns) = self.turns {
+            identity.push_str(&format!(";turns={turns}"));
+        }
+        if self.answerable == Answerability::FromIngested {
+            identity.push_str(";answerable");
+        }
+        identity
     }
 }
 
@@ -304,7 +320,14 @@ fn selector_label(selector: &CorpusSelector<'_>) -> String {
         .max_questions
         .map_or_else(|| "all".to_owned(), |n| n.to_string());
     let conversation = selector.only_conversation.unwrap_or("all");
-    format!("types={types};questions={questions};conversation={conversation}")
+    let mut label = format!("types={types};questions={questions};conversation={conversation}");
+    if let TurnCap::First(turns) = selector.turns {
+        label.push_str(&format!(";turns={turns}"));
+    }
+    if selector.answerable == Answerability::FromIngested {
+        label.push_str(";answerable");
+    }
+    label
 }
 
 /// Dataset paths for a mismatch message, abbreviated past the first few.

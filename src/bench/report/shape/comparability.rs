@@ -99,6 +99,7 @@ pub struct ComparabilityInputs<'a> {
     repeat_scope: RepeatScope,
     repetitions: usize,
     series_protocol_clear: bool,
+    preexisting_memories: bool,
 }
 
 impl<'a> ComparabilityInputs<'a> {
@@ -118,6 +119,7 @@ impl<'a> ComparabilityInputs<'a> {
                 .task_completeness
                 .repetition_evidence()
                 .is_none_or(|evidence| evidence.protocol_permits_comparison()),
+            preexisting_memories: meta.preexisting_memories.is_some_and(|held| held > 0),
         }
     }
 }
@@ -142,6 +144,8 @@ pub enum ProtocolBlockReason {
     ReadScope,
     /// Fewer than two full observations were recorded.
     Unrepeated,
+    /// The scored space held memories this run did not write.
+    PreexistingMemories,
 }
 
 impl ProtocolBlockReason {
@@ -156,6 +160,7 @@ impl ProtocolBlockReason {
             Self::UnderivedIngest => "ack ingest",
             Self::ReadScope => "read-scope",
             Self::Unrepeated => "unrepeated",
+            Self::PreexistingMemories => "space held memories before ingest",
         }
     }
 }
@@ -194,6 +199,9 @@ pub fn protocol_blockers(
         (input.repeat_scope != RepeatScope::Full).then_some(ProtocolBlockReason::ReadScope),
         (input.repeat_scope == RepeatScope::Full && input.repetitions < 2)
             .then_some(ProtocolBlockReason::Unrepeated),
+        input
+            .preexisting_memories
+            .then_some(ProtocolBlockReason::PreexistingMemories),
     ]
     .into_iter()
     .flatten()
@@ -206,6 +214,11 @@ pub fn is_cross_comparable(input: ComparabilityInputs<'_>) -> bool {
 fn verdict_from_meta(meta: &BenchmarkMeta) -> String {
     let inputs = ComparabilityInputs::from_meta(meta);
     let mut verdict = comparability_verdict(is_cross_comparable(inputs), inputs);
+    if let Some(held) = meta.preexisting_memories.filter(|held| *held > 0) {
+        verdict = format!(
+            "not comparable to a fresh-corpus run: the space held {held} memories before ingest; {verdict}"
+        );
+    }
     if meta.task_completeness.ingest_failed_conversations > 0 {
         verdict = format!(
             "{}; not publishable: {} conversation(s) failed ingest",
@@ -273,7 +286,31 @@ mod comparability_tests {
             repeat_scope: RepeatScope::Full,
             repetitions: 3,
             series_protocol_clear: true,
+            preexisting_memories: false,
         }
+    }
+
+    /// A run that scored a space already holding memories it did not write
+    /// is marked not comparable to a fresh-corpus run and names the count;
+    /// an existing space that was empty carries no such mark.
+    #[test]
+    fn a_space_holding_memories_before_ingest_is_not_comparable() {
+        let held = |count| {
+            BenchmarkMeta::new("test", "Test", "", "llm:openai:model@v1", 1)
+                .with_preexisting_memories(count)
+                .expect("raw fixture assembly")
+        };
+        let verdict = Comparability::from_meta(&held(7)).verdict;
+        assert!(verdict.starts_with(
+            "not comparable to a fresh-corpus run: the space held 7 memories before ingest"
+        ));
+        assert!(verdict.contains("space held memories before ingest"));
+        assert!(!is_cross_comparable(ComparabilityInputs {
+            preexisting_memories: true,
+            ..comparable()
+        }));
+        let empty = Comparability::from_meta(&held(0)).verdict;
+        assert!(!empty.contains("held"));
     }
 
     #[test]

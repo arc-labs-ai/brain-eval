@@ -114,6 +114,7 @@ impl SpaceSource for RecordedSource {
         Ok(PreparedSpaces {
             spaces,
             caveats: vec![caveat],
+            held: None,
         })
     }
 }
@@ -149,6 +150,26 @@ pub async fn recorded_spaces(
         });
     }
     Ok(found)
+}
+
+/// How many current memories the space `selector` holds.
+///
+/// # Errors
+/// Refuses a connection or listing failure.
+pub async fn held_memories(service: &CheckedService, selector: &str) -> Result<u64, EvalError> {
+    let harness = service
+        .connect_conversation(selector.to_owned())
+        .await
+        .map_err(EvalError::Harness)?;
+    let held = harness.current_memories().await;
+    if let Err(error) = harness.close().await {
+        tracing::debug!(%error, "memory count close failed");
+    }
+    held.map_err(|error| {
+        EvalError::Pipeline(format!(
+            "counting memories in space '{selector}' failed: {error}"
+        ))
+    })
 }
 
 /// Whether Brain holds the space the delegation addresses as `selector`.

@@ -8,16 +8,16 @@
 //! key itself only authorises and resolves the space. The service namespace
 //! must be the space's namespace, and the delegation must see the space.
 //!
-//! The space may hold memories written before the run, so the report says
-//! so, names the ingest scope, and marks the result not comparable to a
-//! fresh-corpus run.
+//! The space's current memories are counted before anything is ingested.
+//! When it already held some, the report names the count and the ingest
+//! scope and marks the result not comparable to a fresh-corpus run.
 
 use crate::bench::core::benchmark::EvalError;
 use crate::client::gateway::GatewaySpaces;
 use crate::client::Secret;
 use crate::domain::{ExistingSpace, IngestScope, SpaceRef};
 
-use super::{space_exists, PassScope, PreparedSpaces, SpacePlan, SpaceSource};
+use super::{held_memories, space_exists, PassScope, PreparedSpaces, SpacePlan, SpaceSource};
 
 /// One existing space.
 #[derive(Clone)]
@@ -77,17 +77,26 @@ impl SpaceSource for ExistingSource {
                 "the service delegation does not see space {selector}"
             )));
         }
+        let held = held_memories(scope.service, &selector).await?;
         let ingested = self.ingest.map_or_else(
             || "nothing ingested; the space is scored as it is".to_owned(),
             |ingest| format!("ingest {} of conversation {conversation}", ingest.turns()),
         );
-        let caveat = format!(
-            "existing space {space} ({selector}) may hold memories written before this run; \
-             corpus scope: {ingested}; not comparable to a fresh-corpus run"
-        );
+        let caveat = if held == 0 {
+            format!(
+                "existing space {space} ({selector}) held no memories before this run; \
+                 corpus scope: {ingested}"
+            )
+        } else {
+            format!(
+                "existing space {space} ({selector}) held {held} memories before this run; \
+                 corpus scope: {ingested}; not comparable to a fresh-corpus run"
+            )
+        };
         Ok(PreparedSpaces {
             spaces: vec![((*conversation).to_owned(), SpacePlan::Ready(selector))],
             caveats: vec![caveat],
+            held: Some(held),
         })
     }
 }

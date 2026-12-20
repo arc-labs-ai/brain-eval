@@ -1,14 +1,12 @@
 //! The one translation of a [`RunConfig`] into what the current runner
-//! takes. It refuses, naming the setting, what that runner cannot do yet:
-//! a turn cap and answerable-only scoring.
+//! takes.
 
 use crate::bench::config::{DelegatedRunConfig, DelegatedRunSettings, IngestWaitMode};
 use crate::client::harness::HarnessOptions;
 use crate::client::Secret;
 use crate::config::{ConfigError, RunConfig};
 use crate::domain::{
-    Answerability, Endpoint, KeyEnv, Limit, ModelId, RepeatScope, RunTarget, ScoringMode, Trace,
-    TurnCap,
+    Endpoint, KeyEnv, Limit, ModelId, RepeatScope, RunTarget, ScoringMode, Trace, TurnCap,
 };
 use crate::engine::target::TargetSource;
 use crate::llm::{ProviderBaseUrl, ProviderBinding, ValidatedModel};
@@ -52,31 +50,49 @@ pub fn harness_options(config: &RunConfig) -> HarnessOptions {
 /// Translate `config` for the runner.
 ///
 /// # Errors
-/// Refuses a target, ingest scope or selection the runner cannot execute
-/// yet, and a provider binding the model client refuses.
+/// Refuses a provider binding the model client refuses and a credential
+/// variable the target needs that is unbound.
 pub fn runner_inputs(config: &RunConfig) -> Result<RunnerInputs, ConfigError> {
+    let runner = runner_config(config)?;
+    let scoring = config.scoring();
+    let (judge, synth) = match scoring {
+        ScoringMode::Full(scorers) => (
+            binding(
+                config,
+                "scoring.judge",
+                scorers.models().judge(),
+                scorers.judge(),
+            )?,
+            binding(
+                config,
+                "scoring.synth",
+                scorers.models().synth(),
+                scorers.synth(),
+            )?,
+        ),
+        ScoringMode::RetrievalOnly(_) | ScoringMode::ListOnly(_) => (None, None),
+    };
+    Ok(RunnerInputs {
+        config: runner,
+        judge,
+        synth,
+        target: TargetSource::from_config(config)?,
+    })
+}
+
+/// The runner's settings for `config`: target manifests, repetition,
+/// selection and admission, execution and paths. Binds no credential.
+///
+/// # Errors
+/// Refuses a repetition or read setting the runner cannot hold.
+pub fn runner_config(config: &RunConfig) -> Result<DelegatedRunConfig, ConfigError> {
     let target = config.target();
     let (persist, replay) = match target {
         RunTarget::Fresh(fresh) => (fresh.record().map(|path| path.as_path().to_owned()), None),
         RunTarget::Replay(replay) => (None, Some(replay.manifest().as_path().to_owned())),
         RunTarget::Recorded(_) | RunTarget::Existing(_) => (None, None),
     };
-    if target
-        .ingest()
-        .is_some_and(|scope| matches!(scope.turns(), TurnCap::First(_)))
-    {
-        return Err(ConfigError::new(
-            "ingest",
-            "turns:<N> is not yet available to the runner",
-        ));
-    }
     let selection = config.selection();
-    if selection.answerable() == Answerability::FromIngested {
-        return Err(ConfigError::new(
-            "select.answerable",
-            "is not yet available to the runner",
-        ));
-    }
     let repetition = config.repetition();
     let scope = match repetition.scope() {
         RepeatScope::Read => crate::bench::config::RepeatScope::Read,
@@ -107,6 +123,10 @@ pub fn runner_inputs(config: &RunConfig) -> Result<RunnerInputs, ConfigError> {
         settings,
     )
     .with_ingest_wait(IngestWaitMode::Ack)
+    .with_admission(
+        target.ingest().map_or(TurnCap::All, |scope| scope.turns()),
+        selection.answerable(),
+    )
     .with_memory_list_verification(matches!(scoring, ScoringMode::ListOnly(_)))
     .with_question_error_limit(execution.question_error_limit())
     .with_selection(
@@ -134,29 +154,7 @@ pub fn runner_inputs(config: &RunConfig) -> Result<RunnerInputs, ConfigError> {
         files.output_dir().to_owned(),
     )
     .with_outputs(files.formats().to_vec(), execution.arms().to_vec());
-    let (judge, synth) = match scoring {
-        ScoringMode::Full(scorers) => (
-            binding(
-                config,
-                "scoring.judge",
-                scorers.models().judge(),
-                scorers.judge(),
-            )?,
-            binding(
-                config,
-                "scoring.synth",
-                scorers.models().synth(),
-                scorers.synth(),
-            )?,
-        ),
-        ScoringMode::RetrievalOnly(_) | ScoringMode::ListOnly(_) => (None, None),
-    };
-    Ok(RunnerInputs {
-        config: runner,
-        judge,
-        synth,
-        target: TargetSource::from_config(config)?,
-    })
+    Ok(runner)
 }
 
 /// The bound secret of `name`; the builder bound every secret a role uses.

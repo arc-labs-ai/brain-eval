@@ -109,9 +109,10 @@ impl fmt::Display for SpaceRef {
 }
 
 /// How many turns of each selected conversation are ingested.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum TurnCap {
     /// Every encode-eligible turn.
+    #[default]
     All,
     /// The first N encode-eligible turns, in source order.
     First(NonZeroUsize),

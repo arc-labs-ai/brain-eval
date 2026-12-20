@@ -96,6 +96,7 @@ impl SpaceSource for FreshSource {
             return Ok(PreparedSpaces {
                 spaces,
                 caveats: Vec::new(),
+                held: None,
             });
         };
         product
@@ -119,6 +120,7 @@ impl SpaceSource for FreshSource {
         Ok(PreparedSpaces {
             spaces,
             caveats: Vec::new(),
+            held: None,
         })
     }
 

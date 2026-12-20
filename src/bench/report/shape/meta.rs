@@ -75,6 +75,11 @@ pub struct BenchmarkMeta {
     /// which is the same gap, not a claim.
     #[serde(default)]
     pub corpus_caveats: Vec<String>,
+    /// Current memories the run's existing space held before anything was
+    /// ingested. A run that scored a space holding memories it did not
+    /// write is not comparable to a fresh-corpus run.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub preexisting_memories: Option<u64>,
     /// Run start time, as Unix nanos. Reports format this for humans.
     pub run_started_unix_nanos: u128,
     /// How many instances were loaded.
@@ -291,6 +296,7 @@ impl BenchmarkMeta {
             judge_heuristic_fallbacks: 0,
             judge_token_total: None,
             corpus_caveats: Vec::new(),
+            preexisting_memories: None,
             run_started_unix_nanos,
             instance_count,
             max_questions: None,
@@ -445,6 +451,18 @@ impl BenchmarkMeta {
             false,
         )?;
         self.corpus_caveats = caveats;
+        Ok(self)
+    }
+
+    /// Record how many current memories the existing space held before
+    /// ingest.
+    pub fn with_preexisting_memories(mut self, held: u64) -> Result<Self, AssemblyRefusal<Self>> {
+        self = assembly::raw(
+            self,
+            |meta| meta.task_completeness.repetition_evidence().is_some(),
+            false,
+        )?;
+        self.preexisting_memories = Some(held);
         Ok(self)
     }
 

@@ -18,7 +18,8 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use brain_db_sdk::error::WaitSettledError;
 use brain_db_sdk::wire::types::{
-    permissions, ActAs, SpaceStatusRequest, SpaceStatusResponse, WireUuid,
+    permissions, ActAs, MemoryListDirWire, MemoryListRequest, MemoryListSortWire,
+    MemoryListStateWire, SpaceStatusRequest, SpaceStatusResponse, WireUuid,
 };
 use brain_db_sdk::{derive_space_id, BrainClient, BrainError, CallOptions, EncodeBuilder};
 
@@ -233,6 +234,42 @@ impl BrainEvalHarness {
             Ok(_) => Ok(true),
             Err(error) if error.is_space_not_found() => Ok(false),
             Err(error) => Err(error),
+        }
+    }
+
+    /// How many current memories the space holds, of every kind.
+    pub async fn current_memories(&self) -> Result<u64, BrainError> {
+        const PAGE: u32 = 500;
+        let mut cursor = Vec::new();
+        let mut held = 0u64;
+        loop {
+            let request = MemoryListRequest {
+                sort: MemoryListSortWire::Created,
+                dir: MemoryListDirWire::Asc,
+                limit: PAGE,
+                cursor,
+                kinds: Vec::new(),
+                q: None,
+                state: MemoryListStateWire::Current,
+                pipeline: None,
+                speaker: None,
+                entity: None,
+                session: None,
+                ids: Vec::new(),
+                ingested_from: None,
+                ingested_to: None,
+                act_as: self.act_as(permissions::RECALL),
+            };
+            let page = self
+                .client
+                .memory_list(&request, &CallOptions::default())
+                .await?
+                .value;
+            held = held.saturating_add(u64::try_from(page.items.len()).unwrap_or(u64::MAX));
+            if page.next_cursor.is_empty() {
+                return Ok(held);
+            }
+            cursor = page.next_cursor;
         }
     }
 

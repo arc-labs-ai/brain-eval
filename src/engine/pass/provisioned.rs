@@ -18,6 +18,7 @@ use crate::bench::space_manifest::{CorpusFingerprint, SpaceManifest};
 use crate::client::harness::CheckedService;
 use crate::engine::access::{ConversationAccess, RunAccess};
 use crate::engine::full_trace_enabled;
+use crate::engine::ingest::capped_writes;
 use crate::engine::progress::LiveProgress;
 use crate::engine::target::{PassScope, SpacePlan, SpaceSource, TargetSource};
 use crate::run::{Event, Phase, RunId};
@@ -80,6 +81,8 @@ pub struct TargetSpaces<'run> {
     pub ledger: CorpusLedger,
     /// The admin-minted run's reused manifest.
     pub reused: Option<SpaceManifest>,
+    /// Current memories a space the run did not create held before ingest.
+    pub held: Option<u64>,
 }
 
 impl<'run> RunPass<'run, Planned> {
@@ -104,12 +107,18 @@ impl<'run> RunPass<'run, Planned> {
                 .with_corpus_caveats(caveats)
                 .map_err(assembly_refused)?;
         }
+        if let Some(held) = spaces.held {
+            meta = meta
+                .with_preexisting_memories(held)
+                .map_err(assembly_refused)?;
+        }
         let TargetSpaces {
             mut conversations,
             read_only,
             foreign_spaces,
             mut ledger,
             reused,
+            held: _,
         } = spaces;
         let config = &runner.config;
         let instances = run.dataset().instances();
@@ -119,12 +128,7 @@ impl<'run> RunPass<'run, Planned> {
                 let writes = if read_only {
                     0
                 } else {
-                    instances[indexes[0]]
-                        .sessions
-                        .iter()
-                        .flat_map(|session| &session.turns)
-                        .filter(|turn| turn.is_encode_eligible())
-                        .count()
+                    capped_writes(&instances[indexes[0]].sessions, runner.access.turn_cap())
                 };
                 let questions = if config.verify_memory_list {
                     0
@@ -220,7 +224,9 @@ async fn target_spaces<'run>(
         .map_or(CorpusLedger::Unrecorded, |recorder| {
             CorpusLedger::Delegated(Box::new(recorder))
         });
-    let (spaces, caveats) = target.prepare(&scope, &keys).await?.into_parts();
+    let prepared = target.prepare(&scope, &keys).await?;
+    let held = prepared.held();
+    let (spaces, caveats) = prepared.into_parts();
     let conversations = spaces
         .into_iter()
         .map(|(conv_key, plan)| {
@@ -250,6 +256,7 @@ async fn target_spaces<'run>(
         foreign_spaces: target.reads_foreign_spaces(),
         ledger,
         reused: None,
+        held,
     };
     Ok((spaces, caveats))
 }

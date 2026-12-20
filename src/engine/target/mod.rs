@@ -31,7 +31,7 @@ use crate::run::{Journal, RunId, SpaceJournal};
 
 pub use existing::ExistingSource;
 pub use fresh::{product_namespace, space_slug, CorpusRecorder, FreshSource};
-pub use recorded::{recorded_spaces, space_exists, RecordedSource, RecordedSpace};
+pub use recorded::{held_memories, recorded_spaces, space_exists, RecordedSource, RecordedSpace};
 pub use replay::ReplaySource;
 
 /// How one conversation reaches its space.
@@ -128,6 +128,9 @@ impl<'a> PassScope<'a> {
 pub struct PreparedSpaces {
     spaces: Vec<(String, SpacePlan)>,
     caveats: Vec<String>,
+    /// Current memories the target held before ingest, when it is a space
+    /// the run did not create.
+    held: Option<u64>,
 }
 
 impl PreparedSpaces {
@@ -141,6 +144,13 @@ impl PreparedSpaces {
     #[must_use]
     pub fn caveats(&self) -> &[String] {
         &self.caveats
+    }
+
+    /// The current memories a space the run did not create held before
+    /// ingest; `None` for spaces this corpus filled.
+    #[must_use]
+    pub const fn held(&self) -> Option<u64> {
+        self.held
     }
 
     /// The pairs and the caveats.

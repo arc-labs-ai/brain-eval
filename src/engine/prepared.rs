@@ -9,7 +9,7 @@ use super::datasets_dir;
 use crate::bench::config::RunConfig;
 use crate::bench::core::benchmark::{Benchmark, EvalError};
 use crate::bench::core::instance::EvalInstance;
-use crate::bench::datasets::{Admission, SelectedInstances};
+use crate::bench::datasets::SelectedInstances;
 use crate::bench::report::shape::DatasetBundle;
 use crate::bench::space_manifest::CorpusSelector;
 
@@ -36,7 +36,7 @@ impl PreparedDataset {
         let selection = CorpusSelector::from_config(config);
         let path = datasets_path.as_deref().unwrap_or_else(|| Path::new("."));
         let (selected, mut bundles) =
-            SelectedInstances::load(benchmark, path, selection, Admission::EVERY)?;
+            SelectedInstances::load(benchmark, path, selection, config.admission())?;
         if bundles.is_empty() {
             let files = benchmark.dataset_files(path);
             bundles = if files.is_empty() {
