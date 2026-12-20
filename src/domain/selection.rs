@@ -4,7 +4,7 @@ use std::fmt;
 use std::num::NonZeroUsize;
 use std::str::FromStr;
 
-use crate::bench::core::instance::QuestionType;
+use super::QuestionType;
 
 /// Why a selection was refused.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
@@ -209,12 +209,15 @@ pub enum Answerability {
     /// Every selected question.
     #[default]
     Any,
-    /// Only questions whose evidence lies in the turns this run ingests.
+    /// Only questions whose evidence lies in the turns this run ingests. A
+    /// question that cites no evidence, or a turn its conversation lacks, is
+    /// answerable only when the whole conversation is ingested.
     FromIngested,
 }
 
-/// The questions a run scores: filters first, then the window over the
-/// matches, then answerability against the ingested turns.
+/// The questions a run scores: filters first, then answerability against the
+/// ingested turns, then the window over what is left, so a limit counts
+/// questions that can be scored.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Selection {
     conversation: Option<ConversationId>,

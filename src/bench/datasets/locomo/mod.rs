@@ -93,6 +93,7 @@ use std::path::Path;
 
 use crate::bench::core::benchmark::{Benchmark, EvalError};
 use crate::bench::core::instance::EvalInstance;
+use crate::bench::datasets::EvidenceKind;
 use crate::bench::report::shape::DatasetBundle;
 use crate::bench::score::metrics::SignalMetric;
 
@@ -102,7 +103,6 @@ mod sessions;
 mod wire;
 
 pub use dates::parse_locomo_datetime;
-pub use sessions::build_sessions;
 
 use wire::LocomoSample;
 
@@ -118,6 +118,11 @@ impl Benchmark for LocomoBenchmark {
     }
     fn id(&self) -> &'static str {
         "locomo"
+    }
+
+    /// Every question cites the `dia_id`s its answer is grounded in.
+    fn evidence(&self) -> EvidenceKind {
+        EvidenceKind::Turns
     }
 
     fn display_name(&self) -> &'static str {
@@ -143,20 +148,35 @@ impl Benchmark for LocomoBenchmark {
         emit: &mut dyn FnMut(EvalInstance),
     ) -> Result<Vec<DatasetBundle>, EvalError> {
         let path = datasets_dir.join("locomo").join("locomo10.json");
-        let mut sample_instances = Vec::new();
-        let bundle = super::visit_json_array(&path, |sample: LocomoSample| {
-            sample
-                .expand_into(&mut sample_instances)
-                .map_err(|reason| super::parse_error(&path, reason))?;
-            sample_instances.drain(..).for_each(&mut *emit);
-            Ok(())
-        })?;
-        Ok(vec![bundle])
+        Ok(vec![visit_file(&path, emit)?])
     }
 
     fn dataset_files(&self, datasets_dir: &Path) -> Vec<std::path::PathBuf> {
         vec![datasets_dir.join("locomo").join("locomo10.json")]
     }
+}
+
+/// Load every instance of the LoCoMo file at `path`, in file order.
+///
+/// # Errors
+///
+/// Returns [`EvalError::DatasetNotFound`] when the file is missing and
+/// [`EvalError::ParseError`] when a sample cannot be read.
+pub fn load_file(path: &Path) -> Result<Vec<EvalInstance>, EvalError> {
+    let mut instances = Vec::new();
+    visit_file(path, &mut |instance| instances.push(instance))?;
+    Ok(instances)
+}
+
+fn visit_file(path: &Path, emit: &mut dyn FnMut(EvalInstance)) -> Result<DatasetBundle, EvalError> {
+    let mut sample_instances = Vec::new();
+    super::visit_json_array(path, |sample: LocomoSample| {
+        sample
+            .expand_into(&mut sample_instances)
+            .map_err(|reason| super::parse_error(path, reason))?;
+        sample_instances.drain(..).for_each(&mut *emit);
+        Ok(())
+    })
 }
 
 #[cfg(test)]

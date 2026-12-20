@@ -27,9 +27,10 @@ use std::path::Path;
 use std::sync::Arc;
 
 use crate::bench::core::benchmark::{Benchmark, EvalError};
-use crate::bench::core::instance::{EvalInstance, QuestionType, Session};
+use crate::bench::core::instance::{EvalInstance, Session};
 use crate::bench::score::metrics::SignalMetric;
 use crate::client::turn::TurnRecord;
+use crate::domain::QuestionType;
 
 /// Compiled-in lexical-stress benchmark.
 pub struct LexicalStressBenchmark;
@@ -175,6 +176,7 @@ impl Benchmark for LexicalStressBenchmark {
         let instances = CASES
             .iter()
             .map(|(qid, _memory, question, gold, qtype)| EvalInstance {
+                evidence: super::Evidence::Unknown,
                 question_id: (*qid).to_owned(),
                 question: (*question).to_owned(),
                 answer: (*gold).to_owned(),

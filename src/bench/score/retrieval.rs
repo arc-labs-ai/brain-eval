@@ -267,8 +267,8 @@ pub fn ndcg_at_k(retrieved: &[String], relevant: &[String], k: usize) -> Option<
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::bench::core::instance::QuestionType;
     use crate::bench::core::outcome::{AnswerKind, Verdict};
+    use crate::domain::QuestionType;
 
     fn question(retrieved: &str, ground_truth: &str) -> QuestionResult {
         QuestionResult {

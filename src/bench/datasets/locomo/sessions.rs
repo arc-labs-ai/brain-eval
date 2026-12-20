@@ -7,6 +7,7 @@ use brain_db_sdk::wire::types::{
 };
 
 use crate::bench::core::instance::Session;
+use crate::bench::datasets::{TurnReach, TurnRef};
 use crate::client::turn::TurnRecord;
 
 use super::dates::parse_locomo_datetime;
@@ -25,13 +26,25 @@ fn session_index(label: &str) -> Option<u64> {
     rest.parse().ok()
 }
 
+/// One sample's conversation: its sessions in ingest order and the reach of
+/// every turn, keyed by the turn's `dia_id`.
+pub struct Conversation {
+    /// The sessions in numeric order, turns in file order.
+    pub sessions: Vec<Session>,
+    /// The reach of each turn, for placing a question's evidence.
+    pub reach: TurnReach,
+}
+
 /// Every declared session is loaded in numeric order, preserving turn order.
+///
+/// A turn is referenced by its `dia_id`; a turn without a readable one is
+/// referenced by its session number and its position in the session.
 ///
 /// # Errors
 /// Returns an error when session metadata or turn arrays have an invalid shape.
 pub fn build_sessions(
     conversation: BTreeMap<String, serde_json::Value>,
-) -> Result<Vec<Session>, String> {
+) -> Result<Conversation, String> {
     let speaker_a = conversation
         .get("speaker_a")
         .and_then(serde_json::Value::as_str)
@@ -70,35 +83,42 @@ pub fn build_sessions(
     session_arrays.sort_by_key(|&(index, _, _)| index);
 
     let mut sessions = Vec::with_capacity(session_arrays.len());
+    let mut reach = TurnReach::new();
     for (session_id, label, value) in session_arrays {
-        if session_id == 0 {
-            return Err(format!(
-                "session `{label}` must have a positive session number"
-            ));
-        }
+        let session_number = u32::try_from(session_id)
+            .ok()
+            .filter(|number| *number > 0)
+            .ok_or_else(|| format!("session `{label}` must have a positive session number"))?;
         let turns: Vec<LocomoTurn> = serde_json::from_value(value)
             .map_err(|e| format!("session `{label}` is not an array of turns: {e}"))?;
         let session_date = session_dates.remove(&label).flatten();
+        let mut records = Vec::with_capacity(turns.len());
+        for (index, turn) in turns.into_iter().enumerate() {
+            let position = u32::try_from(index + 1)
+                .map_err(|_| format!("session `{label}` holds too many turns"))?;
+            let turn_ref = turn
+                .id
+                .as_deref()
+                .and_then(TurnRef::parse)
+                .unwrap_or(TurnRef::new(session_number, position));
+            let record = normalize_turn(
+                turn,
+                &label,
+                session_id,
+                index + 1,
+                session_date.as_ref(),
+                participants,
+                locale.as_deref(),
+            );
+            reach.push(&label, turn_ref, &record);
+            records.push(record);
+        }
         sessions.push(Session {
-            turns: turns
-                .into_iter()
-                .enumerate()
-                .map(|(index, turn)| {
-                    normalize_turn(
-                        turn,
-                        &label,
-                        session_id,
-                        index + 1,
-                        session_date.as_ref(),
-                        participants,
-                        locale.as_deref(),
-                    )
-                })
-                .collect(),
+            turns: records,
             session_id: label,
         });
     }
-    Ok(sessions)
+    Ok(Conversation { sessions, reach })
 }
 
 fn normalize_turn(

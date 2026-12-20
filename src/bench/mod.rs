@@ -27,9 +27,9 @@ pub mod space_manifest;
 pub mod synthesize;
 
 mod grading {
-    use super::core::instance::QuestionType;
     use super::core::outcome::{JudgeResult, SupportGrade};
     use super::score::judge::judge_answer_heuristic;
+    use crate::domain::QuestionType;
 
     /// The answer-grading strategy — the LLM-as-judge when a `live-llm` build
     /// has a provider key, else the always-available [`judge_answer_heuristic`].

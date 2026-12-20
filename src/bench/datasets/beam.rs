@@ -66,11 +66,12 @@ use brain_db_sdk::wire::types::{CreatedAt, SourceContext};
 use serde::Deserialize;
 
 use crate::bench::core::benchmark::{Benchmark, EvalError};
-use crate::bench::core::instance::{EvalInstance, QuestionType, Session};
+use crate::bench::core::instance::{EvalInstance, Session};
 use crate::bench::datasets::locomo::parse_locomo_datetime;
 use crate::bench::report::shape::DatasetBundle;
 use crate::bench::score::metrics::SignalMetric;
 use crate::client::turn::TurnRecord;
+use crate::domain::QuestionType;
 
 /// BEAM-100K, normalized to the file-backed JSONL shape.
 pub struct BeamBenchmark;
@@ -236,6 +237,7 @@ impl BeamRow {
                 ));
             }
             emit(EvalInstance {
+                evidence: super::Evidence::Unknown,
                 question_id,
                 question: question.question,
                 answer: question.ideal_response,

@@ -1,6 +1,8 @@
 //! Dataset implementations.
 //!
-//! One module per dataset.
+//! One module per dataset, plus what every dataset shares: the evidence a
+//! question cites ([`Evidence`]) and the selection of the questions a run
+//! scores ([`SelectedInstances`]).
 //!
 //! | Module | Benchmark | Year | Questions | Notes |
 //! |---|---|---|---|---|
@@ -42,7 +44,7 @@
 //!   a compliance rubric rather than a gold answer this harness can judge,
 //!   leaving eight abilities at 40 apiece. What stays unverified is which
 //!   ability label means which
-//!   [`crate::bench::core::instance::QuestionType`], but not for want of
+//!   [`crate::domain::QuestionType`], but not for want of
 //!   evidence pointers: 276 of the 320 reach the loader with a non-empty
 //!   `source_chat_ids` and 240 with a reference list, so the per-category
 //!   evidence count that settled LoCoMo's mapping is available to run. See
@@ -53,6 +55,7 @@
 
 pub mod beam;
 pub mod dmr;
+mod evidence;
 pub mod lexical_stress;
 pub mod locomo;
 pub mod longmemeval;
@@ -60,11 +63,16 @@ pub mod matrix;
 pub mod paraphrase_stress;
 pub mod pin;
 pub mod rule_execution;
+mod selection;
 pub mod smoke;
 pub mod supersession_stress;
 
+pub use evidence::{parse_turn_refs, Evidence, EvidenceKind, Reach, TurnReach, TurnRef};
 pub use pin::{
     contamination_report, pin_instances, verify_pin, ContaminationReport, DatasetPin, PinMismatch,
+};
+pub use selection::{
+    answerable_under, smallest_cap, survey, Admission, SelectedInstances, SelectionSurvey,
 };
 
 use std::fmt;

@@ -27,9 +27,10 @@ use std::path::Path;
 use std::sync::Arc;
 
 use crate::bench::core::benchmark::{Benchmark, EvalError};
-use crate::bench::core::instance::{EvalInstance, QuestionType, Session};
+use crate::bench::core::instance::{EvalInstance, Session};
 use crate::bench::score::metrics::SignalMetric;
 use crate::client::turn::TurnRecord;
+use crate::domain::QuestionType;
 
 /// Compiled-in supersession-stress benchmark.
 pub struct SupersessionStressBenchmark;
@@ -209,6 +210,7 @@ impl Benchmark for SupersessionStressBenchmark {
         let mut instances = Vec::with_capacity(pairs.len() * 2);
         for p in &pairs {
             instances.push(EvalInstance {
+                evidence: super::Evidence::Unknown,
                 question_id: format!("{}-current", p.pair_id),
                 question: p.current_question.clone(),
                 answer: p.current_gold.clone(),
@@ -218,6 +220,7 @@ impl Benchmark for SupersessionStressBenchmark {
                 sessions: Arc::clone(&sessions),
             });
             instances.push(EvalInstance {
+                evidence: super::Evidence::Unknown,
                 question_id: format!("{}-prior", p.pair_id),
                 question: p.prior_question.clone(),
                 answer: p.prior_gold.clone(),

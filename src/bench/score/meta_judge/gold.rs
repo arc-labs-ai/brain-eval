@@ -181,7 +181,7 @@ pub fn parse_gold_set(text: &str) -> Result<Vec<GoldItem>, GoldError> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::bench::core::instance::QuestionType;
+    use crate::domain::QuestionType;
     use Verdict::{Correct, Incorrect, Partial};
 
     /// One well-formed gold line, with every required field.

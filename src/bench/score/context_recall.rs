@@ -125,8 +125,8 @@ pub fn compute_context_recall(results: &[QuestionResult]) -> Option<ContextRecal
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::bench::core::instance::QuestionType;
     use crate::bench::core::outcome::{AnswerKind, Verdict};
+    use crate::domain::QuestionType;
 
     fn qr(context_supported: Option<bool>) -> QuestionResult {
         QuestionResult {

@@ -71,7 +71,7 @@ mod tests {
     fn question(write_latency_ms: u64) -> QuestionResult {
         QuestionResult {
             question_id: String::new(),
-            question_type: crate::bench::core::instance::QuestionType::SingleHop,
+            question_type: crate::domain::QuestionType::SingleHop,
             dataset_category: None,
             question: String::new(),
             ground_truth: String::new(),

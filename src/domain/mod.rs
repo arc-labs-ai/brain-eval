@@ -6,6 +6,7 @@
 mod methodology;
 mod names;
 mod provider;
+mod question;
 mod repetition;
 mod scoring;
 mod selection;
@@ -16,6 +17,7 @@ mod url;
 pub use methodology::{Methodology, ProfilePin, PromptPins};
 pub use names::{KeyEnv, ManifestPath, NameError, Namespace, SpaceName};
 pub use provider::{Dialect, Endpoint, ModelId, Provider, ProviderBaseUrl, ProviderSet, Role};
+pub use question::QuestionType;
 pub use repetition::{RepeatScope, Repetition, RepetitionError, Tolerance, MAX_REPETITIONS};
 pub use scoring::{ListVerification, ModelChoice, Models, Scorers, ScoringError, ScoringMode};
 pub use selection::{

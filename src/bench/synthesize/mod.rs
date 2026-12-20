@@ -26,8 +26,8 @@ use brain_db_sdk::wire::types::{
     CivilDateTime, CreatedAt, MemoryResult, TimePoint, TimePrecision, Zone,
 };
 
-use crate::bench::core::instance::QuestionType;
 use crate::client::harness::RecallOutcome;
+use crate::domain::QuestionType;
 #[cfg(feature = "live-llm")]
 use crate::llm::{LlmClient, LlmClientConfigError, ProviderBinding};
 

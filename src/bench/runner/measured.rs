@@ -39,9 +39,9 @@ impl MeasuredRows {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::bench::core::instance::QuestionType;
     use crate::bench::core::outcome::{AnswerKind, Verdict};
     use crate::bench::runner::assemble::restore_instance_order;
+    use crate::domain::QuestionType;
 
     fn push_question(rows: &mut MeasuredRows, idx: usize, score: f64) {
         let result = QuestionResult {

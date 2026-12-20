@@ -24,8 +24,9 @@ use std::path::PathBuf;
 
 use brain_db_sdk::wire::types::{CivilDateTime, CreatedAt, TimePoint, TimePrecision};
 use brain_eval::bench::core::benchmark::Benchmark;
-use brain_eval::bench::core::instance::{EvalInstance, QuestionType};
+use brain_eval::bench::core::instance::EvalInstance;
 use brain_eval::bench::datasets::longmemeval::LongMemEvalS;
+use brain_eval::domain::QuestionType;
 
 /// Stage the smoke fixture under a temp `BRAIN_EVAL_DATASETS_DIR`-shaped
 /// directory and return the path. Each test gets its own temp dir.

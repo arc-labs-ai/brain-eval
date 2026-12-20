@@ -1,7 +1,7 @@
 //! LoCoMo's numeric QA categories, and the grading target for the
 //! adversarial class.
 
-use crate::bench::core::instance::QuestionType;
+use crate::domain::QuestionType;
 
 /// The ground truth for a LoCoMo category-5 question.
 ///

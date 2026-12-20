@@ -52,10 +52,11 @@ use std::path::Path;
 use serde::Deserialize;
 
 use crate::bench::core::benchmark::{Benchmark, EvalError};
-use crate::bench::core::instance::{EvalInstance, QuestionType, Session};
+use crate::bench::core::instance::{EvalInstance, Session};
 use crate::bench::report::shape::DatasetBundle;
 use crate::bench::score::metrics::SignalMetric;
 use crate::client::turn::TurnRecord;
+use crate::domain::QuestionType;
 
 /// The DMR benchmark.
 pub struct DmrBenchmark;
@@ -135,6 +136,7 @@ fn default_session_id() -> String {
 impl DmrRow {
     fn into_eval_instance(self) -> EvalInstance {
         EvalInstance {
+            evidence: super::Evidence::Unknown,
             question_id: self.id,
             question: self.question,
             answer: self.answer,

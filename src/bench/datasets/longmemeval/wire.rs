@@ -4,7 +4,8 @@
 use brain_db_sdk::wire::types::{Audience, CivilDateTime, CreatedAt, TimePoint, TimePrecision};
 use serde::Deserialize;
 
-use crate::bench::core::instance::EvalInstance;
+use crate::bench::core::instance::{EvalInstance, Session};
+use crate::bench::datasets::{Evidence, TurnReach, TurnRef};
 
 use super::sessions::chronological_sessions;
 use super::types::map_question_type;
@@ -29,6 +30,10 @@ pub struct LmeRow {
     haystack_session_ids: Vec<String>,
     #[serde(default)]
     haystack_sessions: Vec<Vec<LmeTurn>>,
+    /// The haystack sessions the answer is grounded in; every row cites at
+    /// least one, abstention rows included.
+    #[serde(default)]
+    answer_session_ids: Vec<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -37,12 +42,20 @@ pub struct LmeTurn {
     #[serde(default)]
     content: String,
     recipient: Option<String>,
+    /// The release's evidence marker. Written only inside annotated sessions.
+    #[serde(default)]
+    has_answer: bool,
 }
 
 impl LmeTurn {
     /// The speaker's role: `user` or `assistant`.
     pub fn role(&self) -> &str {
         &self.role
+    }
+
+    /// Whether the release marks this turn as holding the answer.
+    pub fn has_answer(&self) -> bool {
+        self.has_answer
     }
 
     pub fn into_parts(self) -> (String, String, Vec<Audience>) {
@@ -179,6 +192,7 @@ where
 impl LmeRow {
     pub fn into_eval_instance(self) -> EvalInstance {
         let question_type = map_question_type(&self.question_id, &self.question_type);
+        let marked = marked_turns(&self.haystack_sessions);
         let sessions = chronological_sessions(
             &self.question_id,
             self.haystack_sessions,
@@ -199,9 +213,49 @@ impl LmeRow {
             // runner ingests fresh sessions per question. No conversation
             // sharing.
             conversation_id: None,
+            evidence: Evidence::Sessions {
+                reach: session_reach(&sessions).of_sessions(&self.answer_session_ids),
+                ids: self.answer_session_ids,
+                marked,
+            },
             sessions: sessions.into(),
         }
     }
+}
+
+/// The `has_answer` turns, numbered from one by their position in the file's
+/// haystack: session `D<s>` is the s-th haystack session, before ingest
+/// reorders the sessions by date.
+fn marked_turns(sessions: &[Vec<LmeTurn>]) -> Vec<TurnRef> {
+    let mut marked = Vec::new();
+    for (session, turns) in (1u32..).zip(sessions) {
+        for (turn, record) in (1u32..).zip(turns) {
+            if record.has_answer() {
+                marked.push(TurnRef::new(session, turn));
+            }
+        }
+    }
+    marked
+}
+
+/// The reach of every haystack session in ingest order, keyed by the
+/// session's haystack id. A cited session is answerable once every one of
+/// its turns is ingested: the release marks no turn in some cited sessions,
+/// so the marked turns cannot place the answer on their own.
+fn session_reach(sessions: &[Session]) -> TurnReach {
+    let mut reach = TurnReach::new();
+    for (session, ingested) in (1u32..).zip(sessions) {
+        for (turn, record) in (1u32..).zip(&ingested.turns) {
+            let haystack_id = record
+                .source_context
+                .as_ref()
+                .and_then(|context| context.source.as_ref())
+                .and_then(|source| source.part_of.as_deref())
+                .unwrap_or_default();
+            reach.push(haystack_id, TurnRef::new(session, turn), record);
+        }
+    }
+    reach
 }
 
 #[cfg(test)]
@@ -215,7 +269,7 @@ mod tests {
     use std::path::Path;
 
     use super::*;
-    use crate::bench::core::instance::QuestionType;
+    use crate::domain::QuestionType;
 
     fn sample_row() -> &'static str {
         r#"{
@@ -242,6 +296,44 @@ mod tests {
         assert_eq!(inst.question_type, QuestionType::MultiHop);
         assert_eq!(inst.sessions.len(), 1);
         assert_eq!(inst.sessions[0].turns.len(), 2);
+    }
+
+    /// The cited sessions are placed by haystack id in ingest order (sessions
+    /// sorted by date), through the last turn of each; the marked turns keep
+    /// their file position.
+    #[test]
+    fn evidence_cites_sessions_through_their_last_ingested_turn() {
+        use crate::bench::datasets::{Evidence, Reach, TurnRef};
+
+        let row = |answer_ids: &str| {
+            format!(
+                r#"{{
+                "question_id": "q", "question": "q", "answer": "a",
+                "answer_session_ids": {answer_ids},
+                "haystack_session_ids": ["late", "early"],
+                "haystack_dates": ["2023/05/21", "2023/05/20"],
+                "haystack_sessions": [
+                    [{{"role": "user", "content": "x", "has_answer": true}}],
+                    [{{"role": "user", "content": "y"}},
+                     {{"role": "assistant", "content": "z", "has_answer": true}},
+                     {{"role": "user", "content": "w", "has_answer": false}}]
+                ]
+            }}"#
+            )
+        };
+        let early = instance_of(&row(r#"["early"]"#));
+        assert_eq!(
+            early.evidence,
+            Evidence::Sessions {
+                ids: vec!["early".to_owned()],
+                marked: vec![TurnRef::new(1, 1), TurnRef::new(2, 2)],
+                reach: Reach::Through(2),
+            }
+        );
+        let both = instance_of(&row(r#"["late", "early"]"#));
+        assert_eq!(both.evidence.reach(), Some(Reach::Through(3)));
+        let missing = instance_of(&row(r#"["absent"]"#));
+        assert_eq!(missing.evidence.reach(), Some(Reach::Dangling));
     }
 
     /// An abstention row's shipped `answer` IS the refusal, so it stays the

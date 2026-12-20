@@ -41,9 +41,10 @@ use std::path::Path;
 use std::sync::Arc;
 
 use crate::bench::core::benchmark::{Benchmark, EvalError};
-use crate::bench::core::instance::{EvalInstance, QuestionType, Session};
+use crate::bench::core::instance::{EvalInstance, Session};
 use crate::bench::score::metrics::SignalMetric;
 use crate::client::turn::TurnRecord;
+use crate::domain::QuestionType;
 
 /// Compiled-in paraphrase-stress benchmark.
 pub struct ParaphraseStressBenchmark;
@@ -344,6 +345,7 @@ impl Benchmark for ParaphraseStressBenchmark {
         let instances = triples
             .iter()
             .map(|t| EvalInstance {
+                evidence: super::Evidence::Unknown,
                 question_id: t.question_id.clone(),
                 question: t.question.clone(),
                 answer: t.gold.clone(),

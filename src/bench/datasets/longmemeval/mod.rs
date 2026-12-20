@@ -130,14 +130,13 @@
 //! }
 //! ```
 //!
-//! Fields present in the release but intentionally not parsed:
+//! Kept as the question's [`crate::bench::datasets::Evidence::Sessions`], never
+//! ingested; the eval still grades on the answer, not on which session held it:
 //!
-//! - `answer_session_ids` — the eval grades on the answer, not on which
-//!   session held it. Present and non-empty on all 500 rows, abstention
-//!   included, and every id in it is also in `haystack_session_ids`.
-//! - `question_date` — when the question is asked rather than when anything
-//!   happened. It is at or after the newest haystack date in 424 of the 500
-//!   rows, so it is not a usable event time for the conversation.
+//! - `answer_session_ids` — present and non-empty on all 500 rows, abstention
+//!   included, and every id in it is also in `haystack_session_ids`. A turn
+//!   cap answers a question once every cited session is wholly ingested,
+//!   because 62 rows cite a session in which no turn is marked.
 //! - `has_answer` on a turn — the release's evidence marker, useful for
 //!   building an oracle, not for ingest. Sizing that oracle needs a
 //!   distinction the field's shape hides: 10,960 turns carry the KEY, and
@@ -146,6 +145,12 @@
 //!   release annotated and on no turn outside them, so its presence marks
 //!   an annotated session; `true` marks the evidence. An oracle is the 896.
 //!
+//! Fields present in the release but intentionally not parsed:
+//!
+//! - `question_date` — when the question is asked rather than when anything
+//!   happened. It is at or after the newest haystack date in 424 of the 500
+//!   rows, so it is not a usable event time for the conversation.
+//!
 //! `answer` is a string on 468 rows and a bare JSON integer on 32, which is
 //! why `de_flexible_string` exists.
 
@@ -153,6 +158,7 @@ use std::path::Path;
 
 use crate::bench::core::benchmark::{Benchmark, EvalError};
 use crate::bench::core::instance::EvalInstance;
+use crate::bench::datasets::EvidenceKind;
 use crate::bench::report::shape::DatasetBundle;
 use crate::bench::score::metrics::SignalMetric;
 
@@ -174,6 +180,11 @@ impl Benchmark for LongMemEvalS {
     fn signal_metric(&self) -> SignalMetric {
         SignalMetric::ContextRecall
     }
+    /// Every row cites the haystack sessions its answer is grounded in.
+    fn evidence(&self) -> EvidenceKind {
+        EvidenceKind::Sessions
+    }
+
     fn id(&self) -> &'static str {
         "longmemeval-s"
     }

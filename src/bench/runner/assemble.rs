@@ -613,12 +613,12 @@ pub fn file_bundles(files: Vec<PathBuf>) -> Result<Vec<DatasetBundle>, EvalError
 mod arm_tests {
     use super::{bracket_metric, bracket_retrieval_value, metrics_for_arm};
     use crate::bench::capability::Capability;
-    use crate::bench::core::instance::QuestionType;
     use crate::bench::core::outcome::{AnswerKind, QuestionResult, Verdict};
     use crate::bench::report::shape::{measured_at_or_below_floor, CapabilityBracketMetric};
     use crate::bench::runner::read::shuffled_index;
     use crate::bench::score::metrics::{CapabilityCoverage, CapabilityMetrics};
     use crate::bench::score::retrieval::RetrievalStats;
+    use crate::domain::QuestionType;
 
     fn retrieval_question() -> QuestionResult {
         QuestionResult {

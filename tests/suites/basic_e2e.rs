@@ -21,10 +21,11 @@ use std::time::Duration;
 
 use brain_eval::client::server::{DockerServerOpts, ServerHandle};
 
-use brain_eval::bench::core::instance::{EvalInstance, QuestionType, Session};
+use brain_eval::bench::core::instance::{EvalInstance, Session};
 use brain_eval::bench::core::outcome::Verdict;
 use brain_eval::bench::score::judge::judge_answer_heuristic;
 use brain_eval::client::turn::TurnRecord;
+use brain_eval::domain::QuestionType;
 
 /// Three deterministic single-hop fact-retrieval instances. Local to
 /// this integration test — the production library ships no test
@@ -44,6 +45,7 @@ fn deterministic_single_hop(n: usize) -> Vec<EvalInstance> {
         .map(|i| {
             let (answer, statement, question) = templates[i % templates.len()];
             EvalInstance {
+                evidence: brain_eval::bench::datasets::Evidence::Unknown,
                 question_id: format!("fixture-{i}"),
                 question: question.to_string(),
                 answer: answer.to_string(),

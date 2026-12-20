@@ -25,7 +25,6 @@ mod observed;
 mod pressure;
 mod progress;
 mod provision;
-mod selection;
 
 pub use manifest_publication::{ManifestPublisher, PublicationReceipt};
 pub use provision::{load_delegated_manifest, save_space_manifest};
@@ -58,13 +57,13 @@ use self::provision::{
     missing_llm_credential_message,
 };
 use self::read::{shuffled_index, verify_memory_list, GradingSpend};
-use self::selection::SelectedInstances;
 use crate::bench::config::{
     pipeline_code_provenance, DelegatedRunConfig, EvalArm, IngestWaitMode, RepeatScope, RunConfig,
 };
 use crate::bench::core::benchmark::{Benchmark, EvalError};
-use crate::bench::core::instance::{EvalInstance, QuestionType};
+use crate::bench::core::instance::EvalInstance;
 use crate::bench::core::outcome::{JudgeResult, QuestionResult, SupportGrade};
+use crate::bench::datasets::{Admission, SelectedInstances};
 use crate::bench::report::baselines::CompetitorBaselines;
 use crate::bench::report::run_report::{
     ConversationWrite, ExtractionHealth, FailureAttribution, MemoryExtraction, QuestionRecord,
@@ -88,6 +87,7 @@ use crate::client::drain::{
 use crate::client::gateway::ProductNamespace;
 use crate::client::harness::{BrainEvalHarness, CheckedService, HarnessError, RecallOutcome};
 use crate::client::metrics::PrometheusMetrics;
+use crate::domain::QuestionType;
 use brain_db_sdk::wire::types::WaitMode;
 
 use crate::bench::Judge;
@@ -116,7 +116,8 @@ impl PreparedDataset {
         };
         let selection = CorpusSelector::from_config(config);
         let path = datasets_path.as_deref().unwrap_or_else(|| Path::new("."));
-        let (selected, mut bundles) = SelectedInstances::load(benchmark, path, selection)?;
+        let (selected, mut bundles) =
+            SelectedInstances::load(benchmark, path, selection, Admission::EVERY)?;
         if bundles.is_empty() {
             let files = benchmark.dataset_files(path);
             bundles = if files.is_empty() {
@@ -146,12 +147,12 @@ impl PreparedDataset {
 
     /// Total questions in the complete dataset.
     pub fn full_count(&self) -> usize {
-        self.selected.full_count
+        self.selected.survey.full_count
     }
 
     /// Questions that passed filters before offset and limit.
     pub fn matched_count(&self) -> usize {
-        self.selected.matched_count
+        self.selected.survey.matched_count
     }
 
     /// Questions in the selected window, in source order.

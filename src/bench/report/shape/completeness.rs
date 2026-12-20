@@ -290,8 +290,8 @@ pub fn task_completeness(expected: &[String], results: &[QuestionResult]) -> Tas
 #[cfg(test)]
 mod comparability_evidence_tests {
     use super::{task_completeness, top_k_violation};
-    use crate::bench::core::instance::QuestionType;
     use crate::bench::core::outcome::{AnswerKind, QuestionResult, Verdict};
+    use crate::domain::QuestionType;
 
     fn result(id: &str, failed: bool) -> QuestionResult {
         QuestionResult {

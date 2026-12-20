@@ -19,12 +19,12 @@ use std::sync::Arc;
 
 use tracing::warn;
 
-use crate::bench::core::instance::QuestionType;
 use crate::bench::core::outcome::{JudgeResult, SupportGrade, Verdict};
 use crate::bench::score::judge::judge_answer_heuristic;
 use crate::bench::score::judge_prompt::{
     verdict_type_guidance, JUDGE_PROMPT_VERSION, SUPPORT_PROMPT_TEMPLATE, VERDICT_PROMPT_TEMPLATE,
 };
+use crate::domain::QuestionType;
 use crate::llm::{LlmClient, LlmClientConfigError, ProviderBinding};
 
 /// Token budget for the verdict JSON. Generous so a verbose `reasoning`

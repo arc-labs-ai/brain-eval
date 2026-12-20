@@ -4,7 +4,9 @@ use std::sync::Arc;
 
 use serde::{Deserialize, Serialize};
 
+use crate::bench::datasets::Evidence;
 use crate::client::turn::TurnRecord;
+use crate::domain::QuestionType;
 
 /// A single (question, ground-truth answer, conversation history) triple.
 /// One `EvalInstance` = one row in the benchmark report.
@@ -33,6 +35,8 @@ pub struct EvalInstance {
     /// question can be asked. Empty when the dataset only provides
     /// the question text.
     pub sessions: Arc<[Session]>,
+    /// Where the dataset records the answer to lie in `sessions`.
+    pub evidence: Evidence,
 }
 
 /// A "session" is a contiguous conversation — a sequence of turns
@@ -45,57 +49,14 @@ pub struct Session {
     pub turns: Vec<TurnRecord>,
 }
 
-/// Evaluation dimension — used to break down accuracy by question
-/// kind. The variants cover the common dimensions across LongMemEval,
-/// LoCoMo, DMR, and BEAM; benchmarks map their per-question type tags
-/// onto one of these.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum QuestionType {
-    /// Recall of a single fact stated once in a single session.
-    SingleHop,
-    /// Synthesis across multiple sessions or turns.
-    MultiHop,
-    /// Time-aware queries ("what did I say last week?").
-    Temporal,
-    /// Returning the latest value after an update ("I moved to Berlin").
-    KnowledgeUpdate,
-    /// Correctly refusing when information was never mentioned.
-    Abstention,
-    /// Preference recall (likes / dislikes / favorites).
-    Preference,
-    /// Applying a remembered rule or workflow to a concrete case.
-    ContextExecution,
-    /// Adversarial / unanswerable (LoCoMo category 5).
-    Adversarial,
-    /// Catch-all for benchmark types that don't map cleanly.
-    Other,
-}
-
-impl QuestionType {
-    /// Lower-case stable tag used in JSON output and report tables.
-    #[must_use]
-    pub fn tag(self) -> &'static str {
-        match self {
-            Self::SingleHop => "single_hop",
-            Self::MultiHop => "multi_hop",
-            Self::Temporal => "temporal",
-            Self::KnowledgeUpdate => "knowledge_update",
-            Self::Abstention => "abstention",
-            Self::Preference => "preference",
-            Self::ContextExecution => "context_execution",
-            Self::Adversarial => "adversarial",
-            Self::Other => "other",
-        }
-    }
-}
-
 #[cfg(test)]
 mod serialized_shape_tests {
     use serde_json::Value;
 
-    use super::{EvalInstance, QuestionType, Session};
+    use super::{EvalInstance, Session};
+    use crate::bench::datasets::{Evidence, Reach, TurnRef};
     use crate::client::turn::TurnRecord;
+    use crate::domain::QuestionType;
 
     const INSTANCE_JSON: &str = r#"{
         "question_id": "q1",
@@ -140,7 +101,8 @@ mod serialized_shape_tests {
                     }]
                 }
             }]
-        }]
+        }],
+        "evidence": {"turns": {"refs": [{"session": 1, "turn": 1}], "reach": {"through": 1}}}
     }"#;
 
     /// Run artifacts carry source metadata alongside the utterance.
@@ -169,6 +131,10 @@ mod serialized_shape_tests {
                 }],
             }]
             .into(),
+            evidence: Evidence::Turns {
+                refs: vec![TurnRef::new(1, 1)],
+                reach: Reach::Through(1),
+            },
         };
         let json = serde_json::to_value(&instance).expect("instance serializes");
         assert_eq!(json, expected);
@@ -189,7 +155,7 @@ mod serialized_shape_tests {
 
     #[test]
     fn cloning_an_instance_shares_session_and_turn_allocations() {
-        let original: EvalInstance = serde_json::from_str(r#"{"question_id":"q","question":"Q","answer":"A","question_type":"single_hop","dataset_category":null,"conversation_id":"c","sessions":[{"session_id":"s","turns":[{"role":"user","content":"retained history"}]}]}"#).unwrap();
+        let original: EvalInstance = serde_json::from_str(r#"{"question_id":"q","question":"Q","answer":"A","question_type":"single_hop","dataset_category":null,"conversation_id":"c","sessions":[{"session_id":"s","turns":[{"role":"user","content":"retained history"}]}],"evidence":"unknown"}"#).unwrap();
         let cloned = original.clone();
         assert!(std::sync::Arc::ptr_eq(&original.sessions, &cloned.sessions));
         assert_eq!(
@@ -206,7 +172,7 @@ mod serialized_shape_tests {
 
     #[test]
     fn empty_shared_sessions_remain_a_json_array() {
-        let json = r#"{"question_id":"q","question":"Q","answer":"A","question_type":"single_hop","dataset_category":null,"conversation_id":null,"sessions":[]}"#;
+        let json = r#"{"question_id":"q","question":"Q","answer":"A","question_type":"single_hop","dataset_category":null,"conversation_id":null,"sessions":[],"evidence":"unknown"}"#;
         let instance: EvalInstance = serde_json::from_str(json).unwrap();
         assert!(instance.sessions.is_empty());
         assert_eq!(serde_json::to_string(&instance).unwrap(), json);

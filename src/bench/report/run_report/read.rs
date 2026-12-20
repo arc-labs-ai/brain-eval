@@ -205,8 +205,8 @@ mod tests {
 
     #[test]
     fn question_record_with_trace_and_graph_round_trips() {
-        use crate::bench::core::instance::QuestionType;
         use crate::bench::core::outcome::{AnswerKind, QuestionResult, Verdict};
+        use crate::domain::QuestionType;
 
         let graph = MemoryGraph {
             entities: vec![GraphEntityView {

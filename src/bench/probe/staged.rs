@@ -584,7 +584,7 @@ fn write_report(bench_id: &str, body: &str) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::bench::core::instance::QuestionType;
+    use crate::domain::QuestionType;
 
     #[cfg(feature = "live-llm")]
     #[test]
@@ -752,6 +752,7 @@ brain_extractor_items_written_total{item_kind="relation"} 0
 
     fn instance(question_id: &str, conversation_id: Option<&str>) -> EvalInstance {
         EvalInstance {
+            evidence: crate::bench::datasets::Evidence::Unknown,
             question_id: question_id.to_owned(),
             question: "question".to_owned(),
             answer: "gold".to_owned(),

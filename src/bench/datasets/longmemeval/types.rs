@@ -1,6 +1,6 @@
 //! Mapping a LongMemEval row to the evaluation dimension it tests.
 
-use crate::bench::core::instance::QuestionType;
+use crate::domain::QuestionType;
 
 /// How the release marks an abstention question: a `question_id` suffix, not a
 /// `question_type`. See the module docs — `"abstention"` never appears as a

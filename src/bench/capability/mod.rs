@@ -2,7 +2,7 @@
 
 use serde::{Deserialize, Serialize};
 
-use crate::bench::core::instance::QuestionType;
+use crate::domain::QuestionType;
 
 /// A stable capability axis for comparing distinct memory-system abilities.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]

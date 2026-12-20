@@ -1,12 +1,12 @@
-//! LoCoMo evidence loading and memory-text resolution.
+//! LoCoMo ground truth for the lanes instrument: the benchmark loader's
+//! instances regrouped by conversation, with every turn keyed by its `dia_id`.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 
-use serde::Deserialize;
-
-use super::evidence::{parse_evidence_refs, DiaId};
-use crate::bench::datasets::locomo::build_sessions;
+use crate::bench::core::instance::EvalInstance;
+use crate::bench::datasets::locomo;
+use crate::bench::datasets::TurnRef;
 
 /// One LoCoMo conversation with the identifiers retrieval ground truth needs:
 /// every turn keyed by its `dia_id`, rendered as the text it is ingested as,
@@ -15,8 +15,8 @@ use crate::bench::datasets::locomo::build_sessions;
 pub struct LanesConversation {
     /// The conversation's `sample_id`, e.g. `conv-26`.
     pub sample_id: String,
-    /// The exact ingested utterance for each turn reference.
-    pub turns: BTreeMap<DiaId, String>,
+    /// The exact ingested utterance for each turn with a `dia_id`.
+    pub turns: BTreeMap<TurnRef, String>,
     /// Every question in the conversation, in file order.
     pub questions: Vec<GoldQuestion>,
 }
@@ -24,14 +24,14 @@ pub struct LanesConversation {
 /// One LoCoMo question and the turns its answer is grounded in.
 #[derive(Debug, Clone)]
 pub struct GoldQuestion {
-    /// `<sample_id>-<4-digit index>`, matching the benchmark loader's ids.
+    /// `<sample_id>-<4-digit index>`, the benchmark loader's id.
     pub question_id: String,
     /// The question text, used verbatim as the retrieval cue.
     pub question: String,
     /// LoCoMo's numeric category, when the file carries one.
     pub category: Option<u8>,
     /// The turns the answer is grounded in, in file order.
-    pub evidence: Vec<DiaId>,
+    pub evidence: Vec<TurnRef>,
 }
 
 /// A question's gold memory ids, resolved against one ingested space.
@@ -44,78 +44,55 @@ pub struct GoldSet {
     /// this is a set and can be smaller than the evidence list.
     pub memory_ids: BTreeSet<u128>,
     /// Evidence references that named no turn in the conversation.
-    pub unresolved_refs: Vec<DiaId>,
+    pub unresolved_refs: Vec<TurnRef>,
     /// Evidence turns whose text matched no memory in the space.
-    pub unmatched_turns: Vec<DiaId>,
+    pub unmatched_turns: Vec<TurnRef>,
 }
 
-#[derive(Debug, Deserialize)]
-struct RawSample {
-    #[serde(default = "default_sample_id")]
-    sample_id: String,
-    #[serde(default)]
-    conversation: BTreeMap<String, serde_json::Value>,
-    #[serde(default)]
-    qa: Vec<RawQuestion>,
-}
-
-#[derive(Debug, Deserialize)]
-struct RawQuestion {
-    question: String,
-    #[serde(default)]
-    category: Option<u8>,
-    #[serde(default)]
-    evidence: Vec<String>,
-}
-
-fn default_sample_id() -> String {
-    "sample-0".to_owned()
-}
-
-/// Load every conversation in `locomo10.json`, carrying turn references and
-/// per-question evidence.
+/// Load every conversation in the LoCoMo file at `path` that asks a
+/// question, in file order, through the benchmark loader.
 ///
 /// # Errors
 /// Returns the reason the file could not be read or parsed.
 pub fn load_conversations(path: &Path) -> Result<Vec<LanesConversation>, String> {
-    let bytes = std::fs::read(path)
-        .map_err(|error| format!("could not read `{}`: {error}", path.display()))?;
-    let samples: Vec<RawSample> = serde_json::from_slice(&bytes)
-        .map_err(|error| format!("could not parse `{}`: {error}", path.display()))?;
-    samples
-        .into_iter()
-        .map(|sample| {
-            let sample_id = sample.sample_id;
-            let sessions = build_sessions(sample.conversation)
-                .map_err(|reason| format!("sample `{sample_id}`: {reason}"))?;
-            let mut turns = BTreeMap::new();
-            for turn in sessions.into_iter().flat_map(|session| session.turns) {
-                let Some(source_id) = turn.source_turn_id() else {
-                    continue;
-                };
-                if let Some(dia_id) = parse_evidence_refs(&[source_id.to_owned()])
-                    .into_iter()
-                    .next()
-                {
-                    turns.insert(dia_id, turn.content);
-                }
-            }
-            let questions = sample
-                .qa
-                .into_iter()
-                .enumerate()
-                .map(|(index, question)| GoldQuestion {
-                    question_id: format!("{sample_id}-{index:04}"),
-                    question: question.question,
-                    category: question.category,
-                    evidence: parse_evidence_refs(&question.evidence),
-                })
-                .collect();
-            Ok(LanesConversation {
+    let instances = locomo::load_file(path).map_err(|error| error.to_string())?;
+    let mut conversations: Vec<LanesConversation> = Vec::new();
+    for instance in instances {
+        let sample_id = instance.conversation_id.clone().unwrap_or_default();
+        if conversations
+            .last()
+            .is_none_or(|last| last.sample_id != sample_id)
+        {
+            conversations.push(LanesConversation {
+                turns: dia_turns(&instance),
                 sample_id,
-                turns,
-                questions,
-            })
+                questions: Vec::new(),
+            });
+        }
+        if let Some(conversation) = conversations.last_mut() {
+            conversation.questions.push(GoldQuestion {
+                category: instance
+                    .dataset_category
+                    .as_deref()
+                    .and_then(|category| category.parse().ok()),
+                evidence: instance.evidence.turn_refs().to_vec(),
+                question_id: instance.question_id,
+                question: instance.question,
+            });
+        }
+    }
+    Ok(conversations)
+}
+
+/// The conversation's turns that carry a `dia_id`, keyed by it.
+fn dia_turns(instance: &EvalInstance) -> BTreeMap<TurnRef, String> {
+    instance
+        .sessions
+        .iter()
+        .flat_map(|session| &session.turns)
+        .filter_map(|turn| {
+            let dia_id = TurnRef::parse(turn.source_turn_id()?)?;
+            Some((dia_id, turn.content.clone()))
         })
         .collect()
 }
@@ -230,10 +207,7 @@ mod tests {
 
     #[test]
     fn gold_matches_the_utterance_without_source_metadata() {
-        let text = &load(FIXTURE)[0].turns[&DiaId {
-            session: 2,
-            turn: 1,
-        }];
+        let text = &load(FIXTURE)[0].turns[&TurnRef::new(2, 1)];
         assert_eq!(text, "meeting");
     }
 
@@ -253,22 +227,8 @@ mod tests {
     fn gold_resolves_evidence_turns_to_memory_ids() {
         let conversation = &load(FIXTURE)[0];
         let mut memories = BTreeMap::new();
-        memories.insert(
-            conversation.turns[&DiaId {
-                session: 1,
-                turn: 1,
-            }]
-                .clone(),
-            vec![11],
-        );
-        memories.insert(
-            conversation.turns[&DiaId {
-                session: 2,
-                turn: 1,
-            }]
-                .clone(),
-            vec![21],
-        );
+        memories.insert(conversation.turns[&TurnRef::new(1, 1)].clone(), vec![11]);
+        memories.insert(conversation.turns[&TurnRef::new(2, 1)].clone(), vec![21]);
         assert_eq!(
             resolve_gold(conversation, &memories)[1].memory_ids,
             BTreeSet::from([11, 21])
@@ -279,22 +239,8 @@ mod tests {
     fn two_turns_deduplicated_into_one_memory_yield_one_gold_id() {
         let conversation = &load(FIXTURE)[0];
         let mut memories = BTreeMap::new();
-        memories.insert(
-            conversation.turns[&DiaId {
-                session: 1,
-                turn: 1,
-            }]
-                .clone(),
-            vec![7],
-        );
-        memories.insert(
-            conversation.turns[&DiaId {
-                session: 2,
-                turn: 1,
-            }]
-                .clone(),
-            vec![7],
-        );
+        memories.insert(conversation.turns[&TurnRef::new(1, 1)].clone(), vec![7]);
+        memories.insert(conversation.turns[&TurnRef::new(2, 1)].clone(), vec![7]);
         assert_eq!(resolve_gold(conversation, &memories)[1].memory_ids.len(), 1);
     }
 
@@ -302,35 +248,19 @@ mod tests {
     fn a_turn_absent_from_the_space_is_reported_unmatched() {
         let conversation = &load(FIXTURE)[0];
         let mut memories = BTreeMap::new();
-        memories.insert(
-            conversation.turns[&DiaId {
-                session: 1,
-                turn: 1,
-            }]
-                .clone(),
-            vec![11],
-        );
+        memories.insert(conversation.turns[&TurnRef::new(1, 1)].clone(), vec![11]);
         let gold = &resolve_gold(conversation, &memories)[1];
-        assert!(gold.unmatched_turns.contains(&DiaId {
-            session: 2,
-            turn: 1
-        }));
+        assert!(gold.unmatched_turns.contains(&TurnRef::new(2, 1)));
         assert!(!gold.memory_ids.contains(&21));
     }
 
     #[test]
     fn an_evidence_reference_to_no_such_turn_is_reported_unresolved() {
         let mut conversations = load(FIXTURE);
-        conversations[0].questions[0].evidence = vec![DiaId {
-            session: 9,
-            turn: 9,
-        }];
+        conversations[0].questions[0].evidence = vec![TurnRef::new(9, 9)];
         assert_eq!(
             resolve_gold(&conversations[0], &BTreeMap::new())[0].unresolved_refs,
-            vec![DiaId {
-                session: 9,
-                turn: 9
-            }]
+            vec![TurnRef::new(9, 9)]
         );
     }
 

@@ -5,7 +5,7 @@
 
 use serde::{Deserialize, Serialize};
 
-use crate::bench::core::instance::QuestionType;
+use crate::domain::QuestionType;
 
 // ---------------------------------------------------------------------------
 // Judge verdict
@@ -263,6 +263,7 @@ mod tests {
 
     fn instance(dataset_category: Option<&str>) -> EvalInstance {
         EvalInstance {
+            evidence: crate::bench::datasets::Evidence::Unknown,
             question_id: "q".to_owned(),
             question: "Where?".to_owned(),
             answer: "Berlin".to_owned(),

@@ -300,11 +300,12 @@ impl BenchmarkReport {
     /// ```
     /// use brain_eval::bench::{
     ///     config::RepeatScope,
-    ///     core::{instance::QuestionType, outcome::{AnswerKind, QuestionResult, Verdict}},
+    ///     core::outcome::{AnswerKind, QuestionResult, Verdict},
     ///     report::{AssemblyRefusalReason, BenchmarkMeta, BenchmarkReport},
     ///     report::shape::{TaskCompleteness, IngestObservations, DerivationObservations},
     ///     score::metrics::compute_full_metrics,
     /// };
+    /// use brain_eval::domain::QuestionType;
     /// # fn raw(failed_ingest: bool) -> BenchmarkReport {
     /// # let question = QuestionResult {
     /// #     question_id: "q1".into(), question_type: QuestionType::SingleHop,

@@ -9,6 +9,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use crate::bench::core::instance::EvalInstance;
+use crate::bench::datasets::EvidenceKind;
 use crate::bench::report::shape::DatasetBundle;
 use crate::bench::score::metrics::SignalMetric;
 use crate::llm::LlmClientConfigError;
@@ -81,6 +82,12 @@ pub trait Benchmark: Send + Sync {
     /// Retrieval metric that carries this benchmark's primary signal.
     fn signal_metric(&self) -> SignalMetric {
         SignalMetric::ContextRecall
+    }
+
+    /// The evidence this benchmark's questions carry. A benchmark that
+    /// records none cannot score only the questions a turn cap answers.
+    fn evidence(&self) -> EvidenceKind {
+        EvidenceKind::Unknown
     }
 
     /// Load all evaluation instances from `datasets_dir`.

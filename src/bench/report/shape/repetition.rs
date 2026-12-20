@@ -674,11 +674,9 @@ fn test_report_with_judge_temperature(
     judge_temperature: Option<f64>,
 ) -> BenchmarkReport {
     use super::task_completeness;
-    use crate::bench::core::{
-        instance::QuestionType,
-        outcome::{AnswerKind, QuestionResult, Verdict},
-    };
+    use crate::bench::core::outcome::{AnswerKind, QuestionResult, Verdict};
     use crate::bench::score::metrics::compute_full_metrics;
+    use crate::domain::QuestionType;
     let result = QuestionResult {
         question_id: "q1".to_owned(),
         question_type: QuestionType::SingleHop,

@@ -229,8 +229,9 @@ pub fn contamination_report(instances: &[EvalInstance]) -> ContaminationReport {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::bench::core::instance::{EvalInstance, QuestionType, Session};
+    use crate::bench::core::instance::{EvalInstance, Session};
     use crate::client::turn::TurnRecord;
+    use crate::domain::QuestionType;
 
     fn turn(role: &str, content: &str) -> TurnRecord {
         TurnRecord {
@@ -243,6 +244,7 @@ mod tests {
 
     fn inst(id: &str, q: &str, a: &str, context: &str) -> EvalInstance {
         EvalInstance {
+            evidence: crate::bench::datasets::Evidence::Unknown,
             question_id: id.to_owned(),
             question: q.to_owned(),
             answer: a.to_owned(),

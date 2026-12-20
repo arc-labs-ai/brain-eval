@@ -15,7 +15,7 @@
 
 use sha2::{Digest, Sha256};
 
-use crate::bench::core::instance::QuestionType;
+use crate::domain::QuestionType;
 
 /// Bumped whenever a judge prompt's wording changes. Reports carry it so
 /// a methodology change is never silent. v3 switches the verdict to a

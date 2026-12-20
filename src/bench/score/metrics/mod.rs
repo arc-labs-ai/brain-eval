@@ -12,11 +12,11 @@ use std::collections::HashMap;
 
 use serde::{Deserialize, Serialize};
 
-use crate::bench::core::instance::QuestionType;
 use crate::bench::core::outcome::{JudgeResult, QuestionResult};
 use crate::bench::score::context_recall::{compute_context_recall, ContextRecallStats};
 use crate::bench::score::latency::{compute_latency_stats, LatencyStats};
 use crate::bench::score::retrieval::{compute_retrieval_stats, RetrievalStats};
+use crate::domain::QuestionType;
 
 mod accuracy;
 mod answer_shape;
@@ -219,8 +219,8 @@ pub fn compute_full_metrics(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::bench::core::instance::QuestionType;
     use crate::bench::core::outcome::{AnswerKind, Verdict};
+    use crate::domain::QuestionType;
 
     pub fn qr(answer_kind: AnswerKind, verdict: Verdict, system_answer: &str) -> QuestionResult {
         QuestionResult {

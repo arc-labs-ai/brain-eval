@@ -9,10 +9,10 @@ use std::collections::HashMap;
 use serde::{Deserialize, Serialize};
 
 use crate::bench::capability::Capability;
-use crate::bench::core::instance::QuestionType;
 use crate::bench::core::outcome::{JudgeResult, QuestionResult};
 use crate::bench::score::context_recall::{compute_context_recall, ContextRecallStats};
 use crate::bench::score::retrieval::{compute_retrieval_stats, RetrievalStats};
+use crate::domain::QuestionType;
 
 /// Whether a capability has any benchmark questions to measure it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]

@@ -28,9 +28,10 @@ use std::path::Path;
 use std::sync::Arc;
 
 use crate::bench::core::benchmark::{Benchmark, EvalError};
-use crate::bench::core::instance::{EvalInstance, QuestionType, Session};
+use crate::bench::core::instance::{EvalInstance, Session};
 use crate::bench::score::metrics::SignalMetric;
 use crate::client::turn::TurnRecord;
+use crate::domain::QuestionType;
 
 /// Compiled-in smoke benchmark.
 pub struct SmokeBenchmark;
@@ -186,6 +187,7 @@ impl Benchmark for SmokeBenchmark {
         let instances = QUESTIONS
             .iter()
             .map(|(qid, cue, gold, qtype)| EvalInstance {
+                evidence: super::Evidence::Unknown,
                 question_id: (*qid).to_owned(),
                 question: (*cue).to_owned(),
                 answer: (*gold).to_owned(),

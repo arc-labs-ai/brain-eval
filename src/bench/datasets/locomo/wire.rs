@@ -6,7 +6,9 @@ use std::sync::Arc;
 
 use serde::Deserialize;
 
-use crate::bench::core::instance::{EvalInstance, QuestionType, Session};
+use crate::bench::core::instance::{EvalInstance, Session};
+use crate::bench::datasets::{parse_turn_refs, Evidence};
+use crate::domain::QuestionType;
 
 use super::category::{map_category, ADVERSARIAL_REFUSAL};
 use super::sessions::build_sessions;
@@ -53,6 +55,10 @@ struct LocomoQa {
     adversarial_answer: String,
     #[serde(default)]
     category: Option<u8>,
+    /// The `dia_id`s of the turns the answer is grounded in. Category 5
+    /// cites the turns its false premise distorts.
+    #[serde(default)]
+    evidence: Vec<String>,
 }
 
 /// Deserialize a JSON scalar (string / number / bool) into a `String`.
@@ -88,9 +94,9 @@ impl LocomoSample {
     /// the sample id.
     pub fn expand_into(self, out: &mut Vec<EvalInstance>) -> Result<(), String> {
         let conv_id = self.sample_id.clone();
-        let sessions: Arc<[Session]> = build_sessions(self.conversation)
-            .map_err(|reason| format!("sample `{conv_id}`: {reason}"))?
-            .into();
+        let conversation = build_sessions(self.conversation)
+            .map_err(|reason| format!("sample `{conv_id}`: {reason}"))?;
+        let sessions: Arc<[Session]> = conversation.sessions.into();
 
         for (idx, qa) in self.qa.into_iter().enumerate() {
             let question_id = format!("{}-{idx:04}", self.sample_id);
@@ -118,6 +124,8 @@ impl LocomoSample {
             } else {
                 qa.answer
             };
+            let refs = parse_turn_refs(&qa.evidence);
+            let reach = conversation.reach.of_turns(&refs);
             out.push(EvalInstance {
                 question_id,
                 question: qa.question,
@@ -126,6 +134,7 @@ impl LocomoSample {
                 dataset_category: qa.category.map(|category| category.to_string()),
                 conversation_id: Some(conv_id.clone()),
                 sessions: Arc::clone(&sessions),
+                evidence: Evidence::Turns { refs, reach },
             });
         }
         Ok(())
@@ -231,6 +240,56 @@ mod tests {
             !out[0].answer.contains("self-care"),
             "the distractor must not become the grading target"
         );
+    }
+
+    /// Each question keeps the `dia_id`s it cites and how many encode-eligible
+    /// turns, in ingest order, hold them all; a category-5 question cites the
+    /// turns its false premise distorts and is placed like any other.
+    #[test]
+    fn questions_keep_their_evidence_and_its_reach() {
+        use crate::bench::datasets::{Evidence, Reach, TurnRef};
+
+        let text = r#"[
+            {
+                "sample_id": "s",
+                "conversation": {"speaker_a": "A", "speaker_b": "B",
+                    "session_2": [{"speaker": "B", "text": "late", "dia_id": "D2:1"}],
+                    "session_1": [
+                        {"speaker": "A", "text": "hi", "dia_id": "D1:1"},
+                        {"speaker": "B", "text": " ", "dia_id": "D1:2"},
+                        {"speaker": "A", "text": "bye", "dia_id": "D1:3"}
+                    ]},
+                "qa": [
+                    {"question": "q1", "answer": "a", "category": 4, "evidence": ["D1:3"]},
+                    {"question": "q2", "adversarial_answer": "x", "category": 5,
+                     "evidence": ["D2:01; D1:1"]},
+                    {"question": "q3", "answer": "a", "category": 3, "evidence": []},
+                    {"question": "q4", "answer": "a", "category": 1, "evidence": ["D1:1", "D7:7"]}
+                ]
+            }
+        ]"#;
+        let samples: Vec<LocomoSample> = serde_json::from_str(text).expect("parse");
+        let mut out = Vec::new();
+        for s in samples {
+            s.expand_into(&mut out).expect("expand");
+        }
+        let evidence: Vec<&Evidence> = out.iter().map(|instance| &instance.evidence).collect();
+        assert_eq!(
+            evidence[0],
+            &Evidence::Turns {
+                refs: vec![TurnRef::new(1, 3)],
+                reach: Reach::Through(2)
+            }
+        );
+        assert_eq!(
+            evidence[1],
+            &Evidence::Turns {
+                refs: vec![TurnRef::new(2, 1), TurnRef::new(1, 1)],
+                reach: Reach::Through(3)
+            }
+        );
+        assert_eq!(evidence[2].reach(), Some(Reach::Uncited));
+        assert_eq!(evidence[3].reach(), Some(Reach::Dangling));
     }
 
     /// A non-adversarial question still grades on its own answer.

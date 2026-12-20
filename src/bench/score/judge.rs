@@ -24,8 +24,8 @@
 //! `brain-db-sdk`. The hook lives here so it can be filled in once
 //! the SDK grows a `judge_with_llm` method.
 
-use crate::bench::core::instance::QuestionType;
 use crate::bench::core::outcome::{JudgeResult, Verdict};
+use crate::domain::QuestionType;
 
 /// Heuristic judge — **binary**: verbatim containment, or not correct.
 ///

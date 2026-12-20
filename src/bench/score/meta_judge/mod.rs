@@ -35,8 +35,8 @@
 
 use serde::{Deserialize, Serialize};
 
-use crate::bench::core::instance::QuestionType;
 use crate::bench::core::outcome::Verdict;
+use crate::domain::QuestionType;
 
 mod agreement;
 mod gold;

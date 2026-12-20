@@ -425,11 +425,11 @@ fn add_capabilities<'a>(
 mod tests {
     use super::{build_stability_report, signal_figure, stability_scope_note, UNGATED_FIGURES};
     use crate::bench::config::RepeatScope;
-    use crate::bench::core::instance::QuestionType;
     use crate::bench::core::outcome::{AnswerKind, QuestionResult, Verdict};
     use crate::bench::report::shape::{BenchmarkMeta, BenchmarkReport};
     use crate::bench::score::metrics::{compute_full_metrics, SignalMetric};
     use crate::bench::score::stats::{SpreadBasis, StabilityVerdict, MIN_BAND_REPETITIONS};
+    use crate::domain::QuestionType;
 
     fn question(id: &str, qtype: QuestionType, verdict: Verdict) -> QuestionResult {
         QuestionResult {

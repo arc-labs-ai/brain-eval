@@ -137,7 +137,7 @@ pub fn aggregate_categories(
 ///
 /// The duplicate cannot be replaced by `dimensions` either. `map_category` is
 /// private to its module, and it returns a
-/// [`QuestionType`](crate::bench::core::instance::QuestionType), which is lossy
+/// [`QuestionType`](crate::domain::QuestionType), which is lossy
 /// in the direction this function needs: LoCoMo's open-domain class and an
 /// unrecognized id both land on `Other`, so category 3's published name does
 /// not survive the trip. `locomo_category_labels_agree_with_the_loader` drives
@@ -166,9 +166,9 @@ fn locomo_published_label(category: &str) -> Option<&'static str> {
 mod tests {
     use super::{aggregate_categories, category_meaning, locomo_published_label};
     use crate::bench::core::benchmark::Benchmark;
-    use crate::bench::core::instance::QuestionType;
     use crate::bench::core::outcome::{AnswerKind, QuestionResult, Verdict};
     use crate::bench::datasets::locomo::LocomoBenchmark;
+    use crate::domain::QuestionType;
     use std::collections::BTreeMap;
 
     fn result(category: Option<&str>, verdict: Verdict, score: f64) -> QuestionResult {

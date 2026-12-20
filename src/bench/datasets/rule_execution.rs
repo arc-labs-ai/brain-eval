@@ -9,8 +9,9 @@
 use std::path::Path;
 
 use crate::bench::core::benchmark::{Benchmark, EvalError};
-use crate::bench::core::instance::{EvalInstance, QuestionType, Session};
+use crate::bench::core::instance::{EvalInstance, Session};
 use crate::client::turn::TurnRecord;
+use crate::domain::QuestionType;
 
 /// Compiled-in rule-execution benchmark.
 pub struct RuleExecutionBenchmark;
@@ -221,6 +222,7 @@ impl Benchmark for RuleExecutionBenchmark {
                 );
                 assert!(case.memories[operative_rule_index].contains(&case.answer));
                 EvalInstance {
+                    evidence: super::Evidence::Unknown,
                     question_id: case.id,
                     question: case.question,
                     answer: case.answer,
