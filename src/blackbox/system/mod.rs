@@ -215,6 +215,7 @@ mod tests {
 mod named_volume_teardown_tests {
     use std::fs;
     use std::os::unix::fs::PermissionsExt;
+    use std::path::Path;
     use std::time::Duration;
 
     use tokio::process::Command;
@@ -288,11 +289,14 @@ mod named_volume_teardown_tests {
         fs::create_dir(&dir).unwrap();
         let docker = dir.join("docker");
         let calls = dir.join("calls");
+        let exits = dir.join("exits");
         fs::write(&calls, "").unwrap();
+        fs::write(&exits, "").unwrap();
         fs::write(
             &docker,
             r#"#!/bin/sh
 set -eu
+trap 'printf "%s\n" "$1" >> "$BRAIN_EVAL_NAMED_VOLUME_EXITS"' EXIT
 printf '%s\n' "$1" >> "$BRAIN_EVAL_NAMED_VOLUME_CALLS"
 id=aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa
 case "$1" in
@@ -331,6 +335,7 @@ esac
                 ])
                 .env(CASE, case)
                 .env("BRAIN_EVAL_NAMED_VOLUME_CALLS", &calls)
+                .env("BRAIN_EVAL_NAMED_VOLUME_EXITS", &exits)
                 .env("PATH", &dir)
                 .env("BRAIN__LLM__API_KEY", "synthetic-llm-key")
                 .env("BRAIN_EMBED_OPENAI_KEY", "synthetic-embedding-key")
@@ -338,7 +343,8 @@ esac
                 .output(),
         )
         .await;
-        let log = fs::read_to_string(calls);
+        let expected = expected_calls(case);
+        let log = settled_log(&calls, &exits, expected).await;
         fs::remove_dir_all(dir).unwrap();
 
         let output = output.expect("fixture exceeded five seconds").unwrap();
@@ -348,17 +354,34 @@ esac
             String::from_utf8_lossy(&output.stdout),
             String::from_utf8_lossy(&output.stderr),
         );
-        let log = log.unwrap();
+        assert_eq!(log, expected);
+    }
+
+    /// The Docker calls a case makes: a malformed create stops there; a
+    /// refused boot is removed twice, then once more in the background when
+    /// the unremoved container is dropped.
+    fn expected_calls(case: &str) -> &'static str {
         if case == "malformed" {
-            assert_eq!(log, "create\n");
+            "create\n"
         } else {
-            assert!(
-                matches!(
-                    log.as_str(),
-                    "create\nstart\nrm\nrm\n" | "create\nstart\nrm\nrm\nrm\n"
-                ),
-                "{log:?}"
-            );
+            "create\nstart\nrm\nrm\nrm\n"
+        }
+    }
+
+    /// The calls log once every Docker call, including the background
+    /// removal that outlives the fixture process, has been made and has
+    /// exited; the fixture directory may be removed only then.
+    async fn settled_log(calls: &Path, exits: &Path, expected: &str) -> String {
+        let lines = |path: &Path| fs::read_to_string(path).unwrap_or_default();
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        loop {
+            let log = lines(calls);
+            let settled =
+                log.len() >= expected.len() && lines(exits).lines().count() == log.lines().count();
+            if settled || tokio::time::Instant::now() >= deadline {
+                return log;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
         }
     }
 }
