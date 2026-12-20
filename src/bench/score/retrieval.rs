@@ -408,7 +408,8 @@ mod tests {
         // prints recall@k and MRR, not nDCG), so it is not held to this.
         // The text reporter is a module of per-block files, so the record it
         // must carry is all of them together: the retrieval cuts are rendered
-        // in two of them today. A new block file must be added to this list or
+        // in two of them today. The HTML reporter is likewise split by page
+        // section. A new block or section file must be added to its list or
         // this test silently stops covering it.
         let text_src = concat!(
             include_str!("../report/format/text/mod.rs"),
@@ -421,10 +422,16 @@ mod tests {
             include_str!("../report/format/text/summary.rs"),
             include_str!("../report/format/text/values.rs"),
         );
-        for (reporter, src) in [
-            ("text", text_src),
-            ("html", include_str!("../report/format/html.rs")),
-        ] {
+        let html_src = concat!(
+            include_str!("../report/format/html.rs"),
+            include_str!("../report/format/html/capability.rs"),
+            include_str!("../report/format/html/cells.rs"),
+            include_str!("../report/format/html/integrity.rs"),
+            include_str!("../report/format/html/page.rs"),
+            include_str!("../report/format/html/spread.rs"),
+            include_str!("../report/format/html/style.rs"),
+        );
+        for (reporter, src) in [("text", text_src), ("html", html_src)] {
             for field in &fields {
                 assert!(
                     src.contains(&format!("r.{field}")),
