@@ -30,36 +30,6 @@ impl BrainEvalHarness {
         turns: &[TurnRecord],
         wait: WaitMode,
     ) -> Result<IngestOutcome, HarnessError> {
-        self.write_session(turns, wait, false, &SilentObserver)
-            .await
-    }
-
-    /// Replay distinct source observations in input order, including repeated text.
-    pub async fn replay_with_wait(
-        &self,
-        turns: &[TurnRecord],
-        wait: WaitMode,
-    ) -> Result<IngestOutcome, HarnessError> {
-        self.write_session(turns, wait, true, &SilentObserver).await
-    }
-
-    /// Replay source turns with an observation sink.
-    pub async fn replay_observed(
-        &self,
-        turns: &[TurnRecord],
-        wait: WaitMode,
-        observer: &impl WriteObserver,
-    ) -> Result<IngestOutcome, HarnessError> {
-        self.write_session(turns, wait, true, observer).await
-    }
-
-    async fn write_session(
-        &self,
-        turns: &[TurnRecord],
-        wait: WaitMode,
-        preserve_unidentified_turns: bool,
-        observer: &impl WriteObserver,
-    ) -> Result<IngestOutcome, HarnessError> {
         let (outcome, errors) = self
             .write_turns(
                 turns
@@ -67,8 +37,8 @@ impl BrainEvalHarness {
                     .enumerate()
                     .map(|(turn, record)| (0, turn, record)),
                 wait,
-                preserve_unidentified_turns,
-                observer,
+                false,
+                &SilentObserver,
             )
             .await?;
         if let Some((_, error)) = errors.into_iter().next() {

@@ -42,7 +42,6 @@ pub struct BenchmarkMeta {
     /// detectable by hash mismatch across runs.
     pub judge_prompt_sha256: String,
     /// Explicit judge sampling temperature, if recorded.
-    #[serde(default)]
     pub judge_temperature: Option<f64>,
     /// How many questions the LLM judge silently graded with the heuristic
     /// fallback (failed call / unparseable reply). Non-zero means the run

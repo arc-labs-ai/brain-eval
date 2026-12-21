@@ -25,11 +25,11 @@
 # is the crate: every run hashes each loaded dataset file and publishes
 # `meta.dataset_bundles[].{size_bytes,sha256}` in its report, and folds the same
 # values into the space manifest's `CorpusFingerprint.dataset_sha256` — a
-# read-only run over a corpus whose bytes changed is refused outright, and
-# BRAIN_EVAL_ALLOW_UNVERIFIED_SPACES does not waive it. So this script's duty is
-# only to stop being silent: it prints the byte count and SHA-256 of every file
-# it keeps and every file it writes, in the same lowercase hex the report
-# publishes, so an operator can see that today's run read yesterday's bytes.
+# read-only run over a corpus whose bytes changed is refused outright. So this
+# script's duty is only to stop being silent: it prints the byte count and
+# SHA-256 of every file it keeps and every file it writes, in the same lowercase
+# hex the report publishes, so an operator can see that today's run read
+# yesterday's bytes.
 #
 # Usage:
 #   BRAIN_EVAL_DATA_DIR=~/brain-datasets scripts/fetch-datasets.sh

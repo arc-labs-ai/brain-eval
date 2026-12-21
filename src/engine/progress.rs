@@ -43,7 +43,7 @@ enum Change<'a> {
         repetitions: usize,
         mode: &'static str,
         list_only: bool,
-        progress_arm: Option<EvalArm>,
+        progress_arm: EvalArm,
         question_ids: &'a [String],
     },
     State {
@@ -77,7 +77,7 @@ enum ConsoleChange<'a> {
         repetitions: usize,
         mode: &'static str,
         list_only: bool,
-        progress_arm: Option<EvalArm>,
+        progress_arm: EvalArm,
         question_ids: &'a [String],
         events_path: std::borrow::Cow<'a, str>,
         partial_path: std::borrow::Cow<'a, str>,
@@ -256,7 +256,7 @@ impl PublicationWarning {
 
 struct Owner {
     model: Model,
-    progress_arm: Option<EvalArm>,
+    progress_arm: EvalArm,
     run_id: Uuid,
     seq: u64,
     events: Sink,
@@ -435,7 +435,7 @@ impl LiveProgress {
         (repetition, repetitions): (usize, usize),
         read_only: bool,
         list_only: bool,
-        progress_arm: Option<EvalArm>,
+        progress_arm: EvalArm,
         question_ids: Vec<String>,
     ) -> Self {
         Self::start_redacted(
@@ -456,7 +456,7 @@ impl LiveProgress {
         (repetition, repetitions): (usize, usize),
         read_only: bool,
         list_only: bool,
-        (progress_arm, redactor): (Option<EvalArm>, Redactor),
+        (progress_arm, redactor): (EvalArm, Redactor),
         question_ids: Vec<String>,
     ) -> Self {
         let output_dir = output_dir.to_owned();
@@ -624,7 +624,7 @@ mod tests {
             (1, 2),
             true,
             false,
-            Some(EvalArm::Measured),
+            EvalArm::Measured,
             vec!["q1".into(), "q2".into()],
         )
         .await;
@@ -692,7 +692,7 @@ mod tests {
             (1, 1),
             false,
             false,
-            Some(EvalArm::Measured),
+            EvalArm::Measured,
             vec!["q1".into(), "q2".into()],
         )
         .await;
@@ -769,7 +769,7 @@ mod tests {
                 (1, 1),
                 false,
                 false,
-                Some(EvalArm::Measured),
+                EvalArm::Measured,
                 vec!["q1".into()],
             )
             .await;

@@ -12,10 +12,11 @@
 //! under `CARGO_MANIFEST_DIR` and looks for a call.
 //!
 //! WHAT COUNTS AS A READ. A call under `src/`, outside the file that declares
-//! the trait and outside `src/bench/datasets/`. The dataset modules override
-//! these methods and test their own overrides; a declaration only they touch
-//! is still one the product never reads. `tests/` does not count either, for
-//! the same reason.
+//! the trait and outside every file that implements it. The dataset modules
+//! override these methods and test their own overrides; a declaration only
+//! they touch is still one the product never reads. Product code that lives
+//! beside them, such as the answerability survey in `bench/datasets/`, does
+//! count. `tests/` does not count, for the same reason as the implementors.
 //!
 //! The match is textual, on `.<name>(`, so a method named like an unrelated
 //! one elsewhere can be satisfied by that other call. What the rule catches
@@ -27,9 +28,9 @@ use std::path::{Path, PathBuf};
 /// The file that declares the trait. Its own text is never a read.
 const TRAIT_FILE: &str = "bench/core/benchmark.rs";
 
-/// The implementors. Their overrides and their own unit tests are never a
-/// read either.
-const IMPL_DIR: &str = "bench/datasets/";
+/// The text that marks an implementor. Its overrides and its own unit tests
+/// are never a read either.
+const IMPL_MARKER: &str = "impl Benchmark for";
 
 fn src_dir() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR")).join("src")
@@ -119,8 +120,8 @@ fn the_walk_reaches_the_nested_modules() {
         files.len()
     );
     for expected in [
-        "bench/runner/mod.rs",
-        "bench/runner/assemble.rs",
+        "engine/pass/mod.rs",
+        "engine/read/question.rs",
         "bench/probe/staged.rs",
         "bin/brain-eval/main.rs",
     ] {
@@ -134,7 +135,7 @@ fn the_walk_reaches_the_nested_modules() {
 /// A `Benchmark` method the product never calls is dead weight every dataset
 /// carries, and deleting it is the only honest repair.
 #[test]
-fn every_benchmark_method_is_read_outside_the_datasets() {
+fn every_benchmark_method_is_read_outside_its_implementors() {
     let root = src_dir();
     let trait_source = std::fs::read_to_string(root.join(TRAIT_FILE)).expect("read the trait");
     let methods = declared_methods(&trait_source);
@@ -142,12 +143,12 @@ fn every_benchmark_method_is_read_outside_the_datasets() {
     let readers: Vec<(PathBuf, String)> = rust_sources(&root)
         .into_iter()
         .filter(|rel| rel != Path::new(TRAIT_FILE))
-        .filter(|rel| !rel.to_string_lossy().starts_with(IMPL_DIR))
         .map(|rel| {
             let text = std::fs::read_to_string(root.join(&rel))
                 .unwrap_or_else(|e| panic!("read {rel:?}: {e}"));
             (rel, text)
         })
+        .filter(|(_, text)| !text.contains(IMPL_MARKER))
         .collect();
 
     for name in &methods {
@@ -155,7 +156,7 @@ fn every_benchmark_method_is_read_outside_the_datasets() {
         assert!(
             readers.iter().any(|(_, text)| text.contains(&needle)),
             "Benchmark::{name} is declared but nothing under src/ calls it outside \
-             {TRAIT_FILE} and {IMPL_DIR} — a declaration every dataset carries and no \
+             {TRAIT_FILE} and the implementors — a declaration every dataset carries and no \
              report can show. Read it or delete it."
         );
     }

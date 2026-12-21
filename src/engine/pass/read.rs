@@ -154,7 +154,6 @@ async fn read_question(
     let instances = work.instances();
     let scheduler = work.scheduler();
     let progress = work.progress();
-    let progress_arm = work.progress_arm();
     let _chain = scheduler.question().await;
     let mut measured = None;
     let mut arms = Vec::new();
@@ -172,7 +171,6 @@ async fn read_question(
         work.record_question_error(&record)?;
         return Ok((idx, measured, Some(record), arms, grading));
     }
-    let mut control_evidence = None;
     for &arm in runner.config.arms() {
         let run = run_question(
             runner,
@@ -188,7 +186,7 @@ async fn read_question(
             cw.ingest_failed(),
             work.full_trace(),
             journal.map(|journal| (journal, idx)),
-            progress_arm == Some(arm),
+            arm == EvalArm::Measured,
         )
         .await?;
         // Every arm is graded, so every arm's grading is billed.
@@ -207,27 +205,8 @@ async fn read_question(
             work.record_question_error(&record)?;
             measured = Some((record, result));
         } else {
-            let result = if Some(arm) == progress_arm {
-                let (mut record, result) = run.into_record_and_result();
-                record.write_settlement = write_settlement.clone();
-                control_evidence = Some((record, arm));
-                result
-            } else {
-                run.into_result()
-            };
-            arms.push((arm, result));
+            arms.push((arm, run.into_result()));
         }
-    }
-    if let Some((record, arm)) = control_evidence {
-        observed::question_finished(
-            journal,
-            idx,
-            &record.result,
-            record.result.retrieval_failed.then_some(Failure::Recall),
-        )
-        .await?;
-        let record = progress.finish_arm(idx, record, arm).await;
-        work.record_question_error(&record)?;
     }
     Ok((idx, measured, None, arms, grading))
 }

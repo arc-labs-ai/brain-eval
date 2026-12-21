@@ -169,13 +169,6 @@ fn docker_output(
     Ok(String::from_utf8_lossy(&output.stdout).into_owned())
 }
 
-/// Explicit provider network settings for an owned eval container.
-#[derive(Default)]
-pub struct ProviderEnv<'a> {
-    pub embedding_base_url: Option<&'a str>,
-    pub allow_loopback: bool,
-}
-
 /// Container ownership is tied to an immutable ID, including on cancellation.
 pub struct OwnedContainer {
     id: String,
@@ -186,10 +179,9 @@ impl OwnedContainer {
     pub async fn create(
         opts: &DockerServerOpts,
         secret_file: Option<SecretEnvFile>,
-        provider: ProviderEnv<'_>,
         env: &Environment,
     ) -> Result<Self, ServerError> {
-        let args = docker_create_args(opts, secret_file.as_ref(), provider, env);
+        let args = docker_create_args(opts, secret_file.as_ref(), env);
         // Keep the create owner alive until Docker returns the container ID,
         // even if the awaiting task or its runtime is gone.
         let (send, receive) = tokio::sync::oneshot::channel();
@@ -338,7 +330,6 @@ pub fn embedding_env(env: &Environment) -> Vec<(String, String)> {
 fn docker_create_args(
     opts: &DockerServerOpts,
     embedding_key_file: Option<&SecretEnvFile>,
-    provider: ProviderEnv<'_>,
     env: &Environment,
 ) -> Vec<String> {
     let data_map = loopback_mapping(opts.data_port, 8080);
@@ -426,15 +417,6 @@ fn docker_create_args(
         "-e",
         LOOPBACK_CONFIDENTIAL_ENV,
     ]);
-    let embed_env = provider
-        .embedding_base_url
-        .map(|url| format!("BRAIN__EMBEDDER__BASE_URL={url}"));
-    if let Some(value) = embed_env.as_deref() {
-        args.extend(["-e", value]);
-    }
-    if provider.allow_loopback {
-        args.extend(["-e", "BRAIN__EGRESS__ALLOW_LOOPBACK=true"]);
-    }
     for e in &extra_env {
         args.push("-e");
         args.push(e);
@@ -475,7 +457,6 @@ mod forwarded_env_tests {
         let args = docker_create_args(
             &DockerServerOpts::default(),
             Some(&env_file),
-            ProviderEnv::default(),
             &Environment::empty(),
         );
         assert!(args
@@ -507,30 +488,16 @@ mod forwarded_env_tests {
     }
 
     #[test]
-    fn ephemeral_ports_and_explicit_provider_are_published_as_requested() {
+    fn ephemeral_ports_are_published_as_requested() {
         let options = DockerServerOpts {
             data_port: 0,
             metrics_port: 0,
             admin_port: 0,
             ..DockerServerOpts::default()
         };
-        let args = docker_create_args(
-            &options,
-            None,
-            ProviderEnv {
-                embedding_base_url: Some("http://127.0.0.1:18765/v1"),
-                allow_loopback: true,
-            },
-            &Environment::empty(),
-        );
+        let args = docker_create_args(&options, None, &Environment::empty());
         for mapping in ["127.0.0.1::8080", "127.0.0.1::9091", "127.0.0.1::9092"] {
             assert!(args.windows(2).any(|pair| pair == ["-p", mapping]));
-        }
-        for value in [
-            "BRAIN__EMBEDDER__BASE_URL=http://127.0.0.1:18765/v1",
-            "BRAIN__EGRESS__ALLOW_LOOPBACK=true",
-        ] {
-            assert!(args.windows(2).any(|pair| pair == ["-e", value]));
         }
     }
 
@@ -562,7 +529,6 @@ mod forwarded_env_tests {
                     OwnedContainer::create(
                         &DockerServerOpts::default(),
                         None,
-                        ProviderEnv::default(),
                         &Environment::empty(),
                     )
                     .await

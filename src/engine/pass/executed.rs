@@ -53,19 +53,13 @@ impl<'run> RunPass<'run, Provisioned<'run>> {
             read_only,
             foreign_spaces,
             progress,
-            progress_arm,
             full_trace,
         } = provisioned;
         let runner = run.runner();
         if !read_only {
             runner.phase(Phase::Writing).await?;
         }
-        let work = PassWork::new(
-            run,
-            progress,
-            (read_only, foreign_spaces),
-            (full_trace, progress_arm),
-        );
+        let work = PassWork::new(run, progress, (read_only, foreign_spaces), full_trace);
         let work = &work;
         let scheduler = work.scheduler();
         let mut remaining = conversations

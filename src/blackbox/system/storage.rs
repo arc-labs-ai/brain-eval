@@ -91,7 +91,7 @@ async fn measure(
         }
     }
     if let Err(error) = h.close().await {
-        tracing::debug!(%error, "Storage measurement client close failed");
+        tracing::warn!(%error, "Storage measurement client close failed");
     }
     let m = PrometheusMetrics::scrape(metrics_addr)
         .await

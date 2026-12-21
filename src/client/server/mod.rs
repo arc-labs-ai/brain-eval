@@ -54,7 +54,7 @@ use docker::OwnedContainer;
 
 pub use docker::remove_volume;
 pub use error::ServerError;
-pub use opts::{DockerProviderBinding, DockerProviderBindingError, DockerServerOpts};
+pub use opts::DockerServerOpts;
 pub use service::ServiceBinding;
 pub use teardown::finish_probe;
 

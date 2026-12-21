@@ -91,7 +91,7 @@ impl Journal {
         .map_err(io::Error::other)?
     }
 
-    /// Persist the legacy runner’s published per-question evidence.
+    /// Persist the engine’s published per-question evidence.
     /// Call from the blocking report publisher after the measured pass.
     pub fn publish_items<'a>(
         &self,
@@ -216,7 +216,7 @@ fn item_component(value: &str) -> String {
     )
 }
 
-/// Space-scoped producer used by the legacy write and question adapters.
+/// Space-scoped journal producer the engine’s write and question observers use.
 #[derive(Clone)]
 pub struct SpaceJournal {
     journal: Journal,

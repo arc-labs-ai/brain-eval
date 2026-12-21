@@ -22,21 +22,6 @@ impl ServerHandle {
         self.remove_container().await
     }
 
-    /// Return whether graceful shutdown and removal succeeded.
-    /// External and kept servers are left running and return `true`.
-    pub async fn stop_graceful(self) -> bool {
-        if self.container.is_none() {
-            return true;
-        }
-        match self.stop_graceful_checked().await {
-            Ok(stopped) => stopped,
-            Err(error) => {
-                tracing::warn!(%error, "Docker teardown failed");
-                false
-            }
-        }
-    }
-
     /// Confirm removal and report whether Docker accepted the graceful stop.
     /// `Ok(false)` means removal succeeded after graceful stop failed.
     /// If both operations fail, the error carries both causes.

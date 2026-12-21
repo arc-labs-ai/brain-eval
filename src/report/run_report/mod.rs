@@ -171,7 +171,6 @@ pub struct RunMetadata {
     /// Hex sha256 of the rendered judge templates.
     pub judge_prompt_sha256: String,
     /// Explicit judge sampling temperature, if recorded.
-    #[serde(default)]
     pub judge_temperature: Option<f64>,
     /// How many questions fell back to the heuristic grader.
     pub judge_heuristic_fallbacks: usize,

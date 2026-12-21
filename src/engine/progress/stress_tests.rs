@@ -72,7 +72,7 @@ async fn concurrent_completion_and_duplicate_delivery_preserve_counts() {
         (1, 1),
         false,
         false,
-        Some(EvalArm::Measured),
+        EvalArm::Measured,
         ids,
     )
     .await;
@@ -205,7 +205,7 @@ async fn read_only_progress(output: &Path, ids: &[&str]) -> LiveProgress {
         (1, 1),
         true,
         false,
-        Some(EvalArm::Measured),
+        EvalArm::Measured,
         ids.iter().map(|id| (*id).into()).collect(),
     )
     .await
@@ -415,7 +415,7 @@ async fn inventory_and_drill_down_have_bounded_transition_work() {
             (repetition, 2),
             true,
             false,
-            Some(EvalArm::Measured),
+            EvalArm::Measured,
             selected.clone(),
         )
         .await;
@@ -482,7 +482,7 @@ async fn inventory_and_drill_down_have_bounded_transition_work() {
             (1, 1),
             false,
             false,
-            Some(EvalArm::Measured),
+            EvalArm::Measured,
             ids,
         )
         .await;
@@ -603,7 +603,7 @@ async fn control_evidence_preserves_full_failed_record_and_skips_partial() {
         (1, 1),
         true,
         false,
-        Some(EvalArm::None),
+        EvalArm::None,
         vec!["q0".into()],
     )
     .await;

@@ -25,12 +25,6 @@ impl<T> Resolved<T> {
     pub const fn origin(&self) -> &Origin {
         &self.origin
     }
-
-    /// The value, consuming the pair.
-    #[must_use]
-    pub fn into_value(self) -> T {
-        self.value
-    }
 }
 
 /// The layers of one invocation, highest precedence first.

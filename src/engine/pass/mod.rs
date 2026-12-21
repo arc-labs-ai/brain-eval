@@ -41,7 +41,6 @@ use super::pressure::WriteAdmission;
 use super::progress::LiveProgress;
 use super::scheduler::{PoolConfig, Scheduler};
 use super::{EvalRunner, PreparedDataset};
-use crate::bench::config::EvalArm;
 use crate::bench::core::benchmark::{Benchmark, EvalError};
 use crate::bench::core::instance::EvalInstance;
 use crate::domain::TurnCap;
@@ -147,7 +146,6 @@ pub struct PassWork<'run> {
     read_only: bool,
     foreign_spaces: bool,
     full_trace: bool,
-    progress_arm: Option<EvalArm>,
     turns: TurnCap,
 }
 
@@ -157,7 +155,7 @@ impl<'run> PassWork<'run> {
         run: PassRun<'run>,
         progress: LiveProgress,
         (read_only, foreign_spaces): (bool, bool),
-        (full_trace, progress_arm): (bool, Option<EvalArm>),
+        full_trace: bool,
     ) -> Self {
         let runner = run.runner();
         let config = &runner.config;
@@ -192,7 +190,6 @@ impl<'run> PassWork<'run> {
             read_only,
             foreign_spaces,
             full_trace,
-            progress_arm,
             turns,
         }
     }
@@ -248,11 +245,6 @@ impl<'run> PassWork<'run> {
     /// Whether every read captures the full stage trace.
     pub const fn full_trace(&self) -> bool {
         self.full_trace
-    }
-
-    /// The arm whose rows the live progress follows.
-    pub const fn progress_arm(&self) -> Option<EvalArm> {
-        self.progress_arm
     }
 
     /// Count a finished question against the question error budget.

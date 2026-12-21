@@ -50,8 +50,6 @@ pub struct Provisioned<'run> {
     pub foreign_spaces: bool,
     /// The live progress files.
     pub progress: LiveProgress,
-    /// The arm whose rows the live progress follows.
-    pub progress_arm: Option<EvalArm>,
     /// Whether every read captures the full stage trace.
     pub full_trace: bool,
 }
@@ -123,19 +121,13 @@ impl<'run> RunPass<'run, Planned> {
                     .await?;
             }
         }
-        let progress_arm = config
-            .arms()
-            .iter()
-            .copied()
-            .find(|&arm| arm == EvalArm::Measured)
-            .or_else(|| config.arms().first().copied());
         let progress = LiveProgress::start_redacted(
             config.output_dir(),
             &meta,
             (run.pass().get(), run.repetitions()),
             read_only,
             config.list_only(),
-            (progress_arm, runner.redactor()),
+            (EvalArm::Measured, runner.redactor()),
             instances
                 .iter()
                 .map(|instance| instance.question_id.clone())
@@ -152,7 +144,6 @@ impl<'run> RunPass<'run, Planned> {
                 read_only,
                 foreign_spaces,
                 progress,
-                progress_arm,
                 full_trace,
             },
         })

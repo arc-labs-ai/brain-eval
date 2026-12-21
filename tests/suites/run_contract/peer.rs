@@ -1044,9 +1044,15 @@ fn read_exact_until(stream: &mut TcpStream, mut bytes: &mut [u8], deadline: Inst
     while !bytes.is_empty() {
         let remaining = deadline.saturating_duration_since(Instant::now());
         assert!(!remaining.is_zero(), "recording peer read deadline");
-        stream
-            .set_read_timeout(Some(remaining))
-            .expect("bound peer reads");
+        // macOS refuses socket options once the client has closed its side,
+        // which a cancelled run does between frames.
+        if let Err(error) = stream.set_read_timeout(Some(remaining)) {
+            assert!(
+                bytes.len() == initial,
+                "recording peer lost the connection mid-frame: {error}"
+            );
+            return false;
+        }
         match stream.read(bytes) {
             Ok(0) if bytes.len() == initial => return false,
             Ok(0) => panic!("truncated fixture frame"),

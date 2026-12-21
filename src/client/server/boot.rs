@@ -8,10 +8,10 @@ use crate::client::auth::{
 use crate::client::{CredentialRegistrar, Environment, NamespaceLlmCredential};
 
 use super::byok::{await_relay, parse_relay_endpoint, RELAY_PORT, RELAY_SCRIPT, RELAY_TIMEOUT};
-use super::docker::{embedding_env, run_docker, OwnedContainer, ProviderEnv};
+use super::docker::{embedding_env, run_docker, OwnedContainer};
 use super::health::wait_healthy;
 use super::secrets::SecretEnvFile;
-use super::{DockerProviderBinding, DockerServerOpts, ServerError, ServerHandle};
+use super::{DockerServerOpts, ServerError, ServerHandle};
 
 /// Fixed admin bearer secret the eval boots its docker servers with and
 /// mints against. The brain image ships a placeholder secret; we override it
@@ -101,49 +101,6 @@ impl ServerHandle {
             Some(embedding_key_file),
             credential,
             admin_secret,
-            DEFAULT_NAMESPACE.to_owned(),
-            ProviderEnv::default(),
-            env,
-        )
-        .await
-    }
-
-    /// Start a server with a resolved provider binding and namespace.
-    /// A zero host port asks Docker for a free loopback port; passthrough
-    /// variables come from `env`.
-    pub async fn start_bound_docker(
-        opts: DockerServerOpts,
-        binding: DockerProviderBinding,
-        namespace: String,
-        env: &Environment,
-    ) -> Result<Self, ServerError> {
-        let admin_secret = Secret::new(format!(
-            "eval-{}{}",
-            uuid::Uuid::now_v7().simple(),
-            uuid::Uuid::now_v7().simple(),
-        ));
-        let embedding_key_file = SecretEnvFile::write_many(&[
-            (
-                "BRAIN_EMBED_OPENAI_KEY".into(),
-                binding.embedding_key().expose_secret().to_owned(),
-            ),
-            (
-                "BRAIN__ADMIN__TOKEN".into(),
-                admin_secret.expose_secret().to_owned(),
-            ),
-        ])?;
-        let allow_loopback = binding.allows_loopback();
-        let embedding_url = binding.embedding_url().map(str::to_owned);
-        Self::boot(
-            opts,
-            Some(embedding_key_file),
-            binding.into_credential(),
-            admin_secret,
-            namespace,
-            ProviderEnv {
-                embedding_base_url: embedding_url.as_deref(),
-                allow_loopback,
-            },
             env,
         )
         .await
@@ -154,11 +111,9 @@ impl ServerHandle {
         embedding_key_file: Option<SecretEnvFile>,
         credential: NamespaceLlmCredential,
         admin_secret: Secret,
-        namespace: String,
-        provider: ProviderEnv<'_>,
         env: &Environment,
     ) -> Result<Self, ServerError> {
-        let container = OwnedContainer::create(&opts, embedding_key_file, provider, env).await?;
+        let container = OwnedContainer::create(&opts, embedding_key_file, env).await?;
         let mut handle = Self {
             endpoint: format!("127.0.0.1:{}", opts.data_port)
                 .parse()
@@ -172,7 +127,7 @@ impl ServerHandle {
             // gated by the secret we booted with.
             admin_port: opts.admin_port,
             admin_secret,
-            namespace,
+            namespace: DEFAULT_NAMESPACE.to_owned(),
             env: env.clone(),
         };
 

@@ -143,7 +143,7 @@ default model when live scoring is configured is `gpt-6.2-sol`. Set
 GPT-6 OpenAI model IDs and Claude IDs, and the model determines the protocol.
 [Model policy](src/llm/provider.rs#L8),
 [scoring bindings](src/domain/scoring.rs),
-[runner scoring](src/bench/runner/mod.rs#L211).
+[runner scoring](src/engine/scoring.rs).
 
 | Model | Request relative to a `/v1` base | Authentication |
 |---|---|---|
@@ -561,7 +561,7 @@ space. For a fresh ingest, the target is the greatest successful write LSN.
 For read-only replay, Eval captures the accepted watermark from the first
 status response. A refusal, terminal write failure through the target, or
 deadline ends the run before questions for that conversation.
-[Runner](src/bench/runner/mod.rs). [SDK wait](../brain-sdk/rust/src/client.rs#L2371).
+[Settlement wait](src/engine/pass/settled.rs#L129). [SDK wait](../brain-sdk/rust/src/client.rs#L2371).
 
 Set `metrics_url` to Brain's read-only metrics URL to include write-path and
 extraction diagnostics in the report. The standalone drain observes shared
@@ -608,15 +608,14 @@ The `selected` event at `seq: 0` lists the inventory in `question_ids`. An
 event's `index` is its zero-based position in that list. `seq` gives the order
 in which Eval accepted updates. Questions can finish out of selected order.
 Each repetition has its own `run_id`, inventory, and files. The selected
-header's `progress_arm` follows the report headline rule and identifies
-the measured arm when configured or the first configured arm otherwise. Each
+header's `progress_arm` is always `measured`: every run executes the measured
+arm first, and control arms (`--arms`) only add report metrics. Each
 arm-backed terminal row labels its evidence with `arm`. Measured evidence
-appears when the measured arm finishes. For control-only runs the tracked
-arm's record appears once the question finishes all configured arms. Failures
-before an arm produces evidence have no `arm` field.
-[Event schema](src/bench/runner/progress.rs#L28),
-[path announcement](src/bench/runner/progress.rs#L262),
-[headline rule](src/report/shape/arms.rs#L24).
+appears when the measured arm finishes. Failures before an arm produces
+evidence have no `arm` field.
+[Event schema](src/engine/progress.rs#L39),
+[path announcement](src/engine/progress.rs#L74),
+[arm order](src/config/builder/outputs.rs#L58).
 
 ```sh
 while IFS= read -r line; do printf '%s\n' "$line"; done < "$events" |
@@ -635,19 +634,19 @@ The `ingest_failed` and `retrieval_failed` counters count their respective
 flags, so a question with both flags appears in both counters and contributes
 once to `done`. Running accuracy averages the scores of graded verdicts,
 including any graded failures, and is `null` when no graded result exists.
-[Progress counts](src/bench/runner/progress/model.rs#L19),
-[terminal accounting](src/bench/runner/progress/model.rs#L135).
+[Progress counts](src/engine/progress/model.rs#L19),
+[terminal accounting](src/engine/progress/model.rs#L126).
 
 Retrieval-only results use `not_judged` when retrieval produces a result
 without grading. List-only runs skip per-question retrieval and grading for
 conversations that pass preparation, so those questions can remain pending.
-[Retrieval-only verdict](src/bench/runner/read.rs#L123),
-[list-only mode](src/bench/runner/mod.rs#L1163).
+[Retrieval-only verdict](src/engine/read/question.rs#L213),
+[list-only mode](src/engine/pass/read.rs#L85).
 
 After an interruption, read the newline-terminated prefix of the event file
 starting at sequence zero. Stop at the first invalid row or sequence gap.
 A question whose last state was active has an unknown outcome.
-[Event publication](src/bench/runner/progress.rs#L96).
+[Event publication](src/engine/progress.rs#L197).
 
 To recompute metrics from the available summary rows, use the `partial_path`
 ending in `.partial.jsonl` printed for that repetition.
@@ -659,15 +658,13 @@ brain-eval report "$partial"
 ```
 
 The event and partial-summary files describe progress within one repetition.
-Control-arm records are available in the progress event file. The partial
-summary and final per-question ledgers contain measured rows and arm-free
-failure rows. A control-only run without pre-arm failures leaves those
-ledgers empty. The final report still includes metrics for each configured
-arm.
+The progress events, the partial summary and the final per-question ledgers
+contain measured rows and arm-free failure rows. Control arms appear only as
+metrics in the final report.
 For completed runs, share the self-contained HTML. Use the compact `.json`
 for benchmark metrics and `.run.json` for exhaustive machine-readable report
 evidence. Eval writes those final artifacts to the configured output directory.
-[Report writer](src/bench/runner/assemble.rs#L29).
+[Report writer](src/engine/assemble.rs#L34).
 
 ### Select a dataset section
 
@@ -683,7 +680,7 @@ Each requested ID must match within those filters. Matching questions retain
 dataset order. `--offset` skips matches, and `--limit` keeps at most that many
 of the remainder (`all` keeps every match). `--concurrency` limits active
 conversations.
-[Selection](src/bench/runner/selection.rs#L1),
+[Selection](src/domain/selection.rs),
 [CLI options](src/cli/run_args.rs).
 
 ### Offline dataset matrix
@@ -819,7 +816,29 @@ brain-eval/
 │   │                                 redacted plan view
 │   ├── domain/                    — run target, selection, scoring, repetition,
 │   │                                 trace and methodology values
-│   ├── engine/                    — run-time sizing from Brain's bounds
+│   ├── engine/                    — EvalRunner: the typed pass phases
+│   │                                 (provision, ingest, settle, read, score),
+│   │                                 live progress, report assembly and
+│   │                                 run-time sizing from Brain's bounds
+│   ├── run/                       — the durable run folder: journal, state,
+│   │                                 control and per-question evidence writer
+│   ├── report/                    — what does the output look like?
+│   │   ├── shape/                 — BenchmarkReport (incl. the promoted
+│   │   │                            drain / extraction caveats), BenchmarkMeta,
+│   │   │                            Comparability, CompetitorRow
+│   │   ├── run_report/            — RunReport, the lossless *.run.json sibling:
+│   │   │                            full retrieved memories, write ledger,
+│   │   │                            DrainBarrierStats + ExtractionHealth
+│   │   ├── category.rs            — per-category aggregation for datasets with
+│   │   │                            native category tags
+│   │   ├── stability.rs           — repeat-and-agree across repetitions
+│   │   ├── baselines.rs           — *_competitor_baselines() per benchmark
+│   │   └── format/                — output writers
+│   │       ├── json.rs            — the stable BenchmarkReport summary
+│   │       ├── run_json.rs        — the *.run.json writer
+│   │       ├── text/              — plain-text summary; also the scoring-regime
+│   │       │                        line and the DRAIN / EXTRACTION caveats
+│   │       └── html.rs            — standalone HTML report
 │   │
 │   ├── client/                    — shared adapter layer: connects to and
 │   │   │                             drives a brain-server. Used by both
@@ -834,9 +853,10 @@ brain-eval/
 │   │   └── server/                — ServerHandle: docker-boot or attach-to-external brain-server
 │   │
 │   ├── bench/                     — surface (A): per-question dataset benchmarking
-│   │   ├── config/                — RunConfig + env vars + ReporterKind, the
-│   │   │                            top-k / concurrency limits, and the
-│   │   │                            ingest-cost estimate the CLI prints
+│   │   ├── config/                — the run's mode vocabulary (report formats,
+│   │   │                            ingest wait, retrieval arms, repetition
+│   │   │                            scope), the answer token budget, the
+│   │   │                            ingest-cost estimate and code provenance
 │   │   ├── space_manifest/        — persist/reload the per-conversation SpaceId
 │   │   │                            manifest, with the corpus fingerprint that
 │   │   │                            gates its reuse
@@ -844,8 +864,8 @@ brain-eval/
 │   │   ├── capability/            — the capability axes a benchmark reaches
 │   │   ├── probe/                 — brain-eval diag probe: one write, one read,
 │   │   │                            every stage want-vs-got
-│   │   ├── runner/                — EvalRunner orchestration: provision,
-│   │   │                            ingest, read, capture, guards, progress
+│   │   ├── lanes/                 — brain-eval diag lanes: per-retriever-lane
+│   │   │                            metrics against LoCoMo evidence gold
 │   │   │
 │   │   ├── core/                  — what types does eval revolve around?
 │   │   │   ├── benchmark.rs       — Benchmark trait + EvalError
@@ -864,24 +884,6 @@ brain-eval/
 │   │   │   ├── stats/             — bootstrap CIs, StabilityReport, StageLatencyStats
 │   │   │   └── latency.rs         — LatencyStats, percentile helpers
 │   │   │
-│   │   ├── report/                — what does the output look like?
-│   │   │   ├── shape/             — BenchmarkReport (incl. the promoted
-│   │   │   │                        drain / extraction caveats), BenchmarkMeta,
-│   │   │   │                        Comparability, CompetitorRow
-│   │   │   ├── run_report/        — RunReport, the lossless *.run.json sibling:
-│   │   │   │                        full retrieved memories, write ledger,
-│   │   │   │                        DrainBarrierStats + ExtractionHealth
-│   │   │   ├── category.rs        — per-category aggregation for datasets with
-│   │   │   │                        native category tags
-│   │   │   ├── stability.rs       — repeat-and-agree across repetitions
-│   │   │   ├── baselines.rs       — *_competitor_baselines() per benchmark
-│   │   │   └── format/            — output writers
-│   │   │       ├── json.rs        — the stable BenchmarkReport summary
-│   │   │       ├── run_json.rs    — the *.run.json writer
-│   │   │       ├── text/          — plain-text summary; also the scoring-regime
-│   │   │       │                    line and the DRAIN / EXTRACTION caveats
-│   │   │       └── html.rs        — standalone HTML report
-│   │   │
 │   │   └── datasets/              — which benchmarks can we load?
 │   │       ├── smoke.rs           — compiled-in Aurora corpus (zero download)
 │   │       ├── dmr.rs             — DMR (MemGPT 2023)
@@ -898,7 +900,6 @@ brain-eval/
 │   ├── blackbox/                  — surface (B): whole-server black-box suites
 │   │   ├── acceptance/            — composes scale + system + client into the v1.0 gate
 │   │   ├── soak/                  — sustained mixed workload + drift sampling
-│   │   ├── namespace_wide/        — cross-space RECALL scope check
 │   │   │
 │   │   ├── scale/                 — latency + sustained-throughput load generation
 │   │   │   ├── open_loop.rs       — `reclaim-latency`: open-loop RECALL/ENCODE latency while frame reclaim runs
@@ -931,21 +932,22 @@ brain-eval/
     │                           as its own binary, each linking the whole
     │                           crate, so this file's whole body is `mod suites;`
     └── suites/               — one module per suite. `longmemeval_loader` is
-                                the only one with no #[ignore]d tests — pure
-                                parser/golden coverage, runs on a plain
-                                `cargo test`. The other eighteen (basic_e2e,
-                                runner_e2e, scale_smoke, server_boot,
-                                durability, membership_invariants,
-                                system_scenarios, typed_graph_external,
-                                typed_graph_scaffolds, and the nine `*_live`
-                                suites) are `#[ignore]`d — each boots or
-                                attaches to a real server. Selected via the
-                                `live` nextest profile
+                                one of the offline suites (also
+                                benchmark_surface, cli_help,
+                                config_characterisation, config_refusals,
+                                layering and run_contract) that run on a plain
+                                `cargo test`. The rest (basic_e2e, runner_e2e,
+                                scale_smoke, server_boot, durability,
+                                membership_invariants, system_scenarios,
+                                typed_graph_external, typed_graph_scaffolds,
+                                and the nine `*_live` suites) are `#[ignore]`d —
+                                each boots or attaches to a real server.
+                                Selected via the `live` nextest profile
                                 (`--run-ignored ignored-only`), never a plain
                                 `cargo test`.
 ```
 
-`client/` is the shared adapter layer both surfaces sit on: connect, authenticate, scrape metrics, manage the server process. `bench/` drives one dataset through the cognitive ops loop per question — types in `bench/core/`, orchestration in `bench/runner/`, scoring in `bench/score/`, presentation in `report/`, dataset loaders in `bench/datasets/`. `blackbox/` is the parallel track — whole-server suites (`scale/`, `system/`, `soak/`) rather than per-question scoring — composed together by `blackbox/acceptance/` into the v1.0 gate. The library surface is production code only — test fixtures live in the tests that use them.
+`client/` is the shared adapter layer both surfaces sit on: connect, authenticate, scrape metrics, manage the server process. `bench/` drives one dataset through the cognitive ops loop per question — types in `bench/core/`, orchestration in `engine/`, scoring in `bench/score/`, presentation in `report/`, dataset loaders in `bench/datasets/`. `blackbox/` is the parallel track — whole-server suites (`scale/`, `system/`, `soak/`) rather than per-question scoring — composed together by `blackbox/acceptance/` into the v1.0 gate. The library surface is production code only — test fixtures live in the tests that use them.
 
 A directory above that carries no file name is a module whose root is its
 `mod.rs`: an oversized `X.rs` became `X/mod.rs` plus submodules, which leaves

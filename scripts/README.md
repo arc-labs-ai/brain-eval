@@ -105,7 +105,7 @@ These are the same values a run report publishes as
 `meta.dataset_bundles[].{size_bytes,sha256}`, so you can check that a run read
 the bytes you fetched. The crate does the enforcing. It hashes every dataset
 file it loads, and it refuses a read-only run over a space whose corpus hash
-changed. `BRAIN_EVAL_ALLOW_UNVERIFIED_SPACES` does not waive that refusal.
+changed.
 SHA-256 uses `shasum -a 256` or `sha256sum`. If neither is on `PATH`, the
 script prints `unavailable` and carries on.
 

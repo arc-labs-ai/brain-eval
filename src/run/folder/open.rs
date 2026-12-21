@@ -197,11 +197,6 @@ impl RunFolder {
         read_json(&self.path.join("state.json"), 96 * 1024 * 1024)
     }
 
-    /// Timestamp of the first run event.
-    pub fn started_at(&self) -> u64 {
-        self.identity.started_unix_ms
-    }
-
     /// Atomically replace the status projection after syncing the journal.
     pub fn publish_snapshot(&self, snapshot: &Snapshot) -> io::Result<()> {
         atomic_json(&self.path.join("state.json"), snapshot)

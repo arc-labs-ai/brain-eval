@@ -6,7 +6,7 @@ use std::net::SocketAddr;
 use std::process::ExitCode;
 use std::time::Duration;
 
-use super::docker::{OwnedContainer, ProviderEnv};
+use super::docker::OwnedContainer;
 use super::*;
 use crate::client::{CredentialError, Environment};
 
@@ -88,14 +88,9 @@ async fn explicit_docker_teardown() {
 
         let mut handle = new_handle();
         handle.container = Some(
-            OwnedContainer::create(
-                &DockerServerOpts::default(),
-                None,
-                ProviderEnv::default(),
-                &Environment::empty(),
-            )
-            .await
-            .unwrap(),
+            OwnedContainer::create(&DockerServerOpts::default(), None, &Environment::empty())
+                .await
+                .unwrap(),
         );
         match case.as_str() {
             "retry" => {
@@ -110,7 +105,7 @@ async fn explicit_docker_teardown() {
                 wait_for_calls("rm\nrm\nrm\n").await;
             }
             "refusal" => {
-                assert!(!handle.stop_graceful().await);
+                assert!(!matches!(handle.stop_graceful_checked().await, Ok(true)));
                 let calls = calls();
                 assert!(calls.starts_with("stop\nrm\nrm\n"));
                 assert!(!calls.contains("removed"));
@@ -175,7 +170,10 @@ async fn explicit_docker_teardown() {
                     Err(ServerError::NoOwnedContainer)
                 ));
                 new_handle().stop().await;
-                assert!(new_handle().stop_graceful().await);
+                assert!(matches!(
+                    new_handle().stop_graceful_checked().await,
+                    Err(ServerError::NoOwnedContainer)
+                ));
                 assert!(calls().is_empty());
             }
             _ => panic!("unknown teardown fixture"),
