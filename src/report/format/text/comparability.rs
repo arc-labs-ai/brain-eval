@@ -46,10 +46,16 @@ pub fn comparability_block(f: &mut impl Write, report: &BenchmarkReport) -> std:
             bundle.path, bundle.size_bytes, bundle.sha256
         )?;
     }
+    let pipeline = &report.meta.pipeline_code;
     writeln!(
         f,
-        "pipeline    : git {} (dirty={})",
-        report.meta.pipeline_code.git_commit, report.meta.pipeline_code.dirty
+        "pipeline    : build {}{}",
+        pipeline.build_commit,
+        if pipeline.dirty_build {
+            " DIRTY BUILD — the binary holds changes no commit records"
+        } else {
+            ""
+        }
     )?;
     writeln!(
         f,
@@ -147,4 +153,46 @@ pub fn comparability_block(f: &mut impl Write, report: &BenchmarkReport) -> std:
     writeln!(f, "verdict     : {}", report.comparability.verdict)?;
     writeln!(f)?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::comparability_block;
+    use crate::bench::config::PipelineCodeProvenance;
+    use crate::bench::score::metrics::compute_full_metrics;
+    use crate::report::shape::{BenchmarkMeta, BenchmarkReport};
+
+    fn header(build_commit: &str, dirty_build: bool) -> String {
+        let mut meta = BenchmarkMeta::new("locomo", "LoCoMo", "", "heuristic", 1);
+        meta.pipeline_code = PipelineCodeProvenance {
+            build_commit: build_commit.to_owned(),
+            dirty_build,
+        };
+        let report = BenchmarkReport::build(
+            meta,
+            compute_full_metrics(&[], &[]),
+            Vec::new(),
+            Vec::new(),
+            Vec::new(),
+        )
+        .expect("raw fixture assembly");
+        let mut out = Vec::new();
+        comparability_block(&mut out, &report).expect("render");
+        String::from_utf8(out).expect("utf-8")
+    }
+
+    #[test]
+    fn the_header_names_the_build_the_binary_came_from() {
+        let text = header("8a77297", false);
+        assert!(text.contains("pipeline    : build 8a77297\n"), "{text}");
+    }
+
+    #[test]
+    fn a_dirty_build_is_flagged_in_the_header() {
+        let text = header("8a77297", true);
+        assert!(
+            text.contains("pipeline    : build 8a77297 DIRTY BUILD"),
+            "{text}"
+        );
+    }
 }

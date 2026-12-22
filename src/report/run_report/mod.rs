@@ -196,7 +196,7 @@ pub struct RunMetadata {
     /// these counts matching a baseline, since disagreement means the runs
     /// did not evaluate the same set.
     pub question_counts: QuestionCounts,
-    /// Repository commit and dirty-tree state.
+    /// Commit the binary was built from and whether the build was dirty.
     pub pipeline_code: crate::bench::config::PipelineCodeProvenance,
     /// Input budget applied and anything trimmed to fit it.
     pub context_budget: ContextBudget,

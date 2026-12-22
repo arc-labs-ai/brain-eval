@@ -1,67 +1,49 @@
-//! Git identity of the working tree a report was produced from.
-
-use std::process::Command;
+//! Git identity of the build a report was produced by.
 
 use serde::{Deserialize, Serialize};
 
-/// Git identity of the code that produced a report.
+/// Git identity of the binary that produced a report: the commit it was
+/// compiled from, and whether the working tree held changes when it was
+/// compiled. The checkout at run time says nothing about the code that ran.
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
 pub struct PipelineCodeProvenance {
-    /// Commit checked out when the run started, or an explicit unknown value.
-    pub git_commit: String,
-    /// Whether tracked or untracked working-tree changes were present.
-    pub dirty: bool,
+    /// Commit the binary was compiled from, or `unknown`.
+    pub build_commit: String,
+    /// Whether the binary was compiled from a working tree with tracked or
+    /// untracked changes, or from one whose state could not be read.
+    pub dirty_build: bool,
 }
 
-/// Read the repository identity without making the run depend on build-time
-/// environment variables.
+/// The build identity stamped into this binary at compile time.
 #[must_use]
 pub fn pipeline_code_provenance() -> PipelineCodeProvenance {
-    let commit = Command::new("git")
-        .current_dir(env!("CARGO_MANIFEST_DIR"))
-        .args(["rev-parse", "HEAD"])
-        .output()
-        .ok()
-        .filter(|output| output.status.success())
-        .map(|output| String::from_utf8_lossy(&output.stdout).trim().to_owned())
-        .filter(|value| !value.is_empty())
-        .unwrap_or_else(|| "unknown".to_owned());
-    let status = Command::new("git")
-        .current_dir(env!("CARGO_MANIFEST_DIR"))
-        .args(["status", "--porcelain"])
-        .output()
-        .ok()
-        .map_or_else(
-            || None,
-            |output| {
-                if output.status.success() {
-                    Some(output.stdout)
-                } else {
-                    None
-                }
-            },
-        );
-    pipeline_code_provenance_from_status(commit, status.as_deref())
-}
-
-fn pipeline_code_provenance_from_status(
-    commit: String,
-    status: Option<&[u8]>,
-) -> PipelineCodeProvenance {
     PipelineCodeProvenance {
-        git_commit: commit,
-        dirty: status.is_none_or(|bytes| !bytes.is_empty()),
+        build_commit: env!("BRAIN_EVAL_BUILD_COMMIT").to_owned(),
+        dirty_build: env!("BRAIN_EVAL_BUILD_DIRTY") == "true",
     }
 }
 
 #[cfg(test)]
 mod provenance_tests {
-    use super::pipeline_code_provenance_from_status;
+    use super::pipeline_code_provenance;
 
     #[test]
-    fn dirty_working_tree_is_recorded_as_dirty() {
-        let provenance =
-            pipeline_code_provenance_from_status("abc".to_owned(), Some(b" M src/lib.rs"));
-        assert!(provenance.dirty);
+    fn the_report_names_the_commit_the_binary_was_built_from() {
+        let provenance = pipeline_code_provenance();
+        assert_eq!(provenance.build_commit, env!("BRAIN_EVAL_BUILD_COMMIT"));
+        assert!(
+            provenance.build_commit == "unknown"
+                || (provenance.build_commit.len() == 40
+                    && provenance
+                        .build_commit
+                        .bytes()
+                        .all(|b| b.is_ascii_hexdigit())),
+            "{}",
+            provenance.build_commit
+        );
+        assert_eq!(
+            provenance.dirty_build,
+            env!("BRAIN_EVAL_BUILD_DIRTY") == "true"
+        );
     }
 }

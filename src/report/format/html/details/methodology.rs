@@ -73,8 +73,12 @@ pub fn write_methodology<W: Write>(report: &RunReport, out: &mut W) -> io::Resul
         "Run finished (Unix ns)",
         run.run_finished_unix_nanos.to_string(),
     )?;
-    field(out, "Repository commit", &run.pipeline_code.git_commit)?;
-    field(out, "Repository dirty", run.pipeline_code.dirty.to_string())?;
+    field(out, "Build commit", &run.pipeline_code.build_commit)?;
+    field(
+        out,
+        "Dirty build",
+        run.pipeline_code.dirty_build.to_string(),
+    )?;
     field(
         out,
         "Input budget",

@@ -34,16 +34,33 @@ use super::{matched_texts, write_created_at};
 /// states that `no_evidence` never overrides memories holding the facts an
 /// answer is derived from (dates to subtract, items to count, amounts to
 /// add, events to order): the reader derives the answer and abstains only
-/// when the memories hold neither the answer nor those facts.
-pub const SYNTHESIS_PROMPT_VERSION: &str = "v5";
+/// when the memories hold neither the answer nor those facts. v6 gives each
+/// memory its sequence in write order beside its date, and states once that
+/// events are ordered by date and, within a date, by sequence; marks each
+/// memory whose claim another memory contests, adds the `contested` premise
+/// verdict and a rule that memories which still hold and conflict with
+/// nothing ordering them are answered by naming the conflict and quoting
+/// both; and states that a memory of a plan or intention does not evidence
+/// that the planned thing happened, replacing the preference for inference
+/// over abstaining.
+pub const SYNTHESIS_PROMPT_VERSION: &str = "v6";
 
 /// The marker a memory carries when every claim it states was superseded or
 /// withdrawn by a later memory. The template names it verbatim.
 pub const NO_LONGER_HOLDS: &str = "no longer holds — superseded by a later memory";
 
+/// The marker a memory carries when it evidences a claim that another
+/// memory contradicts, with nothing deciding which holds. The template names
+/// it verbatim.
+pub const CONTESTED: &str = "contested — another memory states otherwise";
+
 /// The recall flag bit Brain sets on a memory every claim of which was
 /// withdrawn by an operation: superseded, retracted or voided.
 const STALE_FLAG: u32 = 1 << 3;
+
+/// The recall flag bit Brain sets on a memory that evidences a claim in a
+/// contested cell.
+const CONTESTED_FLAG: u32 = 1 << 4;
 
 /// Whether the memory states something that no longer holds: Brain flagged
 /// its claims stale, or the memory itself was superseded.
@@ -73,6 +90,41 @@ fn stated_at(memory: &MemoryResult) -> Option<&CreatedAt> {
         })
 }
 
+/// Each memory's position in write order among `memories`, 1-based; `None`
+/// for a memory without a write position (lsn 0).
+fn write_sequence(memories: &[MemoryResult]) -> Vec<Option<usize>> {
+    let mut written: Vec<(u64, usize)> = memories
+        .iter()
+        .enumerate()
+        .filter(|(_, memory)| memory.lsn != 0)
+        .map(|(index, memory)| (memory.lsn, index))
+        .collect();
+    written.sort_unstable();
+    let mut sequence = vec![None; memories.len()];
+    for (position, (_, index)) in written.into_iter().enumerate() {
+        sequence[index] = Some(position + 1);
+    }
+    sequence
+}
+
+fn write_position(out: &mut String, sequence: Option<usize>, memory: &MemoryResult) {
+    let Some(sequence) = sequence else {
+        return;
+    };
+    write!(out, " [sequence {sequence}").expect("writing to String");
+    if let Some(created_at) = stated_at(memory) {
+        out.push_str("; dated ");
+        write_created_at(out, created_at).expect("rendering source creation time");
+    }
+    out.push(']');
+}
+
+fn write_contested(out: &mut String, memory: &MemoryResult) {
+    if memory.flags & CONTESTED_FLAG != 0 {
+        write!(out, " [{CONTESTED}]").expect("writing to String");
+    }
+}
+
 fn write_no_longer_holds(out: &mut String, memory: &MemoryResult) {
     if !no_longer_holds(memory) {
         return;
@@ -86,15 +138,19 @@ fn write_no_longer_holds(out: &mut String, memory: &MemoryResult) {
 }
 
 /// Render the top-`cap` recall hits as numbered evidence for the reader and
-/// support judge. A hit without an exchange contributes its own text.
+/// support judge. A hit without an exchange contributes its own text. Each
+/// hit with a write position carries its sequence among the rendered hits.
 pub fn memory_block(results: &[MemoryResult], cap: usize) -> String {
-    let n = results.len().min(cap.max(1));
+    let shown = &results[..results.len().min(cap.max(1))];
+    let sequence = write_sequence(shown);
     let mut out = String::new();
-    for (i, m) in results.iter().take(n).enumerate() {
+    for (i, (m, sequence)) in shown.iter().zip(sequence).enumerate() {
         write!(out, "{}.", i + 1).expect("writing to String");
         if let Some(speaker) = &m.speaker {
             write!(out, " {speaker}").expect("writing to String");
         }
+        write_position(&mut out, sequence, m);
+        write_contested(&mut out, m);
         write_no_longer_holds(&mut out, m);
         out.push('\n');
         if m.exchange.is_empty() {
@@ -219,9 +275,20 @@ pub const SYNTHESIS_PROMPT_TEMPLATE: &str =
              - A snippet SUPPORTS an answer when the answer follows from it by \
              ordinary single-hop world knowledge (city→language, \
              activity→profession, season→month), not only when stated \
-             word-for-word. Prefer a well-grounded inference over abstaining. \
-             Reply exactly \"I don't know.\" ONLY when no snippet supports an \
-             answer even after such reasoning.\n\
+             word-for-word. Reply exactly \"I don't know.\" ONLY when no \
+             snippet supports an answer even after such reasoning.\n\
+             - PLANS ARE NOT EVENTS: a memory stating a plan, intention, wish or \
+             request supports that it was planned or wanted, not that it \
+             happened. A question about something that happened (what was \
+             done, how it turned out, what changed it or what it led to) is \
+             answered only from memories stating that it happened. When the \
+             memories hold only the plan or intention, reply \"I don't know \
+             — that isn't in memory.\" and add that memory holds only the plan.\n\
+             - ORDER: a memory's [sequence N] is its place in the order the \
+             memories shown were said: a lower number was said earlier. Order \
+             events by their dates, and events of the same date by sequence. \
+             Sequence orders statements; it does not make a later statement \
+             replace an earlier one.\n\
              - PREMISE CHECK: the check reports whether memory holds what the \
              question presupposes about the people or things it names. Its \
              value means exactly one of:\n\
@@ -240,6 +307,10 @@ pub const SYNTHESIS_PROMPT_TEMPLATE: &str =
              events to order, derive the answer from them. Reply exactly \
              \"I don't know — that isn't in memory.\" only when the memories \
              hold neither the answer nor the facts it is derived from.\n\
+               contested: memory holds claims that affirm and deny what the \
+             question presupposes, and nothing decides which holds. Do not \
+             pick one: say that the memories conflict and quote both, with \
+             their dates.\n\
                not_checked: no check was made. Apply the rules above.\n\
              - CURRENCY: a memory marked [no longer holds — superseded by a \
              later memory] states something a later memory replaced or \
@@ -247,7 +318,15 @@ pub const SYNTHESIS_PROMPT_TEMPLATE: &str =
              how things are now, answer from the memories that still hold. For \
              a question about how things were before, or how they changed, the \
              marked memories are that history: answer with what they state, \
-             and use their dates to order the change.\n\n\
+             and use their dates to order the change.\n\
+             - CONFLICTS: a memory marked [contested — another memory states \
+             otherwise] evidences a claim another memory contradicts, with \
+             nothing deciding which holds. When memories that still hold state \
+             conflicting things about the same matter, marked or not, and none \
+             of them states that it changes, corrects or replaces the other, \
+             do not pick one: answer that the memories conflict and quote both, \
+             with their dates. When a later memory replaces an earlier one, \
+             the CURRENCY rule applies and the later one holds.\n\n\
              Question: {question}\n\n\
              Premise check: {premise}\n\n\
              Memories:\n{memories}\n\
@@ -502,6 +581,7 @@ mod tests {
             (Some(Premise::Supported), "supported"),
             (Some(Premise::Contradicted), "contradicted"),
             (Some(Premise::NoEvidence), "no_evidence"),
+            (Some(Premise::Contested), "contested"),
             (None, "not_checked"),
         ] {
             let prompt = synthesis_prompt("Who adopted a dog?", premise, &memories, 1);
@@ -535,6 +615,12 @@ mod tests {
             "{absent}"
         );
         assert!(clause("supported").contains("Answer from the memories"));
+        let contested = clause("contested");
+        assert!(contested.contains("Do not pick one"), "{contested}");
+        assert!(
+            contested.contains("say that the memories conflict and quote both"),
+            "{contested}"
+        );
         assert!(clause("not_checked").contains("Apply the rules above"));
     }
 
@@ -668,6 +754,135 @@ mod tests {
         );
         assert!(rule.contains("how things were before"), "{rule}");
         assert!(rule.contains("marked memories are that history"), "{rule}");
+    }
+
+    #[test]
+    fn memories_carry_their_sequence_in_write_order_and_their_date() {
+        let mut late = mem("The release moved to Friday.");
+        late.lsn = 30;
+        late.created_at = Some(civil(2024, 4, 5));
+        let mut early = mem("The release is on Monday.");
+        early.lsn = 10;
+        early.created_at = Some(civil(2024, 4, 5));
+        let mut middle = mem("QA signed off.");
+        middle.lsn = 20;
+        middle.created_at = Some(civil(2024, 4, 5));
+        let block = memory_block(&[late, early, middle], 3);
+        assert!(
+            block.starts_with("1. [sequence 3; dated 2024-04-05T09:00]\n"),
+            "{block}"
+        );
+        assert!(
+            block.contains("2. [sequence 1; dated 2024-04-05T09:00]\n"),
+            "{block}"
+        );
+        assert!(
+            block.contains("3. [sequence 2; dated 2024-04-05T09:00]\n"),
+            "{block}"
+        );
+    }
+
+    #[test]
+    fn the_sequence_counts_only_the_memories_shown() {
+        let mut first = mem("one");
+        first.lsn = 500;
+        let mut second = mem("two");
+        second.lsn = 900;
+        let mut hidden = mem("three");
+        hidden.lsn = 100;
+        let block = memory_block(&[first, second, hidden], 2);
+        assert!(block.starts_with("1. [sequence 1]\n"), "{block}");
+        assert!(block.contains("2. [sequence 2]\n"), "{block}");
+        assert!(!block.contains("sequence 3"), "{block}");
+    }
+
+    #[test]
+    fn a_memory_without_a_write_position_has_no_sequence() {
+        let mut written = mem("written");
+        written.lsn = 7;
+        let unwritten = mem("no position");
+        let block = memory_block(&[written, unwritten], 2);
+        assert!(block.starts_with("1. [sequence 1]\n"), "{block}");
+        assert!(block.contains("2.\n   [matched] no position"), "{block}");
+    }
+
+    #[test]
+    fn a_memory_whose_claim_is_contested_is_marked() {
+        let mut contested = mem("I never integrated the login library.");
+        contested.flags = CONTESTED_FLAG;
+        let held = mem("The office is in York.");
+        let block = memory_block(&[contested, held], 2);
+        assert!(block.starts_with(&format!("1. [{CONTESTED}]\n")), "{block}");
+        assert_eq!(block.matches(CONTESTED).count(), 1, "{block}");
+    }
+
+    fn rule(name: &str) -> &'static str {
+        let start = SYNTHESIS_PROMPT_TEMPLATE
+            .find(&format!("- {name}:"))
+            .unwrap_or_else(|| panic!("the template defines {name}"));
+        let rest = &SYNTHESIS_PROMPT_TEMPLATE[start..];
+        &rest[..rest.find('\n').expect("each rule is one line")]
+    }
+
+    /// Memories of one date are ordered by the sequence they carry, and the
+    /// sequence alone never makes a later statement replace an earlier one.
+    #[test]
+    fn the_template_orders_by_date_then_sequence() {
+        let order = rule("ORDER");
+        assert!(order.contains("[sequence N]"), "{order}");
+        assert!(order.contains("a lower number was said earlier"), "{order}");
+        assert!(
+            order.contains("Order events by their dates, and events of the same date by sequence"),
+            "{order}"
+        );
+        assert!(
+            order.contains("does not make a later statement replace an earlier one"),
+            "{order}"
+        );
+    }
+
+    /// Memories that still hold and conflict, with nothing ordering them,
+    /// are answered by naming the conflict; a replacement still answers with
+    /// the later memory.
+    #[test]
+    fn conflicting_memories_that_still_hold_are_answered_as_a_conflict() {
+        let conflicts = rule("CONFLICTS");
+        assert!(conflicts.contains(&format!("[{CONTESTED}]")), "{conflicts}");
+        assert!(conflicts.contains("do not pick one"), "{conflicts}");
+        assert!(
+            conflicts.contains("answer that the memories conflict and quote both"),
+            "{conflicts}"
+        );
+        assert!(
+            conflicts.contains("the CURRENCY rule applies and the later one holds"),
+            "{conflicts}"
+        );
+        assert_eq!(
+            SYNTHESIS_PROMPT_TEMPLATE
+                .matches(&format!("[{CONTESTED}]"))
+                .count(),
+            1
+        );
+    }
+
+    /// A plan or intention is not evidence that the planned thing happened,
+    /// and nothing in the template prefers inferring over abstaining.
+    #[test]
+    fn a_plan_alone_answers_a_question_about_what_happened_as_not_in_memory() {
+        assert!(!SYNTHESIS_PROMPT_TEMPLATE.contains("over abstaining"));
+        let plans = rule("PLANS ARE NOT EVENTS");
+        assert!(
+            plans.contains("supports that it was planned or wanted, not that it happened"),
+            "{plans}"
+        );
+        assert!(
+            plans.contains("answered only from memories stating that it happened"),
+            "{plans}"
+        );
+        assert!(
+            plans.contains("I don't know — that isn't in memory."),
+            "{plans}"
+        );
     }
 
     #[test]

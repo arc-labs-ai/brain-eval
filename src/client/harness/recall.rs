@@ -178,6 +178,9 @@ pub enum Premise {
     Contradicted,
     /// No fact matched the cue.
     NoEvidence,
+    /// The answering memories hold claims that affirm and deny the premise,
+    /// and nothing orders them.
+    Contested,
 }
 
 impl From<&PremiseWire> for Premise {
@@ -196,6 +199,7 @@ impl std::fmt::Display for Premise {
             Self::Supported => "supported",
             Self::Contradicted => "contradicted",
             Self::NoEvidence => "no_evidence",
+            Self::Contested => "contested",
         })
     }
 }

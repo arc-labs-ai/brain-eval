@@ -155,8 +155,8 @@ fn identity_mismatch(a: &BenchmarkMeta, b: &BenchmarkMeta) -> Option<&'static st
     }
     if a.build_profile != b.build_profile
         || a.brain_eval_version != b.brain_eval_version
-        || a.pipeline_code.git_commit != b.pipeline_code.git_commit
-        || a.pipeline_code.dirty != b.pipeline_code.dirty
+        || a.pipeline_code.build_commit != b.pipeline_code.build_commit
+        || a.pipeline_code.dirty_build != b.pipeline_code.dirty_build
     {
         return Some("build provenance");
     }
