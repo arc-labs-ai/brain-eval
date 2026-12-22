@@ -18,10 +18,12 @@ use super::stages::MemoryWriteLifecycle;
 use super::BrainEvalHarness;
 use super::{HarnessIdentity, HarnessOptions};
 
+mod backpressure;
 mod capacity;
 mod session;
 mod window;
 
+pub use backpressure::BackpressureStall;
 pub use capacity::IngestWindow;
 
 /// Per-space admission bound and the run's settlement progress clock. A
@@ -78,7 +80,9 @@ pub enum WriteObservation<'a> {
     WindowOpened(usize),
     /// Brain acknowledged a write. A zero LSN denotes a deduplicated ACK.
     Ack(usize, usize, &'a MemoryWriteLifecycle),
-    /// ENCODE failed before the client received a receipt.
+    /// ENCODE failed before the client received a receipt, and the turn
+    /// will not be re-sent. An overloaded refusal is re-sent and never
+    /// observed as failed unless the run stalls while it is held.
     Failed(usize, usize),
     /// The subscription observed a terminal lifecycle.
     Terminal(usize, usize, &'a MemoryWriteLifecycle),
@@ -110,7 +114,8 @@ pub trait WriteObserver: Sync {
         std::future::ready(Ok(None))
     }
 
-    /// Report the transport's final overload and retry window to the space scheduler.
+    /// Report an overloaded refusal and its retry window to the space
+    /// scheduler; the harness re-sends the refused turn itself.
     fn overloaded(&self, _delay: Option<Duration>) {}
 
     /// Release write admission and account for the pending lifecycle tail.
@@ -196,6 +201,9 @@ pub struct IngestOutcome {
     pub attempted: u64,
     /// Number of attempts the server merged into a near-duplicate.
     pub deduplicated: u64,
+    /// ENCODEs re-sent after Brain refused them as overloaded. Each such turn
+    /// counts once in `attempted` however often it was re-sent.
+    pub overloaded_retries: u64,
     /// Wall-clock time for the whole ingest, in milliseconds.
     pub latency_ms: u64,
     /// Client-observed lifecycle and server-reported stage timeline per encode.
@@ -242,3 +250,6 @@ mod observation_tests;
 
 #[cfg(test)]
 mod declared_stage_ledger_tests;
+
+#[cfg(test)]
+mod backpressure_tests;

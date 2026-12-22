@@ -51,6 +51,7 @@ fn outcome(
         stored_ids: Vec::new(),
         attempted: u64::try_from(lifecycles.len()).unwrap_or(u64::MAX),
         deduplicated: 0,
+        overloaded_retries: 0,
         latency_ms: 0,
         memory_lifecycles: lifecycles,
         acknowledged: Vec::new(),

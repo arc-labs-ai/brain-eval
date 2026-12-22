@@ -12,10 +12,12 @@ pub fn write_writes<W: Write>(report: &RunReport, out: &mut W) -> io::Result<()>
     write!(
         out,
         "<section class=\"audit-section\" id=\"audit-write\"><h3>Writes and lifecycles</h3>\
-         <p>Encode totals: {} attempted, {} stored, {} deduplicated.</p>",
+         <p>Encode totals: {} attempted, {} stored, {} deduplicated, \
+         {} re-sent after an overloaded refusal.</p>",
         write_report.summary.total_attempted,
         write_report.summary.total_stored,
-        write_report.summary.total_deduplicated
+        write_report.summary.total_deduplicated,
+        write_report.summary.total_overloaded_retries
     )?;
     match &write_report.drain {
         Some(drain) => write_drain(drain, out)?,

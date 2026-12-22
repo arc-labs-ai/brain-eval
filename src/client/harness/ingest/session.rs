@@ -14,6 +14,7 @@ use crate::client::turn::TurnRecord;
 use super::super::settlement::{LifecycleStream, SettlementProgress, SettlementStall};
 use super::super::stages::{lifecycle_from_response, JournalEvent, MemoryWriteLifecycle};
 use super::super::{elapsed_ms, wall_clock_nanos, BrainEvalHarness, HarnessError, HarnessIdentity};
+use super::backpressure::Backpressure;
 use super::window::{PendingWrite, StageFeed, WriteWindow};
 use super::{
     encode_request, AcknowledgedTurn, IngestOutcome, SilentObserver, WriteObservation,
@@ -86,6 +87,7 @@ impl BrainEvalHarness {
             stored_ids: Vec::new(),
             attempted: 0,
             deduplicated: 0,
+            overloaded_retries: 0,
             latency_ms: 0,
             memory_lifecycles: Vec::new(),
             acknowledged: Vec::new(),
@@ -153,8 +155,12 @@ impl BrainEvalHarness {
         let mut target = 0;
         let mut stop_sending = false;
         let mut released = false;
+        let mut backpressure = Backpressure::new();
         loop {
-            if !released && (stop_sending || eligible.peek().is_none()) {
+            if !released
+                && !backpressure.is_holding()
+                && (stop_sending || eligible.peek().is_none())
+            {
                 observer.writes_sent(window.outstanding() > 0).await;
                 released = true;
             }
@@ -171,8 +177,19 @@ impl BrainEvalHarness {
                 continue;
             }
             if !stop_sending && window.has_room() {
-                if let Some((session, ordinal, turn)) = eligible.next() {
-                    out.attempted += 1;
+                let next = match backpressure.take_due() {
+                    Some(held) => Some(held),
+                    None if backpressure.is_holding() => None,
+                    None => {
+                        let next = eligible.next();
+                        match next {
+                            Some(_) => out.attempted += 1,
+                            None => stop_sending = true,
+                        }
+                        next
+                    }
+                };
+                if let Some((session, ordinal, turn)) = next {
                     let ack = match observer.recover(session, ordinal).await? {
                         Some(write) => Ok(write),
                         None => {
@@ -257,10 +274,19 @@ impl BrainEvalHarness {
                                 }
                             }
                         }
+                        Err(error) if error.is_overloaded() => {
+                            let retry_after = error.retry_after();
+                            observer.overloaded(retry_after);
+                            debug!(
+                                session,
+                                turn = ordinal,
+                                retry_after_ms = retry_after.map(|delay| delay.as_millis()),
+                                %error,
+                                "write refused as overloaded; held for re-sending"
+                            );
+                            backpressure.refused((session, ordinal, turn), retry_after);
+                        }
                         Err(error) => {
-                            if error.is_overloaded() {
-                                observer.overloaded(error.retry_after());
-                            }
                             stop_sending = error.is_llm_credential_missing();
                             errors.push((session, error.into()));
                             observer
@@ -271,12 +297,16 @@ impl BrainEvalHarness {
                     }
                     continue;
                 }
-                stop_sending = true;
             }
-            if window.outstanding() == 0 {
+            if window.outstanding() == 0 && !backpressure.is_holding() {
                 break;
             }
-            let wake = (Deadline::now() + probe).min(progress.stall_deadline());
+            let mut wake = (Deadline::now() + probe).min(progress.stall_deadline());
+            if window.has_room() {
+                if let Some(resend_at) = backpressure.resend_at() {
+                    wake = wake.min(resend_at);
+                }
+            }
             if let Ok(event) = tokio::time::timeout_at(wake, feed.next()).await {
                 self.apply_stage_event(
                     event,
@@ -307,6 +337,7 @@ impl BrainEvalHarness {
                     window
                         .capacity()
                         .observe_lag_budget(status.processing_lag_budget);
+                    backpressure.observe(&status);
                     let settled = window.settle_through(status.settled_through_lsn);
                     if !settled.is_empty() {
                         progress.advanced();
@@ -323,6 +354,17 @@ impl BrainEvalHarness {
                     last_status = Some(status);
                 }
                 Err(error) => tracing::warn!(%error, "space settlement status unavailable"),
+            }
+            if progress.stalled() {
+                if let Some(((session, ordinal, _), stall)) = backpressure.abandon(progress.idle())
+                {
+                    tracing::warn!(%stall, "space write backpressure stalled");
+                    errors.push((session, HarnessError::BackpressureStalled(Box::new(stall))));
+                    observer
+                        .observe(WriteObservation::Failed(session, ordinal))
+                        .await?;
+                    stop_sending = true;
+                }
             }
             if window.outstanding() != 0 && progress.stalled() {
                 let stall = SettlementStall::in_ingest(
@@ -369,9 +411,11 @@ impl BrainEvalHarness {
                 tracing::warn!(%error, "write lifecycle unsubscribe failed");
             }
         }
+        out.overloaded_retries = backpressure.retries();
         out.latency_ms = elapsed_ms(start);
         info!(
             attempted = out.attempted,
+            overloaded_retries = out.overloaded_retries,
             writes_outstanding = window.outstanding(),
             window = window.limit(),
             elapsed_ms = out.latency_ms,

@@ -16,6 +16,8 @@ pub struct WriteQualityMetrics {
     pub total_stored: u64,
     /// Total ENCODEs that hit the fingerprint dedupe path across all conversations.
     pub total_deduplicated: u64,
+    /// Total ENCODEs re-sent after Brain refused them as overloaded.
+    pub total_overloaded_retries: u64,
     /// `total_stored / total_attempted`.
     pub store_rate: Option<f64>,
     /// `total_deduplicated / total_attempted`.
@@ -36,6 +38,8 @@ pub struct ConversationWriteCounts {
     pub stored: u64,
     /// Total ENCODEs that hit the fingerprint dedupe path for the conversation.
     pub deduplicated: u64,
+    /// ENCODEs re-sent after Brain refused them as overloaded.
+    pub overloaded_retries: u64,
 }
 
 pub fn compute_write_quality(
@@ -44,6 +48,10 @@ pub fn compute_write_quality(
     let total_attempted: u64 = conversation_writes.iter().map(|w| w.attempted).sum();
     let total_stored: u64 = conversation_writes.iter().map(|w| w.stored).sum();
     let total_deduplicated: u64 = conversation_writes.iter().map(|w| w.deduplicated).sum();
+    let total_overloaded_retries: u64 = conversation_writes
+        .iter()
+        .map(|w| w.overloaded_retries)
+        .sum();
     #[allow(clippy::cast_precision_loss)]
     let (store_rate, dedup_rate) = if total_attempted > 0 {
         (
@@ -57,6 +65,7 @@ pub fn compute_write_quality(
         total_attempted,
         total_stored,
         total_deduplicated,
+        total_overloaded_retries,
         store_rate,
         dedup_rate,
     }

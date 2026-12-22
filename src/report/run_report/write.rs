@@ -40,6 +40,9 @@ pub struct ConversationWrite {
     pub stored: u64,
     /// ENCODEs that hit the fingerprint dedupe path.
     pub deduplicated: u64,
+    /// ENCODEs re-sent after Brain refused them as overloaded; a re-sent
+    /// turn counts once in `attempted`.
+    pub overloaded_retries: u64,
     /// Ids of the fresh memories (decimal `WireMemoryId`), previously
     /// discarded after counting.
     pub stored_memory_ids: Vec<String>,
@@ -78,6 +81,7 @@ mod tests {
             attempted: 2,
             stored: 2,
             deduplicated: 0,
+            overloaded_retries: 0,
             stored_memory_ids: vec!["1".to_owned(), "2".to_owned()],
             memory_extractions: vec![MemoryExtraction {
                 memory_id: "1".to_owned(),

@@ -60,6 +60,7 @@ impl<'run> GroupOutcome<'run> {
                 attempted: cw.attempted(),
                 stored: cw.stored(),
                 deduplicated: cw.deduplicated(),
+                overloaded_retries: cw.overloaded_retries(),
             },
             measured: MeasuredRows::default(),
             skipped_records: Vec::new(),
@@ -268,6 +269,7 @@ async fn conversation_write(
         attempted: cw.attempted(),
         stored: cw.stored(),
         deduplicated: cw.deduplicated(),
+        overloaded_retries: cw.overloaded_retries(),
         stored_memory_ids: cw.stored_ids().iter().map(ToString::to_string).collect(),
         memory_extractions,
         memory_lifecycles: cw

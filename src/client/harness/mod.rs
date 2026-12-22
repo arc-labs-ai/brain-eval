@@ -33,7 +33,8 @@ mod stages;
 
 pub use connect::CheckedService;
 pub use ingest::{
-    AcknowledgedTurn, IngestOutcome, IngestPolicy, IngestWindow, WriteObservation, WriteObserver,
+    AcknowledgedTurn, BackpressureStall, IngestOutcome, IngestPolicy, IngestWindow,
+    WriteObservation, WriteObserver,
 };
 pub use recall::{answer_kind, AnswerKind, Premise, RecallDegradation, RecallOutcome};
 pub use settlement::{LifecycleStream, SettlementError, SettlementProgress, SettlementStall};
@@ -85,6 +86,10 @@ pub enum HarnessError {
     /// Exact-space ingestion requires durable acknowledgements.
     #[error("exact-space ingest requires ACK")]
     UnsupportedIngestWait,
+    /// Brain kept refusing a write as overloaded while the run made no
+    /// progress for its stall window.
+    #[error("write backpressure stalled: {0}")]
+    BackpressureStalled(Box<BackpressureStall>),
     /// The effective space could not be provisioned.
     #[error("conversation space creation failed: {0}")]
     SpaceCreate(#[source] BrainError),

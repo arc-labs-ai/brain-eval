@@ -22,6 +22,7 @@ pub struct IngestAggregate {
     latency_ms: u64,
     attempted: u64,
     deduplicated: u64,
+    overloaded_retries: u64,
     failed: bool,
     /// Ids of the fresh memories the substrate accepted — previously
     /// discarded after counting, now retained for the run report.
@@ -120,6 +121,7 @@ pub async fn ingest_sessions(
                 latency_ms: 0,
                 attempted: 0,
                 deduplicated: 0,
+                overloaded_retries: 0,
                 failed: true,
                 stored_ids: Vec::new(),
                 memory_lifecycles: Vec::new(),
@@ -144,6 +146,7 @@ pub async fn ingest_sessions(
         latency_ms: out.latency_ms,
         attempted: out.attempted,
         deduplicated: out.deduplicated,
+        overloaded_retries: out.overloaded_retries,
         failed: !errors.is_empty(),
         stored_ids: out.stored_ids,
         memory_lifecycles: out.memory_lifecycles,
@@ -180,6 +183,8 @@ pub struct ConvWrite {
     attempted: u64,
     stored: u64,
     deduplicated: u64,
+    /// ENCODEs re-sent after Brain refused them as overloaded.
+    overloaded_retries: u64,
     ingest_failed: bool,
     stage_events_subscribed: bool,
     stored_ids: Vec<WireMemoryId>,
@@ -212,6 +217,10 @@ impl ConvWrite {
     /// Number of duplicate writes acknowledged by the server.
     pub fn deduplicated(&self) -> u64 {
         self.deduplicated
+    }
+    /// ENCODEs re-sent after Brain refused them as overloaded.
+    pub fn overloaded_retries(&self) -> u64 {
+        self.overloaded_retries
     }
     pub fn stage_events_subscribed(&self) -> bool {
         self.stage_events_subscribed
@@ -257,6 +266,7 @@ impl ConvWrite {
             attempted: 0,
             stored: 0,
             deduplicated: 0,
+            overloaded_retries: 0,
             ingest_failed: false,
             stage_events_subscribed: false,
             stored_ids: Vec::new(),
@@ -282,6 +292,7 @@ impl ConvWrite {
             attempted: ingest.attempted,
             stored,
             deduplicated: ingest.deduplicated,
+            overloaded_retries: ingest.overloaded_retries,
             ingest_failed: ingest.failed,
             stage_events_subscribed: ingest.stage_events_subscribed,
             stored_ids: ingest.stored_ids,
@@ -358,6 +369,7 @@ mod tests {
             latency_ms: 17,
             attempted: 4,
             deduplicated: 2,
+            overloaded_retries: 3,
             failed: true,
             stage_events_subscribed: declared_stages.is_some(),
             stored_ids: vec![42, 43],

@@ -192,6 +192,7 @@ fn captured_report() -> RunReport {
         "attempted": 1,
         "stored": 1,
         "deduplicated": 0,
+        "overloaded_retries": 0,
         "stored_memory_ids": ["42"],
         "memory_extractions": [{
             "memory_id": "conversation:c0",
