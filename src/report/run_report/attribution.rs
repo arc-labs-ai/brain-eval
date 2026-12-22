@@ -10,41 +10,38 @@ use crate::bench::score::EvidenceRanks;
 #[serde(rename_all = "snake_case")]
 pub enum FailStage {
     /// Candidates were retrieved and the router answered, but a cited
-    /// evidence memory was not among them (or, without cited evidence, the
-    /// support judge found the gold was NOT in the retrieved context).
+    /// evidence memory was not among them.
     RetrievalMissedGold,
-    /// The gold WAS retrieved but the answer dropped it (a synthesis loss).
+    /// Every cited evidence memory was retrieved but the answer dropped it
+    /// (a synthesis loss).
     AnswerDroppedIt,
     /// The router returned nothing on an answerable question.
     Abstention,
-    /// Wrong answer, support unknown (no LLM support judge to attribute).
-    WrongAnswerSupportUnknown,
+    /// Wrong answer to a question with no evidence memory to place: the
+    /// dataset cites none, or none of its cited turns was ingested.
+    Unattributed,
 }
 
 impl FailStage {
     /// Attribute a non-correct verdict to a stage. A pure function of the
     /// fields the runner already computes: whether the answer was correct,
-    /// whether any memory came back, where the cited evidence ranked, and
-    /// whether the support judge found the gold in the retrieved context.
+    /// whether any memory came back, and where the cited evidence ranked.
     /// `None` when the answer was correct (nothing to attribute).
     ///
-    /// Cited evidence is the dataset's own record of where the answer lies,
-    /// so when a question carries it, it decides the stage and the support
-    /// judge's opinion does not:
+    /// Only the dataset's own record of where the answer lies places a loss
+    /// at retrieval or at the answer; a model's reading of the context never
+    /// does:
     ///
     /// - correct                          ⇒ `None`
     /// - no memories retrieved            ⇒ [`FailStage::Abstention`]
     /// - every evidence memory recalled   ⇒ [`FailStage::AnswerDroppedIt`]
     /// - an evidence memory not recalled  ⇒ [`FailStage::RetrievalMissedGold`]
-    /// - no evidence, support judge "yes" ⇒ [`FailStage::AnswerDroppedIt`]
-    /// - no evidence, support judge "no"  ⇒ [`FailStage::RetrievalMissedGold`]
-    /// - no evidence, no support verdict  ⇒ [`FailStage::WrongAnswerSupportUnknown`]
+    /// - no evidence memory to place      ⇒ [`FailStage::Unattributed`]
     #[must_use]
     pub fn attribute(
         correct: bool,
         memories_retrieved: usize,
         evidence: Option<&EvidenceRanks>,
-        context_supported: Option<bool>,
     ) -> Option<Self> {
         if correct {
             return None;
@@ -52,11 +49,10 @@ impl FailStage {
         if memories_retrieved == 0 {
             return Some(Self::Abstention);
         }
-        let recalled = evidence.map_or(context_supported, |ranks| Some(ranks.all_recalled()));
-        Some(match recalled {
-            Some(true) => Self::AnswerDroppedIt,
-            Some(false) => Self::RetrievalMissedGold,
-            None => Self::WrongAnswerSupportUnknown,
+        Some(match evidence {
+            Some(ranks) if ranks.all_recalled() => Self::AnswerDroppedIt,
+            Some(_) => Self::RetrievalMissedGold,
+            None => Self::Unattributed,
         })
     }
 }
@@ -71,8 +67,8 @@ pub struct FailureAttribution {
     pub fail_answer_drop: usize,
     /// Router returned nothing on an answerable question.
     pub fail_abstention: usize,
-    /// Wrong answer, support unattributed.
-    pub fail_wrong: usize,
+    /// Wrong answer with no evidence memory to place it.
+    pub fail_unattributed: usize,
 }
 
 impl FailureAttribution {
@@ -82,7 +78,7 @@ impl FailureAttribution {
             Some(FailStage::RetrievalMissedGold) => self.fail_retrieval += 1,
             Some(FailStage::AnswerDroppedIt) => self.fail_answer_drop += 1,
             Some(FailStage::Abstention) => self.fail_abstention += 1,
-            Some(FailStage::WrongAnswerSupportUnknown) => self.fail_wrong += 1,
+            Some(FailStage::Unattributed) => self.fail_unattributed += 1,
             None => {}
         }
     }
@@ -106,47 +102,33 @@ mod tests {
     use crate::bench::score::EvidenceRanks;
 
     #[test]
-    fn fail_stage_attribution_covers_every_branch() {
-        assert_eq!(FailStage::attribute(true, 5, None, Some(true)), None);
+    fn a_question_without_evidence_is_unattributed_rather_than_placed_by_a_judge() {
+        assert_eq!(FailStage::attribute(true, 5, None), None);
         assert_eq!(
-            FailStage::attribute(false, 0, None, None),
+            FailStage::attribute(false, 0, None),
             Some(FailStage::Abstention)
         );
         assert_eq!(
-            FailStage::attribute(false, 3, None, Some(true)),
-            Some(FailStage::AnswerDroppedIt)
-        );
-        assert_eq!(
-            FailStage::attribute(false, 3, None, Some(false)),
-            Some(FailStage::RetrievalMissedGold)
-        );
-        assert_eq!(
-            FailStage::attribute(false, 3, None, None),
-            Some(FailStage::WrongAnswerSupportUnknown)
+            FailStage::attribute(false, 3, None),
+            Some(FailStage::Unattributed)
         );
     }
 
-    /// A wrong answer whose cited evidence came back was lost by the answer,
-    /// even when the support judge reads the context as not holding the gold;
-    /// evidence that did not come back was lost by retrieval, even when the
-    /// judge reads the context as holding it.
+    /// A wrong answer whose cited evidence all came back was lost by the
+    /// answer; evidence that did not all come back was lost by retrieval.
     #[test]
-    fn cited_evidence_decides_the_stage_over_the_support_judge() {
+    fn cited_evidence_places_the_stage_that_lost_the_answer() {
         let recalled = EvidenceRanks::rank(&BTreeSet::from([7]), [3, 7]).expect("cited");
         let missed = EvidenceRanks::rank(&BTreeSet::from([7, 8]), [3, 7]).expect("cited");
         assert_eq!(
-            FailStage::attribute(false, 2, Some(&recalled), Some(false)),
+            FailStage::attribute(false, 2, Some(&recalled)),
             Some(FailStage::AnswerDroppedIt)
         );
         assert_eq!(
-            FailStage::attribute(false, 2, Some(&missed), Some(true)),
+            FailStage::attribute(false, 2, Some(&missed)),
             Some(FailStage::RetrievalMissedGold)
         );
-        assert_eq!(
-            FailStage::attribute(false, 2, Some(&recalled), None),
-            Some(FailStage::AnswerDroppedIt)
-        );
-        assert_eq!(FailStage::attribute(true, 2, Some(&missed), None), None);
+        assert_eq!(FailStage::attribute(true, 2, Some(&missed)), None);
     }
 
     #[test]
@@ -156,11 +138,11 @@ mod tests {
         a.record(Some(FailStage::Abstention));
         a.record(Some(FailStage::RetrievalMissedGold));
         a.record(Some(FailStage::AnswerDroppedIt));
-        a.record(Some(FailStage::WrongAnswerSupportUnknown));
+        a.record(Some(FailStage::Unattributed));
         a.record(None);
         assert_eq!(a.fail_abstention, 2);
         assert_eq!(a.fail_retrieval, 1);
         assert_eq!(a.fail_answer_drop, 1);
-        assert_eq!(a.fail_wrong, 1);
+        assert_eq!(a.fail_unattributed, 1);
     }
 }

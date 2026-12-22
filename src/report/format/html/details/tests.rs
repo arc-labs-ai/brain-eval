@@ -87,7 +87,7 @@ fn report() -> RunReport {
                         "fail_retrieval": 0,
                         "fail_answer_drop": 0,
                         "fail_abstention": 0,
-                        "fail_wrong": 0
+                        "fail_unattributed": 0
                     }
                 },
                 "competitors": []

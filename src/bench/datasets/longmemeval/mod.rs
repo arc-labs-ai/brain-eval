@@ -166,6 +166,8 @@ mod sessions;
 mod types;
 mod wire;
 
+#[cfg(test)]
+pub use wire::instance_of;
 pub use wire::parse_longmemeval_date;
 
 use wire::LmeRow;

@@ -331,6 +331,9 @@ pub fn failed_record(r: QuestionResult) -> QuestionRecord {
 }
 
 #[cfg(test)]
+mod evidence_attribution_tests;
+
+#[cfg(test)]
 mod tests {
     use super::*;
     use crate::client::harness::MemoryWriteLifecycle;

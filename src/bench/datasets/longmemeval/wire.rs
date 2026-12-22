@@ -258,6 +258,7 @@ fn session_reach(sessions: &[Session]) -> TurnReach {
     reach
 }
 
+/// The question one LongMemEval row spells.
 #[cfg(test)]
 pub fn instance_of(text: &str) -> EvalInstance {
     let row: LmeRow = serde_json::from_str(text).expect("parse");

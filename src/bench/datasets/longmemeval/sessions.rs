@@ -4,6 +4,7 @@
 use brain_db_sdk::wire::types::{AgentKindWire, Source, SourceContext, SourceKindWire};
 
 use crate::bench::core::instance::Session;
+use crate::bench::datasets::TurnRef;
 use crate::client::turn::TurnRecord;
 
 use super::wire::{LmeTurn, SessionTimestamp};
@@ -15,6 +16,11 @@ use super::wire::{LmeTurn, SessionTimestamp};
 /// A complete set of valid dates orders sessions by civil day. Sessions on
 /// the same day are ordered by clock when every session that day has a clock.
 /// Ties, partial chronologies, and undated rows retain their source order.
+///
+/// Each turn's source record id is its dataset turn reference `D<s>:<t>`,
+/// numbered from one by its position in the file's haystack — the numbering
+/// the question's `has_answer` evidence turns use — so an acknowledged turn
+/// resolves to the evidence it holds whatever order it was ingested in.
 pub fn chronological_sessions(
     question_id: &str,
     sessions: Vec<Vec<LmeTurn>>,
@@ -27,14 +33,14 @@ pub fn chronological_sessions(
     } else {
         &[]
     };
-    let mut paired: Vec<_> = sessions
-        .into_iter()
+    let mut paired: Vec<_> = (1u32..)
+        .zip(sessions)
         .enumerate()
-        .map(|(index, turns)| {
+        .map(|(index, (number, turns))| {
             let when = dates
                 .get(index)
                 .and_then(|date| SessionTimestamp::parse(date));
-            (when, index, turns)
+            (when, index, (number, turns))
         })
         .collect();
     if paired.iter().all(|(when, _, _)| when.is_some()) {
@@ -54,7 +60,7 @@ pub fn chronological_sessions(
     paired
         .into_iter()
         .enumerate()
-        .map(|(index, (when, source_index, turns))| {
+        .map(|(index, (when, source_index, (source_number, turns)))| {
             let created_at = when.map(SessionTimestamp::created_at);
             let session_source = format!("{question_id}/session-{source_index}");
             let parent = if source_ids.len() == session_count {
@@ -65,10 +71,9 @@ pub fn chronological_sessions(
             let participants = session_participants(&turns);
             Session {
                 session_id: format!("session-{index}"),
-                turns: turns
-                    .into_iter()
-                    .enumerate()
-                    .map(|(turn_index, turn)| {
+                turns: (1u32..)
+                    .zip(turns)
+                    .map(|(turn_number, turn)| {
                         let (role, content, audience) = turn.into_parts();
                         TurnRecord {
                             source_context: Some(SourceContext {
@@ -79,7 +84,9 @@ pub fn chronological_sessions(
                                 participants: participants.clone(),
                                 audience,
                                 source: Some(Source {
-                                    id: Some(format!("{session_source}/turn-{turn_index}").into()),
+                                    id: Some(
+                                        TurnRef::new(source_number, turn_number).to_string().into(),
+                                    ),
                                     title: None,
                                     part_of: Some(parent.as_str().into()),
                                 }),
@@ -248,10 +255,7 @@ mod tests {
         );
         let first = inst.sessions[0].turns[0].source_context.as_ref().unwrap();
         let second = inst.sessions[1].turns[0].source_context.as_ref().unwrap();
-        for (context, id) in [
-            (first, "lme-sources/session-1/turn-0"),
-            (second, "lme-sources/session-0/turn-0"),
-        ] {
+        for (context, id) in [(first, "D2:1"), (second, "D1:1")] {
             let source = context.source.as_ref().unwrap();
             assert_eq!(source.id.as_deref(), Some(id));
             assert_eq!(source.part_of.as_deref(), Some("s-1"));

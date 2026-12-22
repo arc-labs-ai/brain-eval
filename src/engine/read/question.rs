@@ -313,7 +313,6 @@ pub async fn run_question(
             matches!(judged.verdict, Verdict::Correct),
             memories_retrieved,
             evidence_ranks.as_ref(),
-            context_supported,
         )
     };
 

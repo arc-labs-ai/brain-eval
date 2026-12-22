@@ -37,6 +37,11 @@
 //!   list, and the per-category evidence count is available to run. Until it
 //!   is run, any per-dimension BEAM number rests on the label names being
 //!   what they say.
+//! - **`source_chat_ids` is the questions' evidence.** Each turn's chat `id`
+//!   becomes its source record id `D<session>:<turn>`, and the chat ids a
+//!   question cites become its evidence turns, so retrieval ranks and failure
+//!   stages are measured against the cited turns. A question citing none
+//!   (`abstention`, and the few with an empty list) records no evidence.
 //! - **A question with no grading target fails the load.** The conversion
 //!   once read `entry.get("ideal_response")` alone, which in the release only
 //!   the 40 `abstention` entries use, so 360 of 400 questions loaded with an
@@ -62,16 +67,21 @@
 
 use std::{collections::HashMap, path::Path, sync::Arc};
 
-use brain_db_sdk::wire::types::{CreatedAt, SourceContext};
+use brain_db_sdk::wire::types::{CreatedAt, Source, SourceContext};
 use serde::Deserialize;
 
 use crate::bench::core::benchmark::{Benchmark, EvalError};
 use crate::bench::core::instance::{EvalInstance, Session};
 use crate::bench::datasets::locomo::parse_locomo_datetime;
+use crate::bench::datasets::{EvidenceKind, TurnRef};
 use crate::bench::score::metrics::SignalMetric;
 use crate::client::turn::TurnRecord;
 use crate::domain::QuestionType;
 use crate::report::shape::DatasetBundle;
+
+mod citations;
+
+use citations::ChatTurns;
 
 /// BEAM-100K, normalized to the file-backed JSONL shape.
 pub struct BeamBenchmark;
@@ -79,6 +89,11 @@ pub struct BeamBenchmark;
 impl Benchmark for BeamBenchmark {
     fn signal_metric(&self) -> SignalMetric {
         SignalMetric::ContextRecall
+    }
+
+    /// Questions cite the chat turns their answer rests on.
+    fn evidence(&self) -> EvidenceKind {
+        EvidenceKind::Turns
     }
 
     fn id(&self) -> &'static str {
@@ -147,6 +162,9 @@ struct BeamRow {
 struct BeamTurn {
     role: String,
     content: String,
+    /// The turn's chat id, unique within its conversation.
+    #[serde(default)]
+    id: Option<u64>,
     #[serde(default)]
     time_anchor: Option<String>,
 }
@@ -157,6 +175,9 @@ struct BeamQuestion {
     question: String,
     #[serde(default, deserialize_with = "scalar_to_string")]
     ideal_response: String,
+    /// The chat ids the answer rests on.
+    #[serde(default)]
+    source_chat_ids: Option<serde_json::Value>,
 }
 
 fn scalar_to_string<'de, D>(de: D) -> Result<String, D::Error>
@@ -187,40 +208,50 @@ impl BeamRow {
     /// nothing about the ability the label names.
     fn emit_questions(self, emit: &mut dyn FnMut(EvalInstance)) -> Result<(), String> {
         let conversation_id = self.conversation_id;
-        let sessions: Arc<[Session]> = self
-            .sessions
-            .into_iter()
-            .enumerate()
-            .map(|(session_index, turns)| {
-                let session_anchor = turns
-                    .iter()
-                    .filter_map(|turn| turn.time_anchor.as_deref())
-                    .find(|anchor| !anchor.trim().is_empty())
-                    .map(str::to_owned);
-                Session {
-                    session_id: format!("session-{}", session_index + 1),
-                    turns: turns
-                        .into_iter()
-                        .map(|turn| TurnRecord {
-                            session_id: session_index as u64 + 1,
-                            role: turn.role,
-                            content: turn.content,
-                            source_context: turn
-                                .time_anchor
-                                .as_deref()
-                                .filter(|anchor| !anchor.trim().is_empty())
-                                .or(session_anchor.as_deref())
-                                .and_then(parse_beam_time_anchor)
-                                .map(|created_at| SourceContext {
-                                    created_at: Some(created_at),
-                                    ..SourceContext::default()
-                                }),
-                        })
-                        .collect(),
-                }
-            })
-            .collect::<Vec<_>>()
-            .into();
+        let mut chat_turns = ChatTurns::new();
+        let mut sessions = Vec::with_capacity(self.sessions.len());
+        for (session_number, turns) in (1u32..).zip(self.sessions) {
+            let session_id = format!("session-{session_number}");
+            let session_anchor = turns
+                .iter()
+                .filter_map(|turn| turn.time_anchor.as_deref())
+                .find(|anchor| !anchor.trim().is_empty())
+                .map(str::to_owned);
+            let mut records = Vec::with_capacity(turns.len());
+            for (turn_number, turn) in (1u32..).zip(turns) {
+                let turn_ref = TurnRef::new(session_number, turn_number);
+                let created_at = turn
+                    .time_anchor
+                    .as_deref()
+                    .filter(|anchor| !anchor.trim().is_empty())
+                    .or(session_anchor.as_deref())
+                    .and_then(parse_beam_time_anchor);
+                let source = turn.id.map(|_| Source {
+                    id: Some(turn_ref.to_string().into()),
+                    title: None,
+                    part_of: None,
+                });
+                let source_context =
+                    (created_at.is_some() || source.is_some()).then(|| SourceContext {
+                        created_at,
+                        source,
+                        ..SourceContext::default()
+                    });
+                let record = TurnRecord {
+                    session_id: u64::from(session_number),
+                    role: turn.role,
+                    content: turn.content,
+                    source_context,
+                };
+                chat_turns.push(turn.id, &session_id, turn_ref, &record);
+                records.push(record);
+            }
+            sessions.push(Session {
+                session_id,
+                turns: records,
+            });
+        }
+        let sessions: Arc<[Session]> = sessions.into();
 
         for (question_index, question) in self.questions.into_iter().enumerate() {
             let question_id = format!("{conversation_id}-{question_index:03}");
@@ -237,7 +268,7 @@ impl BeamRow {
                 ));
             }
             emit(EvalInstance {
-                evidence: super::Evidence::Unknown,
+                evidence: chat_turns.evidence(question.source_chat_ids.as_ref()),
                 question_id,
                 question: question.question,
                 answer: question.ideal_response,
@@ -603,6 +634,43 @@ mod tests {
         .to_string()
     }
 
+    /// A question's cited chat ids become its evidence turns, each spelled
+    /// as the source record id of the turn holding that chat id, so an
+    /// acknowledged turn resolves to the evidence it holds; a question citing
+    /// none records no evidence.
+    #[test]
+    fn cited_chat_ids_become_evidence_turns_named_by_their_source_record_ids() {
+        let text = serde_json::json!({
+            "conversation_id": "c",
+            "sessions": [
+                [{"role": "user", "content": "a", "id": 0},
+                 {"role": "assistant", "content": "b", "id": 1}],
+                [{"role": "user", "content": "c", "id": 2}]
+            ],
+            "questions": [
+                {"category": "event_ordering", "question": "q", "ideal_response": "gold",
+                 "source_chat_ids": [2, 0]},
+                {"category": "abstention", "question": "q", "ideal_response": "none"}
+            ]
+        })
+        .to_string();
+        let instances = expand_all(&text).expect("both questions load");
+        let source_id = |session: usize, turn: usize| {
+            instances[0].sessions[session].turns[turn]
+                .source_turn_id()
+                .and_then(TurnRef::parse)
+                .expect("an identified chat turn")
+        };
+        assert_eq!(
+            instances[0].evidence,
+            super::super::Evidence::Turns {
+                refs: vec![source_id(1, 0), source_id(0, 0)],
+                reach: super::super::Reach::Through(2),
+            }
+        );
+        assert_eq!(instances[1].evidence, super::super::Evidence::Unknown);
+    }
+
     #[test]
     fn all_beam_categories_keep_their_raw_label_and_mapping() {
         let instances = expand_all(&one_question_per_category())
@@ -704,6 +772,7 @@ mod tests {
             sessions: vec![vec![BeamTurn {
                 role: "user".into(),
                 content: text,
+                id: None,
                 time_anchor: None,
             }]],
             questions: (0..16)
@@ -711,6 +780,7 @@ mod tests {
                     category: "information_extraction".into(),
                     question: format!("Q{index}"),
                     ideal_response: format!("A{index}"),
+                    source_chat_ids: None,
                 })
                 .collect(),
         };

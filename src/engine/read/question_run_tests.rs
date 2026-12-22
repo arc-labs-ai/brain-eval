@@ -31,7 +31,7 @@ fn outcome(judge_tokens: Option<u64>) -> QuestionRun {
             contributing_retrievers: vec!["semantic".into()],
             graph: None,
         }],
-        fail_stage: Some(FailStage::WrongAnswerSupportUnknown),
+        fail_stage: Some(FailStage::Unattributed),
         recall_trace: None,
         premise: Some(Premise::Contradicted),
         plan_trace: Some(PlanTrace {
@@ -54,10 +54,7 @@ fn question_run_transfer_preserves_error_and_evidence_without_copying_memories()
     assert_eq!(spend.total(), None);
     assert_eq!(record.retrieved.as_ptr(), memories);
     assert_eq!(record.retrieved[0].memory_id, "42");
-    assert!(matches!(
-        record.fail_stage,
-        Some(FailStage::WrongAnswerSupportUnknown)
-    ));
+    assert!(matches!(record.fail_stage, Some(FailStage::Unattributed)));
     assert_eq!(record.premise, Some(Premise::Contradicted));
     let json = serde_json::to_value(&record).expect("serialize question record");
     assert_eq!(json["premise"], "contradicted");

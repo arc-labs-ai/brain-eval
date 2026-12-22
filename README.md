@@ -424,7 +424,9 @@ What changes in the report:
   reciprocal rank).
 
 A question whose dataset cites the turns its answer is grounded in (LoCoMo's
-`evidence`, LongMemEval's marked turns) is ranked by those turns: the run
+`evidence`, LongMemEval's `has_answer` turns, BEAM's `source_chat_ids`) is
+ranked by those turns: every such turn is written with its dataset turn
+reference `D<session>:<turn>` as its source record id, the run
 records which memory each ingested turn became, and a memory is relevant
 when it holds a cited turn. Such a question is always in the population —
 cited evidence that did not come back scores zero — so a temporal answer
@@ -433,10 +435,12 @@ ranked where that memory came back. A question without cited evidence falls
 back to the gold string: a memory is relevant when its text contains the
 answer. Reports state how many queries each rule ranked.
 
-Cited evidence also decides which stage lost a wrong answer: when every
+Cited evidence alone decides which stage lost a wrong answer: when every
 evidence memory came back the answer dropped it (`answer_dropped_it`), when
-one did not retrieval missed it (`retrieval_missed_gold`). The LLM support
-judge decides only for questions that cite nothing.
+one did not retrieval missed it (`retrieval_missed_gold`). A wrong answer to
+a question with no evidence memory to place — it cites nothing, or none of
+its cited turns was written — is `unattributed`; the LLM support judge
+grades context recall and never places a failure.
 
 MRR is sensitive to *where* in the ranking the first relevant memory lands,
 not merely whether it appeared in the top k. Two runs that both surface the

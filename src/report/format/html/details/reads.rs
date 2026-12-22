@@ -17,7 +17,7 @@ pub fn write_reads<W: Write>(report: &RunReport, out: &mut W) -> io::Result<()> 
         report.read.failure_attribution.fail_retrieval,
         report.read.failure_attribution.fail_answer_drop,
         report.read.failure_attribution.fail_abstention,
-        report.read.failure_attribution.fail_wrong,
+        report.read.failure_attribution.fail_unattributed,
     )?;
     if report.read.per_question.is_empty() {
         out.write_all(
