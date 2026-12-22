@@ -59,7 +59,17 @@ pub async fn execution_policies(config: &RunConfig) -> (IngestPolicy, PoolLimits
     let pools = execution.pools();
     let writes = config.target().ingest().is_some();
     let bounds = if pools.needs_brain_defaults() || (writes && ingest.window().is_none()) {
-        advertised_bounds(config).await.unwrap_or_default()
+        match ingest.bounds_url() {
+            Some(url) => advertised_bounds(config, url).await.unwrap_or_else(|reason| {
+                tracing::warn!(
+                    url = %url,
+                    reason,
+                    "Brain bounds unreadable; pools take the machine's parallelism and each space its lag budget"
+                );
+                AdvertisedBounds::default()
+            }),
+            None => AdvertisedBounds::default(),
+        }
     } else {
         AdvertisedBounds::default()
     };
@@ -72,17 +82,20 @@ pub async fn execution_policies(config: &RunConfig) -> (IngestPolicy, PoolLimits
     )
 }
 
-/// Brain's advertised bounds; `None` when no bounds URL is set or the
-/// answer is missing, slow (over 2 s), larger than 64 KiB or malformed.
-async fn advertised_bounds(config: &RunConfig) -> Option<AdvertisedBounds> {
+/// Brain's advertised bounds at `url`, or why they could not be read: the
+/// request failed or was refused, or the answer was slow (over 2 s), larger
+/// than 64 KiB or malformed.
+async fn advertised_bounds(
+    config: &RunConfig,
+    url: &reqwest::Url,
+) -> Result<AdvertisedBounds, &'static str> {
     let ingest = config.ingest();
-    let url = ingest.bounds_url()?;
     let client = reqwest::Client::builder()
         .redirect(reqwest::redirect::Policy::none())
         .no_proxy()
         .timeout(Duration::from_secs(2))
         .build()
-        .ok()?;
+        .map_err(|_| "http client unavailable")?;
     let mut request = client.get(url.clone());
     if let Some(token) = ingest
         .bounds_token_env()
@@ -90,15 +103,20 @@ async fn advertised_bounds(config: &RunConfig) -> Option<AdvertisedBounds> {
     {
         request = request.bearer_auth(token.expose_secret());
     }
-    let mut response = request.send().await.ok()?.error_for_status().ok()?;
+    let mut response = request
+        .send()
+        .await
+        .map_err(|_| "request failed")?
+        .error_for_status()
+        .map_err(|_| "request refused")?;
     let mut body = Vec::new();
-    while let Some(chunk) = response.chunk().await.ok()? {
+    while let Some(chunk) = response.chunk().await.map_err(|_| "body read failed")? {
         if chunk.len() > MAX_BOUNDS_BYTES - body.len() {
-            return None;
+            return Err("document too large");
         }
         body.extend_from_slice(&chunk);
     }
-    serde_json::from_slice(&body).ok()
+    serde_json::from_slice(&body).map_err(|_| "malformed document")
 }
 
 #[cfg(test)]
