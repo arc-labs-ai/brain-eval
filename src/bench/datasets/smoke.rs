@@ -161,7 +161,7 @@ impl SmokeBenchmark {
 
 impl Benchmark for SmokeBenchmark {
     fn signal_metric(&self) -> SignalMetric {
-        SignalMetric::SubstringRecall
+        SignalMetric::NdcgAt5
     }
     fn id(&self) -> &'static str {
         "smoke"

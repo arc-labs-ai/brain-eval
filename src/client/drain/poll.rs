@@ -8,7 +8,6 @@ use crate::client::metrics::PrometheusMetrics;
 
 use super::gauges::{self, busy_label};
 use super::source::MetricsSource;
-use super::verdict::plateau_polls;
 use super::{
     pending_by_worker, pending_write_work, DeclaredStageLedger, DrainLimits, DrainOutcome,
     DrainVerdict,
@@ -35,11 +34,6 @@ pub async fn drain_with_source(
     let resolved = matches!(&source, MetricsSource::Resolved { .. });
     let mut counters = (None, None);
     let mut scrapes_ok: u64 = 0;
-    // Plateau-fallback state, used only on polls where the gauge is absent.
-    let mut plateau_last: i64 = -1;
-    let mut plateau_stable: u32 = 0;
-    let plateau_polls = plateau_polls(&limits);
-    let mut gauge_seen = false;
     let mut activity_seen = false;
     let mut pending_at_end: Option<f64> = None;
     let mut busy_workers: Vec<(&'static str, f64)> = Vec::new();
@@ -62,50 +56,58 @@ pub async fn drain_with_source(
             continue;
         };
         on_scrape(&m);
-        let mut pending = pending_write_work(&m);
+        if resolved {
+            counters = (
+                m.counter(ITEMS_WRITTEN).value(),
+                m.counter(ROWS_EMBEDDED).value(),
+            );
+        }
+        let ex = m.sum(ITEMS_WRITTEN).unwrap_or(0.0) as u64;
+        let em = m.sum(ROWS_EMBEDDED).unwrap_or(0.0) as u64;
+        if !resolved {
+            counters = (Some(ex), Some(em));
+        }
+        // An absent `hype` series reads as 0 and therefore as quiescent: a
+        // server that never writes HyPE must not be made to wait for it.
+        // Only MOVEMENT resets the counter, so the first observation is
+        // never treated as churn.
+        hype_written = m.sum_where(ITEMS_WRITTEN, HYPE_ITEM_KIND).unwrap_or(0.0) as u64;
+
+        let Some(worker_pending) = pending_write_work(&m) else {
+            let waited_ms = started.elapsed().as_millis() as u64;
+            let verdict = DrainVerdict::PendingWorkGaugeMissing;
+            warn!(
+                conversation = %conv,
+                waited_ms,
+                gauge = gauges::PENDING_WORK_GAUGE,
+                verdict = verdict.as_str(),
+                "the server publishes no pending-work gauge for the write-path workers"
+            );
+            return DrainOutcome::new(verdict, counters, waited_ms, None, Vec::new(), hype_written);
+        };
+        scrapes_ok += 1;
         busy_workers.clear();
         busy_workers.extend(
             pending_by_worker(&m)
                 .into_iter()
                 .filter(|(_, value)| *value > 0.0),
         );
+        let mut pending = worker_pending;
         let mut activity_samples = 0;
         for name in gauges::WRITE_ACTIVITY {
             if let Some(value) = m.sum(name) {
                 activity_samples += 1;
-                *pending.get_or_insert(0.0) += value;
+                pending += value;
                 if value > 0.0 {
                     busy_workers.push((name, value));
                 }
             }
         }
         activity_seen |= activity_samples != 0;
+        // A server that publishes the activity gauges must publish all of
+        // them on a poll for that poll to count as quiet.
         let activity_complete = !activity_seen || activity_samples == gauges::WRITE_ACTIVITY.len();
-        if !activity_complete {
-            pending = None;
-        }
-        if resolved {
-            counters = (
-                m.counter(ITEMS_WRITTEN).value(),
-                m.counter(ROWS_EMBEDDED).value(),
-            );
-            if pending.is_none() && counters == (None, None) {
-                return DrainOutcome::unobserved(started.elapsed());
-            }
-        }
-        scrapes_ok += 1;
 
-        let ex = m.sum(ITEMS_WRITTEN).unwrap_or(0.0) as u64;
-        let em = m.sum(ROWS_EMBEDDED).unwrap_or(0.0) as u64;
-        if !resolved {
-            counters = (Some(ex), Some(em));
-        }
-
-        // An absent `hype` series reads as 0 and therefore as quiescent: a
-        // server that never writes HyPE must not be made to wait for it.
-        // Only MOVEMENT resets the counter, so the first observation is
-        // never treated as churn.
-        hype_written = m.sum_where(ITEMS_WRITTEN, HYPE_ITEM_KIND).unwrap_or(0.0) as u64;
         if hype_last.is_some_and(|prev| prev != hype_written) {
             hype_quiet = 0;
         } else {
@@ -113,14 +115,9 @@ pub async fn drain_with_source(
         }
         hype_last = Some(hype_written);
 
-        pending_at_end = pending;
-        if let Some(pending_total) = pending {
-            gauge_seen = true;
-            if pending_total == 0.0 {
-                stable += 1;
-            } else {
-                stable = 0;
-            }
+        pending_at_end = Some(pending);
+        if activity_complete && pending == 0.0 {
+            stable += 1;
         } else {
             stable = 0;
         }
@@ -145,34 +142,12 @@ pub async fn drain_with_source(
             if floor_reached && hype_quiescent && activity_quiet {
                 ending = Some(DrainVerdict::StagesCompleted);
             }
-        } else if pending.is_some() {
-            if floor_reached && stable >= limits.stable_polls && hype_quiescent {
-                ending = Some(if declared_unreported {
-                    DrainVerdict::StagesUnreported
-                } else {
-                    DrainVerdict::QueuesEmpty
-                });
-            }
-        } else if !activity_seen {
-            // The gauge is absent, not zero. The counter plateau is the only
-            // signal such a poll offers. Progress only accumulates across
-            // consecutive gauge-less polls, so a server that publishes the
-            // gauge intermittently cannot reach this verdict — it would have
-            // to go dark for a full `plateau_window`.
-            let cur = ex as i64 + em as i64;
-            if cur == plateau_last {
-                plateau_stable += 1;
+        } else if floor_reached && stable >= limits.stable_polls && hype_quiescent {
+            ending = Some(if declared_unreported {
+                DrainVerdict::StagesUnreported
             } else {
-                plateau_stable = 0;
-                plateau_last = cur;
-            }
-            if cur > 0 && plateau_stable >= plateau_polls {
-                ending = Some(if declared_unreported {
-                    DrainVerdict::StagesUnreported
-                } else {
-                    DrainVerdict::CounterPlateau
-                });
-            }
+                DrainVerdict::QueuesEmpty
+            });
         }
 
         if let Some(verdict) = ending {
@@ -183,7 +158,6 @@ pub async fn drain_with_source(
                     extracted = ex,
                     statement_rows_embedded = em,
                     hype_written,
-                    gauge_seen,
                     waited_ms,
                     verdict = verdict.as_str(),
                     "async write pipeline flushed"
@@ -198,7 +172,7 @@ pub async fn drain_with_source(
                     completed_stages = ledger.completed(),
                     unreported_stages = ledger.unreported,
                     observation_incomplete = ledger.observation_incomplete,
-                    pending = ?pending,
+                    pending,
                     busy = %busy_label(&busy_workers),
                     verdict = verdict.as_str(),
                     "the server went quiet with this run's declared stages outstanding"
@@ -208,7 +182,7 @@ pub async fn drain_with_source(
                 verdict,
                 counters,
                 waited_ms,
-                pending,
+                Some(pending),
                 busy_workers,
                 hype_written,
             );
@@ -228,12 +202,8 @@ pub async fn drain_with_source(
         DrainVerdict::NeverScraped
     } else if queues_empty && hype_quiet < limits.hype_quiet_polls {
         DrainVerdict::HypeStillRefreshing
-    } else if pending_at_end.is_some() {
-        DrainVerdict::QueuesNotEmpty
-    } else if gauge_seen {
-        DrainVerdict::GaugeLost
     } else {
-        DrainVerdict::CountersStillMoving
+        DrainVerdict::QueuesNotEmpty
     };
     let waited_ms = started.elapsed().as_millis() as u64;
     warn!(

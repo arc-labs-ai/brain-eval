@@ -43,9 +43,9 @@ fn missing_repetitions(metric: &MetricStability) -> String {
 /// expected to wander within `mean ± z·stddev` across repetitions, where a
 /// range reports only the two extremes that happened to be drawn.
 ///
-/// Keyed on the band, not on the basis label, so a figure read back from an
-/// archived report as `Band` with no band degrades to the basis name rather
-/// than printing an interval it cannot support.
+/// Keyed on the band, not on the basis label, so a figure labelled `Band`
+/// that carries no band degrades to the basis name rather than printing an
+/// interval it cannot support.
 fn spread_basis(metric: &MetricStability) -> String {
     metric.band.map_or_else(
         || format!("<span class=\"chip b-{}\">{}</span>", basis_tone(metric.basis), esc(metric.basis.id())),

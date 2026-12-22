@@ -179,10 +179,7 @@ mod tests {
         assert_eq!(fact_metrics.count, 1);
         assert_eq!(fact_metrics.graded_count, 1);
         assert_eq!(fact_metrics.accuracy, Some(1.0));
-        assert_eq!(
-            fact_metrics.retrieval.as_ref().map(|r| r.recall_at_1),
-            Some(1.0)
-        );
+        assert_eq!(fact_metrics.retrieval.as_ref().map(|r| r.mrr), Some(1.0));
         assert_eq!(temporal_metrics.count, 1);
         assert_eq!(temporal_metrics.accuracy, Some(0.0));
     }

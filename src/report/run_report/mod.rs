@@ -6,15 +6,13 @@
 //! retrieved [`brain_db_sdk::wire::types::MemoryResult`] per question (not
 //! just its text), the per-conversation write ledger (including the fresh
 //! memory ids), the server-side extraction health, the drain-barrier
-//! plateau, and a per-question failure attribution.
+//! record, and a per-question failure attribution.
 //!
-//! It is written additively next to the `.json`/`.txt` reports as
-//! `<benchmark_id>-<run_started_unix_nanos>.run.json`, so nothing that
-//! already consumes the existing artifacts breaks.
+//! It is written next to the `.json`/`.txt` reports as
+//! `<benchmark_id>-<run_started_unix_nanos>.run.json`.
 //!
-//! Every section is `#[serde(default)]` and the top level carries a
-//! [`RunReport::schema_version`] so a consumer written against an older
-//! shape keeps deserializing as fields are added.
+//! Every section is required when the artifact is read back: a run report
+//! missing one is refused rather than filled with a default.
 
 use serde::{Deserialize, Serialize};
 
@@ -67,7 +65,6 @@ pub struct RunReport {
     /// embedded unchanged.
     pub metrics: EvalMetrics,
     /// Published competitor numbers, embedded unchanged.
-    #[serde(default)]
     pub competitors: Vec<CompetitorRow>,
 }
 
@@ -143,7 +140,6 @@ pub struct RunMetadata {
     /// How many instances were loaded (post type/count filtering).
     pub instance_count: usize,
     /// Full loaded benchmark size before filters and caps, when known.
-    #[serde(default)]
     pub full_instance_count: Option<usize>,
     /// Endpoint the harness connected to (`ip:port`).
     pub endpoint: String,
@@ -152,10 +148,8 @@ pub struct RunMetadata {
     /// Safety cap on returned memories per RECALL.
     pub max_results: u32,
     /// Question-count cap, if any.
-    #[serde(default)]
     pub max_questions: Option<usize>,
     /// Question-type filter, if any.
-    #[serde(default)]
     pub question_types: Option<Vec<String>>,
     /// Ingest / read mode.
     pub mode: RunMode,
@@ -164,7 +158,6 @@ pub struct RunMetadata {
     /// Judge model, or `"heuristic"`.
     pub judge_model: String,
     /// Whether answer judging was skipped for a retrieval-only run.
-    #[serde(default)]
     pub retrieval_only: bool,
     /// Judge prompt version.
     pub judge_prompt_version: String,
@@ -175,55 +168,41 @@ pub struct RunMetadata {
     /// How many questions fell back to the heuristic grader.
     pub judge_heuristic_fallbacks: usize,
     /// Build identifier reported by the measured Brain server.
-    #[serde(default)]
     pub server_version: String,
     /// brain-eval's own crate version.
-    #[serde(default)]
     pub brain_eval_version: String,
     /// Build profile of the eval binary.
-    #[serde(default)]
     pub build_profile: String,
     /// Concurrent conversations in flight.
-    #[serde(default)]
     pub concurrency: usize,
     /// RECALL cap used as top-k.
-    #[serde(default)]
     pub top_k: u32,
     /// Number of stability repetitions.
-    #[serde(default)]
     pub repetitions: usize,
     /// Run start, Unix nanos.
     pub run_started_unix_nanos: u128,
     /// Run finish, Unix nanos — captured after the whole run completes.
     pub run_finished_unix_nanos: u128,
     /// ENCODE completion policy used by benchmark ingest.
-    #[serde(default)]
     pub ingest_wait: crate::bench::config::IngestWaitMode,
     /// Scope used for repeated stability observations.
-    #[serde(default)]
     pub repeat_scope: crate::bench::config::RepeatScope,
     /// Dataset bytes and counts used by this run.
-    #[serde(default)]
     pub dataset_bundles: Vec<DatasetBundle>,
     /// Totals per question type and dataset category; publication is gated on
     /// these counts matching a baseline, since disagreement means the runs
     /// did not evaluate the same set.
-    #[serde(default)]
     pub question_counts: QuestionCounts,
     /// Repository commit and dirty-tree state.
-    #[serde(default)]
     pub pipeline_code: crate::bench::config::PipelineCodeProvenance,
     /// Input budget applied and anything trimmed to fit it.
-    #[serde(default)]
     pub context_budget: ContextBudget,
     /// Returned sets that exceeded `top_k` or otherwise failed contract
     /// validation; these are errors, not content to trim away silently.
-    #[serde(default)]
     pub contract_errors: ContractEvidence,
     /// Failed, missing, and duplicated task counts; any non-zero value means
     /// the run does not meet the publication bar because every task must
     /// succeed.
-    #[serde(default)]
     pub task_completeness: TaskCompleteness,
 }
 
@@ -286,7 +265,7 @@ impl RunMetadata {
     }
 }
 
-/// The drain-barrier plateau — what the async write pipeline had produced
+/// The drain-barrier record — what the async write pipeline had produced
 /// when reads were allowed to start.
 ///
 /// Defined alongside the barrier that produces it in

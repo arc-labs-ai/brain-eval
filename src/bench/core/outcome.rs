@@ -131,7 +131,7 @@ impl SupportGrade {
 // Answer shape
 // ---------------------------------------------------------------------------
 
-pub use crate::client::harness::AnswerKind;
+pub use crate::client::harness::{AnswerKind, RecallDegradation};
 
 // ---------------------------------------------------------------------------
 // Per-question runner record
@@ -218,6 +218,10 @@ pub struct QuestionResult {
     pub write_stored: u64,
     /// ENCODEs that hit the fingerprint dedupe path.
     pub write_deduplicated: u64,
+    /// The part of the read pipeline the recall answered without. `None`
+    /// when the recall ran whole, failed, or did not run.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub recall_degraded: Option<RecallDegradation>,
 }
 
 // Report scores must be representable as finite f64 values.
@@ -258,6 +262,7 @@ mod tests {
             write_attempted: 0,
             write_stored: 0,
             write_deduplicated: 0,
+            recall_degraded: None,
         }
     }
 

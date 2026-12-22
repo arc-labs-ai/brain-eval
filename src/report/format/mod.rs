@@ -12,6 +12,7 @@ use std::path::Path;
 
 use crate::report::shape::BenchmarkReport;
 
+pub mod degraded;
 mod honesty;
 pub mod html;
 pub mod json;

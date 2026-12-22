@@ -514,10 +514,7 @@ mod incomplete_derivation_tests {
 fn bracket_retrieval_value(
     metrics: &crate::bench::score::metrics::CapabilityMetrics,
 ) -> Option<f64> {
-    metrics
-        .retrieval
-        .as_ref()
-        .map(|retrieval| retrieval.recall_at_1)
+    metrics.retrieval.as_ref().map(|retrieval| retrieval.mrr)
 }
 
 pub fn metrics_for_arm(
@@ -545,7 +542,7 @@ pub fn bracket_metric(
     retrieval_only: bool,
 ) -> Option<CapabilityBracketMetric> {
     if retrieval_only {
-        bracket_retrieval_value(metrics).map(|_| CapabilityBracketMetric::RetrievalRecallAt1)
+        bracket_retrieval_value(metrics).map(|_| CapabilityBracketMetric::RetrievalMrr)
     } else if metrics.graded_count > 0 {
         Some(CapabilityBracketMetric::Accuracy)
     } else {
@@ -647,6 +644,7 @@ mod arm_tests {
             write_attempted: 0,
             write_stored: 0,
             write_deduplicated: 0,
+            recall_degraded: None,
         }
     }
 
@@ -669,14 +667,14 @@ mod arm_tests {
             accuracy: None,
             context_recall: None,
             retrieval: Some(RetrievalStats {
-                recall_at_1: 1.0,
+                mrr: 1.0,
                 ..RetrievalStats::default()
             }),
             low_confidence: true,
         };
         assert_eq!(
             bracket_metric(&metrics, true),
-            Some(CapabilityBracketMetric::RetrievalRecallAt1)
+            Some(CapabilityBracketMetric::RetrievalMrr)
         );
         assert_eq!(bracket_retrieval_value(&metrics), Some(1.0));
         assert!(!measured_at_or_below_floor(1.0, 0.0));
@@ -713,14 +711,6 @@ mod arm_tests {
         let four_arms = metrics_for_arm(&[measured.clone(), none.clone(), none.clone()], &[]);
         let one_retrieval = one_arm.per_capability[0].retrieval.as_ref();
         let four_retrieval = four_arms.per_capability[0].retrieval.as_ref();
-        assert_eq!(
-            four_retrieval.map(|r| r.recall_at_1),
-            one_retrieval.map(|r| r.recall_at_1)
-        );
-        assert_eq!(
-            four_retrieval.map(|r| r.recall_at_5),
-            one_retrieval.map(|r| r.recall_at_5)
-        );
         assert_eq!(
             four_retrieval.map(|r| r.ndcg_at_5),
             one_retrieval.map(|r| r.ndcg_at_5)

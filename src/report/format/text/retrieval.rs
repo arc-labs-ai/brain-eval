@@ -22,19 +22,9 @@ pub fn retrieval_block(f: &mut impl Write, report: &BenchmarkReport) -> std::io:
             "  Context recall (headline) : n/a  (no LLM judge; run with --features live-llm)"
         )?,
     }
-    // Deprecated diagnostic: substring recall@k. Rewards lexical
-    // overlap (Kamalloo 2023 / NoLiMa); kept only to contrast.
+    // Rank of the memories holding the gold string.
     if let Some(r) = &m.retrieval {
-        writeln!(
-            f,
-            "  Substring recall@k (DEPRECATED diagnostic — Kamalloo 2023 / NoLiMa):"
-        )?;
-        writeln!(f, "    Recall@1  : {:.4}", r.recall_at_1)?;
-        writeln!(
-            f,
-            "    Recall@5  : {:.4}    Recall@10 : {:.4}",
-            r.recall_at_5, r.recall_at_10
-        )?;
+        writeln!(f, "  Gold-string retrieval rank:")?;
         writeln!(
             f,
             "    NDCG@5    : {} ({}/{} queries)    NDCG@10   : {} ({}/{} queries)",
@@ -46,23 +36,19 @@ pub fn retrieval_block(f: &mut impl Write, report: &BenchmarkReport) -> std::io:
             r.query_count
         )?;
         // NDCG is conditional on a query having a relevant item at all,
-        // so its denominator is not the recall@k denominator. Printing
-        // the figures side by side without that fact is how a 0.88
-        // ends up next to a recall@1 of 0.065.
+        // so its denominator is not the retrieval population.
         writeln!(
             f,
             "      {}",
             ndcg_population_note(r.ndcg_at_5, r.ndcg_at_5_count, r.query_count)
         )?;
-        // Not deprecated: MRR reads rank, not lexical overlap, so it
-        // still separates runs once recall@10 saturates.
         writeln!(f, "    MRR       : {:.4}", r.mrr)?;
     }
     writeln!(f)?;
     Ok(())
 }
 
-/// What the NDCG denominator is, since it is not the recall@k denominator.
+/// What the NDCG denominator is, since it is not the retrieval population.
 ///
 /// ONE COUNT COVERS BOTH CUTS. `mean_ndcg_at_k` excludes a query only when
 /// `ndcg_at_k` returns `None`, and its two exits are `relevant.is_empty()` —
@@ -73,8 +59,8 @@ pub fn retrieval_block(f: &mut impl Write, report: &BenchmarkReport) -> std::io:
 /// the reader looking for a difference that cannot exist.
 ///
 /// `ndcg` is passed so the note explains what is actually printed beside it:
-/// `compute_retrieval_stats` withholds both figures when recall@10 is zero
-/// while leaving the counts non-zero, and the closing clause about NDCG
+/// `compute_retrieval_stats` withholds both figures when no query ranked a
+/// relevant memory within its top 10 while leaving the counts non-zero, and the closing clause about NDCG
 /// reading high is nonsense above two `n/a`s.
 fn ndcg_population_note(ndcg: Option<f64>, ndcg_count: usize, queries: usize) -> String {
     if queries == 0 {
@@ -97,7 +83,7 @@ fn ndcg_population_note(ndcg: Option<f64>, ndcg_count: usize, queries: usize) ->
     format!(
         "NDCG is conditional: only the {ndcg_count} of {queries} queries with a relevant item are scored, \
          the same population at both cuts. The other {excluded} are excluded, not scored zero, which is \
-         why NDCG can read high beside a low recall@1."
+         why NDCG can read high beside a low MRR."
     )
 }
 
@@ -105,8 +91,8 @@ fn ndcg_population_note(ndcg: Option<f64>, ndcg_count: usize, queries: usize) ->
 mod tests {
     use super::ndcg_population_note;
 
-    /// This is why NDCG 0.88 can sit beside recall@1 0.065: the two are
-    /// not measured over the same queries.
+    /// This is why a high NDCG can sit beside a low MRR: the two are not
+    /// measured over the same queries.
     ///
     /// The population is stated once, because it is one population: the only
     /// exclusion `mean_ndcg_at_k` applies is "this query has no relevant
@@ -131,8 +117,8 @@ mod tests {
         assert!(note.contains("no NDCG figure to read"), "{note}");
     }
 
-    /// `compute_retrieval_stats` nulls both NDCG figures when recall@10 is
-    /// zero but leaves the counts alone, so the note has to explain an `n/a`
+    /// `compute_retrieval_stats` nulls both NDCG figures when no query ranked
+    /// a relevant memory within its top 10 but leaves the counts alone, so the note has to explain an `n/a`
     /// rather than explain why a figure that is not printed reads high.
     #[test]
     fn ndcg_note_explains_a_withheld_figure_instead_of_a_high_one() {
@@ -140,7 +126,7 @@ mod tests {
         assert!(note.contains("NDCG is withheld"), "{note}");
         assert!(note.contains("within rank 10"), "{note}");
         assert!(
-            !note.contains("can read high beside a low recall@1"),
+            !note.contains("can read high beside a low MRR"),
             "there is no figure to read: {note}"
         );
     }

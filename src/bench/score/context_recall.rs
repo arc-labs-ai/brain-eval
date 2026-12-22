@@ -1,11 +1,9 @@
 //! Answer-supporting context recall — the headline retrieval metric.
 //!
-//! Substring recall@k (see [`crate::bench::score::retrieval`]) asks "does the
-//! gold answer string appear in a retrieved memory?" — which rewards
-//! lexical overlap and punishes correct-but-paraphrased retrieval. That
-//! gap is the whole point of the Kamalloo 2023 / NoLiMa critiques: a
-//! retriever can score 0 on substring recall while having returned
-//! exactly the memory that supports the answer.
+//! Matching the gold answer string against retrieved memories rewards
+//! lexical overlap and punishes correct-but-paraphrased retrieval (the
+//! Kamalloo 2023 / NoLiMa critiques): a retriever can match no gold string
+//! while having returned exactly the memory that supports the answer.
 //!
 //! This metric instead asks an LLM judge a retrieval-only question: *can
 //! the gold answer be derived ENTIRELY from these retrieved memories?*
@@ -65,17 +63,14 @@ pub struct ContextRecallStats {
     /// the coverage gap is readable off the report instead of inferred:
     /// `n_judged < n_questions` means some questions carry no support
     /// verdict (retrieval failure, or a failed support call), and the rate
-    /// speaks only for the ones that do. `#[serde(default)]` so artifacts
-    /// written before this field existed still deserialise — they report 0,
-    /// which `n_judged > n_questions` makes obvious as "unrecorded".
-    #[serde(default)]
+    /// speaks only for the ones that do. Required when an artifact is read.
     pub n_questions: usize,
 }
 
 impl ContextRecallStats {
     /// Questions with no support verdict: the population this rate does
-    /// *not* speak for. Saturating, so an old artifact with an unrecorded
-    /// [`Self::n_questions`] reads 0 rather than underflowing.
+    /// *not* speak for. Saturating, so an artifact whose counts disagree
+    /// reads 0 rather than underflowing.
     #[must_use]
     pub const fn n_unjudged(&self) -> usize {
         self.n_questions.saturating_sub(self.n_judged)
@@ -92,7 +87,7 @@ impl ContextRecallStats {
 
 /// Aggregate answer-supporting context recall. Returns `None` when no
 /// question carries a support verdict (heuristic-only run, or no judge),
-/// so the report can fall back to showing substring recall as the only
+/// so the report shows the rank-sensitive retrieval figures as the only
 /// retrieval signal rather than printing a misleading `0.0`.
 #[must_use]
 pub fn compute_context_recall(results: &[QuestionResult]) -> Option<ContextRecallStats> {
@@ -153,6 +148,7 @@ mod tests {
             write_attempted: 0,
             write_stored: 0,
             write_deduplicated: 0,
+            recall_degraded: None,
             dataset_category: None,
         }
     }
@@ -216,15 +212,14 @@ mod tests {
         assert!(s.covers_every_question());
     }
 
-    /// An artifact written before `n_questions` existed deserialises with
-    /// 0 there; the derived accessors must not underflow on it.
+    /// The population is part of the recorded figure: an artifact without it
+    /// cannot say what the rate speaks for, so it is refused.
     #[test]
-    fn an_older_artifact_without_the_population_does_not_underflow() {
-        let s: ContextRecallStats =
-            serde_json::from_str(r#"{"supported_rate":0.5,"n_judged":4,"n_supported":2}"#)
-                .expect("legacy shape deserialises");
-        assert_eq!(s.n_questions, 0);
-        assert_eq!(s.n_unjudged(), 0);
-        assert!(!s.covers_every_question());
+    fn an_artifact_without_the_population_is_refused() {
+        let error = serde_json::from_str::<ContextRecallStats>(
+            r#"{"supported_rate":0.5,"n_judged":4,"n_supported":2}"#,
+        )
+        .expect_err("n_questions is required");
+        assert!(error.to_string().contains("n_questions"), "{error}");
     }
 }

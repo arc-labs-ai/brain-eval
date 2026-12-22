@@ -61,16 +61,12 @@ pub mod locomo;
 pub mod longmemeval;
 pub mod matrix;
 pub mod paraphrase_stress;
-pub mod pin;
 pub mod rule_execution;
 mod selection;
 pub mod smoke;
 pub mod supersession_stress;
 
 pub use evidence::{parse_turn_refs, Evidence, EvidenceKind, Reach, TurnReach, TurnRef};
-pub use pin::{
-    contamination_report, pin_instances, verify_pin, ContaminationReport, DatasetPin, PinMismatch,
-};
 pub use selection::{
     answerable_under, smallest_cap, survey, Admission, SelectedInstances, SelectionSurvey,
 };
@@ -405,13 +401,12 @@ mod declaration_tests {
     use super::all_benchmarks;
     use crate::bench::score::metrics::SignalMetric;
 
-    /// A benchmark may be graded without composing an answer exactly when its
-    /// gold is a verbatim substring of the memory that stores it, which is
-    /// also the condition that makes `SignalMetric::SubstringRecall` the
-    /// figure to read: under it both the metric and the judge reduce to "did
-    /// the target memory surface?". Every other benchmark's gold is prose
-    /// that has to be composed before a verdict means anything, and its
-    /// `signal_metric()` says so by naming anything else.
+    /// A benchmark may read a gold-string retrieval figure exactly when its
+    /// gold is a verbatim substring of the memory that stores it: then the
+    /// rank of the memory containing the gold string is the rank of the
+    /// target memory. Every other benchmark's gold is prose that has to be
+    /// composed before a verdict means anything, and its `signal_metric()`
+    /// says so by naming context recall.
     ///
     /// So the two ids below are closed by that condition rather than by
     /// taste. `smoke` states as a design rule that each answer is a verbatim
@@ -419,17 +414,17 @@ mod declaration_tests {
     /// single-hop fact retrieval. BEAM is the incident this pins: free-form
     /// `ideal_response` prose claiming it could be scored on retrieval alone.
     #[test]
-    fn only_substring_gold_benchmarks_read_substring_recall() {
+    fn only_substring_gold_benchmarks_read_a_gold_string_retrieval_figure() {
         let benchmarks = all_benchmarks();
         let substring_gold: Vec<&str> = benchmarks
             .iter()
-            .filter(|benchmark| benchmark.signal_metric() == SignalMetric::SubstringRecall)
+            .filter(|benchmark| benchmark.signal_metric() == SignalMetric::NdcgAt5)
             .map(|benchmark| benchmark.id())
             .collect();
         assert_eq!(
             substring_gold,
             ["smoke", "dmr"],
-            "a benchmark reads SubstringRecall only when every one of its gold strings is a \
+            "a benchmark reads NDCG@5 only when every one of its gold strings is a \
              verbatim substring of the memory that stores it; any other gold has to have an \
              answer composed before a verdict means anything",
         );
@@ -443,9 +438,8 @@ mod declaration_tests {
             .lines()
             .filter_map(|line| line.strip_prefix("pub mod "))
             .filter_map(|line| line.strip_suffix(';'))
-            // `pin` is the contamination check and `matrix` the inventory;
-            // neither is a benchmark.
-            .filter(|module| !matches!(*module, "pin" | "matrix"))
+            // `matrix` is the inventory, not a benchmark.
+            .filter(|module| *module != "matrix")
             .count();
         assert_eq!(
             all_benchmarks().len(),

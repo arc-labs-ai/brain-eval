@@ -150,10 +150,8 @@ pub struct SpaceManifest {
     /// has no write phase and therefore records `write.drain = null` in its
     /// own report: without this, a corpus whose ingest never settled hands
     /// out numbers that print no caveat at all.
-    #[serde(default)]
     pub ingest_drain: Option<DrainBarrierStats>,
     /// Per-conversation ingest outcome, keyed as [`Self::spaces`] is.
-    #[serde(default)]
     pub ingest: BTreeMap<String, ConversationIngest>,
     /// `conversation_key → 32-char lowercase hex of the 16-byte space id`.
     pub spaces: BTreeMap<String, String>,
@@ -935,7 +933,7 @@ mod tests {
         let value = serde_json::json!({"benchmark":"beam", "endpoint":"e",
             "corpus": CorpusFingerprint::new("beam", "eval", &[], &CorpusSelector::default(), 2, 1), "spaces":{
             "one":"ABABABABABABABABABABABABABABABAB",
-            "two":"cdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcd"}});
+            "two":"cdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcd"}, "ingest_drain": null, "ingest": {}});
         std::fs::write(&path, serde_json::to_vec(&value).unwrap()).unwrap();
         let loaded = SpaceManifest::load(&path).unwrap();
         assert_eq!(loaded.space_for("one"), Some([0xab; 16]));

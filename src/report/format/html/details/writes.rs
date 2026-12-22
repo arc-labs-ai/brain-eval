@@ -112,13 +112,7 @@ fn write_drain<W: Write>(
 ) -> io::Result<()> {
     out.write_all(b"<div><h4>Drain observation</h4><dl class=\"audit-fields\">")?;
     field(out, "Pipeline settled", drain.flushed.to_string())?;
-    field(
-        out,
-        "Drain verdict",
-        drain
-            .verdict
-            .map_or("Not recorded in this artifact", |verdict| verdict.as_str()),
-    )?;
+    field(out, "Drain verdict", drain.verdict.as_str())?;
     field(
         out,
         "Extractor items written",

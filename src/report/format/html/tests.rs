@@ -175,3 +175,39 @@ fn a_fully_tagged_category_table_says_nothing_about_untagged_questions() {
     assert!(!html.contains("carry no dataset category"), "{html}");
     assert!(html.contains("Protocol: LoCoMo accuracy"), "{html}");
 }
+
+/// The page states how many recalls answered without part of the read
+/// pipeline, per arm and per reason.
+#[test]
+fn the_page_states_degraded_recalls_per_arm() {
+    use crate::bench::config::EvalArm;
+    use crate::bench::core::outcome::RecallDegradation;
+    use crate::report::shape::ArmReport;
+    let mut report = BenchmarkReport::measured_repetition_fixture();
+    let mut degraded = report.metrics.clone();
+    degraded.degraded_recalls.total = 2;
+    degraded
+        .degraded_recalls
+        .by_reason
+        .insert(RecallDegradation::SemanticUnavailable, 2);
+    report.arms = vec![
+        ArmReport {
+            arm: EvalArm::Measured,
+            metrics: degraded,
+            brackets: Vec::new(),
+        },
+        ArmReport {
+            arm: EvalArm::None,
+            metrics: report.metrics.clone(),
+            brackets: Vec::new(),
+        },
+    ];
+    let html = render(&report);
+    assert!(
+        html.contains(
+            "degraded recalls (answered without part of the read pipeline): \
+             measured 2 (semantic_unavailable 2) · none 0"
+        ),
+        "{html}"
+    );
+}

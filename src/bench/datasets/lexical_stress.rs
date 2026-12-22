@@ -1,4 +1,4 @@
-//! Lexical-stress — a compiled-in benchmark that defeats substring recall.
+//! Lexical-stress — a compiled-in benchmark that defeats gold-string matching.
 //!
 //! Every instance is hand-authored so the question shares NO content
 //! tokens with the gold answer OR the memory that stores it. The memory
@@ -11,15 +11,15 @@
 //!
 //! Run with `--features live-llm`:
 //!
-//! - **substring recall@k ≈ 0** — by construction; the gold string is
-//!   absent from every retrieved memory. This is the DEPRECATED
-//!   diagnostic, and here it is *designed* to be wrong.
+//! - **gold-string matching ≈ 0** — by construction; the gold string is
+//!   absent from every retrieved memory, so a matcher is *designed* to be
+//!   wrong here.
 //! - **context-recall + accuracy stay high** — a semantic retriever
 //!   surfaces the right memory and the support judge / answer judge both
 //!   confirm it.
 //!
 //! The gap between the two is the whole argument: Brain is not winning by
-//! lexical overlap. If substring recall ever rises on this set, the
+//! lexical overlap. If a gold string ever matches a memory on this set, the
 //! corpus has drifted (a gold token leaked into a memory) — the
 //! `no_token_overlap` test guards against exactly that.
 
@@ -264,10 +264,9 @@ mod tests {
         }
     }
 
-    /// The deprecated substring metric must score ~0 here by
-    /// construction: the gold answer string must NOT appear in its
-    /// storing memory. (If it did, substring recall@k would spuriously
-    /// pass and the benchmark would prove nothing.)
+    /// The gold answer string must NOT appear in its storing memory. (If it
+    /// did, gold-string matching would spuriously pass and the benchmark
+    /// would prove nothing.)
     #[test]
     fn gold_is_absent_from_memory() {
         for (qid, memory, _question, gold, _) in CASES {

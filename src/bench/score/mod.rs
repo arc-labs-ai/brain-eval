@@ -6,7 +6,7 @@
 //! - [`meta_judge`]      — meta-evaluation of a judge against a gold set.
 //! - [`metrics`]         — aggregate `EvalMetrics` + `compute_full_metrics`.
 //! - [`context_recall`]  — answer-supporting context recall (headline).
-//! - [`retrieval`]       — substring Recall@K, NDCG@K (deprecated diagnostic).
+//! - [`retrieval`]       — rank-sensitive retrieval quality: NDCG@K, MRR.
 //! - [`latency`]         — `LatencyStats` + percentile computation.
 //! - [`stats`]           — bootstrap CIs + run-to-run noise-band regression.
 

@@ -110,17 +110,9 @@ fn later_derivation_and_all_unsettled_drain_reasons_refuse() {
             .verdict
             .contains("run 3: incomplete extraction"));
     }
-    for verdict in [
-        Some(DrainVerdict::QueuesNotEmpty),
-        Some(DrainVerdict::NeverScraped),
-        None,
-    ] {
+    for verdict in [DrainVerdict::QueuesNotEmpty, DrainVerdict::NeverScraped] {
         let failed = clean()
-            .with_drain(Some(DrainBarrierStats {
-                flushed: false,
-                verdict,
-                ..DrainBarrierStats::default()
-            }))
+            .with_drain(Some(DrainBarrierStats::verdict_only(verdict)))
             .expect("raw fixture assembly");
         let report = finalized(vec![clean(), failed, clean()]);
         assert!(!report.meets_publication_bar());
@@ -129,10 +121,7 @@ fn later_derivation_and_all_unsettled_drain_reasons_refuse() {
             .comparability
             .verdict
             .contains("run 2: write path not settled"));
-        assert!(report
-            .comparability
-            .verdict
-            .contains(verdict.map_or("verdict not recorded", DrainVerdict::as_str)));
+        assert!(report.comparability.verdict.contains(verdict.as_str()));
     }
 }
 

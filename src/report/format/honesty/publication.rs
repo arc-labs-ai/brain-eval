@@ -21,18 +21,18 @@ use crate::client::drain::DrainVerdict;
 /// observed to do, and nothing in it is markup.
 pub fn drain_caveat(drain: &DrainBarrierStats) -> String {
     match drain.verdict {
-        Some(DrainVerdict::DeclaredStagesUnconfirmedAtRead) => format!(
+        DrainVerdict::DeclaredStagesUnconfirmedAtRead => format!(
             "{}. Accuracy figures are unattested.",
             DrainVerdict::DeclaredStagesUnconfirmedAtRead.as_str()
         ),
-        Some(DrainVerdict::Unobserved) => format!(
+        DrainVerdict::Unobserved => format!(
             "{}. No complete metrics observation was available, so every accuracy figure below is unattested.",
             DrainVerdict::Unobserved.as_str()
         ),
         // No scrape succeeded, so the pipeline was not observed slow — it was
         // not observed. "A floor, not a measurement" would be a claim this run
         // cannot make either way.
-        Some(DrainVerdict::NeverScraped) => format!(
+        DrainVerdict::NeverScraped => format!(
             "the write path was NOT observed at all: {}. Whether the reads below raced \
              extraction is unknown, and the usual cause is a wrong metrics address rather \
              than a slow server, so every accuracy figure below is unattested.",
@@ -40,17 +40,10 @@ pub fn drain_caveat(drain: &DrainBarrierStats) -> String {
         ),
         // The remaining give-ups each observed the pipeline still working,
         // which is what makes the figures below a lower bound.
-        Some(verdict) => format!(
+        verdict => format!(
             "the write path was NOT proven settled before the first read: {}. Reads may have \
              raced extraction, so every accuracy figure below is a floor, not a measurement. {}",
             verdict.as_str(),
-            drain_counter_clause(drain)
-        ),
-        // An archived report from before the verdict was recorded.
-        None => format!(
-            "the write path was NOT proven settled before the first read, and this report \
-             records no reason; reads may have raced extraction, so every accuracy figure \
-             below is a floor, not a measurement. {}",
             drain_counter_clause(drain)
         ),
     }
@@ -69,7 +62,7 @@ pub fn publication_bar_refusal(report: &BenchmarkReport) -> Option<String> {
                 matches!(
                     blocker.reason(),
                     RepetitionBlockReason::UnsettledDrain {
-                        verdict: Some(DrainVerdict::Unobserved | DrainVerdict::NeverScraped),
+                        verdict: DrainVerdict::Unobserved | DrainVerdict::NeverScraped,
                     }
                 )
             }) {
@@ -93,14 +86,13 @@ pub fn publication_bar_refusal(report: &BenchmarkReport) -> Option<String> {
         "extraction was incomplete"
     } else if let Some(drain) = report.drain.as_ref().filter(|drain| !drain.flushed) {
         match drain.verdict {
-            Some(
-                DrainVerdict::StagesUnreported
-                | DrainVerdict::QueuesNotEmpty
-                | DrainVerdict::HypeStillRefreshing
-                | DrainVerdict::CountersStillMoving,
-            ) => "the write path was never proven settled, so every figure is a floor",
-            Some(DrainVerdict::Unobserved | DrainVerdict::NeverScraped) | None => UNATTESTED,
-            Some(verdict) => verdict.as_str(),
+            DrainVerdict::StagesUnreported
+            | DrainVerdict::QueuesNotEmpty
+            | DrainVerdict::HypeStillRefreshing => {
+                "the write path was never proven settled, so every figure is a floor"
+            }
+            DrainVerdict::Unobserved | DrainVerdict::NeverScraped => UNATTESTED,
+            verdict => verdict.as_str(),
         }
     } else if report.stability.is_none() && !task.meets_publication_bar {
         "task completeness was not proven; every task must succeed"

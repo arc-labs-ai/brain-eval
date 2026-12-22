@@ -162,7 +162,7 @@ fn the_publication_line_names_which_half_of_the_bar_failed() {
         extractor_items_written: Some(5315),
         statement_rows_embedded: Some(369),
         flushed: false,
-        verdict: Some(DrainVerdict::QueuesNotEmpty),
+        verdict: DrainVerdict::QueuesNotEmpty,
     });
     let report = repeated_report_with_observations(observed_write_path, None);
     let html = render(&report);
@@ -185,7 +185,7 @@ fn an_unsettled_drain_refuses_the_figures_below_it() {
         extractor_items_written: Some(5315),
         statement_rows_embedded: Some(369),
         flushed: false,
-        verdict: Some(DrainVerdict::QueuesNotEmpty),
+        verdict: DrainVerdict::QueuesNotEmpty,
     });
     let report = repeated_report_with_observations(observed_write_path, None);
     let html = render(&report);
@@ -208,7 +208,7 @@ fn a_never_scraped_drain_is_not_reported_as_a_racing_extractor() {
         extractor_items_written: None,
         statement_rows_embedded: None,
         flushed: false,
-        verdict: Some(DrainVerdict::NeverScraped),
+        verdict: DrainVerdict::NeverScraped,
     });
     let report = repeated_report_with_observations(observed_write_path, None);
     let html = render(&report);
@@ -230,7 +230,7 @@ fn a_flushed_drain_is_silent() {
         extractor_items_written: Some(10),
         statement_rows_embedded: Some(10),
         flushed: true,
-        verdict: Some(DrainVerdict::QueuesEmpty),
+        verdict: DrainVerdict::QueuesEmpty,
     });
     let report = repeated_report_with_observations(observed_write_path, None);
     assert!(!render(&report).contains("proven settled"));

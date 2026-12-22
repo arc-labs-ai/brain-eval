@@ -139,36 +139,25 @@ pub struct MetricStability {
     /// Counted rather than dropped: a figure observed in two of three
     /// repetitions has a two-sample spread, and silently labelling it with the
     /// run's repetition count overstates the evidence behind it.
-    #[serde(default)]
     pub missing: usize,
     /// Maximum minus minimum observed value.
     pub spread: f64,
     /// Median observed value.
     pub median: f64,
     /// Mean observed value — the centre of [`Self::band`].
-    #[serde(default)]
     pub mean: f64,
     /// Bessel-corrected (n-1) sample standard deviation across repetitions.
     /// `0.0` for a single observation, where it is undefined.
-    #[serde(default)]
     pub stddev: f64,
     /// Run-to-run band, present only at [`MIN_BAND_REPETITIONS`] or more.
     /// `None` is the honest answer below that, NOT a band of width zero.
-    #[serde(default)]
     pub band: Option<NoiseBand>,
     /// Which of the two the spread above is.
-    #[serde(default = "default_spread_basis")]
     pub basis: SpreadBasis,
     /// Maximum permitted spread.
     pub tolerance: f64,
     /// Whether the metric may be presented as a result.
     pub verdict: StabilityVerdict,
-}
-
-/// A figure read from an older report carried no basis; one observation is the
-/// conservative reading, since it is the one that claims the least.
-fn default_spread_basis() -> SpreadBasis {
-    SpreadBasis::Point
 }
 
 impl MetricStability {
@@ -219,13 +208,11 @@ impl MetricStability {
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct StabilityReport {
     /// Repetition scope: `read` reuses one corpus; `full` includes ingest variance.
-    #[serde(default)]
     pub scope: RepeatScope,
     /// Repetitions the figures below were built from.
     ///
     /// Authoritative observed count, also recorded by finalized metadata and
     /// comparability. The published point estimates belong to the first run.
-    #[serde(default)]
     pub repetitions: usize,
     /// Stability details keyed by headline metric name.
     pub headline: BTreeMap<String, MetricStability>,
@@ -234,7 +221,6 @@ pub struct StabilityReport {
     /// Flat rather than nested like [`Self::per_capability`] because
     /// `DimensionMetrics` carries accuracy and counts only — there is no
     /// second metric to key on, and an extra level would imply one exists.
-    #[serde(default)]
     pub per_dimension: BTreeMap<String, MetricStability>,
     /// Stability details keyed by capability id, then metric name.
     pub per_capability: BTreeMap<String, BTreeMap<String, MetricStability>>,
@@ -244,12 +230,10 @@ pub struct StabilityReport {
     /// a reader then sees a naked point estimate beside figures carrying a
     /// spread and has no way to tell which is which. Naming the gap is the
     /// whole point of the field.
-    #[serde(default)]
     pub unbounded: BTreeMap<String, String>,
     /// Which [`Self::headline`] key holds the benchmark's declared retrieval
     /// signal metric, so a reader knows which spread governs the number the
     /// benchmark asks to be judged on. `None` when that figure is unbounded.
-    #[serde(default)]
     pub signal_figure: Option<String>,
     /// Question-sampling 95% CI on the PUBLISHED run's headline accuracy, from
     /// its per-question graded scores.
@@ -259,7 +243,6 @@ pub struct StabilityReport {
     /// which no number of repetitions reduces. Kept beside the repetition
     /// figures because quoting a headline against a baseline needs both, and
     /// on the measured LoCoMo runs the two are the same order of magnitude.
-    #[serde(default)]
     pub accuracy_sampling_ci: Option<ConfidenceInterval>,
 }
 

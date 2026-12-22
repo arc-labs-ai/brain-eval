@@ -380,6 +380,7 @@ mod tests {
             shape,
             memories: texts.iter().map(|t| mem(t)).collect(),
             premise: None,
+            degraded: None,
             latency_ms: 0,
         }
     }
@@ -389,6 +390,7 @@ mod tests {
             shape: AnswerShapeWire::Empty,
             memories: Vec::new(),
             premise: None,
+            degraded: None,
             latency_ms: 0,
         }
     }

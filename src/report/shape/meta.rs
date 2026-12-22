@@ -27,7 +27,6 @@ pub struct BenchmarkMeta {
     /// Paper / dataset URL.
     pub benchmark_url: String,
     /// Retrieval metric carrying the benchmark's primary signal.
-    #[serde(default = "default_signal_metric")]
     pub signal_metric: SignalMetric,
     /// `"heuristic"` or `"llm:<provider>:<model>@<prompt-version>"`.
     pub judge_type: String,
@@ -46,7 +45,6 @@ pub struct BenchmarkMeta {
     /// How many questions the LLM judge silently graded with the heuristic
     /// fallback (failed call / unparseable reply). Non-zero means the run
     /// is NOT fully LLM-judged even when `judge_type` says `llm:...`.
-    #[serde(default)]
     pub judge_heuristic_fallbacks: usize,
     /// Provider-reported tokens the judge spent grading this run — verdict
     /// and support calls together.
@@ -62,7 +60,6 @@ pub struct BenchmarkMeta {
     /// Harness spend, not store spend: it never belongs in the token figures
     /// under [`crate::bench::score::metrics::TokenStats`], which are what
     /// Brain itself cost.
-    #[serde(default)]
     pub judge_token_total: Option<u64>,
     /// What the corpus this run read was built by, when the run did not build
     /// it — `SpaceManifest::reuse_caveats`, carried here so a read-only run
@@ -72,7 +69,6 @@ pub struct BenchmarkMeta {
     /// `extraction` bound it instead) and on one with no manifest. The runner
     /// fills it; until it does, a read-only report simply says nothing here,
     /// which is the same gap, not a claim.
-    #[serde(default)]
     pub corpus_caveats: Vec<String>,
     /// Current memories the run's existing space held before anything was
     /// ingested. A run that scored a space holding memories it did not
@@ -84,16 +80,12 @@ pub struct BenchmarkMeta {
     /// How many instances were loaded.
     pub instance_count: usize,
     /// Question-count cap, if any.
-    #[serde(default)]
     pub max_questions: Option<usize>,
     /// Build identifier reported by the measured Brain server handshake.
-    #[serde(default = "default_server_version")]
     pub server_version: String,
     /// brain-eval's own crate version, kept separate from the measured server.
-    #[serde(default = "default_brain_eval_version")]
     pub brain_eval_version: String,
     /// Number of instances loaded before filters and caps, when known.
-    #[serde(default)]
     pub full_instance_count: Option<usize>,
     /// How many conversations the runner drove at once
     /// (`BRAIN_EVAL_CONCURRENCY`; `1` is strictly sequential).
@@ -105,43 +97,30 @@ pub struct BenchmarkMeta {
     /// directly comparable on accuracy — the former includes whatever
     /// queueing the client induced. Without it in the meta, a faster report
     /// is indistinguishable from a more aggressive one.
-    #[serde(default = "default_meta_concurrency")]
     pub concurrency: usize,
     /// ENCODE completion policy used by benchmark ingest.
-    #[serde(default = "default_ingest_wait")]
     pub ingest_wait: IngestWaitMode,
     /// Scope used for repeated stability observations.
-    #[serde(default)]
     pub repeat_scope: RepeatScope,
     /// Number of stability repetitions requested for this run.
-    #[serde(default = "default_meta_repetitions")]
     pub repetitions: usize,
     /// RECALL result cap used as top-k.
-    #[serde(default)]
     pub top_k: u32,
     /// Whether the run skipped answer judging and measured retrieval only.
-    #[serde(default)]
     pub retrieval_only: bool,
     /// Whether the binary was built with debug assertions.
-    #[serde(default = "default_build_profile")]
     pub build_profile: String,
     /// Exact dataset files or deterministic generated-corpus bytes evaluated.
-    #[serde(default)]
     pub dataset_bundles: Vec<DatasetBundle>,
     /// Counts needed to compare coverage and category composition.
-    #[serde(default)]
     pub question_counts: QuestionCounts,
     /// Repository identity and working-tree reproducibility state.
-    #[serde(default)]
     pub pipeline_code: PipelineCodeProvenance,
     /// Context-window contract observed by the answer path.
-    #[serde(default)]
     pub context_budget: ContextBudget,
     /// Request-level contract violations, including returned sets over top-k.
-    #[serde(default)]
     pub contract_errors: ContractEvidence,
     /// Failed, missing, and duplicated task counts.
-    #[serde(default)]
     pub task_completeness: TaskCompleteness,
 }
 
@@ -209,35 +188,6 @@ impl Default for ContextBudget {
             trimming_applied: false,
         }
     }
-}
-
-/// Older reports predate the field; they were all strictly sequential.
-fn default_meta_concurrency() -> usize {
-    1
-}
-
-fn default_ingest_wait() -> IngestWaitMode {
-    IngestWaitMode::Derived
-}
-
-fn default_meta_repetitions() -> usize {
-    1
-}
-
-fn default_build_profile() -> String {
-    "release".to_owned()
-}
-
-fn default_server_version() -> String {
-    UNRECORDED_SERVER_BUILD.to_owned()
-}
-
-fn default_brain_eval_version() -> String {
-    env!("CARGO_PKG_VERSION").to_owned()
-}
-
-pub fn default_signal_metric() -> SignalMetric {
-    SignalMetric::ContextRecall
 }
 
 #[cfg(test)]

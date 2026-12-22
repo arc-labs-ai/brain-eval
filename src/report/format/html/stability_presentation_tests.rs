@@ -173,9 +173,7 @@ fn a_band_figure_renders_its_interval_and_degrades_without_one() {
         0.5,
     )
     .expect("five repetitions support a band");
-    stability
-        .headline
-        .insert("recall_at_1".to_owned(), banded.clone());
+    stability.headline.insert("mrr".to_owned(), banded.clone());
     let html = render(&report);
     assert!(
         html.contains("<span class=\"chip b-band\">band</span>"),
@@ -189,7 +187,7 @@ fn a_band_figure_renders_its_interval_and_degrades_without_one() {
         .as_mut()
         .expect("the fixture repeats")
         .headline
-        .insert("recall_at_1".to_owned(), banded);
+        .insert("mrr".to_owned(), banded);
     let degraded = render(&report);
     assert!(
         !degraded.contains("(mean ± 2σ)"),

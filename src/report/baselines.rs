@@ -22,7 +22,7 @@ pub fn smoke_competitor_baselines() -> Vec<CompetitorRow> {
 
 /// The lexical-stress set is Brain's own adversarial fixture — there
 /// are no published competitor numbers. Its value is internal: the gap
-/// between substring recall@k (≈0 by construction) and context-recall.
+/// between gold-string matching (≈0 by construction) and context-recall.
 #[must_use]
 pub fn lexical_stress_competitor_baselines() -> Vec<CompetitorRow> {
     Vec::new()
@@ -30,7 +30,7 @@ pub fn lexical_stress_competitor_baselines() -> Vec<CompetitorRow> {
 
 /// The paraphrase-stress set is Brain's own generated adversarial fixture
 /// — there are no published competitor numbers. Its value is internal:
-/// the gap between substring recall@k (≈0) and context-recall at scale.
+/// the gap between gold-string matching (≈0) and context-recall at scale.
 #[must_use]
 pub fn paraphrase_stress_competitor_baselines() -> Vec<CompetitorRow> {
     Vec::new()

@@ -3,6 +3,7 @@
 //! constructors refuse illegal combinations. No I/O and no environment
 //! access.
 
+mod count;
 mod methodology;
 mod names;
 mod provider;

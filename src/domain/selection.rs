@@ -4,13 +4,14 @@ use std::fmt;
 use std::num::NonZeroUsize;
 use std::str::FromStr;
 
+use super::count::canonical_count;
 use super::QuestionType;
 
 /// Why a selection was refused.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
 pub enum SelectionError {
-    /// A conversation id is empty or surrounded by whitespace.
-    #[error("requires a conversation id")]
+    /// A conversation id is empty or contains whitespace.
+    #[error("requires a conversation id without whitespace")]
     Conversation,
     /// The question id list is empty, holds an empty id or repeats one.
     #[error("requires distinct, nonempty question ids")]
@@ -19,7 +20,9 @@ pub enum SelectionError {
     #[error("requires question types such as single_hop, multi_hop or temporal")]
     Types,
     /// A limit is neither `all` nor a positive count.
-    #[error("requires all or a positive number of questions")]
+    #[error(
+        "requires all or a positive number of questions, written without sign or leading zero"
+    )]
     Limit,
 }
 
@@ -36,7 +39,8 @@ impl SelectionError {
     }
 }
 
-/// A benchmark conversation id, as the dataset spells it.
+/// A benchmark conversation id, as the dataset spells it: nonempty and
+/// without whitespace.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct ConversationId(String);
 
@@ -52,7 +56,7 @@ impl FromStr for ConversationId {
     type Err = SelectionError;
 
     fn from_str(id: &str) -> Result<Self, Self::Err> {
-        if id.is_empty() || id.trim() != id {
+        if id.is_empty() || id.chars().any(char::is_whitespace) {
             return Err(SelectionError::Conversation);
         }
         Ok(Self(id.to_owned()))
@@ -158,12 +162,15 @@ pub enum Limit {
 impl FromStr for Limit {
     type Err = SelectionError;
 
-    /// Accepts `all` or a positive count.
+    /// Accepts `all` or a positive count in canonical decimal (no sign, no
+    /// leading zero).
     fn from_str(text: &str) -> Result<Self, Self::Err> {
         if text == "all" {
             return Ok(Self::All);
         }
-        text.parse().map(Self::N).map_err(|_| SelectionError::Limit)
+        canonical_count(text)
+            .map(Self::N)
+            .ok_or(SelectionError::Limit)
     }
 }
 

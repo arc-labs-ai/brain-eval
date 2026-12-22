@@ -104,9 +104,6 @@ mod tests {
             .per_dimension
             .extend(dimension("single_hop", Some(0.8), 8, 0, 2));
         metrics.retrieval = Some(RetrievalStats {
-            recall_at_1: 0.0653,
-            recall_at_5: 0.1055,
-            recall_at_10: 0.1457,
             ndcg_at_5: Some(0.8757),
             ndcg_at_10: Some(0.8865),
             ndcg_at_5_count: 13,
@@ -810,7 +807,7 @@ brain_extractor_items_written_total{item_kind="relation"} 0
             extractor_items_written: Some(5315),
             statement_rows_embedded: Some(369),
             flushed: false,
-            verdict: Some(DrainVerdict::QueuesNotEmpty),
+            verdict: DrainVerdict::QueuesNotEmpty,
         });
         report = report
             .with_drain(observed_write_path)
@@ -840,8 +837,7 @@ brain_extractor_items_written_total{item_kind="relation"} 0
         for (label, verdict) in [
             ("queues", DrainVerdict::QueuesNotEmpty),
             ("hype", DrainVerdict::HypeStillRefreshing),
-            ("counters", DrainVerdict::CountersStillMoving),
-            ("gauge", DrainVerdict::GaugeLost),
+            ("gauge", DrainVerdict::PendingWorkGaugeMissing),
             ("unscraped", DrainVerdict::NeverScraped),
         ] {
             let mut report = sample_report();
@@ -849,7 +845,7 @@ brain_extractor_items_written_total{item_kind="relation"} 0
                 extractor_items_written: Some(5315),
                 statement_rows_embedded: Some(369),
                 flushed: false,
-                verdict: Some(verdict),
+                verdict,
             });
             report = report
                 .with_drain(observed_write_path)
@@ -877,7 +873,7 @@ brain_extractor_items_written_total{item_kind="relation"} 0
             extractor_items_written: None,
             statement_rows_embedded: None,
             flushed: false,
-            verdict: Some(DrainVerdict::NeverScraped),
+            verdict: DrainVerdict::NeverScraped,
         });
         report = report
             .with_drain(observed_write_path)
@@ -898,22 +894,22 @@ brain_extractor_items_written_total{item_kind="relation"} 0
         );
     }
 
-    /// A drain recorded before the verdict existed. `reports/` holds such
-    /// artifacts and a read-only run renders them, so the line has to admit
-    /// the gap rather than pick one of the six causes.
+    /// A recall read without the semantic lane is a smaller system than the
+    /// one configured, so the summary states how many answered that way.
     #[test]
-    fn a_verdict_less_drain_says_so_instead_of_guessing() {
+    fn the_summary_states_degraded_recalls_and_their_reason() {
+        use crate::bench::core::outcome::RecallDegradation;
         let mut report = sample_report();
-        let observed_write_path = Some(DrainBarrierStats::default());
-        report = report
-            .with_drain(observed_write_path)
-            .expect("raw fixture assembly");
-        let text = render(&report, "no-verdict");
-        assert!(text.contains("records no reason"), "{text}");
-        assert!(text.contains("No drain counter was observed"), "{text}");
+        report.metrics.degraded_recalls.total = 4;
+        report
+            .metrics
+            .degraded_recalls
+            .by_reason
+            .insert(RecallDegradation::SemanticUnavailable, 4);
+        let text = render(&report, "degraded");
         assert!(
-            !text.contains("0 extractor item(s) written"),
-            "an unscraped counter must not print as a count of zero: {text}"
+            text.contains("degraded recalls    : measured 4 (semantic_unavailable 4)"),
+            "{text}"
         );
     }
 
@@ -935,7 +931,7 @@ brain_extractor_items_written_total{item_kind="relation"} 0
             extractor_items_written: Some(5315),
             statement_rows_embedded: Some(369),
             flushed: false,
-            verdict: Some(DrainVerdict::QueuesNotEmpty),
+            verdict: DrainVerdict::QueuesNotEmpty,
         });
         report = report
             .with_drain(observed_write_path)
@@ -957,7 +953,7 @@ brain_extractor_items_written_total{item_kind="relation"} 0
             extractor_items_written: Some(10),
             statement_rows_embedded: Some(10),
             flushed: true,
-            verdict: Some(DrainVerdict::QueuesEmpty),
+            verdict: DrainVerdict::QueuesEmpty,
         });
         report = report
             .with_drain(observed_write_path)

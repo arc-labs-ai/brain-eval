@@ -24,7 +24,7 @@
 //!
 //! Run with `--features live-llm`:
 //!
-//! - **substring recall@k ≈ 0** — by construction; the gold string is
+//! - **gold-string matching ≈ 0** — by construction; the gold string is
 //!   absent from every memory.
 //! - **context-recall + accuracy stay high** — a semantic retriever
 //!   surfaces the right memory and the judges confirm it.
@@ -508,7 +508,7 @@ mod tests {
     }
 
     /// The gold answer must NOT appear verbatim in its storing memory, so
-    /// substring recall@k scores ~0 by construction.
+    /// gold-string matching scores ~0 by construction.
     #[test]
     fn gold_is_absent_from_memory() {
         let triples = generate_triples();

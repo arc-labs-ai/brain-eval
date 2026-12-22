@@ -3,20 +3,19 @@
 
 use crate::client::metrics::PrometheusMetrics;
 
+/// The scheduler's per-worker queue-depth gauge. Every settlement the metrics
+/// observe is read from it; a server that publishes no series of it for the
+/// write-path workers cannot be observed settling, and the barrier refuses it.
+pub const PENDING_WORK_GAUGE: &str = "brain_worker_pending_work";
+
 /// Workers whose queue must be empty before a read sees a settled graph.
 ///
 /// The write pipeline is: ENCODE acks, then the extractor builds the typed
-/// graph, then statement embedding makes it matchable, then the derived-edge
-/// workers link it. Anything else on the scheduler (decay, GC, snapshots) is
-/// background housekeeping that never gates a read, so waiting on it would
-/// only add dead time.
-pub const DRAIN_WORKERS: [&str; 5] = [
-    "extractor",
-    "statement_embed",
-    "auto_edge",
-    "temporal_edge",
-    "causal_edge",
-];
+/// graph, then the derived-edge workers link it.
+/// Anything else on the scheduler (decay, GC, snapshots) is background
+/// housekeeping that never gates a read, so waiting on it would only add
+/// dead time.
+pub const DRAIN_WORKERS: [&str; 4] = ["extractor", "auto_edge", "temporal_edge", "causal_edge"];
 
 /// Activity gauges shared by extraction, provider calls, and space writes.
 pub const WRITE_ACTIVITY: [&str; 4] = [
@@ -27,19 +26,16 @@ pub const WRITE_ACTIVITY: [&str; 4] = [
 ];
 
 /// Total queued work across the write-path workers, or `None` when the
-/// server publishes no `brain_worker_pending_work` gauge at all.
+/// server publishes no [`PENDING_WORK_GAUGE`] series for any of them.
 ///
-/// The `None` case is the one that matters for safety. An absent family and
-/// an empty queue are both "no samples", and conflating them would make the
-/// barrier declare a settling pipeline flushed — every read would then race
-/// the extractor and the benchmark would silently measure a half-built
-/// graph. So absence is reported as absence, and the caller falls back to
-/// the slower counter plateau rather than guessing.
+/// An absent gauge and an empty queue are both "no samples", and conflating
+/// them would declare a settling pipeline flushed. Absence is therefore
+/// reported as absence, and the barrier refuses it.
 #[must_use]
 pub fn pending_write_work(m: &PrometheusMetrics) -> Option<f64> {
     let mut total: Option<f64> = None;
     for w in DRAIN_WORKERS {
-        if let Some(v) = m.sum_where("brain_worker_pending_work", w) {
+        if let Some(v) = m.sum_where(PENDING_WORK_GAUGE, w) {
             *total.get_or_insert(0.0) += v;
         }
     }
@@ -58,7 +54,7 @@ pub fn pending_write_work(m: &PrometheusMetrics) -> Option<f64> {
 pub fn pending_by_worker(m: &PrometheusMetrics) -> Vec<(&'static str, f64)> {
     DRAIN_WORKERS
         .iter()
-        .filter_map(|w| m.sum_where("brain_worker_pending_work", w).map(|v| (*w, v)))
+        .filter_map(|w| m.sum_where(PENDING_WORK_GAUGE, w).map(|v| (*w, v)))
         .collect()
 }
 

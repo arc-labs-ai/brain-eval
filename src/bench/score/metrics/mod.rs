@@ -20,6 +20,7 @@ use crate::domain::QuestionType;
 
 mod accuracy;
 mod answer_shape;
+mod degraded;
 mod tokens;
 mod write_quality;
 
@@ -27,6 +28,7 @@ pub use accuracy::{
     CapabilityCoverage, CapabilityMetrics, DimensionMetrics, CAPABILITY_MIN_CONFIDENCE_COUNT,
 };
 pub use answer_shape::AnswerShapeMetrics;
+pub use degraded::DegradedRecalls;
 pub use tokens::{TokenMetric, TokenStats};
 pub use write_quality::{ConversationWriteCounts, WriteQualityMetrics};
 
@@ -42,9 +44,8 @@ use write_quality::compute_write_quality;
 pub enum SignalMetric {
     /// LLM-judged answer-supporting context.
     ContextRecall,
-    /// Exact answer-string overlap in the ranked memories.
-    SubstringRecall,
-    /// Rank-sensitive retrieval quality at five results.
+    /// Rank-sensitive retrieval quality at five results, a memory relevant
+    /// when it contains the gold string.
     NdcgAt5,
 }
 
@@ -65,7 +66,6 @@ impl SignalMetric {
     pub const fn id(self) -> &'static str {
         match self {
             Self::ContextRecall => "context_recall",
-            Self::SubstringRecall => "substring_recall",
             Self::NdcgAt5 => "ndcg_at_5",
         }
     }
@@ -75,7 +75,6 @@ impl SignalMetric {
     pub const fn label(self) -> &'static str {
         match self {
             Self::ContextRecall => "context recall",
-            Self::SubstringRecall => "substring recall",
             Self::NdcgAt5 => "NDCG@5",
         }
     }
@@ -89,7 +88,6 @@ pub struct EvalMetrics {
     /// Per-dimension accuracy breakdown, keyed by [`QuestionType::tag`].
     pub per_dimension: HashMap<String, DimensionMetrics>,
     /// Accuracy and retrieval figures for every stable memory capability axis.
-    #[serde(default)]
     pub per_capability: Vec<CapabilityMetrics>,
     /// Total questions evaluated.
     pub total_questions: usize,
@@ -109,15 +107,11 @@ pub struct EvalMetrics {
     /// Answer-supporting context recall — the headline retrieval metric.
     /// Asks an LLM judge whether the retrieved memories fully support the
     /// gold answer, decoupled from how the synthesizer phrased it. `None`
-    /// on a heuristic-only run (the support judge needs the LLM). This
-    /// replaces substring recall@k as the retrieval headline.
+    /// on a heuristic-only run (the support judge needs the LLM).
     pub context_recall: Option<ContextRecallStats>,
-    /// Substring recall@k (DEPRECATED diagnostic — see Kamalloo 2023 /
-    /// NoLiMa). Rewards lexical overlap between the gold answer string and
-    /// a retrieved memory, so it scores 0 on correct-but-paraphrased
-    /// retrieval. Kept only as a diagnostic against the headline
-    /// `context_recall`; do not read it as "did we retrieve the answer".
-    /// `None` when no question returned any memories (all abstentions).
+    /// Rank-sensitive retrieval quality (NDCG, MRR) of the memories that
+    /// contain the gold string. `None` when no question returned any
+    /// memories (all abstentions).
     pub retrieval: Option<RetrievalStats>,
     /// Accuracy and precision split by the router's answer shape
     /// (one memory / a set / honest abstention). This is how the read
@@ -129,6 +123,8 @@ pub struct EvalMetrics {
     pub ingestion_errors: usize,
     /// Questions where retrieval failed (infrastructure error).
     pub retrieval_errors: usize,
+    /// Recalls that answered with part of the read pipeline unavailable.
+    pub degraded_recalls: DegradedRecalls,
     /// Encode-side quality (accepted / merged / discarded counters).
     pub write_quality: WriteQualityMetrics,
 }
@@ -212,6 +208,7 @@ pub fn compute_full_metrics(
         answer_shape: compute_answer_shape(results),
         ingestion_errors,
         retrieval_errors,
+        degraded_recalls: DegradedRecalls::of(results),
         write_quality: compute_write_quality(conversation_writes),
     }
 }
@@ -247,6 +244,7 @@ mod tests {
             write_attempted: 0,
             write_stored: 0,
             write_deduplicated: 0,
+            recall_degraded: None,
             dataset_category: None,
         }
     }

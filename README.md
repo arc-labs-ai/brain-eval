@@ -8,7 +8,7 @@ A client-side rig that talks to a running `brain-server` over the wire (via `bra
 
 Reports record dataset-byte hashes, question counts, pipeline commit and dirty-tree state, top-k contract evidence, context-budget behavior, and task completeness. The public leaderboard does not disclose its Overall weighting, denominator rules, judge model settings, rubric, or capability-score derivation. Our per-dataset metrics can be compared with published per-dataset numbers only under a stated protocol; our overall and per-capability figures are our aggregation and must not be presented as leaderboard-comparable scores.
 
-Each benchmark declares its retrieval signal metric. Smoke and DMR use substring recall; lexical-stress and paraphrase-stress are deliberate no-overlap sets, so their substring recall is not meaningful and context recall carries the signal; LoCoMo and LongMemEval are free-form and use context recall. Reports name this metric beside the retrieval figures while retaining the other diagnostics.
+Each benchmark declares its retrieval signal metric. Smoke and DMR, whose gold is a verbatim substring of the memory that stores it, use NDCG@5 over the memories that hold the gold string; lexical-stress and paraphrase-stress are deliberate no-overlap sets, so gold-string matching is not meaningful and context recall carries the signal; LoCoMo and LongMemEval are free-form and use context recall. Reports name this metric beside the retrieval figures.
 
 Two further limits bound every figure this crate publishes, and both are
 measured — from this repo's own artifacts under [`reports/`](reports/README.md),
@@ -159,8 +159,9 @@ Bind the shared API base with `--provider proxy=https://proxy.example.com/v1,key
 (`[providers.proxy] base_url` and `key_env`), naming the credential's
 environment variable. `--provider openai=…` or `--provider anthropic=…`
 overrides the shared binding for one protocol. The client uses the provider's
-public base when no URL is set. Use an HTTP(S) base URL without an operation
-suffix, embedded credentials, query, or fragment.
+public base when no URL is set. Use an HTTPS base URL — plain HTTP only to
+`localhost` or a loopback address, since the key travels with every request —
+without an operation suffix, embedded credentials, query, or fragment.
 [URL validation](src/domain/url.rs),
 [provider resolution](src/domain/provider.rs).
 
@@ -419,14 +420,19 @@ What changes in the report:
   only**. A retrieval-only run therefore reports accuracy over zero questions
   rather than 0.0-out-of-N — counting ungraded questions in the denominator
   would make a flawless retrieval run read as total failure.
-- The retrieval metrics carry the signal: **recall@k**, **nDCG@k**, and
-  **MRR** (mean reciprocal rank).
+- The retrieval metrics carry the signal: **nDCG@k** and **MRR** (mean
+  reciprocal rank).
 
-MRR earns its place alongside recall@k because it is sensitive to *where* in
-the ranking the first relevant memory lands, not merely whether it appeared in
-the top k. Two runs with identical recall@5 can differ sharply in MRR — one
-putting the right memory first, the other fifth — and that difference is
-exactly what reranking and beam-width changes move.
+MRR is sensitive to *where* in the ranking the first relevant memory lands,
+not merely whether it appeared in the top k. Two runs that both surface the
+right memory in the top 5 can differ sharply in MRR — one putting it first,
+the other fifth — and that difference is exactly what reranking and
+beam-width changes move.
+
+Every report also states, per arm and per reason, how many recalls answered
+degraded — Brain's `degraded` answer field or a trace whose cue embedding
+reports `semantic_unavailable` — because such a recall was read without the
+semantic lane (`EvalMetrics.degraded_recalls`).
 
 MRR is reported everywhere the other retrieval stats are: the JSON report
 (`RetrievalStats.mrr`), the text and HTML reports, and the CLI summary line. A
@@ -565,8 +571,12 @@ deadline ends the run before questions for that conversation.
 
 Set `metrics_url` to Brain's read-only metrics URL to include write-path and
 extraction diagnostics in the report. The standalone drain observes shared
-worker activity and recorded stage completions. Its gauges can include
-unrelated traffic and omit work still in the durable statement-vector queue.
+worker activity and recorded stage completions. Settlement is read from
+`brain_worker_pending_work` for the write-path workers (extractor, auto_edge,
+temporal_edge, causal_edge); a metrics endpoint that answers without it is
+refused as `pending_work_gauge_missing` rather than waited out. Its gauges
+can include unrelated traffic and omit work still in the durable
+statement-vector queue.
 [Drain](src/client/drain/mod.rs).
 [Durable queue](../brain-db/crates/brain-server/src/shard/space_operations/derivation.rs#L977).
 
@@ -880,7 +890,7 @@ brain-eval/
 │   │   │   │                        (see Judge meta-evaluation)
 │   │   │   ├── context_recall.rs  — LLM-judged "did retrieval surface the supporting context" metric
 │   │   │   ├── metrics/           — EvalMetrics, compute_full_metrics
-│   │   │   ├── retrieval.rs       — RetrievalStats, Recall@1/5/10 (deprecated substring diagnostic)
+│   │   │   ├── retrieval.rs       — RetrievalStats: NDCG@5/10 and MRR of the gold-string memory
 │   │   │   ├── stats/             — bootstrap CIs, StabilityReport, StageLatencyStats
 │   │   │   └── latency.rs         — LatencyStats, percentile helpers
 │   │   │
@@ -894,8 +904,7 @@ brain-eval/
 │   │       ├── paraphrase_stress.rs — compiled-in generated no-overlap triples + distractors
 │   │       ├── supersession_stress.rs — compiled-in generated OLD→NEW updates
 │   │       ├── rule_execution.rs  — compiled-in seeded rules + same-topic distractors
-│   │       ├── matrix.rs          — the offline inventory behind brain-eval datasets
-│   │       └── pin.rs             — dataset version pinning + contamination guards
+│   │       └── matrix.rs          — the offline inventory behind brain-eval datasets
 │   │
 │   ├── blackbox/                  — surface (B): whole-server black-box suites
 │   │   ├── acceptance/            — composes scale + system + client into the v1.0 gate

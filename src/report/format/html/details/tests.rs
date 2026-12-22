@@ -32,7 +32,13 @@ fn report() -> RunReport {
                     "run_started_unix_nanos": 10,
                     "run_finished_unix_nanos": 20
                 },
-            "write": {"summary": {}},
+            "write": {
+                    "summary": {},
+                    "conversations": [],
+                    "extraction": null,
+                    "drain": null,
+                    "stage_latency": []
+                },
                 "read": {
                     "per_question": [{
                         "question_id": "q-1",
@@ -68,11 +74,15 @@ fn report() -> RunReport {
                             "rerank_score": null,
                             "confidence": 0.8,
                             "contributing_retrievers": ["semantic"],
-                            "graph": null
+                            "graph": null,
+                            "exchange": []
                         }],
+                        "reader_context_tokens": 0,
                         "fail_stage": null,
                         "plan_trace": null
                     }],
+                    "reader_context_tokens_sum": 0,
+                    "reader_context_tokens_mean": 0.0,
                     "failure_attribution": {
                         "fail_retrieval": 0,
                         "fail_answer_drop": 0,
@@ -85,6 +95,45 @@ fn report() -> RunReport {
     )
     .expect("JSON fixture");
     fixture["metrics"] = serde_json::to_value(metrics).expect("metrics fixture");
+    let run = &mut fixture["run"];
+    run["full_instance_count"] = serde_json::Value::Null;
+    run["max_questions"] = serde_json::Value::Null;
+    run["question_types"] = serde_json::Value::Null;
+    run["retrieval_only"] = serde_json::json!(false);
+    run["server_version"] = serde_json::json!("fixture-build");
+    run["brain_eval_version"] = serde_json::json!("0.0.0");
+    run["build_profile"] = serde_json::json!("debug");
+    run["concurrency"] = serde_json::json!(1);
+    run["top_k"] = serde_json::json!(10);
+    run["repetitions"] = serde_json::json!(1);
+    run["dataset_bundles"] = serde_json::json!([]);
+    let defaults = BenchmarkMeta::new("audit-fixture", "Audit", "", "heuristic", 1);
+    for (field, value) in [
+        ("ingest_wait", serde_json::to_value(defaults.ingest_wait)),
+        ("repeat_scope", serde_json::to_value(defaults.repeat_scope)),
+        (
+            "question_counts",
+            serde_json::to_value(&defaults.question_counts),
+        ),
+        (
+            "pipeline_code",
+            serde_json::to_value(&defaults.pipeline_code),
+        ),
+        (
+            "context_budget",
+            serde_json::to_value(&defaults.context_budget),
+        ),
+        (
+            "contract_errors",
+            serde_json::to_value(&defaults.contract_errors),
+        ),
+        (
+            "task_completeness",
+            serde_json::to_value(&defaults.task_completeness),
+        ),
+    ] {
+        run[field] = value.expect("run fixture field");
+    }
     fixture["write"]["summary"] =
         serde_json::to_value(WriteQualityMetrics::default()).expect("write summary fixture");
     serde_json::from_value(fixture).expect("fixture report")
@@ -163,6 +212,7 @@ fn captured_report() -> RunReport {
             "returned_at_unix_nanos": 200,
             "pending_stages": [],
             "observed_completions": [],
+            "journal": [],
             "fully_written_at_unix_nanos": 300,
             "synchronous_latency_us": 15,
             "async_latency_us": 4,
@@ -443,10 +493,7 @@ fn typed_questions_distinguish_unavailable_retrieval_and_observed_results() {
         question["retrieval_failed"] = json!(recall_failed);
         question["memories_retrieved"] = json!(hits);
         if !ranked && hits > 0 {
-            question
-                .as_object_mut()
-                .expect("question object")
-                .remove("retrieved");
+            question["retrieved"] = json!([]);
         }
         if hits == 0 {
             question["retrieved"] = json!([]);

@@ -48,7 +48,11 @@ fn matching_direct_measured_and_control_sources_keep_first_points() {
         let report =
             BenchmarkReport::from_repetitions(vec![first, raw(arm)], 0.0, RepeatScope::Full)
                 .unwrap();
-        assert_eq!(report.headline_arm(), arm);
+        // A control arm is never the headline; only the measured arm is.
+        assert_eq!(
+            report.headline_arm(),
+            arm.filter(|arm| *arm == EvalArm::Measured)
+        );
         assert_eq!(report.metrics.accuracy, accuracy);
         assert!(report.meets_publication_bar());
     }

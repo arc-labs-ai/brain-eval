@@ -22,22 +22,14 @@ pub enum DrainVerdict {
     /// here only by the same quiescence window every other settled verdict
     /// uses ([`DRAIN_HYPE_QUIET_POLLS`]: a bound, not a proof).
     ///
-    /// Reached without consulting the queue-depth gauge, so a server-wide
-    /// queue that still holds work no write in this run declared does not
-    /// refuse it.
+    /// Not refused by a server-wide queue that still holds work no write in
+    /// this run declared.
     StagesCompleted,
     /// Proved: every write-path worker reported an empty queue for
     /// [`DrainLimits::stable_polls`] consecutive polls, and no HyPE
     /// question vector was written for [`DrainLimits::hype_quiet_polls`].
     QueuesEmpty,
-    /// Inferred: the server published no queue-depth gauge (or stopped
-    /// publishing one), and the progress counters did not move for
-    /// [`DrainLimits::plateau_window`]. "Nothing happened lately, so
-    /// probably nothing will" — weaker than [`Self::QueuesEmpty`], which is
-    /// why [`DrainOutcome::proved`] excludes it.
-    CounterPlateau,
-    /// Gave up: the server went quiet — the queues emptied, or the counters
-    /// stopped moving — while a background stage a write in this run
+    /// Gave up: the server went quiet — the queues emptied — while a background stage a write in this run
     /// declared outstanding had still not reported a completion, or the
     /// completion stream had ended before the declared stages could be
     /// reconciled.
@@ -47,8 +39,8 @@ pub enum DrainVerdict {
     /// than done, so the run's reads were taken over a graph that was never
     /// finished being built.
     ///
-    /// Replaces [`Self::QueuesEmpty`] or [`Self::CounterPlateau`] only. It
-    /// never displaces a give-up, which names something the ledger cannot.
+    /// Replaces [`Self::QueuesEmpty`] only. It never displaces a give-up,
+    /// which names something the ledger cannot.
     StagesUnreported,
     /// An accepted Ack declared a stage whose completion was unconfirmed when reads started.
     DeclaredStagesUnconfirmedAtRead,
@@ -61,13 +53,12 @@ pub enum DrainVerdict {
     /// so a read taken here and a read taken later are not measurements of
     /// the same store — see [`DRAIN_HYPE_QUIET_POLLS`].
     HypeStillRefreshing,
-    /// Gave up: no gauge was ever published and the counters were still
-    /// moving at the cap — the pipeline was demonstrably still working.
-    CountersStillMoving,
-    /// Gave up: the gauge was published and then vanished (a server restart
-    /// mid-wait), and the counter fallback did not converge either. The
-    /// corpus itself is suspect, not just the barrier.
-    GaugeLost,
+    /// Refused: a scrape answered without a `brain_worker_pending_work`
+    /// series for any write-path worker, so settlement cannot be observed.
+    /// Brain publishes the gauge for every scheduled worker; its absence is
+    /// a server that is not Brain's current build or a wrong metrics
+    /// address.
+    PendingWorkGaugeMissing,
     /// Gave up: not one scrape succeeded, so nothing about the pipeline was
     /// observed. Reported separately because the cause is almost always a
     /// wrong metrics address rather than a slow server, and because the zero
@@ -78,21 +69,11 @@ pub enum DrainVerdict {
 }
 
 impl DrainVerdict {
-    /// Whether the pipeline was observed settled, proved or inferred. This
-    /// is what [`DrainBarrierStats::flushed`] carries.
+    /// Whether the pipeline was observed settled — from the completion
+    /// events the run's own writes declared, or from the scheduler's own
+    /// queue depth. This is what [`DrainBarrierStats::flushed`] carries.
     #[must_use]
     pub const fn settled(self) -> bool {
-        matches!(
-            self,
-            Self::StagesCompleted | Self::QueuesEmpty | Self::CounterPlateau
-        )
-    }
-
-    /// Whether settlement was PROVED — from the completion events the run's
-    /// own writes declared, or from the scheduler's own queue depth — rather
-    /// than inferred from counters standing still.
-    #[must_use]
-    pub const fn proved(self) -> bool {
         matches!(self, Self::StagesCompleted | Self::QueuesEmpty)
     }
 
@@ -114,14 +95,16 @@ impl DrainVerdict {
                  stages remained unconfirmed"
             }
             Self::QueuesEmpty => "every write-path queue was empty",
-            Self::CounterPlateau => "the progress counters stopped moving (no queue-depth gauge)",
             Self::QueuesNotEmpty => "the write-path queues still held work",
             Self::HypeStillRefreshing => {
                 "the queues were empty but the HyPE refresh sweep was still regenerating \
                  question vectors, so the corpus was still changing under the read path"
             }
-            Self::CountersStillMoving => "the progress counters were still moving",
-            Self::GaugeLost => "the queue-depth gauge stopped being published mid-wait",
+            Self::PendingWorkGaugeMissing => {
+                "the server publishes no brain_worker_pending_work gauge for the write-path \
+                 workers (extractor, auto_edge, temporal_edge, causal_edge), so settlement \
+                 cannot be observed"
+            }
             Self::Unobserved => "write-path settlement was unobserved",
             Self::NeverScraped => "the metrics endpoint never answered a single scrape",
         }

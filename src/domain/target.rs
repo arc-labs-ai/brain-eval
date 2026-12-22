@@ -5,6 +5,7 @@ use std::fmt;
 use std::num::NonZeroUsize;
 use std::str::FromStr;
 
+use super::count::canonical_count;
 use super::names::{KeyEnv, ManifestPath, NameError, Namespace, SpaceName};
 use super::selection::{Answerability, Selection};
 
@@ -23,8 +24,8 @@ pub enum TargetError {
     /// An existing space is written and read for exactly one conversation.
     #[error("an existing space requires exactly one conversation selected")]
     ExistingWithoutConversation,
-    /// A turn cap is not `all` or `turns:<N>` with N ≥ 1.
-    #[error("requires all or turns:<N> with N at least 1")]
+    /// A turn cap is not `all` or `turns:<N>` with N ≥ 1 in canonical decimal.
+    #[error("requires all or turns:<N> with N at least 1, written without sign or leading zero")]
     TurnCap,
     /// A turn cap scores questions its turns cannot answer unless the
     /// selection keeps only answerable ones.
@@ -121,13 +122,14 @@ pub enum TurnCap {
 impl FromStr for TurnCap {
     type Err = TargetError;
 
-    /// Accepts `all` or `turns:<N>`.
+    /// Accepts `all` or `turns:<N>` with N a positive count in canonical
+    /// decimal (no sign, no leading zero).
     fn from_str(text: &str) -> Result<Self, Self::Err> {
         if text == "all" {
             return Ok(Self::All);
         }
         text.strip_prefix("turns:")
-            .and_then(|count| count.parse().ok())
+            .and_then(canonical_count)
             .map(Self::First)
             .ok_or(TargetError::TurnCap)
     }

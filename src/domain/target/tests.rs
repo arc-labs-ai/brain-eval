@@ -69,12 +69,34 @@ fn a_turn_cap_is_all_or_a_positive_count_of_turns() {
     assert_eq!(five.to_string(), "turns:5");
     assert_eq!(TurnCap::All.to_string(), "all");
     assert_eq!(TurnCap::default(), TurnCap::All);
+    for count in [1, 10, 120] {
+        let text = format!("turns:{count}");
+        let cap = text.parse::<TurnCap>().expect(&text);
+        assert_eq!(cap.to_string(), text, "a canonical cap round-trips");
+    }
 }
 
 #[test]
 fn a_turn_cap_refuses_zero_turns_and_other_spellings_as_an_ingest_setting() {
     for text in [
         "turns:0", "turns:", "turns:-1", "turns:x", "turns", "5", "ALL", "none", "",
+    ] {
+        let error = text.parse::<TurnCap>().expect_err(text);
+        assert_eq!(error, TargetError::TurnCap, "{text}");
+        assert_eq!(error.setting(), "ingest");
+    }
+}
+
+#[test]
+fn a_turn_cap_refuses_a_count_not_written_in_canonical_decimal() {
+    for text in [
+        "turns:+5",
+        "turns:05",
+        "turns:007",
+        "turns: 5",
+        "turns:5 ",
+        "turns:٥",
+        "turns:5_0",
     ] {
         let error = text.parse::<TurnCap>().expect_err(text);
         assert_eq!(error, TargetError::TurnCap, "{text}");

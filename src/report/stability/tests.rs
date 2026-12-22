@@ -32,6 +32,7 @@ fn question(id: &str, qtype: QuestionType, verdict: Verdict) -> QuestionResult {
         write_attempted: 0,
         write_stored: 0,
         write_deduplicated: 0,
+        recall_degraded: None,
     }
 }
 
@@ -64,8 +65,8 @@ fn repetition(correct: usize) -> BenchmarkReport {
 
 /// One repetition whose questions carry a ground truth that is present in
 /// what was retrieved, so `compute_retrieval_stats` produces every
-/// retrieval cut — including NDCG, which it suppresses when recall@10 is
-/// zero. [`repetition`] leaves `ground_truth` empty, which the retrieval
+/// retrieval figure — including NDCG, which it withholds when no query
+/// ranked a relevant memory in its top 10. [`repetition`] leaves `ground_truth` empty, which the retrieval
 /// scorer reads as "no query was made", and a report with no retrieval
 /// figures cannot show that a signal metric naming one resolves.
 fn retrieving_repetition() -> BenchmarkReport {
@@ -225,11 +226,7 @@ fn every_signal_metric_resolves_to_a_headline_figure() {
         0.0,
         RepeatScope::Read,
     );
-    for metric in [
-        SignalMetric::ContextRecall,
-        SignalMetric::SubstringRecall,
-        SignalMetric::NdcgAt5,
-    ] {
+    for metric in [SignalMetric::ContextRecall, SignalMetric::NdcgAt5] {
         let figure = signal_figure(metric);
         assert!(
             stability.headline.contains_key(figure),

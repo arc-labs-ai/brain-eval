@@ -31,8 +31,8 @@ fn server_opts(name: &str, data_port: u16, metrics_port: u16, admin_port: u16) -
     }
 }
 
-fn retrieval_at_1(stats: Option<&RetrievalStats>) -> f64 {
-    stats.map_or(0.0, |retrieval| retrieval.recall_at_1)
+fn retrieval_mrr(stats: Option<&RetrievalStats>) -> f64 {
+    stats.map_or(0.0, |retrieval| retrieval.mrr)
 }
 
 /// Wrong retrieved evidence must collapse the retrieval signal to the
@@ -88,9 +88,9 @@ async fn shuffled_retrieval_is_at_floor_and_below_measured() {
         .find(|arm| arm.arm == EvalArm::Shuffled)
         .expect("shuffled arm report");
 
-    let measured_score = retrieval_at_1(measured.metrics.retrieval.as_ref());
-    let floor_score = retrieval_at_1(floor.metrics.retrieval.as_ref());
-    let shuffled_score = retrieval_at_1(shuffled.metrics.retrieval.as_ref());
+    let measured_score = retrieval_mrr(measured.metrics.retrieval.as_ref());
+    let floor_score = retrieval_mrr(floor.metrics.retrieval.as_ref());
+    let shuffled_score = retrieval_mrr(shuffled.metrics.retrieval.as_ref());
     assert!(
         shuffled_score <= measured_score,
         "wrong memories must not beat measured retrieval: shuffled={shuffled_score:.4}, measured={measured_score:.4}"

@@ -48,7 +48,7 @@ impl DrainOutcome {
                 extractor_items_written: counters.0,
                 statement_rows_embedded: counters.1,
                 flushed: verdict.settled(),
-                verdict: Some(verdict),
+                verdict,
             },
             verdict,
             waited_ms,
@@ -74,13 +74,6 @@ impl DrainOutcome {
     #[must_use]
     pub const fn settled(&self) -> bool {
         self.verdict.settled()
-    }
-
-    /// Whether settlement was proved from the queue depth rather than
-    /// inferred from a counter plateau.
-    #[must_use]
-    pub const fn proved(&self) -> bool {
-        self.verdict.proved()
     }
 
     /// Refuse to continue unless the pipeline settled.

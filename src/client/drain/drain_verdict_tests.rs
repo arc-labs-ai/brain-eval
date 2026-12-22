@@ -6,9 +6,7 @@ use std::time::Duration;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpListener;
 
-use super::{
-    drain_write_path_with, verdict::plateau_polls, DeclaredStageLedger, DrainLimits, DrainVerdict,
-};
+use super::{drain_write_path_with, DeclaredStageLedger, DrainLimits, DrainVerdict};
 
 /// A ledger for one write that declared `declared` stages and never saw
 /// `unreported` of them report.
@@ -56,8 +54,9 @@ fn busy_body(pending: u32) -> String {
     )
 }
 
-/// A server with no `brain_worker_pending_work` family at all.
-fn legacy_body(embedded: u32) -> String {
+/// A server that publishes progress counters but no
+/// `brain_worker_pending_work` family at all.
+fn body_without_pending_work(embedded: u32) -> String {
     format!(
         "brain_extractor_items_written_total{{shard=\"0\"}} 5315\n\
          brain_statement_embed_rows_embedded_total{{shard=\"0\"}} {embedded}\n"
@@ -99,19 +98,17 @@ fn fast() -> DrainLimits {
         stable_polls: 2,
         min_wait: Duration::from_millis(0),
         max_wait: Duration::from_millis(400),
-        plateau_window: Duration::from_millis(50),
         hype_quiet_polls: 2,
     }
 }
 
 #[tokio::test]
-async fn an_empty_queue_settles_and_is_proved() {
+async fn an_empty_queue_settles() {
     let addr = stub_metrics(vec![idle_body()]).await;
     let out = drain_write_path_with(addr, "t", fast(), None).await;
     assert_eq!(out.verdict, DrainVerdict::QueuesEmpty);
     assert!(out.stats.flushed);
-    assert_eq!(out.stats.verdict, Some(DrainVerdict::QueuesEmpty));
-    assert!(out.proved(), "queue depth is proof, not inference");
+    assert_eq!(out.stats.verdict, DrainVerdict::QueuesEmpty);
     assert_eq!(out.stats.statement_rows_embedded, Some(370));
     out.require_settled().expect("a settled pipeline must pass");
 }
@@ -171,25 +168,21 @@ async fn the_stats_the_report_keeps_name_the_verdict() {
         unreachable.flushed, busy.flushed,
         "the boolean is what makes the two look alike"
     );
-    assert_eq!(unreachable.verdict, Some(DrainVerdict::NeverScraped));
-    assert_eq!(busy.verdict, Some(DrainVerdict::QueuesNotEmpty));
+    assert_eq!(unreachable.verdict, DrainVerdict::NeverScraped);
+    assert_eq!(busy.verdict, DrainVerdict::QueuesNotEmpty);
     assert_eq!(unreachable.extractor_items_written, None);
     assert_eq!(busy.extractor_items_written, Some(5315));
 }
 
-/// Reports and corpus manifests under `reports/` were written before the
-/// verdict was recorded, and a later read-only run deserialises them. An
-/// absent verdict has to read as "not recorded" rather than as a parse
-/// error that hides the artifact.
+/// The verdict is the record of why the wait ended; a drain block without
+/// it cannot say whether its reads raced extraction, so it is refused.
 #[test]
-fn a_drain_block_written_before_the_verdict_still_deserialises() {
-    let stats: super::DrainBarrierStats = serde_json::from_str(
+fn a_drain_block_without_a_verdict_is_refused() {
+    let error = serde_json::from_str::<super::DrainBarrierStats>(
         r#"{"extractor_items_written":5315,"statement_rows_embedded":369,"flushed":false}"#,
     )
-    .expect("a pre-verdict drain block must still parse");
-    assert_eq!(stats.extractor_items_written, Some(5315));
-    assert_eq!(stats.verdict, None);
-    assert!(!stats.flushed);
+    .expect_err("the verdict is required");
+    assert!(error.to_string().contains("verdict"), "{error}");
 }
 
 /// The wire names of the two event-path verdicts, which a later
@@ -206,7 +199,7 @@ fn the_event_path_verdicts_round_trip_through_a_drain_block() {
         );
         let stats: super::DrainBarrierStats =
             serde_json::from_str(&json).expect("a recorded drain block must parse");
-        assert_eq!(stats.verdict, Some(verdict));
+        assert_eq!(stats.verdict, verdict);
         assert_eq!(stats.flushed, flushed);
         assert_eq!(
             serde_json::to_value(verdict).expect("serialize"),
@@ -252,39 +245,62 @@ async fn a_server_that_writes_no_hype_does_not_wait_for_it() {
     assert_eq!(out.hype_written, 0);
 }
 
-/// `fast()` with a plateau window no wait of this length can reach, so a
-/// settled verdict on a gauge-less server can only have come from the
-/// declared-stage ledger.
-fn no_plateau() -> DrainLimits {
-    DrainLimits {
-        plateau_window: Duration::from_secs(60),
-        ..fast()
+/// Settlement is read from the pending-work gauge, so a server without it
+/// is refused at once — even when every declared stage reported, because a
+/// scrape that cannot see the queues cannot bound the HyPE sweep or the
+/// shared write activity either.
+#[tokio::test]
+async fn a_server_without_the_pending_work_gauge_is_refused_at_once() {
+    for declared in [None, Some(ledger(3, 0))] {
+        let addr = stub_metrics(vec![body_without_pending_work(369)]).await;
+        let out = drain_write_path_with(addr, "t", fast(), declared.as_ref()).await;
+        assert_eq!(out.verdict, DrainVerdict::PendingWorkGaugeMissing);
+        assert!(!out.stats.flushed);
+        assert!(!out.settled());
+        assert!(
+            out.waited_ms < 300,
+            "refused after waiting {} ms instead of at the first scrape",
+            out.waited_ms
+        );
+        assert_eq!(out.pending_at_end, None);
+        assert_eq!(
+            out.stats.statement_rows_embedded,
+            Some(369),
+            "the counters the scrape did carry are still recorded"
+        );
+        let err = out.require_settled().unwrap_err().to_string();
+        assert!(err.contains(super::PENDING_WORK_GAUGE), "{err}");
+        for worker in super::DRAIN_WORKERS {
+            assert!(err.contains(worker), "the refusal names {worker}: {err}");
+        }
     }
 }
 
-/// The event path in place of the plateau guess: every stage the run's
-/// writes declared reported a completion, so the wait settles on a
-/// server that publishes no queue-depth gauge at all and never has to
-/// infer anything from counters standing still.
+/// Housekeeping series of the gauge are not the write path's: a server
+/// publishing only those has published nothing the barrier can read.
 #[tokio::test]
-async fn declared_stage_completions_settle_without_the_queue_gauge() {
-    let addr = stub_metrics(vec![legacy_body(369)]).await;
-    let out = drain_write_path_with(addr, "t", no_plateau(), Some(&ledger(3, 0))).await;
-    assert_eq!(out.verdict, DrainVerdict::StagesCompleted);
-    assert!(out.stats.flushed);
-    assert_eq!(out.stats.verdict, Some(DrainVerdict::StagesCompleted));
-    assert!(out.settled());
+async fn a_gauge_with_only_housekeeping_workers_is_refused() {
+    let body = "brain_worker_pending_work{shard=\"0\",worker=\"decay\"} 0\n".to_owned();
+    let out = drain_write_path_with(stub_metrics(vec![body]).await, "t", fast(), None).await;
+    assert_eq!(out.verdict, DrainVerdict::PendingWorkGaugeMissing);
+}
+
+/// A gauge that vanishes mid-wait (a server restart, a wrong scrape target)
+/// is refused on the first scrape without it instead of waiting out the cap.
+#[tokio::test]
+async fn a_gauge_that_disappears_mid_wait_is_refused_at_once() {
+    let bodies = vec![busy_body(5), busy_body(5), body_without_pending_work(369)];
+    let limits = DrainLimits {
+        max_wait: Duration::from_millis(2000),
+        ..fast()
+    };
+    let out = drain_write_path_with(stub_metrics(bodies).await, "t", limits, None).await;
+    assert_eq!(out.verdict, DrainVerdict::PendingWorkGaugeMissing);
     assert!(
-        out.proved(),
-        "a completion event for the memory that declared the stage is proof, not inference"
-    );
-    assert!(
-        out.waited_ms < 300,
-        "waited out the plateau window instead of reading the events: {} ms",
+        out.waited_ms < 1000,
+        "fell through to the cap: {} ms",
         out.waited_ms
     );
-    out.require_settled()
-        .expect("every declared stage reported; the wait must pass");
 }
 
 /// Queued work no write in this run declared is not this run's barrier:
@@ -301,7 +317,7 @@ async fn declared_stage_completions_settle_past_a_queue_holding_other_work() {
     );
 }
 
-/// The give-up the plateau heuristic could not make. Every write-path
+/// The give-up queue depth alone cannot make. Every write-path
 /// queue is empty and the HyPE counter is quiescent — the exact shape
 /// that returns `flushed: true` — yet a stage this run's writes declared
 /// never reported, so the declared derivation is not shown to have
@@ -368,74 +384,12 @@ async fn a_refreshing_hype_sweep_blocks_the_event_path_too() {
 }
 
 /// A ledger with nothing declared is no evidence, and must not settle a
-/// wait that the metrics alone cannot settle.
+/// wait that the queue depth alone cannot settle.
 #[tokio::test]
 async fn a_ledger_with_nothing_declared_does_not_settle_the_wait() {
-    let addr = stub_metrics(vec![legacy_body(369)]).await;
-    let out = drain_write_path_with(
-        addr,
-        "t",
-        no_plateau(),
-        Some(&DeclaredStageLedger::default()),
-    )
-    .await;
-    assert_eq!(out.verdict, DrainVerdict::CountersStillMoving);
-    assert!(!out.stats.flushed);
-}
-
-#[tokio::test]
-async fn a_server_without_the_gauge_settles_on_the_counter_plateau() {
-    let addr = stub_metrics(vec![legacy_body(369)]).await;
-    let out = drain_write_path_with(addr, "t", fast(), None).await;
-    assert_eq!(out.verdict, DrainVerdict::CounterPlateau);
-    assert_eq!(
-        out.stats.verdict,
-        Some(DrainVerdict::CounterPlateau),
-        "the report must see an inferred settlement as inferred"
-    );
-    assert!(out.settled());
-    assert!(!out.proved(), "a plateau is inferred, not proved");
-}
-
-#[tokio::test]
-async fn a_server_without_the_gauge_whose_counters_move_does_not_settle() {
-    // Every scrape shows more embedded rows: the pipeline is working.
-    let bodies: Vec<String> = (0..200).map(|i| legacy_body(300 + i)).collect();
-    let out = drain_write_path_with(stub_metrics(bodies).await, "t", fast(), None).await;
-    assert_eq!(out.verdict, DrainVerdict::CountersStillMoving);
-    assert!(!out.stats.flushed);
-}
-
-/// A gauge that vanishes mid-wait used to latch the wait: `gauge_seen`
-/// disabled the fallback and the queue branch could not run, so the wait
-/// polled to the cap with no path to any verdict. Here it must fall back
-/// and finish well inside the cap.
-#[tokio::test]
-async fn a_gauge_that_disappears_falls_back_instead_of_dead_waiting() {
-    let mut bodies = vec![busy_body(5), busy_body(5)];
-    bodies.push(legacy_body(369));
-    let limits = DrainLimits {
-        max_wait: Duration::from_millis(2000),
-        ..fast()
-    };
-    let out = drain_write_path_with(stub_metrics(bodies).await, "t", limits, None).await;
-    assert_eq!(out.verdict, DrainVerdict::CounterPlateau);
-    assert!(
-        out.waited_ms < 1000,
-        "fell through to the cap: {} ms",
-        out.waited_ms
-    );
-}
-
-/// A gauge that vanishes while the counters keep moving has no signal
-/// left, and the verdict has to say so: the server restarted, which
-/// makes the corpus suspect rather than merely unproven.
-#[tokio::test]
-async fn a_gauge_that_disappears_while_work_continues_reports_gauge_lost() {
-    let mut bodies = vec![busy_body(5)];
-    bodies.extend((0..200).map(|i| legacy_body(300 + i)));
-    let out = drain_write_path_with(stub_metrics(bodies).await, "t", fast(), None).await;
-    assert_eq!(out.verdict, DrainVerdict::GaugeLost);
+    let addr = stub_metrics(vec![busy_body(7)]).await;
+    let out = drain_write_path_with(addr, "t", fast(), Some(&DeclaredStageLedger::default())).await;
+    assert_eq!(out.verdict, DrainVerdict::QueuesNotEmpty);
     assert!(!out.stats.flushed);
 }
 
@@ -451,19 +405,4 @@ async fn the_minimum_wait_floors_a_settled_verdict() {
     let out = drain_write_path_with(addr, "t", limits, None).await;
     assert_eq!(out.verdict, DrainVerdict::QueuesEmpty);
     assert!(out.waited_ms >= 150, "returned after {} ms", out.waited_ms);
-}
-
-#[test]
-fn the_plateau_window_is_at_least_one_poll() {
-    let degenerate = DrainLimits {
-        plateau_window: Duration::from_millis(0),
-        ..fast()
-    };
-    assert_eq!(plateau_polls(&degenerate), 1);
-    assert_eq!(plateau_polls(&DrainLimits::DEFAULT), 240);
-    let nonadvancing = DrainLimits {
-        interval: Duration::ZERO,
-        ..DrainLimits::DEFAULT
-    };
-    assert_eq!(plateau_polls(&nonadvancing), u32::MAX);
 }

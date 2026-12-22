@@ -15,13 +15,10 @@ use brain_db_sdk::wire::types::{GraphEnrichment, Modality, Polarity, Recurrence}
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct MemoryGraph {
     /// Resolved typed entities.
-    #[serde(default)]
     pub entities: Vec<GraphEntityView>,
     /// Typed statements (subject → predicate → object).
-    #[serde(default)]
     pub statements: Vec<GraphStatementView>,
     /// Typed relations (subject → predicate → object).
-    #[serde(default)]
     pub relations: Vec<GraphRelationView>,
 }
 

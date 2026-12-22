@@ -92,9 +92,7 @@ pub struct ExtractionHealth {
     tier_ran_classifier: Option<u64>,
     tier_ran_llm: Option<u64>,
     tier_failed: Option<u64>,
-    #[serde(default)]
     dropped: DropObservation,
-    #[serde(default)]
     dropped_by_reason: BTreeMap<String, Option<u64>>,
     entities: Option<u64>,
     statements: Option<u64>,
@@ -509,7 +507,6 @@ mod resolved_metrics_tests {
                 stable_polls: 2,
                 min_wait: Duration::ZERO,
                 max_wait: Duration::from_secs(5),
-                plateau_window: Duration::from_millis(20),
                 hype_quiet_polls: 2,
             },
             None,
@@ -572,9 +569,9 @@ mod resolved_metrics_tests {
     }
 
     #[tokio::test]
-    async fn extraction_only_response_preserves_health_without_settlement() {
+    async fn extraction_only_response_preserves_health_and_refuses_settlement() {
         let (outcome, health) = observe_responses([("200 OK", LLM)]).await;
-        assert_eq!(outcome.verdict, DrainVerdict::Unobserved);
+        assert_eq!(outcome.verdict, DrainVerdict::PendingWorkGaugeMissing);
         assert!(!outcome.stats.flushed);
         assert_eq!(outcome.stats.extractor_items_written, None);
         assert_eq!(outcome.stats.statement_rows_embedded, None);
@@ -584,20 +581,21 @@ mod resolved_metrics_tests {
     }
 
     #[tokio::test]
-    async fn irrelevant_followup_leaves_settlement_unobserved_and_preserves_extraction() {
+    async fn a_followup_without_the_pending_work_gauge_refuses_settlement_and_preserves_extraction()
+    {
         let initial = format!("{GAUGE}{LLM}");
         let (outcome, health) =
             observe_responses([("200 OK", &initial), ("200 OK", "unrelated_metric 1\n")]).await;
-        assert_eq!(outcome.verdict, DrainVerdict::Unobserved);
+        assert_eq!(outcome.verdict, DrainVerdict::PendingWorkGaugeMissing);
         let health = serde_json::to_value(health.expect("earlier extraction"))
             .expect("serialize extraction health");
         assert_eq!(health["tier_ran_llm"], 7);
     }
 
     #[tokio::test]
-    async fn successful_response_without_write_metrics_is_unobserved() {
+    async fn a_response_without_the_pending_work_gauge_refuses_settlement() {
         let (outcome, health) = observe_responses([("200 OK", "unrelated_metric 1\n")]).await;
-        assert_eq!(outcome.verdict, DrainVerdict::Unobserved);
+        assert_eq!(outcome.verdict, DrainVerdict::PendingWorkGaugeMissing);
         assert!(!outcome.stats.flushed);
         assert_eq!(outcome.stats.extractor_items_written, None);
         assert_eq!(outcome.stats.statement_rows_embedded, None);

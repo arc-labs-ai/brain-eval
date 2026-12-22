@@ -87,7 +87,7 @@ fn unsettled_drain() -> BenchmarkReport {
         extractor_items_written: Some(5315),
         statement_rows_embedded: Some(369),
         flushed: false,
-        verdict: Some(DrainVerdict::QueuesNotEmpty),
+        verdict: DrainVerdict::QueuesNotEmpty,
     });
     comparable_with_drain(observed_write_path)
 }
@@ -99,7 +99,7 @@ fn never_scraped() -> BenchmarkReport {
         extractor_items_written: None,
         statement_rows_embedded: None,
         flushed: false,
-        verdict: Some(DrainVerdict::NeverScraped),
+        verdict: DrainVerdict::NeverScraped,
     });
     comparable_with_drain(observed_write_path)
 }
@@ -111,7 +111,7 @@ fn unobserved() -> BenchmarkReport {
         extractor_items_written: None,
         statement_rows_embedded: None,
         flushed: false,
-        verdict: Some(DrainVerdict::Unobserved),
+        verdict: DrainVerdict::Unobserved,
     });
     comparable_with_drain(drain)
 }
@@ -218,10 +218,9 @@ fn repeated_fresh_runs_report_unattested_settlement() {
     let runs = (0..3)
         .map(|_| {
             BenchmarkReport::measured_repetition_fixture()
-                .with_drain(Some(DrainBarrierStats {
-                    verdict: Some(DrainVerdict::Unobserved),
-                    ..DrainBarrierStats::default()
-                }))
+                .with_drain(Some(DrainBarrierStats::verdict_only(
+                    DrainVerdict::Unobserved,
+                )))
                 .expect("raw fixture drain")
         })
         .collect();
@@ -405,7 +404,7 @@ fn neither_reporter_invents_a_drain_caveat() {
         extractor_items_written: Some(10),
         statement_rows_embedded: Some(10),
         flushed: true,
-        verdict: Some(DrainVerdict::QueuesEmpty),
+        verdict: DrainVerdict::QueuesEmpty,
     });
     let report = comparable_with_drain(observed_write_path);
     let (text, html) = render_both(&report, "flushed");

@@ -141,11 +141,8 @@ pub struct SpaceProgress {
     pub settled: usize,
     pub write_failures: usize,
     pub space_settled: bool,
-    #[serde(default)]
     pub write_window: Option<usize>,
-    #[serde(default)]
     pub writes_in_window: usize,
-    #[serde(default)]
     pub writes_timed_out: usize,
     pub reads: usize,
     pub judged: usize,

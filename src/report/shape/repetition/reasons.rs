@@ -71,8 +71,8 @@ pub enum RepetitionBlockReason {
     UnknownCompleteness,
     /// The write path was not observed settled.
     UnsettledDrain {
-        /// Recorded drain conclusion; absence remains unrecorded.
-        verdict: Option<DrainVerdict>,
+        /// Recorded drain conclusion.
+        verdict: DrainVerdict,
     },
     /// A contributing run fails a protocol comparison condition.
     Protocol {
@@ -112,7 +112,7 @@ impl std::fmt::Display for RepetitionBlockReason {
                 "incomplete extraction: {failed} failed, {unobserved} unobserved ({timed_out} live timeouts recorded separately)"),
             Self::UnknownCompleteness => f.write_str("task completeness not proven"),
             Self::UnsettledDrain { verdict } => write!(f, "write path not settled: {}",
-                verdict.map_or("verdict not recorded", DrainVerdict::as_str)),
+                verdict.as_str()),
             Self::Protocol { reason } => f.write_str(reason.description()),
             Self::UnobservedQuestionSelection => f.write_str("selected question population was not observed"),
             Self::IncompleteQuestionPopulation => f.write_str("result question population is incomplete or inconsistent"),

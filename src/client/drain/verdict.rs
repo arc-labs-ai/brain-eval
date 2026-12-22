@@ -11,7 +11,7 @@ mod reason;
 pub use outcome::{DrainNotSettled, DrainOutcome};
 pub use reason::DrainVerdict;
 
-/// The drain-barrier plateau — what the async write pipeline had produced
+/// The drain-barrier record — what the async write pipeline had produced
 /// when reads were allowed to start.
 ///
 /// This is the whole of what a run report keeps of a wait: `engine`
@@ -19,9 +19,9 @@ pub use reason::DrainVerdict;
 /// reporter needs in order to say WHY the barrier gave up has to be in here,
 /// which is why [`Self::verdict`] travels alongside [`Self::flushed`] and
 /// why the two counters are optional rather than zero-initialised.
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct DrainBarrierStats {
-    /// `brain_extractor_items_written_total` at the plateau (all item
+    /// `brain_extractor_items_written_total` when the wait ended (all item
     /// kinds). For resolved metrics, `None` denotes an absent or invalid counter.
     ///
     /// All kinds: this is the whole metric family, while
@@ -31,7 +31,7 @@ pub struct DrainBarrierStats {
     /// LoCoMo run in `reports/conv26-final`. They are not comparable
     /// figures, however adjacent a report prints them.
     pub extractor_items_written: Option<u64>,
-    /// `brain_statement_embed_rows_embedded_total` at the plateau.
+    /// `brain_statement_embed_rows_embedded_total` when the wait ended.
     ///
     /// Sampled alongside [`Self::extractor_items_written`]. Each resolved
     /// counter is reported only when its own measurement is available.
@@ -43,14 +43,7 @@ pub struct DrainBarrierStats {
     pub flushed: bool,
     /// Why the wait ended. Mirrors [`DrainOutcome::verdict`], and
     /// [`Self::flushed`] is `verdict.settled()`.
-    ///
-    /// `None` only in an artifact written before this field existed: every
-    /// return path in [`drain_write_path_with`] sets it. Reports and corpus
-    /// manifests in `reports/` are read back by later runs, so the absence
-    /// has to deserialise as "not recorded" rather than as a parse error.
-    ///
-    /// [`drain_write_path_with`]: super::drain_write_path_with
-    pub verdict: Option<DrainVerdict>,
+    pub verdict: DrainVerdict,
 }
 
 impl DrainBarrierStats {
@@ -58,15 +51,30 @@ impl DrainBarrierStats {
     #[must_use]
     pub fn declared_stages_unconfirmed_at_read() -> Self {
         Self {
-            verdict: Some(DrainVerdict::DeclaredStagesUnconfirmedAtRead),
-            ..Self::default()
+            extractor_items_written: None,
+            statement_rows_embedded: None,
+            flushed: false,
+            verdict: DrainVerdict::DeclaredStagesUnconfirmedAtRead,
         }
     }
 }
 
-/// Poll cadence. The barrier now reads a queue depth rather than guessing
-/// from a counter plateau, so it can afford to look often and finish the
-/// moment the queues are empty.
+#[cfg(test)]
+impl DrainBarrierStats {
+    /// A record of `verdict` with no counters read.
+    #[must_use]
+    pub fn verdict_only(verdict: DrainVerdict) -> Self {
+        Self {
+            extractor_items_written: None,
+            statement_rows_embedded: None,
+            flushed: verdict.settled(),
+            verdict,
+        }
+    }
+}
+
+/// Poll cadence. The barrier reads a queue depth, so it can afford to look
+/// often and finish the moment the queues are empty.
 pub const DRAIN_INTERVAL: Duration = Duration::from_millis(250);
 
 /// Consecutive all-empty observations required before declaring the pipeline
@@ -74,8 +82,7 @@ pub const DRAIN_INTERVAL: Duration = Duration::from_millis(250);
 ///
 /// One zero is not enough: there is a window between ENCODE acking and the
 /// extractor dequeuing where every queue is legitimately empty and the work
-/// has not started. Four polls (1 s) spans that handoff while costing a
-/// fraction of the old 60 s plateau.
+/// has not started. Four polls (1 s) span that handoff.
 pub const DRAIN_STABLE_POLLS: u32 = 4;
 
 /// Floor before any verdict, so the workers have demonstrably picked up.
@@ -85,10 +92,6 @@ pub const DRAIN_MIN_WAIT: Duration = Duration::from_secs(1);
 /// (`flushed: false`) so a report can never silently claim a settled read it
 /// did not get.
 pub const DRAIN_MAX_WAIT: Duration = Duration::from_secs(600);
-
-/// How long the counter-plateau fallback needs to see no movement. Only
-/// reached on a server that publishes no queue-depth gauge.
-pub const DRAIN_PLATEAU_WINDOW: Duration = Duration::from_secs(60);
 
 /// Consecutive polls with no HyPE write required before a settled verdict.
 ///
@@ -103,10 +106,8 @@ pub const DRAIN_PLATEAU_WINDOW: Duration = Duration::from_secs(60);
 /// monotonically, 0.6281 → 0.6482 → 0.6734, with 74 cases of the same
 /// memory and question reporting a different cosine.
 ///
-/// brain's own metric documentation records the contract this restores —
-/// HyPE writes were folded into `items_written_total` *so that* this
-/// barrier, which then watched that counter plateau, would also wait for
-/// HyPE. Switching the barrier to queue depth silently dropped it.
+/// brain folds HyPE writes into `items_written_total` so that this barrier
+/// waits for HyPE as well as for the queues.
 ///
 /// Forty polls is 10 s at [`DRAIN_INTERVAL`], ten of the sweep's cycles. It
 /// is a bound, not a proof: a full round-robin pass is not observable from
@@ -131,8 +132,6 @@ pub struct DrainLimits {
     pub min_wait: Duration,
     /// Hard cap on the whole wait.
     pub max_wait: Duration,
-    /// How long counters must not move for the no-gauge fallback to accept.
-    pub plateau_window: Duration,
     /// Consecutive polls without a HyPE write required before settling —
     /// see [`DRAIN_HYPE_QUIET_POLLS`].
     pub hype_quiet_polls: u32,
@@ -145,21 +144,8 @@ impl DrainLimits {
         stable_polls: DRAIN_STABLE_POLLS,
         min_wait: DRAIN_MIN_WAIT,
         max_wait: DRAIN_MAX_WAIT,
-        plateau_window: DRAIN_PLATEAU_WINDOW,
         hype_quiet_polls: DRAIN_HYPE_QUIET_POLLS,
     };
-}
-
-/// Consecutive no-movement polls the plateau fallback needs. At least
-/// one, so a degenerate window cannot make the fallback accept the first
-/// reading it sees; unreachable for a zero interval, because a wait that
-/// does not advance time cannot infer anything from time passing.
-pub fn plateau_polls(limits: &DrainLimits) -> u32 {
-    let interval = limits.interval.as_secs_f64();
-    if interval <= 0.0 {
-        return u32::MAX;
-    }
-    ((limits.plateau_window.as_secs_f64() / interval) as u32).max(1)
 }
 
 impl Default for DrainLimits {

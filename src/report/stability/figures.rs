@@ -8,8 +8,8 @@ use crate::bench::score::stats::{metric_stability, MetricStability, StabilityRep
 
 type HeadlineExtractor = fn(&EvalMetrics) -> Option<f64>;
 type CapabilityExtractor = fn(&CapabilityMetrics) -> Option<f64>;
-type HeadlineExtractorTable = [(&'static str, HeadlineExtractor); 9];
-type CapabilityExtractorTable = [(&'static str, CapabilityExtractor); 6];
+type HeadlineExtractorTable = [(&'static str, HeadlineExtractor); 6];
+type CapabilityExtractorTable = [(&'static str, CapabilityExtractor); 3];
 
 /// Record a figure under its spread, or under the reason it has none.
 ///
@@ -51,15 +51,6 @@ pub fn add_headline<'a>(
         // figures a repetition cannot bound.
         ("committed_precision", |metrics| {
             metrics.answer_shape.committed_precision
-        }),
-        ("recall_at_1", |metrics| {
-            metrics.retrieval.as_ref().map(|m| m.recall_at_1)
-        }),
-        ("recall_at_5", |metrics| {
-            metrics.retrieval.as_ref().map(|m| m.recall_at_5)
-        }),
-        ("recall_at_10", |metrics| {
-            metrics.retrieval.as_ref().map(|m| m.recall_at_10)
         }),
         ("ndcg_at_5", |metrics| {
             metrics.retrieval.as_ref().and_then(|m| m.ndcg_at_5)
@@ -125,15 +116,6 @@ pub fn add_capabilities<'a>(
     tolerance: f64,
 ) {
     let capability_metrics: CapabilityExtractorTable = [
-        ("recall_at_1", |m: &CapabilityMetrics| {
-            m.retrieval.as_ref().map(|r| r.recall_at_1)
-        }),
-        ("recall_at_5", |m: &CapabilityMetrics| {
-            m.retrieval.as_ref().map(|r| r.recall_at_5)
-        }),
-        ("recall_at_10", |m: &CapabilityMetrics| {
-            m.retrieval.as_ref().map(|r| r.recall_at_10)
-        }),
         ("ndcg_at_5", |m: &CapabilityMetrics| {
             m.retrieval.as_ref().and_then(|r| r.ndcg_at_5)
         }),

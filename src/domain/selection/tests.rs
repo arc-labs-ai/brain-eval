@@ -2,14 +2,25 @@ use super::*;
 
 #[test]
 fn a_conversation_id_is_kept_as_the_dataset_spells_it() {
-    let id: ConversationId = "conv-42".parse().expect("conversation id");
-    assert_eq!(id.as_str(), "conv-42");
-    assert_eq!(id.to_string(), "conv-42");
+    for text in ["conv-42", "locomo_conv-26", "Conv.7:a"] {
+        let id: ConversationId = text.parse().expect(text);
+        assert_eq!(id.as_str(), text);
+        assert_eq!(id.to_string(), text);
+    }
 }
 
 #[test]
-fn a_conversation_id_refuses_empty_or_padded_text() {
-    for text in ["", " conv-42", "conv-42 ", "\tconv"] {
+fn a_conversation_id_refuses_empty_text_and_any_whitespace() {
+    for text in [
+        "",
+        " conv-42",
+        "conv-42 ",
+        "\tconv",
+        "conv 42",
+        "conv\t42",
+        "conv\n42",
+        "conv\u{a0}42",
+    ] {
         let error = text.parse::<ConversationId>().expect_err(text);
         assert_eq!(error, SelectionError::Conversation);
         assert_eq!(error.setting(), "select.conversation");
@@ -91,8 +102,8 @@ fn a_limit_is_all_or_a_positive_count() {
 }
 
 #[test]
-fn a_limit_refuses_zero_negative_and_other_text() {
-    for text in ["0", "-1", "", "ALL", "five", "1.5"] {
+fn a_limit_refuses_zero_negative_non_canonical_and_other_text() {
+    for text in ["0", "-1", "", "ALL", "five", "1.5", "+5", "05", " 5"] {
         let error = text.parse::<Limit>().expect_err(text);
         assert_eq!(error, SelectionError::Limit, "{text:?}");
         assert_eq!(error.setting(), "select.limit");

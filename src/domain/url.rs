@@ -28,14 +28,7 @@ impl HttpUrl {
     /// address; credentials may be sent only to such a URL.
     #[must_use]
     pub fn https_or_loopback(&self) -> bool {
-        self.0.scheme() == "https"
-            || self.0.host_str().is_some_and(|host| {
-                host == "localhost"
-                    || host
-                        .trim_matches(['[', ']'])
-                        .parse::<IpAddr>()
-                        .is_ok_and(|ip| ip.is_loopback())
-            })
+        https_or_loopback(&self.0)
     }
 }
 
@@ -71,6 +64,19 @@ impl fmt::Display for HttpUrl {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str(self.0.as_str())
     }
+}
+
+/// Whether `url` is HTTPS, or HTTP to `localhost` or a loopback address:
+/// the only URLs a credential may be sent to.
+pub fn https_or_loopback(url: &Url) -> bool {
+    url.scheme() == "https"
+        || url.host_str().is_some_and(|host| {
+            host == "localhost"
+                || host
+                    .trim_matches(['[', ']'])
+                    .parse::<IpAddr>()
+                    .is_ok_and(|ip| ip.is_loopback())
+        })
 }
 
 #[cfg(test)]

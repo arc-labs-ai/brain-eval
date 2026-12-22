@@ -119,15 +119,9 @@ pub fn stability_scope_note(scope: RepeatScope, repetitions: usize) -> String {
 }
 
 /// The headline figure that carries a benchmark's declared signal metric.
-///
-/// `SubstringRecall` resolves to `recall_at_1` because that is the cut the
-/// benchmarks declaring it read as their headline (see
-/// `crate::bench::score::retrieval::RetrievalStats::recall_at_1`); the other
-/// two name their figure directly.
 const fn signal_figure(metric: SignalMetric) -> &'static str {
     match metric {
         SignalMetric::ContextRecall => "context_recall",
-        SignalMetric::SubstringRecall => "recall_at_1",
         SignalMetric::NdcgAt5 => "ndcg_at_5",
     }
 }

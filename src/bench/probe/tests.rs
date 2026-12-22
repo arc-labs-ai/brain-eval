@@ -112,6 +112,7 @@ fn sdk_optional_graph_answer_display_uses_the_harness_shape_owner() {
             shape,
             memories: Vec::new(),
             premise: None,
+            degraded: None,
             latency_ms: 0,
         };
         assert_eq!(answer_kind_name(outcome.answer_kind()), expected);

@@ -18,12 +18,6 @@ pub fn measured_signal(report: RunObservation<'_>) -> Option<f64> {
             .as_ref()
             .filter(|m| m.n_judged > 0)
             .map(|m| m.supported_rate),
-        SignalMetric::SubstringRecall => report
-            .metrics
-            .retrieval
-            .as_ref()
-            .filter(|m| m.query_count > 0)
-            .map(|m| m.recall_at_1),
         SignalMetric::NdcgAt5 => report
             .metrics
             .retrieval

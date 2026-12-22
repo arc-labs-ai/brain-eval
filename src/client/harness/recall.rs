@@ -3,7 +3,8 @@
 use std::time::Instant;
 
 use brain_db_sdk::wire::types::{
-    permissions, AnswerShapeWire, MemoryResult, PremiseStateWire, PremiseWire, RecallTrace,
+    permissions, AnswerShapeWire, MemoryResult, PremiseStateWire, PremiseWire, RecallDegradedWire,
+    RecallTrace,
 };
 use brain_db_sdk::RecallBuilder;
 use brain_db_sdk::{BrainError, CallOptions};
@@ -44,16 +45,26 @@ impl BrainEvalHarness {
         // The final frame carries the answer's shape, premise and trace. A
         // server that sent no frame said nothing about the shape, and
         // `Passages` is what an undeclared want resolves to.
-        let (shape, premise, trace) = match frames.last_mut() {
-            Some(last) => (
-                last.shape,
-                last.premise.as_ref().map(Premise::from),
-                last.trace.take().filter(|_| trace),
-            ),
+        let (shape, premise, degraded, trace) = match frames.last_mut() {
+            Some(last) => {
+                let trace = last.trace.take().filter(|_| trace);
+                let degraded = RecallDegradation::of(
+                    last.degraded,
+                    trace
+                        .as_deref()
+                        .is_some_and(|trace| trace.embed.semantic_unavailable),
+                );
+                (
+                    last.shape,
+                    last.premise.as_ref().map(Premise::from),
+                    degraded,
+                    trace,
+                )
+            }
             None if trace => {
                 return Err(BrainError::Protocol("traced RECALL returned no frames".into()).into())
             }
-            None => (AnswerShapeWire::Passages, None, None),
+            None => (AnswerShapeWire::Passages, None, None, None),
         };
         let memories = frames
             .into_iter()
@@ -64,6 +75,7 @@ impl BrainEvalHarness {
                 shape,
                 memories,
                 premise,
+                degraded,
                 latency_ms: elapsed_ms(start),
             },
             trace,
@@ -112,8 +124,46 @@ pub struct RecallOutcome {
     /// entities it names. `None` when the recall did not check.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub premise: Option<Premise>,
+    /// The part of the read pipeline the answer was read without. `None`
+    /// when the recall ran whole.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub degraded: Option<RecallDegradation>,
     /// Wall-clock time for the RECALL, in milliseconds.
     pub latency_ms: u64,
+}
+
+/// The part of the read pipeline a recall answered without.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RecallDegradation {
+    /// The cue was not embedded — the embedding endpoint had not verified
+    /// the vector space or was unreachable — so the answer comes from term,
+    /// entity and structured matches only.
+    SemanticUnavailable,
+}
+
+impl RecallDegradation {
+    /// The degradation a recall reported: the answer's `degraded` field, or
+    /// its trace's cue embedding reporting the semantic lane unavailable.
+    #[must_use]
+    pub const fn of(
+        answer: Option<RecallDegradedWire>,
+        trace_semantic_unavailable: bool,
+    ) -> Option<Self> {
+        match answer {
+            Some(RecallDegradedWire::SemanticUnavailable) => Some(Self::SemanticUnavailable),
+            None if trace_semantic_unavailable => Some(Self::SemanticUnavailable),
+            None => None,
+        }
+    }
+
+    /// Stable identifier used in reports.
+    #[must_use]
+    pub const fn id(self) -> &'static str {
+        match self {
+            Self::SemanticUnavailable => "semantic_unavailable",
+        }
+    }
 }
 
 /// Whether a recall's evidence holds the premise of its cue, judged by the
@@ -227,8 +277,36 @@ mod tests {
             shape: Empty,
             memories: Vec::new(),
             premise: Option::None,
+            degraded: Option::None,
             latency_ms: 0,
         };
         assert!(outcome.is_abstention());
+    }
+
+    /// The answer's `degraded` field and the trace's embed flag both report
+    /// the semantic lane missing; either one marks the recall degraded.
+    #[test]
+    fn a_recall_is_degraded_when_the_answer_or_its_trace_says_so() {
+        use super::RecallDegradation;
+        use brain_db_sdk::wire::types::RecallDegradedWire;
+        let semantic = Some(RecallDegradation::SemanticUnavailable);
+        assert_eq!(
+            RecallDegradation::of(Some(RecallDegradedWire::SemanticUnavailable), false),
+            semantic
+        );
+        assert_eq!(RecallDegradation::of(Option::None, true), semantic);
+        assert_eq!(
+            RecallDegradation::of(Some(RecallDegradedWire::SemanticUnavailable), true),
+            semantic
+        );
+        assert_eq!(RecallDegradation::of(Option::None, false), Option::None);
+        assert_eq!(
+            RecallDegradation::SemanticUnavailable.id(),
+            serde_json::to_value(RecallDegradation::SemanticUnavailable)
+                .expect("serialize")
+                .as_str()
+                .expect("a string id"),
+            "the report id is the wire name"
+        );
     }
 }

@@ -15,10 +15,7 @@ fn capability_retrieval(metrics: &CapabilityMetrics) -> String {
         || "n/a".to_owned(),
         |r| {
             format!(
-                "R@1 {:.3} R@5 {:.3} R@10 {:.3} NDCG@5 {} ({}/{}) NDCG@10 {} ({}/{}) MRR {:.3}",
-                r.recall_at_1,
-                r.recall_at_5,
-                r.recall_at_10,
+                "NDCG@5 {} ({}/{}) NDCG@10 {} ({}/{}) MRR {:.3}",
                 format_ndcg(r.ndcg_at_5),
                 r.ndcg_at_5_count,
                 r.query_count,
@@ -132,7 +129,7 @@ fn arms_block(h: &mut String, report: &BenchmarkReport) {
         };
         let metric = match bracket.metric {
             Some(CapabilityBracketMetric::Accuracy) => "accuracy",
-            Some(CapabilityBracketMetric::RetrievalRecallAt1) => "retrieval_recall_at_1",
+            Some(CapabilityBracketMetric::RetrievalMrr) => "retrieval_mrr",
             None => "unavailable (no judged accuracy or retrieval figure)",
         };
         // The report's most important single signal: memory contributed

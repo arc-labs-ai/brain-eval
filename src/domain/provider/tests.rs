@@ -61,7 +61,9 @@ fn a_provider_base_is_an_http_api_root() {
         "https://api.openai.com/v1",
         "https://api.anthropic.com/v1/",
         "http://127.0.0.1:4000",
-        "http://proxy.internal:8080/openai/v1",
+        "http://localhost:4000/v1",
+        "http://[::1]:4000/openai/v1",
+        "https://proxy.internal:8080/openai/v1",
     ] {
         let url = ProviderBaseUrl::parse(base, Provider::Proxy).expect(base);
         assert!(
@@ -88,6 +90,25 @@ fn a_provider_base_refuses_credentials_query_fragment_port_zero_and_operation_pa
         "https://api.openai.com/ v1",
         "https://api.openai.com\\v1",
         "https://api.openai.com/v1\u{7}",
+    ] {
+        for provider in [Provider::Proxy, Provider::OpenAi, Provider::Anthropic] {
+            let error = ProviderBaseUrl::parse(base, provider).expect_err(base);
+            assert_eq!(error, ScoringError::BaseUrl { provider }, "{base:?}");
+            assert_eq!(error.setting(), provider.base_setting());
+        }
+    }
+}
+
+/// The provider key is sent with every request, so plain HTTP is allowed
+/// only where it never leaves the machine.
+#[test]
+fn a_provider_base_refuses_plain_http_to_a_host_off_the_machine() {
+    for base in [
+        "http://proxy.internal:8080/openai/v1",
+        "http://api.openai.com/v1",
+        "http://10.0.0.5:4000",
+        "http://[2001:db8::1]:4000",
+        "http://localhost.example.com/v1",
     ] {
         for provider in [Provider::Proxy, Provider::OpenAi, Provider::Anthropic] {
             let error = ProviderBaseUrl::parse(base, provider).expect_err(base);

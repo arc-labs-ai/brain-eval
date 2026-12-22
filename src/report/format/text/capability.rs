@@ -39,10 +39,7 @@ pub fn capability_section(f: &mut impl Write, report: &BenchmarkReport) -> std::
             || "n/a".to_owned(),
             |r| {
                 format!(
-                    "R@1 {:.3} R@5 {:.3} R@10 {:.3} NDCG@5 {} ({}/{}) NDCG@10 {} ({}/{}) MRR {:.3}",
-                    r.recall_at_1,
-                    r.recall_at_5,
-                    r.recall_at_10,
+                    "NDCG@5 {} ({}/{}) NDCG@10 {} ({}/{}) MRR {:.3}",
                     format_ndcg(r.ndcg_at_5),
                     r.ndcg_at_5_count,
                     r.query_count,
@@ -126,8 +123,8 @@ pub fn capability_section(f: &mut impl Write, report: &BenchmarkReport) -> std::
                 let warning = bracket.at_or_below_floor;
                 let metric = match bracket.metric {
                     Some(crate::report::shape::CapabilityBracketMetric::Accuracy) => "accuracy",
-                    Some(crate::report::shape::CapabilityBracketMetric::RetrievalRecallAt1) => {
-                        "retrieval_recall_at_1"
+                    Some(crate::report::shape::CapabilityBracketMetric::RetrievalMrr) => {
+                        "retrieval_mrr"
                     }
                     None => "unavailable (no judged accuracy or retrieval figure)",
                 };
@@ -202,10 +199,7 @@ pub fn capability_block(report: &BenchmarkReport) -> String {
             || "n/a".to_owned(),
             |retrieval| {
                 format!(
-                    "R@1 {:.3} R@5 {:.3} R@10 {:.3} NDCG@5 {} ({}/{}) NDCG@10 {} ({}/{}) MRR {:.3}",
-                    retrieval.recall_at_1,
-                    retrieval.recall_at_5,
-                    retrieval.recall_at_10,
+                    "NDCG@5 {} ({}/{}) NDCG@10 {} ({}/{}) MRR {:.3}",
                     format_ndcg(retrieval.ndcg_at_5),
                     retrieval.ndcg_at_5_count,
                     retrieval.query_count,

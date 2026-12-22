@@ -20,7 +20,10 @@ mod construction;
 mod meta;
 mod repetition;
 
-pub use arms::{measured_at_or_below_floor, ArmReport, CapabilityBracket, CapabilityBracketMetric};
+pub use arms::{
+    measured_at_or_below_floor, ArmReport, CapabilityBracket, CapabilityBracketMetric,
+    MissingMeasuredArm,
+};
 pub use assembly::{AssemblyRefusal, AssemblyRefusalReason};
 pub use comparability::{Comparability, ProtocolBlockReason};
 pub use completeness::{
@@ -56,13 +59,10 @@ pub struct BenchmarkReport {
     /// JSON sidecar.
     pub per_question: Vec<QuestionResult>,
     /// Aggregate results for the retrieval control arms that ran.
-    #[serde(default)]
     pub arms: Vec<ArmReport>,
     /// Repeat-and-agree details for every published figure.
-    #[serde(default)]
     pub stability: Option<StabilityReport>,
     /// Per-encode server stage timing and terminal health.
-    #[serde(default)]
     pub write_stage_latency: Vec<StageLatencyStats>,
     /// Whether every fresh ingest space observed exact-space terminal lifecycle events.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -95,10 +95,6 @@ pub struct BenchmarkReport {
     /// verdict, not the numbers: an absent count and a count of zero were
     /// indistinguishable until that field existed, and prose in the text
     /// report was the only thing separating them.
-    ///
-    /// `verdict` is itself `Option` for one reason: artifacts written before
-    /// it existed deserialise with it absent, and that must read as "not
-    /// recorded" rather than fail the parse.
     pub drain: Option<DrainBarrierStats>,
     /// What the extractor tiers did with the ingested corpus.
     ///
@@ -135,9 +131,10 @@ impl BenchmarkReport {
         repetition::test_report()
     }
 
-    /// The arm supplying headline metrics, or direct question metrics when absent.
+    /// The arm supplying headline metrics: the measured arm, or `None` when the
+    /// report records no arms and its metrics are the direct question aggregate.
     pub fn headline_arm(&self) -> Option<crate::bench::config::EvalArm> {
-        ArmReport::headline(&self.arms).map(|arm| arm.arm)
+        ArmReport::headline(&self.arms).ok().map(|arm| arm.arm)
     }
 
     /// Whether the report contains a figure that must not be quoted.

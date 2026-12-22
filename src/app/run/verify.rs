@@ -66,7 +66,7 @@ fn verify_write_evidence(report: &BenchmarkReport, mode: ExecutionMode) -> Resul
         && !report
             .drain
             .as_ref()
-            .is_some_and(|drain| drain.flushed || drain.verdict == Some(DrainVerdict::Unobserved))
+            .is_some_and(|drain| drain.flushed || drain.verdict == DrainVerdict::Unobserved)
     {
         return Err("the write pipeline did not settle; see the report".into());
     }
@@ -92,7 +92,7 @@ fn verify_write_evidence(report: &BenchmarkReport, mode: ExecutionMode) -> Resul
 
 fn execution_failed(reason: &RepetitionBlockReason, mode: ExecutionMode) -> bool {
     if let RepetitionBlockReason::UnsettledDrain { verdict } = reason {
-        return matches!(mode, ExecutionMode::Ingest) && *verdict != Some(DrainVerdict::Unobserved);
+        return matches!(mode, ExecutionMode::Ingest) && *verdict != DrainVerdict::Unobserved;
     }
     matches!(
         reason,
@@ -139,10 +139,9 @@ mod tests {
     fn ingest_requires_a_drain_without_observed_unsettled_work() {
         for drain in [
             None,
-            Some(DrainBarrierStats {
-                verdict: Some(DrainVerdict::QueuesNotEmpty),
-                ..DrainBarrierStats::default()
-            }),
+            Some(DrainBarrierStats::verdict_only(
+                DrainVerdict::QueuesNotEmpty,
+            )),
         ] {
             assert_eq!(
                 verify_run(&report(0, drain), 1, false, ExecutionMode::Ingest).unwrap_err(),
@@ -168,7 +167,7 @@ mod tests {
             ));
             assert!(!execution_failed(
                 &RepetitionBlockReason::UnsettledDrain {
-                    verdict: Some(DrainVerdict::Unobserved),
+                    verdict: DrainVerdict::Unobserved,
                 },
                 mode
             ));
@@ -178,7 +177,7 @@ mod tests {
             ));
         }
         let unsettled = RepetitionBlockReason::UnsettledDrain {
-            verdict: Some(DrainVerdict::QueuesNotEmpty),
+            verdict: DrainVerdict::QueuesNotEmpty,
         };
         assert!(execution_failed(&unsettled, ExecutionMode::Ingest));
         assert!(!execution_failed(&unsettled, ExecutionMode::ExternalReplay));

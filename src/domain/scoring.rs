@@ -20,8 +20,9 @@ pub enum ScoringError {
     #[error("requires proxy, openai or anthropic")]
     ProviderName,
     /// The base URL carries credentials, a query, a fragment, port zero or
-    /// an operation path, or is not HTTP(S).
-    #[error("requires an HTTP(S) base URL without port zero, userinfo, query, fragment, or operation path")]
+    /// an operation path, is not HTTP(S), or is plain HTTP to a host other
+    /// than `localhost` or a loopback address.
+    #[error("requires an HTTPS base URL (plain HTTP only to localhost or a loopback address) without port zero, userinfo, query, fragment, or operation path")]
     BaseUrl {
         /// The provider whose base was refused.
         provider: Provider,

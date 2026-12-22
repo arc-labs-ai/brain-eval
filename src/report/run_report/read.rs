@@ -19,15 +19,12 @@ use super::graph::MemoryGraph;
 pub struct ReadReport {
     /// One record per question — the full [`QuestionResult`] plus the full
     /// retrieved memories and a failure attribution.
-    #[serde(default)]
     pub per_question: Vec<QuestionRecord>,
     /// Roll-up of per-question failure stages.
     pub failure_attribution: FailureAttribution,
     /// Reader context tokens (o200k_base) summed across questions.
-    #[serde(default)]
     pub reader_context_tokens_sum: u64,
     /// Reader context tokens (o200k_base) per question, including zero when no reader ran.
-    #[serde(default)]
     pub reader_context_tokens_mean: f64,
 }
 
@@ -39,17 +36,13 @@ pub struct QuestionRecord {
     #[serde(flatten)]
     pub result: QuestionResult,
     /// Tokens in the reader memory block using o200k_base.
-    #[serde(default)]
     pub reader_context_tokens: u64,
     /// The full retrieved memories — every scored field the SDK returned,
     /// not just `.text`.
-    #[serde(default)]
     pub retrieved: Vec<RetrievedMemory>,
     /// Which stage lost a non-correct answer, if attributable.
-    #[serde(default)]
     pub fail_stage: Option<FailStage>,
     /// Rendered query diagnostic recorded in existing reports.
-    #[serde(default)]
     pub plan_trace: Option<PlanTrace>,
     /// Structured trace from the measured RECALL response.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -100,22 +93,18 @@ pub struct RetrievedMemory {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub matched_statements: Vec<MatchedStatement>,
     /// Source turns in session order, with the recalled turn marked.
-    #[serde(default)]
     pub exchange: Vec<RetrievedExchangeMember>,
     /// Cosine similarity of the semantic retriever.
     pub similarity_score: f32,
     /// Post-fusion score.
     pub fused_score: f32,
     /// Cross-encoder rerank score, when rerank ran.
-    #[serde(default)]
     pub rerank_score: Option<f32>,
     /// Stored confidence / salience.
     pub confidence: f32,
     /// Retriever families that surfaced this memory.
-    #[serde(default)]
     pub contributing_retrievers: Vec<String>,
     /// Typed graph supplied with the memory, when present in the response.
-    #[serde(default)]
     pub graph: Option<MemoryGraph>,
 }
 
@@ -254,6 +243,7 @@ mod tests {
                 write_attempted: 1,
                 write_stored: 1,
                 write_deduplicated: 0,
+                recall_degraded: None,
             },
             reader_context_tokens: 0,
             retrieved: vec![RetrievedMemory {

@@ -14,17 +14,23 @@ pub struct ArmReport {
     /// The ordinary aggregate metrics for this arm.
     pub metrics: EvalMetrics,
     /// Per-capability floor/measured/ceiling presentation data.
-    #[serde(default)]
     pub brackets: Vec<CapabilityBracket>,
 }
 
+/// An arm list without the measured arm, so it has no headline.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
+#[error("the report records no measured arm, so it has no headline figures")]
+pub struct MissingMeasuredArm;
+
 impl ArmReport {
-    /// The measured headline when available, otherwise the first configured arm.
-    /// An empty arm list uses the direct question aggregate.
-    pub fn headline(arms: &[Self]) -> Option<&Self> {
+    /// The headline arm: the measured one. A control arm never stands in for it.
+    ///
+    /// # Errors
+    /// [`MissingMeasuredArm`] when `arms` holds no measured arm.
+    pub fn headline(arms: &[Self]) -> Result<&Self, MissingMeasuredArm> {
         arms.iter()
             .find(|arm| arm.arm == EvalArm::Measured)
-            .or_else(|| arms.first())
+            .ok_or(MissingMeasuredArm)
     }
 
     /// Record the completed floor/measured/ceiling observations for this arm.
@@ -58,8 +64,8 @@ pub struct CapabilityBracket {
 pub enum CapabilityBracketMetric {
     /// Accuracy from judged answers.
     Accuracy,
-    /// Lexical retrieval Recall@1 from the ranked memories.
-    RetrievalRecallAt1,
+    /// Mean reciprocal rank of the memory holding the gold string.
+    RetrievalMrr,
 }
 
 /// Whether the measured score has failed to clear the no-memory floor.
@@ -92,19 +98,24 @@ mod headline_tests {
         }
     }
     #[test]
-    fn measured_precedes_fallback_and_empty_uses_direct_metrics() {
+    fn the_headline_is_the_measured_arm_wherever_it_is_listed() {
         assert_eq!(
             ArmReport::headline(&[arm(EvalArm::Oracle), arm(EvalArm::Measured)])
-                .unwrap()
+                .expect("measured arm")
                 .arm,
             EvalArm::Measured
         );
+    }
+
+    #[test]
+    fn control_arms_without_a_measured_arm_have_no_headline() {
         assert_eq!(
-            ArmReport::headline(&[arm(EvalArm::Oracle), arm(EvalArm::None)])
-                .unwrap()
-                .arm,
-            EvalArm::Oracle
+            ArmReport::headline(&[arm(EvalArm::Oracle), arm(EvalArm::None)]).map(|a| a.arm),
+            Err(MissingMeasuredArm)
         );
-        assert!(ArmReport::headline(&[]).is_none());
+        assert_eq!(
+            ArmReport::headline(&[]).map(|a| a.arm),
+            Err(MissingMeasuredArm)
+        );
     }
 }

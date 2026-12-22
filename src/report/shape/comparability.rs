@@ -6,11 +6,10 @@ use serde::{Deserialize, Serialize};
 use crate::bench::config::{IngestWaitMode, RepeatScope};
 use crate::bench::score::metrics::SignalMetric;
 
-use super::meta::{default_signal_metric, BenchmarkMeta};
+use super::meta::BenchmarkMeta;
 
 /// The protocol and execution fields required to compare two runs.
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
-#[serde(default)]
 pub struct Comparability {
     /// Dataset / benchmark identifier.
     pub dataset_id: String,
@@ -35,7 +34,6 @@ pub struct Comparability {
     /// RECALL cap used as top-k.
     pub top_k: u32,
     /// Retrieval metric declared as the benchmark's primary signal.
-    #[serde(default = "default_signal_metric")]
     pub signal_metric: SignalMetric,
     /// Repeat scope.
     pub repeat_scope: RepeatScope,
@@ -46,7 +44,6 @@ pub struct Comparability {
     /// Plain-language limit on what can be compared with the public leaderboard.
     pub leaderboard_limit: String,
     /// Known protocol mismatches with external leaderboard runs.
-    #[serde(default)]
     pub compliance_notes: Vec<String>,
 }
 

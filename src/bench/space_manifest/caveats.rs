@@ -15,13 +15,13 @@ impl SpaceManifest {
     pub fn reuse_caveats(&self) -> Vec<String> {
         let mut out = Vec::new();
         match &self.ingest_drain {
-            Some(drain) if drain.verdict == Some(DrainVerdict::DeclaredStagesUnconfirmedAtRead) => {
+            Some(drain) if drain.verdict == DrainVerdict::DeclaredStagesUnconfirmedAtRead => {
                 out.push(format!(
                     "the ingest that filled these spaces recorded that {}",
                     DrainVerdict::DeclaredStagesUnconfirmedAtRead.as_str()
                 ));
             }
-            Some(drain) if drain.verdict == Some(DrainVerdict::Unobserved) => {
+            Some(drain) if drain.verdict == DrainVerdict::Unobserved => {
                 out.push(DrainVerdict::Unobserved.as_str().to_owned());
             }
             Some(drain) if !drain.flushed => {
@@ -38,9 +38,7 @@ impl SpaceManifest {
                     ),
                     _ => "no counters were read at all".to_owned(),
                 };
-                let why = drain
-                    .verdict
-                    .map_or("the ingesting run did not record why", DrainVerdict::as_str);
+                let why = drain.verdict.as_str();
                 out.push(format!(
                     "the ingest that filled these spaces never proved its write path \
                      settled — {why} ({observed}); every figure taken off this corpus is \
@@ -103,8 +101,7 @@ mod tests {
         m.record_drain(DrainBarrierStats {
             extractor_items_written: Some(675),
             statement_rows_embedded: Some(370),
-            flushed: true,
-            ..DrainBarrierStats::default()
+            ..DrainBarrierStats::verdict_only(DrainVerdict::QueuesEmpty)
         });
         m.record_ingest(
             "conv-26",
@@ -126,8 +123,7 @@ mod tests {
         m.record_drain(DrainBarrierStats {
             extractor_items_written: Some(5315),
             statement_rows_embedded: Some(369),
-            flushed: false,
-            ..DrainBarrierStats::default()
+            ..DrainBarrierStats::verdict_only(DrainVerdict::QueuesNotEmpty)
         });
         m.record_ingest(
             "conv-26",
@@ -149,10 +145,7 @@ mod tests {
     #[test]
     fn an_unobserved_ingest_drain_reports_only_the_observation_gap() {
         let mut m = manifest();
-        m.record_drain(DrainBarrierStats {
-            verdict: Some(DrainVerdict::Unobserved),
-            ..DrainBarrierStats::default()
-        });
+        m.record_drain(DrainBarrierStats::verdict_only(DrainVerdict::Unobserved));
         m.record_ingest(
             "conv-26",
             ConversationIngest {
@@ -196,7 +189,7 @@ mod tests {
             extractor_items_written: None,
             statement_rows_embedded: None,
             flushed: false,
-            verdict: Some(DrainVerdict::NeverScraped),
+            verdict: DrainVerdict::NeverScraped,
         });
         let caveats = m.reuse_caveats();
         let unsettled = caveats
@@ -237,7 +230,7 @@ mod tests {
     #[test]
     fn a_failed_ingest_keeps_its_space_and_is_reported() {
         let mut m = manifest();
-        m.record_drain(DrainBarrierStats::default());
+        m.record_drain(DrainBarrierStats::verdict_only(DrainVerdict::NeverScraped));
         m.record_ingest(
             "conv-26",
             ConversationIngest {
@@ -256,7 +249,7 @@ mod tests {
     #[test]
     fn a_conversation_that_stored_nothing_is_reported() {
         let mut m = manifest();
-        m.record_drain(DrainBarrierStats::default());
+        m.record_drain(DrainBarrierStats::verdict_only(DrainVerdict::NeverScraped));
         m.record_ingest(
             "conv-26",
             ConversationIngest {
@@ -274,11 +267,11 @@ mod tests {
 
     /// A space id is minted before the first write, so a manifest whose
     /// conversations carry no ingest outcome proves nothing about the
-    /// haystack — including every manifest written before this field.
+    /// haystack.
     #[test]
     fn a_space_with_no_recorded_ingest_is_unattested() {
         let mut m = manifest();
-        m.record_drain(DrainBarrierStats::default());
+        m.record_drain(DrainBarrierStats::verdict_only(DrainVerdict::NeverScraped));
         let caveats = m.reuse_caveats();
         assert!(
             caveats.iter().any(|c| c.contains("no recorded ingest")),

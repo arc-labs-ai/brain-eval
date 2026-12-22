@@ -11,15 +11,34 @@ use super::spread::{dimension_stability_row, stability_section};
 use super::style::STYLE;
 use crate::bench::score::metrics::DimensionMetrics;
 use crate::report::format::honesty::{Blocker, ScoringRegime};
-use crate::report::format::{esc, format_judge_temperature};
+use crate::report::format::{degraded, esc, format_judge_temperature};
 use crate::report::shape::BenchmarkReport;
 
+/// The page from `<!doctype>` through the last summary section, in page order.
 pub fn render_prefix(report: &BenchmarkReport) -> String {
-    let m = &report.metrics;
-    let meta = &report.meta;
     let mut h = String::with_capacity(16 * 1024);
+    document_head(&mut h, report);
+    page_header(&mut h, report);
+    h.push_str("<main class=\"wrap\">");
+    run_integrity(&mut h, report);
+    if let Some(stability) = &report.stability {
+        stability_section(&mut h, report, stability);
+    }
+    let unquotable = headline_cards(&mut h, report);
+    latency_and_tokens(&mut h, report);
+    stage_latency(&mut h, report);
+    retrieval_quality(&mut h, report);
+    capability_section(&mut h, report);
+    per_dimension(&mut h, report);
+    per_category(&mut h, report);
+    competitors(&mut h, report, unquotable);
+    question_ledger(&mut h, report);
+    h
+}
 
-    // --- head + style -----------------------------------------------------
+/// `<head>` with the page title and the stylesheet, and the opening `<body>`.
+fn document_head(h: &mut String, report: &BenchmarkReport) {
+    let meta = &report.meta;
     h.push_str("<!doctype html><html lang=\"en\"><head><meta charset=\"utf-8\">");
     h.push_str("<meta name=\"viewport\" content=\"width=device-width, initial-scale=1\">");
     let _ = write!(
@@ -29,8 +48,11 @@ pub fn render_prefix(report: &BenchmarkReport) -> String {
     );
     h.push_str(STYLE);
     h.push_str("</head><body>");
+}
 
-    // --- header -----------------------------------------------------------
+/// The header: benchmark name, source, judge and build provenance.
+fn page_header(h: &mut String, report: &BenchmarkReport) {
+    let meta = &report.meta;
     h.push_str("<header class=\"hdr\"><div class=\"hdr-in\">");
     let _ = write!(
         h,
@@ -38,12 +60,12 @@ pub fn render_prefix(report: &BenchmarkReport) -> String {
         esc(&meta.benchmark_name)
     );
     h.push_str("<div class=\"meta-grid\">");
-    meta_item(&mut h, "benchmark id", &esc(&meta.benchmark_id));
+    meta_item(h, "benchmark id", &esc(&meta.benchmark_id));
     if meta.benchmark_url.is_empty() {
-        meta_item(&mut h, "source", "—");
+        meta_item(h, "source", "—");
     } else {
         meta_item(
-            &mut h,
+            h,
             "source",
             &format!(
                 "<a href=\"{u}\" rel=\"noreferrer noopener\">{u}</a>",
@@ -51,10 +73,10 @@ pub fn render_prefix(report: &BenchmarkReport) -> String {
             ),
         );
     }
-    meta_item(&mut h, "judge", &esc(&meta.judge_type));
-    meta_item(&mut h, "signal metric", &esc(meta.signal_metric.label()));
+    meta_item(h, "judge", &esc(&meta.judge_type));
+    meta_item(h, "signal metric", &esc(meta.signal_metric.label()));
     meta_item(
-        &mut h,
+        h,
         "judge prompt",
         &esc(&format!(
             "{} ({}…, temp {})",
@@ -63,25 +85,17 @@ pub fn render_prefix(report: &BenchmarkReport) -> String {
             format_judge_temperature(meta.judge_temperature)
         )),
     );
-    meta_item(&mut h, "instances", &meta.instance_count.to_string());
-    meta_item(&mut h, "server build", &esc(&meta.server_version));
-    meta_item(&mut h, "brain-eval version", &esc(&meta.brain_eval_version));
-    meta_item(
-        &mut h,
-        "run (unix ns)",
-        &meta.run_started_unix_nanos.to_string(),
-    );
+    meta_item(h, "instances", &meta.instance_count.to_string());
+    meta_item(h, "server build", &esc(&meta.server_version));
+    meta_item(h, "brain-eval version", &esc(&meta.brain_eval_version));
+    meta_item(h, "run (unix ns)", &meta.run_started_unix_nanos.to_string());
     h.push_str("</div></div></header>");
+}
 
-    h.push_str("<main class=\"wrap\">");
-
-    run_integrity(&mut h, report);
-
-    if let Some(stability) = &report.stability {
-        stability_section(&mut h, report, stability);
-    }
-
-    // --- headline stat cards ---------------------------------------------
+/// The headline stat cards and the scoring-regime statement under them.
+/// Returns whether the accuracy figure must not be quoted.
+fn headline_cards(h: &mut String, report: &BenchmarkReport) -> bool {
+    let m = &report.metrics;
     let regime = ScoringRegime::of(
         m.correct,
         m.partial,
@@ -94,7 +108,7 @@ pub fn render_prefix(report: &BenchmarkReport) -> String {
         m.graded_questions > 0 && (regime.refuses() || !Blocker::of(report).is_empty());
     h.push_str("<section class=\"cards\">");
     stat_card(
-        &mut h,
+        h,
         "accuracy",
         &m.accuracy.map_or_else(
             || "not covered".to_owned(),
@@ -113,7 +127,7 @@ pub fn render_prefix(report: &BenchmarkReport) -> String {
     );
     match &m.context_recall {
         Some(c) => stat_card(
-            &mut h,
+            h,
             "context recall",
             &format!("{:.1}%", c.supported_rate * 100.0),
             &format!(
@@ -124,7 +138,7 @@ pub fn render_prefix(report: &BenchmarkReport) -> String {
             "",
         ),
         None => stat_card(
-            &mut h,
+            h,
             "context recall",
             "n/a",
             "no LLM judge (run with --features live-llm)",
@@ -138,7 +152,7 @@ pub fn render_prefix(report: &BenchmarkReport) -> String {
         "bad"
     };
     stat_card(
-        &mut h,
+        h,
         "errors",
         &(m.ingestion_errors + m.retrieval_errors).to_string(),
         &format!(
@@ -149,7 +163,7 @@ pub fn render_prefix(report: &BenchmarkReport) -> String {
         "",
     );
     stat_card(
-        &mut h,
+        h,
         "read latency p50",
         &latency(m.latency.read_p50_ms),
         &format!(
@@ -165,7 +179,7 @@ pub fn render_prefix(report: &BenchmarkReport) -> String {
     // not the binary rate a leaderboard publishes, and the heuristic judge is
     // binary without being the same grader.
     if regime.refuses() {
-        refusal(&mut h, "scoring", &esc(&regime.statement()));
+        refusal(h, "scoring", &esc(&regime.statement()));
     } else {
         let _ = write!(
             h,
@@ -173,8 +187,17 @@ pub fn render_prefix(report: &BenchmarkReport) -> String {
             esc(&regime.statement())
         );
     }
+    let _ = write!(
+        h,
+        "<p class=\"note\">degraded recalls (answered without part of the read pipeline): {}</p>",
+        esc(&degraded::per_arm(report))
+    );
+    unquotable
+}
 
-    // --- latency + tokens -------------------------------------------------
+/// Write and read latency percentiles, write quality, answer shape and tokens.
+fn latency_and_tokens(h: &mut String, report: &BenchmarkReport) {
+    let m = &report.metrics;
     h.push_str("<section class=\"panel\"><h2>Latency &amp; tokens</h2><div class=\"tbl-wrap\"><table class=\"kv\">");
     h.push_str("<thead><tr><th></th><th>p50</th><th>p95</th><th>mean</th></tr></thead><tbody>");
     let _ = write!(
@@ -206,7 +229,10 @@ pub fn render_prefix(report: &BenchmarkReport) -> String {
         m.tokens.write_avg, m.tokens.read_avg, m.tokens.grand_total
     );
     h.push_str("</div></section>");
+}
 
+/// Per-stage encode latency from the per-memory trace, when recorded.
+fn stage_latency(h: &mut String, report: &BenchmarkReport) {
     if !report.write_stage_latency.is_empty() {
         h.push_str("<section class=\"panel\"><h2>Encode stage latency <span class=\"note\">(per-memory trace, µs)</span></h2><div class=\"tbl-wrap\"><table class=\"kv\"><thead><tr><th>stage</th><th>p50</th><th>p95</th><th>failures</th><th>timeouts</th></tr></thead><tbody>");
         for stage in &report.write_stage_latency {
@@ -218,26 +244,25 @@ pub fn render_prefix(report: &BenchmarkReport) -> String {
         }
         h.push_str("</tbody></table></div></section>");
     }
+}
 
-    // --- retrieval quality ------------------------------------------------
+/// The signal metric and the retrieval diagnostics.
+fn retrieval_quality(h: &mut String, report: &BenchmarkReport) {
+    let m = &report.metrics;
+    let meta = &report.meta;
     let _ = write!(
         h,
         "<section class=\"panel\"><h2>Retrieval quality</h2><p class=\"note\">Signal metric: <b>{}</b></p>",
         esc(meta.signal_metric.label())
     );
     if let Some(r) = &m.retrieval {
-        h.push_str("<div class=\"tbl-wrap\"><table class=\"kv\"><thead><tr>\
-            <th>substring recall@k <span class=\"dep\">(deprecated diagnostic — Kamalloo 2023 / NoLiMa)</span></th>\
-            <th>value</th></tr></thead><tbody>");
+        h.push_str(
+            "<div class=\"tbl-wrap\"><table class=\"kv\"><thead><tr>\
+            <th>gold-string retrieval rank</th><th>value</th></tr></thead><tbody>",
+        );
         for (label, v) in [
-            ("recall@1", Some(r.recall_at_1)),
-            ("recall@5", Some(r.recall_at_5)),
-            ("recall@10", Some(r.recall_at_10)),
             ("ndcg@5", r.ndcg_at_5),
             ("ndcg@10", r.ndcg_at_10),
-            // MRR is the one row here that is NOT a deprecated lexical
-            // diagnostic: it reads rank position, so it keeps separating runs
-            // after recall@10 saturates at 1.0 on a small corpus.
             ("mrr", Some(r.mrr)),
         ] {
             let cell = v.map_or_else(|| "n/a".to_owned(), pct_bar);
@@ -251,13 +276,14 @@ pub fn render_prefix(report: &BenchmarkReport) -> String {
         );
         h.push_str("</div>");
     } else {
-        h.push_str("<p class=\"note\">no substring-recall diagnostic recorded.</p>");
+        h.push_str("<p class=\"note\">no retrieval ranking recorded.</p>");
     }
     h.push_str("</section>");
+}
 
-    capability_section(&mut h, report);
-
-    // --- per-dimension ----------------------------------------------------
+/// Accuracy per question dimension, with its stability row.
+fn per_dimension(h: &mut String, report: &BenchmarkReport) {
+    let m = &report.metrics;
     if !m.per_dimension.is_empty() {
         h.push_str("<section class=\"panel\"><h2>Per-dimension accuracy</h2><div class=\"tbl-wrap\"><table><thead><tr><th>dimension</th><th>accuracy</th><th>n</th></tr></thead><tbody>");
         let mut entries: Vec<(&String, &DimensionMetrics)> = m.per_dimension.iter().collect();
@@ -271,12 +297,14 @@ pub fn render_prefix(report: &BenchmarkReport) -> String {
                 d.correct,
                 d.graded_count
             );
-            dimension_stability_row(&mut h, report.stability.as_ref(), tag);
+            dimension_stability_row(h, report.stability.as_ref(), tag);
         }
         h.push_str("</tbody></table></div></section>");
     }
+}
 
-    // --- per-category -----------------------------------------------------
+/// Accuracy per dataset category, and the questions no category accounts for.
+fn per_category(h: &mut String, report: &BenchmarkReport) {
     if let Some(categories) = &report.per_category {
         h.push_str("<section class=\"panel\"><h2>Per-category accuracy</h2><div class=\"tbl-wrap\"><table><thead><tr><th>category</th><th>accuracy</th><th>questions</th><th>graded</th></tr></thead><tbody>");
         for category in categories {
@@ -319,11 +347,14 @@ pub fn render_prefix(report: &BenchmarkReport) -> String {
         h.push_str("<p class=\"note\">Protocol: LoCoMo accuracy uses all 5 categories, including adversarial category 5; excluding it can inflate scores by about 25 points.");
         h.push_str("</p></section>");
     }
+}
 
-    // --- competitor comparison -------------------------------------------
+/// This run beside published competitor figures, carrying the quoting refusal.
+fn competitors(h: &mut String, report: &BenchmarkReport, unquotable: bool) {
+    let m = &report.metrics;
     if !report.competitors.is_empty() {
         h.push_str("<section class=\"panel\"><h2>Competitor comparison</h2>");
-        competitor_caveat(&mut h, report);
+        competitor_caveat(h, report);
         h.push_str("<div class=\"tbl-wrap\"><table><thead><tr><th>system</th><th>accuracy</th><th>source</th><th>note</th></tr></thead><tbody>");
         // Brain's own row first, highlighted — and carrying the refusal, because
         // the highlight is what invites the comparison the caveat above refuses.
@@ -355,8 +386,10 @@ pub fn render_prefix(report: &BenchmarkReport) -> String {
         );
         h.push_str("</section>");
     }
+}
 
-    // --- per-question ledger ---------------------------------------------
+/// One row per question: verdict, answer and judge reasoning.
+fn question_ledger(h: &mut String, report: &BenchmarkReport) {
     if !report.per_question.is_empty() {
         let _ = write!(
             h,
@@ -389,6 +422,4 @@ pub fn render_prefix(report: &BenchmarkReport) -> String {
         }
         h.push_str("</tbody></table></div></section>");
     }
-
-    h
 }

@@ -62,6 +62,7 @@ pub async fn run_question(
                     shape: AnswerShapeWire::Empty,
                     memories: Vec::new(),
                     premise: None,
+                    degraded: None,
                     latency_ms: 0,
                 },
                 None,
@@ -121,10 +122,12 @@ pub async fn run_question(
         reader_context,
         recall_trace,
         premise,
+        recall_degraded,
     ) = match recall {
         Ok((outcome, trace)) => {
             let answer_kind = outcome.answer_kind();
             let premise = outcome.premise;
+            let recall_degraded = outcome.degraded;
             let retrieved: Vec<RetrievedMemory> = outcome
                 .memories
                 .iter()
@@ -179,6 +182,7 @@ pub async fn run_question(
                 reader_context,
                 trace,
                 premise,
+                recall_degraded,
             )
         }
         Err(e) => {
@@ -195,6 +199,7 @@ pub async fn run_question(
                 String::new(),
                 None,
                 0,
+                None,
                 None,
                 None,
                 None,
@@ -330,6 +335,7 @@ pub async fn run_question(
         write_attempted,
         write_stored,
         write_deduplicated,
+        recall_degraded,
     };
     let run = QuestionRun {
         result,

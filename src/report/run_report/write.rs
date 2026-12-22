@@ -16,16 +16,12 @@ pub struct WriteReport {
     /// Aggregate encode-quality summary (accepted / merged / discarded).
     pub summary: WriteQualityMetrics,
     /// One row per ingested conversation.
-    #[serde(default)]
     pub conversations: Vec<ConversationWrite>,
     /// Server-side extraction health, when a metrics endpoint was reachable.
-    #[serde(default)]
     pub extraction: Option<ExtractionHealth>,
-    /// The final drain-barrier plateau, when the run waited on one.
-    #[serde(default)]
+    /// The final drain-barrier record, when the run waited on one.
     pub drain: Option<DrainBarrierStats>,
     /// Per-stage latency distributions across encode traces in this run.
-    #[serde(default)]
     pub stage_latency: Vec<StageLatencyStats>,
 }
 
@@ -46,31 +42,23 @@ pub struct ConversationWrite {
     pub deduplicated: u64,
     /// Ids of the fresh memories (decimal `WireMemoryId`), previously
     /// discarded after counting.
-    #[serde(default)]
     pub stored_memory_ids: Vec<String>,
     /// Conversation-wide graph export from `GRAPH_FETCH`, when capture was
     /// enabled and completed successfully. This is not per-stored-memory
     /// detail; at most one export is recorded for the conversation.
-    #[serde(default)]
     pub memory_extractions: Vec<MemoryExtraction>,
     /// Whether the conversation-wide `GRAPH_FETCH` capture completed.
-    #[serde(default)]
     pub extraction_capture_complete: bool,
     /// Error from the conversation-wide `GRAPH_FETCH` capture, if any.
-    #[serde(default)]
     pub extraction_capture_error: Option<String>,
     /// Client timestamps and server stage timeline for every attempted memory.
-    #[serde(default)]
     pub memory_lifecycles: Vec<MemoryLifecycle>,
     /// Whether the completion stream was unavailable or ended before all
     /// pending stages could be reconciled.
-    #[serde(default)]
     pub completion_observation_incomplete: bool,
     /// Pending stages reported by ENCODE acknowledgements.
-    #[serde(default)]
     pub pending_stage_count: usize,
     /// Pending stages for which no matching completion was observed.
-    #[serde(default)]
     pub unobserved_pending_stage_count: usize,
     /// `true` if any session in this conversation failed to ingest.
     pub ingest_failed: bool,
@@ -118,17 +106,14 @@ mod tests {
     }
 
     #[test]
-    fn v1_json_without_new_fields_still_deserializes() {
-        // A v1 record has neither plan_trace, retrieved[].graph, nor
-        // memory_extractions — the new fields must default cleanly.
-        let v1 = r#"{
+    fn a_conversation_write_missing_a_recorded_field_is_refused() {
+        let partial = r#"{
             "conversation_id": "c1", "space_id": "a", "write_latency_ms": 1,
             "attempted": 1, "stored": 1, "deduplicated": 0,
             "stored_memory_ids": ["1"], "ingest_failed": false
         }"#;
-        let cw: ConversationWrite = serde_json::from_str(v1).expect("v1 deserialize");
-        assert!(cw.memory_extractions.is_empty());
-        assert!(!cw.extraction_capture_complete);
-        assert_eq!(cw.extraction_capture_error, None);
+        let error = serde_json::from_str::<ConversationWrite>(partial)
+            .expect_err("every recorded field is required");
+        assert!(error.to_string().contains("missing field"), "{error}");
     }
 }

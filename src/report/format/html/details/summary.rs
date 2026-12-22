@@ -122,14 +122,6 @@ pub fn write_summary_evidence<W: Write>(report: &RunReport, out: &mut W) -> io::
         ),
     )?;
     if let Some(retrieval) = &report.metrics.retrieval {
-        field(
-            out,
-            "Retrieval recall@1 / @5 / @10",
-            format!(
-                "{:.4} / {:.4} / {:.4}",
-                retrieval.recall_at_1, retrieval.recall_at_5, retrieval.recall_at_10
-            ),
-        )?;
         field(out, "Retrieval MRR", format!("{:.4}", retrieval.mrr))?;
         field(out, "Retrieval queries", retrieval.query_count.to_string())?;
     } else {

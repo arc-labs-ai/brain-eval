@@ -63,23 +63,17 @@ pub struct TaskCompleteness {
     /// Tasks represented more than once.
     pub duplicated: usize,
     /// Conversations whose ENCODE phase failed before any read could be judged.
-    #[serde(default)]
     pub ingest_failed_conversations: usize,
     /// Fresh memories whose extraction did not complete successfully.
     /// This is incomplete benchmark derivation, not a task execution failure.
-    #[serde(default)]
     pub incomplete_derivation: usize,
     /// Fresh memories with an explicitly failed extraction.
-    #[serde(default)]
     pub incomplete_derivation_failed: usize,
     /// Fresh memories whose extraction timed out after remaining live.
-    #[serde(default)]
     pub incomplete_derivation_timed_out: usize,
     /// Fresh memories whose extraction completion was never observed.
-    #[serde(default)]
     pub incomplete_derivation_unobserved: usize,
     /// First ingest failure detail, when one was recorded.
-    #[serde(default)]
     pub ingest_failure_cause: Option<String>,
     /// Declared selected-question identity, absent when unavailable or duplicated.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -319,6 +313,7 @@ mod comparability_evidence_tests {
             write_attempted: 0,
             write_stored: 0,
             write_deduplicated: 0,
+            recall_degraded: None,
         }
     }
 

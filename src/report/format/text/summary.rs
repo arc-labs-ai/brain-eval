@@ -173,6 +173,11 @@ pub fn summary_block(f: &mut impl Write, report: &BenchmarkReport) -> std::io::R
         "ingestion errors    : {}    retrieval errors : {}",
         m.ingestion_errors, m.retrieval_errors
     )?;
+    writeln!(
+        f,
+        "degraded recalls    : {}",
+        crate::report::format::degraded::per_arm(report)
+    )?;
     writeln!(f)?;
     Ok(())
 }

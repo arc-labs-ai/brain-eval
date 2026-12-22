@@ -10,7 +10,6 @@ pub struct MemoryLifecycle {
     /// Decimal memory id returned by ENCODE.
     pub memory_id: String,
     /// ENCODE position used to join lifecycle events, or zero for a deduplicated ACK.
-    #[serde(default)]
     pub lsn: u64,
     /// Stable hash of the submitted text.
     pub text_sha256: String,
@@ -19,16 +18,12 @@ pub struct MemoryLifecycle {
     /// Client response timestamp, Unix nanoseconds.
     pub returned_at_unix_nanos: u128,
     /// Background stages still outstanding when ENCODE acknowledged.
-    #[serde(default)]
     pub pending_stages: Vec<StageKind>,
     /// Stage completions observed after acknowledgement.
-    #[serde(default)]
     pub observed_completions: Vec<ObservedStageCompletion>,
     /// Typed journal transitions with client observation times.
-    #[serde(default)]
     pub journal: Vec<crate::client::harness::ObservedLifecycleEvent>,
     /// Observation time of the Settled terminal, or receipt time for a deduplicated ACK.
-    #[serde(default)]
     pub fully_written_at_unix_nanos: Option<u128>,
     /// Sum of validate/embed/reserve/persist durations.
     pub synchronous_latency_us: u64,
@@ -37,10 +32,8 @@ pub struct MemoryLifecycle {
     /// Client-composed estimate of when async work began, based on durations.
     pub estimated_async_started_at_unix_nanos: u128,
     /// End-to-end server trace duration, when returned.
-    #[serde(default)]
     pub total_latency_us: Option<u64>,
     /// Ordered synchronous and asynchronous server stages.
-    #[serde(default)]
     pub stages: Vec<MemoryLifecycleStage>,
 }
 

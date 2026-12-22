@@ -227,7 +227,7 @@ fn a_never_scraped_drain_is_not_reported_as_a_racing_extractor() {
         extractor_items_written: None,
         statement_rows_embedded: None,
         flushed: false,
-        verdict: Some(DrainVerdict::NeverScraped),
+        verdict: DrainVerdict::NeverScraped,
     });
     assert!(caveat.contains("NOT observed at all"), "{caveat}");
     assert!(caveat.contains("unattested"), "{caveat}");
@@ -244,7 +244,6 @@ fn a_never_scraped_drain_is_not_reported_as_a_racing_extractor() {
 fn assert_unobserved(outcome: crate::client::drain::DrainOutcome) {
     assert_eq!(outcome.verdict, DrainVerdict::Unobserved);
     assert!(!outcome.settled());
-    assert!(!outcome.proved());
     let serialized = serde_json::to_value(&outcome.stats).expect("serialize observation");
     assert_eq!(
         serialized,
@@ -309,7 +308,7 @@ fn an_unsettled_drain_bounds_the_figures_from_underneath() {
         extractor_items_written: Some(5315),
         statement_rows_embedded: Some(369),
         flushed: false,
-        verdict: Some(DrainVerdict::QueuesNotEmpty),
+        verdict: DrainVerdict::QueuesNotEmpty,
     });
     assert!(caveat.contains("NOT proven settled"), "{caveat}");
     assert!(caveat.contains("floor, not a measurement"), "{caveat}");
@@ -320,15 +319,6 @@ fn an_unsettled_drain_bounds_the_figures_from_underneath() {
     );
 }
 
-/// An archived report from before the verdict existed admits the gap
-/// rather than picking one of the six causes.
-#[test]
-fn a_verdict_less_drain_says_so_instead_of_guessing() {
-    let caveat = drain_caveat(&DrainBarrierStats::default());
-    assert!(caveat.contains("records no reason"), "{caveat}");
-    assert!(caveat.contains("No drain counter was observed"), "{caveat}");
-}
-
 /// Every verdict names itself, or a reader handed only "not proven
 /// settled" goes looking at the extractor whatever actually happened.
 #[test]
@@ -336,15 +326,14 @@ fn every_unsettled_verdict_names_itself() {
     for verdict in [
         DrainVerdict::QueuesNotEmpty,
         DrainVerdict::HypeStillRefreshing,
-        DrainVerdict::CountersStillMoving,
-        DrainVerdict::GaugeLost,
+        DrainVerdict::PendingWorkGaugeMissing,
         DrainVerdict::NeverScraped,
     ] {
         let caveat = drain_caveat(&DrainBarrierStats {
             extractor_items_written: Some(5315),
             statement_rows_embedded: Some(369),
             flushed: false,
-            verdict: Some(verdict),
+            verdict,
         });
         assert!(
             caveat.contains(verdict.as_str()),

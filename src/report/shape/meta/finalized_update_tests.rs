@@ -26,7 +26,7 @@ fn every_raw_metadata_update_preserves_finalized_evidence() {
         |m| m.with_task_completeness(TaskCompleteness::default()),
         |m| m.with_repetition_count(99),
         |m| m.with_repeat_scope(RepeatScope::Read),
-        |m| m.with_signal_metric(SignalMetric::SubstringRecall),
+        |m| m.with_signal_metric(SignalMetric::NdcgAt5),
         |m| m.with_retrieval_only(true),
     ];
     for update in updates {

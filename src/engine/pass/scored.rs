@@ -79,7 +79,7 @@ impl<'run> RunPass<'run, Read<'run>> {
         }
         runner.phase(Phase::Scoring).await?;
         conversation_writes.sort_by(|a, b| a.conversation_id.cmp(&b.conversation_id));
-        let mut measured_metrics =
+        let measured_metrics =
             (!measured.is_empty()).then(|| metrics_for_arm(measured.results(), &write_counts));
         let mut merged = measured
             .into_rows()
@@ -102,6 +102,12 @@ impl<'run> RunPass<'run, Read<'run>> {
             .with_grading_tokens(grading.total())
             .map_err(assembly_refused)?;
 
+        // The measured arm is always recorded: when no question reached a read,
+        // its metrics are the aggregate of the failed questions.
+        let mut measured_metrics = Some(
+            measured_metrics
+                .unwrap_or_else(|| compute_full_metrics(&question_results, &write_counts)),
+        );
         let mut arm_reports = Vec::new();
         for arm in config.arms() {
             let metrics = if *arm == EvalArm::Measured {
@@ -119,10 +125,10 @@ impl<'run> RunPass<'run, Read<'run>> {
                 });
             }
         }
-        let metrics = ArmReport::headline(&arm_reports).map_or_else(
-            || compute_full_metrics(&question_results, &write_counts),
-            |a| a.metrics.clone(),
-        );
+        let metrics = ArmReport::headline(&arm_reports)
+            .map_err(|error| EvalError::Pipeline(error.to_string()))?
+            .metrics
+            .clone();
         let contract = ContractEvidence::from_results(&question_results, config.top_k());
         let expected_ids = instances
             .iter()
@@ -301,10 +307,7 @@ mod write_evidence_tests {
 
     #[test]
     fn summary_detailed_report_and_manifest_share_unobserved_drain_stats() {
-        assert_shared_drain_stats(DrainBarrierStats {
-            verdict: Some(DrainVerdict::Unobserved),
-            ..DrainBarrierStats::default()
-        });
+        assert_shared_drain_stats(DrainBarrierStats::verdict_only(DrainVerdict::Unobserved));
     }
 
     #[test]

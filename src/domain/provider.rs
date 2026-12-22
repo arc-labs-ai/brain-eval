@@ -8,6 +8,7 @@ use reqwest::Url;
 
 use super::names::KeyEnv;
 use super::scoring::ScoringError;
+use super::url::https_or_loopback;
 
 /// A model's role in scoring.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -123,8 +124,9 @@ fn valid_gpt6(id: &str) -> bool {
         && suffix.is_none_or(valid_suffix)
 }
 
-/// A provider API base: HTTP(S), with a host, and without credentials,
-/// query, fragment, port zero or an operation path.
+/// A provider API base: HTTPS, or plain HTTP to `localhost` or a loopback
+/// address (the provider key travels with every request), with a host, and
+/// without credentials, query, fragment, port zero or an operation path.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ProviderBaseUrl(Url);
 
@@ -157,6 +159,7 @@ impl ProviderBaseUrl {
             || url.fragment().is_some()
             || path.ends_with("/chat/completions")
             || path.ends_with("/messages")
+            || !https_or_loopback(&url)
         {
             return Err(invalid());
         }

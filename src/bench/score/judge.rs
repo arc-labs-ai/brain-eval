@@ -130,8 +130,8 @@ use crate::domain::QuestionType;
 /// regime, floor-quality number: [`crate::bench::datasets::locomo`] marks
 /// LoCoMo's `signal_metric()` precisely because "reliable scoring needs an
 /// LLM judge and the heuristic judge is a directional signal only", and
-/// that is still true of the floor. Treat it the way the reports treat
-/// substring recall@k — a diagnostic beside the real number.
+/// that is still true of the floor. Treat it as a diagnostic beside the
+/// real number.
 ///
 /// **This changed every past heuristic-judged number, downward.** Any
 /// accuracy produced by a heuristic run before this change included half

@@ -92,18 +92,26 @@ async fn smoke_benchmark_runs_against_live_server() {
 
     eprintln!("=== smoke @ {addr} ===");
     eprintln!("accuracy  : {accuracy}");
-    eprintln!(
-        "recall@1  : {:.4}    recall@5 : {:.4}    recall@10 : {:.4}",
-        r.recall_at_1, r.recall_at_5, r.recall_at_10
-    );
+    eprintln!("mrr       : {:.4}", r.mrr);
 
     // The smoke corpus is tiny and each gold is distinctive, so a
-    // healthy substrate should surface every gold within the top 5.
-    // Recall@1 is the rerank-sensitive number — printed, not gated —
-    // because it depends on the server's rerank config.
+    // healthy substrate should surface every gold within the top 5. The
+    // rank inside the top 5 depends on the server's rerank config, so MRR is
+    // printed, not gated.
+    let in_top_five = report
+        .per_question
+        .iter()
+        .filter(|q| {
+            let gold = q.ground_truth.to_lowercase();
+            q.retrieved_memory_contents
+                .iter()
+                .take(5)
+                .any(|memory| memory.to_lowercase().contains(&gold))
+        })
+        .count();
     assert!(
-        r.recall_at_5 >= 0.9,
-        "recall@5 should be ≥ 0.9 on the smoke corpus, got {:.4}",
-        r.recall_at_5,
+        in_top_five * 10 >= report.per_question.len() * 9,
+        "at least 90% of smoke golds should rank in the top 5, got {in_top_five}/{}",
+        report.per_question.len(),
     );
 }

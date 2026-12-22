@@ -135,8 +135,8 @@ pub async fn run_prepared_staged(
             total_durable += durable;
             total_turns += turns;
 
-            // Barrier: block until the extraction + statement-embedding
-            // metrics plateau, so we count and read a *fully* built graph for
+            // Barrier: block until the write-path queues are empty, so we
+            // count and read a *fully* built graph for
             // every write, not a half-extracted one — the difference between
             // measuring the system and measuring a race.
             // The verdict is not advisory here: everything below this line
