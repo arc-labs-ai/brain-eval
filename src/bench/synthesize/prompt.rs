@@ -30,8 +30,12 @@ use super::{matched_texts, write_created_at};
 /// only from a memory stating the answer, never with a substitute. v4 marks
 /// each memory whose claims no longer hold, with its date, and states once
 /// that a current-state question is answered from memories that still hold
-/// while a past-state question reads the marked ones as the history.
-pub const SYNTHESIS_PROMPT_VERSION: &str = "v4";
+/// while a past-state question reads the marked ones as the history. v5
+/// states that `no_evidence` never overrides memories holding the facts an
+/// answer is derived from (dates to subtract, items to count, amounts to
+/// add, events to order): the reader derives the answer and abstains only
+/// when the memories hold neither the answer nor those facts.
+pub const SYNTHESIS_PROMPT_VERSION: &str = "v5";
 
 /// The marker a memory carries when every claim it states was superseded or
 /// withdrawn by a later memory. The template names it verbatim.
@@ -227,12 +231,15 @@ pub const SYNTHESIS_PROMPT_TEMPLATE: &str =
              question's premise. Do not answer as if the premise were true; say \
              what memory says instead, in the form \"That was <what memory \
              names>, not <what the question names>.\"\n\
-               no_evidence: the memories do not state what the question \
-             presupposes. That is an absence, not a conflict: do not correct the \
-             question and do not offer a different person, thing or fact in \
-             place of the one it asks about. Answer only from a memory that \
-             itself states the answer to the question as asked; otherwise reply \
-             exactly \"I don't know — that isn't in memory.\"\n\
+               no_evidence: the check found no memory holding something the \
+             question names. That is an absence, not a conflict: do not correct \
+             the question and do not offer a different person, thing or fact in \
+             place of the one it asks about. It never overrides memories that \
+             state the facts an answer is derived from: when they state the \
+             dates to subtract, the items to count, the amounts to add or the \
+             events to order, derive the answer from them. Reply exactly \
+             \"I don't know — that isn't in memory.\" only when the memories \
+             hold neither the answer nor the facts it is derived from.\n\
                not_checked: no check was made. Apply the rules above.\n\
              - CURRENCY: a memory marked [no longer holds — superseded by a \
              later memory] states something a later memory replaced or \
@@ -529,6 +536,54 @@ mod tests {
         );
         assert!(clause("supported").contains("Answer from the memories"));
         assert!(clause("not_checked").contains("Apply the rules above"));
+    }
+
+    /// A premise without evidence is an absence of something the question
+    /// names; it never forces abstention over memories that hold the facts
+    /// a computed answer is derived from, and abstention stays reserved for
+    /// memories holding neither the answer nor those facts.
+    #[test]
+    fn a_premise_without_evidence_still_derives_computed_answers_from_held_facts() {
+        let start = SYNTHESIS_PROMPT_TEMPLATE
+            .find("no_evidence: ")
+            .expect("the template defines no_evidence");
+        let rest = &SYNTHESIS_PROMPT_TEMPLATE[start..];
+        let absent = &rest[..rest.find('\n').expect("each verdict is one line")];
+        assert!(
+            absent.contains(
+                "never overrides memories that state the facts an answer is derived from"
+            ),
+            "{absent}"
+        );
+        for derivation in [
+            "dates to subtract",
+            "items to count",
+            "amounts to add",
+            "events to order",
+        ] {
+            assert!(absent.contains(derivation), "{derivation}: {absent}");
+        }
+        assert!(
+            absent.contains(
+                "only when the memories hold neither the answer nor the facts it is derived from"
+            ),
+            "{absent}"
+        );
+
+        let memories = [
+            mem("I just got back from a tour at the Museum of Modern Art."),
+            mem("I attended the exhibit at the Metropolitan Museum of Art today."),
+        ];
+        let prompt = synthesis_prompt(
+            "How many days passed between the two museum visits?",
+            Some(Premise::NoEvidence),
+            &memories,
+            2,
+        );
+        assert!(prompt.contains("Premise check: no_evidence\n"), "{prompt}");
+        assert!(prompt.contains(absent), "{prompt}");
+        assert!(prompt.contains("Museum of Modern Art"), "{prompt}");
+        assert!(prompt.contains("Metropolitan Museum of Art"), "{prompt}");
     }
 
     fn civil(year: i32, month: u8, day: u8) -> CreatedAt {
