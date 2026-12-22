@@ -482,6 +482,7 @@ mod tests {
         assert_eq!(undated_context.audience[0].agent, "Nate");
 
         let hit = MemoryResult {
+            attachments: Vec::new(),
             speaker: Some("Nate".to_owned()),
             memory_id: 1,
             text: dated.content.clone(),
@@ -516,6 +517,7 @@ mod tests {
             graph: None,
         };
         let undated_hit = MemoryResult {
+            attachments: Vec::new(),
             speaker: Some("Joanna".to_owned()),
             memory_id: 2,
             text: undated.content.clone(),

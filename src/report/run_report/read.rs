@@ -4,8 +4,8 @@
 use serde::{Deserialize, Serialize};
 
 use brain_db_sdk::wire::types::{
-    CreatedAt, ExchangeMember, MatchedStatement, MemoryResult, PromotedAssertion, RecallTrace,
-    RetrieverNameWire,
+    Attachment, CreatedAt, ExchangeMember, MatchedStatement, MemoryResult, PromotedAssertion,
+    RecallTrace, RetrieverNameWire,
 };
 
 use crate::bench::core::outcome::QuestionResult;
@@ -81,6 +81,9 @@ pub struct RetrievedMemory {
     pub memory_id: String,
     /// Memory text.
     pub text: String,
+    /// What the memory's attachments are described as.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub attachments: Vec<Attachment>,
     /// Source time at the precision supplied by the source.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub created_at: Option<CreatedAt>,
@@ -115,6 +118,9 @@ pub struct RetrievedExchangeMember {
     pub memory_id: String,
     /// Projected UTF-8 text.
     pub text: String,
+    /// What the turn's attachments are described as.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub attachments: Vec<Attachment>,
     /// Source time at the precision supplied by the source.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub created_at: Option<CreatedAt>,
@@ -134,6 +140,7 @@ impl From<&ExchangeMember> for RetrievedExchangeMember {
         Self {
             memory_id: member.memory_id.to_string(),
             text: member.text.clone(),
+            attachments: member.attachments.clone(),
             created_at: member.created_at.clone(),
             assertion: member.promoted_assertion.clone(),
             ingested_at: member.ingested_at,
@@ -150,6 +157,7 @@ impl RetrievedMemory {
         Self {
             memory_id: m.memory_id.to_string(),
             text: m.text.clone(),
+            attachments: m.attachments.clone(),
             created_at: m.created_at.clone(),
             assertion: m.promoted_assertion.clone(),
             ingested_at: m.ingested_at,
@@ -248,6 +256,7 @@ mod tests {
             },
             reader_context_tokens: 0,
             retrieved: vec![RetrievedMemory {
+                attachments: Vec::new(),
                 matched_statements: Vec::new(),
                 exchange: Vec::new(),
                 memory_id: "42".to_owned(),
@@ -314,11 +323,13 @@ mod tests {
         }))
         .unwrap();
         let wire = MemoryResult {
+            attachments: Vec::new(),
             speaker: None,
             matched_statements: Vec::new(),
             matched_question: None,
             exchange: vec![
                 ExchangeMember {
+                    attachments: Vec::new(),
                     memory_id: memory_id.into(),
                     text: "Deploy at 02:10 UTC".into(),
                     created_at: Some(created_at.clone()),
@@ -328,6 +339,7 @@ mod tests {
                     matched: true,
                 },
                 ExchangeMember {
+                    attachments: Vec::new(),
                     memory_id: 43 << 16,
                     text: "Undated turn".into(),
                     created_at: None,

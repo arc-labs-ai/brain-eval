@@ -426,6 +426,7 @@ async fn inventory_and_drill_down_have_bounded_transition_work() {
         record.result.memories_retrieved = 1;
         record.result.retrieved_memory_contents = vec!["Alice works at Acme".into()];
         record.retrieved.push(RetrievedMemory {
+            attachments: Vec::new(),
             matched_statements: Vec::new(),
             exchange: Vec::new(),
             memory_id: "42".into(),

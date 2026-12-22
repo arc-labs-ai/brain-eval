@@ -3,8 +3,8 @@ synth_model = "gpt-6.2-sol"
 top_k = 10
 judge_prompt_version = "v3"
 judge_prompt_sha256 = "975031cca462adfe21e4319af8dadefc3a81ffe92fb7740c0ba81b6630dbb7c4"
-synthesis_prompt_version = "v7"
-synthesis_prompt_sha256 = "9622edbb1073e710bf855da4103808d0069c079fbdaa2baf8291161fec067c59"
+synthesis_prompt_version = "v8"
+synthesis_prompt_sha256 = "3a4da0086fa1f2bf2e22a52b3d4c9d5ad035fcce053f5a77f885e32ad49caaf6"
 
 # File-backed datasets: SHA-256 of the dataset file.
 # Compiled-in datasets: SHA-256 of every instance the build compiles in.

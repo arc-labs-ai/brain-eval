@@ -17,6 +17,7 @@ fn outcome(judge_tokens: Option<u64>) -> QuestionRun {
     QuestionRun {
         result: failed_question_result(&instance, "read refused".into(), false),
         retrieved: vec![RetrievedMemory {
+            attachments: Vec::new(),
             matched_statements: Vec::new(),
             exchange: Vec::new(),
             memory_id: "42".into(),

@@ -11,7 +11,9 @@
 
 use std::fmt::Write as _;
 
-use brain_db_sdk::wire::types::{CreatedAt, MemoryLifecycleWire, MemoryResult, PromotedAssertion};
+use brain_db_sdk::wire::types::{
+    Attachment, CreatedAt, MemoryLifecycleWire, MemoryResult, PromotedAssertion,
+};
 
 use crate::client::harness::Premise;
 
@@ -52,7 +54,9 @@ use super::{matched_texts, write_created_at};
 /// listing coexisting preferences and activities together; and computes a
 /// relative date from its anchor or the stating memory's date, answering
 /// with the computed date.
-pub const SYNTHESIS_PROMPT_VERSION: &str = "v7";
+/// v8 renders what a segment's attachments are described as on `[attached]`
+/// lines under it, and states that they are part of what that segment says.
+pub const SYNTHESIS_PROMPT_VERSION: &str = "v8";
 
 /// The marker a memory carries when every claim it states was superseded or
 /// withdrawn by a later memory. The template names it verbatim.
@@ -170,6 +174,7 @@ pub fn memory_block(results: &[MemoryResult], cap: usize) -> String {
                 m.speaker.as_deref(),
                 true,
             );
+            write_attachments(&mut out, &m.attachments);
             write_assertion_time(&mut out, m.promoted_assertion.as_ref());
         } else {
             for turn in &m.exchange {
@@ -180,6 +185,7 @@ pub fn memory_block(results: &[MemoryResult], cap: usize) -> String {
                     turn.speaker.as_deref(),
                     turn.matched,
                 );
+                write_attachments(&mut out, &turn.attachments);
                 write_assertion_time(&mut out, turn.promoted_assertion.as_ref());
             }
         }
@@ -212,6 +218,18 @@ fn write_segment(
     writeln!(out, "{text}").expect("writing to String");
 }
 
+/// One `[attached]` line per nonblank attachment description, under the
+/// segment it belongs to.
+fn write_attachments(out: &mut String, attachments: &[Attachment]) {
+    for description in attachments
+        .iter()
+        .map(|attachment| attachment.text.trim())
+        .filter(|description| !description.is_empty())
+    {
+        writeln!(out, "     [attached] {description}").expect("writing to String");
+    }
+}
+
 fn write_assertion_time(out: &mut String, assertion: Option<&PromotedAssertion>) {
     let Some(time) = assertion.and_then(|assertion| assertion.time.as_ref()) else {
         return;
@@ -237,6 +255,8 @@ pub fn synthesis_prompt_sha256() -> String {
 pub const SYNTHESIS_PROMPT_TEMPLATE: &str =
     "Answer the question using the retrieved memory snippets below. \
              A source segment can have a bracketed created_at and a creator. \
+             An [attached] line under a segment describes something attached \
+             to it, such as a photo; it is part of what that segment says. \
              Read the segments in order and keep claims attributed to their source.\n\n\
              Rules:\n\
              - Give just the answer, concise and direct — no explanation.\n\
@@ -489,6 +509,7 @@ mod tests {
         memory.exchange.insert(
             0,
             ExchangeMember {
+                attachments: Vec::new(),
                 memory_id: 2,
                 text: "preceding turn".to_owned(),
                 created_at: Some(CreatedAt {
@@ -517,6 +538,31 @@ mod tests {
     }
 
     #[test]
+    fn the_reader_sees_what_a_turn_attached_under_that_turn() {
+        use brain_db_sdk::wire::types::Attachment;
+
+        let photo = |text: &str| Attachment {
+            text: text.into(),
+            media_type: "image/jpeg".into(),
+        };
+        let mut shown = mem("Check it out!");
+        shown.exchange[0].speaker = Some("Nate".into());
+        shown.exchange[0].attachments = vec![photo("man with purple hair"), photo("  ")];
+        let mut alone = mem("Here is the quote");
+        alone.exchange.clear();
+        alone.attachments = vec![photo("signed quote")];
+        let plain = mem("Love that colour");
+
+        let block = memory_block(&[shown, alone, plain], 3);
+        assert_eq!(
+            block,
+            "1.\n   [matched] Nate: Check it out!\n     [attached] man with purple hair\n\
+             2.\n   [matched] Here is the quote\n     [attached] signed quote\n\
+             3.\n   [matched] Love that colour\n"
+        );
+    }
+
+    #[test]
     fn reader_prompt_keeps_ordered_exchange_statements_and_assertion_time() {
         use brain_db_sdk::wire::types::{
             ExchangeMember, MatchedStatement, TimePoint, TimePrecision,
@@ -527,6 +573,7 @@ mod tests {
         hydrated.exchange.insert(
             0,
             ExchangeMember {
+                attachments: Vec::new(),
                 memory_id: 2,
                 text: "The relay is in the workshop.".into(),
                 created_at: None,
@@ -537,6 +584,7 @@ mod tests {
             },
         );
         hydrated.exchange.push(ExchangeMember {
+            attachments: Vec::new(),
             memory_id: 3,
             text: "It is beside the spare cable.".into(),
             created_at: None,

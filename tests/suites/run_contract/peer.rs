@@ -927,10 +927,12 @@ fn send_journal(stream: &mut TcpStream, stream_id: u32, journal: SubscriptionJou
 fn q1_oracle_reply(empty: &[u8]) -> Vec<u8> {
     let mut response: RecallResponseFrame = decode(empty);
     response.memories.push(MemoryResult {
+        attachments: Vec::new(),
         speaker: None,
         matched_statements: Vec::new(),
         matched_question: None,
         exchange: vec![brain_db_sdk::wire::types::ExchangeMember {
+            attachments: Vec::new(),
             memory_id: 1,
             text: Q1_ORACLE_MEMORY.to_owned(),
             created_at: None,

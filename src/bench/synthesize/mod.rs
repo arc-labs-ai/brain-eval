@@ -332,10 +332,12 @@ mod tests {
     /// [`super::prompt`]'s tests, which render that text into the prompt.
     pub fn mem(text: &str) -> MemoryResult {
         MemoryResult {
+            attachments: Vec::new(),
             speaker: None,
             matched_statements: Vec::new(),
             matched_question: None,
             exchange: vec![brain_db_sdk::wire::types::ExchangeMember {
+                attachments: Vec::new(),
                 memory_id: 1,
                 text: text.into(),
                 created_at: None,
