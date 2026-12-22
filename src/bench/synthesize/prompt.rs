@@ -11,7 +11,7 @@
 
 use std::fmt::Write as _;
 
-use brain_db_sdk::wire::types::{CreatedAt, MemoryResult, PromotedAssertion};
+use brain_db_sdk::wire::types::{CreatedAt, MemoryLifecycleWire, MemoryResult, PromotedAssertion};
 
 use crate::client::harness::Premise;
 
@@ -27,8 +27,59 @@ use super::{matched_texts, write_created_at};
 /// instead of answered, and a premise with no evidence is reported as not in
 /// memory. v3 states one meaning per premise verdict: only `contradicted`
 /// takes the correction form; `no_evidence` is an absence that is answered
-/// only from a memory stating the answer, never with a substitute.
-pub const SYNTHESIS_PROMPT_VERSION: &str = "v3";
+/// only from a memory stating the answer, never with a substitute. v4 marks
+/// each memory whose claims no longer hold, with its date, and states once
+/// that a current-state question is answered from memories that still hold
+/// while a past-state question reads the marked ones as the history.
+pub const SYNTHESIS_PROMPT_VERSION: &str = "v4";
+
+/// The marker a memory carries when every claim it states was superseded or
+/// withdrawn by a later memory. The template names it verbatim.
+pub const NO_LONGER_HOLDS: &str = "no longer holds — superseded by a later memory";
+
+/// The recall flag bit Brain sets on a memory every claim of which was
+/// withdrawn by an operation: superseded, retracted or voided.
+const STALE_FLAG: u32 = 1 << 3;
+
+/// Whether the memory states something that no longer holds: Brain flagged
+/// its claims stale, or the memory itself was superseded.
+fn no_longer_holds(memory: &MemoryResult) -> bool {
+    memory.flags & STALE_FLAG != 0
+        || matches!(memory.lifecycle, MemoryLifecycleWire::Superseded { .. })
+}
+
+/// When the memory was stated: its own creation time, else the matched turn's,
+/// else the first dated turn of its exchange.
+fn stated_at(memory: &MemoryResult) -> Option<&CreatedAt> {
+    memory
+        .created_at
+        .as_ref()
+        .or_else(|| {
+            memory
+                .exchange
+                .iter()
+                .find(|turn| turn.matched)
+                .and_then(|turn| turn.created_at.as_ref())
+        })
+        .or_else(|| {
+            memory
+                .exchange
+                .iter()
+                .find_map(|turn| turn.created_at.as_ref())
+        })
+}
+
+fn write_no_longer_holds(out: &mut String, memory: &MemoryResult) {
+    if !no_longer_holds(memory) {
+        return;
+    }
+    write!(out, " [{NO_LONGER_HOLDS}").expect("writing to String");
+    if let Some(created_at) = stated_at(memory) {
+        out.push_str("; dated ");
+        write_created_at(out, created_at).expect("rendering source creation time");
+    }
+    out.push(']');
+}
 
 /// Render the top-`cap` recall hits as numbered evidence for the reader and
 /// support judge. A hit without an exchange contributes its own text.
@@ -40,6 +91,7 @@ pub fn memory_block(results: &[MemoryResult], cap: usize) -> String {
         if let Some(speaker) = &m.speaker {
             write!(out, " {speaker}").expect("writing to String");
         }
+        write_no_longer_holds(&mut out, m);
         out.push('\n');
         if m.exchange.is_empty() {
             write_segment(
@@ -181,7 +233,14 @@ pub const SYNTHESIS_PROMPT_TEMPLATE: &str =
              place of the one it asks about. Answer only from a memory that \
              itself states the answer to the question as asked; otherwise reply \
              exactly \"I don't know — that isn't in memory.\"\n\
-               not_checked: no check was made. Apply the rules above.\n\n\
+               not_checked: no check was made. Apply the rules above.\n\
+             - CURRENCY: a memory marked [no longer holds — superseded by a \
+             later memory] states something a later memory replaced or \
+             withdrew; its date says when it was stated. For a question about \
+             how things are now, answer from the memories that still hold. For \
+             a question about how things were before, or how they changed, the \
+             marked memories are that history: answer with what they state, \
+             and use their dates to order the change.\n\n\
              Question: {question}\n\n\
              Premise check: {premise}\n\n\
              Memories:\n{memories}\n\
@@ -470,6 +529,90 @@ mod tests {
         );
         assert!(clause("supported").contains("Answer from the memories"));
         assert!(clause("not_checked").contains("Apply the rules above"));
+    }
+
+    fn civil(year: i32, month: u8, day: u8) -> CreatedAt {
+        use brain_db_sdk::wire::types::{CivilDateTime, TimePoint, TimePrecision};
+        CreatedAt {
+            value: TimePoint::Civil(CivilDateTime {
+                year,
+                month,
+                day,
+                hour: 9,
+                minute: 0,
+                second: 0,
+                nanosecond: 0,
+            }),
+            precision: TimePrecision::Minute,
+            zone: None,
+        }
+    }
+
+    #[test]
+    fn a_memory_whose_claims_no_longer_hold_is_marked_with_its_date() {
+        let current = mem("The team meets on Fridays.");
+        let mut stale = mem("The team meets on Mondays.");
+        stale.speaker = Some("Ana".into());
+        stale.flags = STALE_FLAG;
+        stale.created_at = Some(civil(2023, 3, 1));
+        let block = memory_block(&[current, stale], 2);
+        assert_eq!(
+            block,
+            format!(
+                "1.\n   [matched] The team meets on Fridays.\n\
+                 2. Ana [{NO_LONGER_HOLDS}; dated 2023-03-01T09:00]\n   \
+                 [matched] The team meets on Mondays.\n"
+            )
+        );
+    }
+
+    #[test]
+    fn a_superseded_memory_is_marked_and_dated_by_its_matched_turn() {
+        let mut superseded = mem("The office is in Leeds.");
+        superseded.lifecycle = MemoryLifecycleWire::Superseded { superseded_by: 9 };
+        superseded.exchange[0].created_at = Some(civil(2021, 7, 4));
+        let block = memory_block(&[superseded], 1);
+        assert!(
+            block.starts_with(&format!("1. [{NO_LONGER_HOLDS}; dated 2021-07-04T09:00]\n")),
+            "{block}"
+        );
+    }
+
+    #[test]
+    fn an_undated_stale_memory_is_marked_without_a_date() {
+        let mut stale = mem("The office is in Leeds.");
+        stale.flags = STALE_FLAG;
+        let block = memory_block(&[stale], 1);
+        assert!(
+            block.starts_with(&format!("1. [{NO_LONGER_HOLDS}]\n")),
+            "{block}"
+        );
+    }
+
+    #[test]
+    fn a_memory_that_still_holds_carries_no_marker() {
+        let mut held = mem("The office is in York.");
+        held.flags = 1;
+        assert!(!memory_block(&[held], 1).contains(NO_LONGER_HOLDS));
+    }
+
+    /// The reader is told once what the marker means: memories that still
+    /// hold answer the present, marked ones are the history.
+    #[test]
+    fn the_template_defines_the_marker_for_present_and_past_questions() {
+        let marker = format!("[{NO_LONGER_HOLDS}]");
+        assert_eq!(SYNTHESIS_PROMPT_TEMPLATE.matches(&marker).count(), 1);
+        let rule = &SYNTHESIS_PROMPT_TEMPLATE[SYNTHESIS_PROMPT_TEMPLATE
+            .find("- CURRENCY:")
+            .expect("the template defines the marker")..];
+        let rule = &rule[..rule.find('\n').expect("the rule is one line")];
+        assert!(rule.contains(&marker), "{rule}");
+        assert!(
+            rule.contains("how things are now, answer from the memories that still hold"),
+            "{rule}"
+        );
+        assert!(rule.contains("how things were before"), "{rule}");
+        assert!(rule.contains("marked memories are that history"), "{rule}");
     }
 
     #[test]

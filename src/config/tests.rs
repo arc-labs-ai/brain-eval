@@ -190,6 +190,29 @@ fn an_unknown_toml_path_is_refused_naming_it() {
     assert!(error.to_string().contains("select.limt"), "{error}");
 }
 
+/// A profile measures with the prompts it names, so the built-in profile
+/// loads only while its pins match the judge and synthesis prompts this
+/// build renders.
+#[test]
+fn the_round11_profile_pins_the_prompts_this_build_renders() {
+    use crate::bench::synthesize::prompt::{synthesis_prompt_sha256, SYNTHESIS_PROMPT_VERSION};
+    let source = include_str!("round11.toml");
+    assert!(
+        source.contains(&format!(
+            "synthesis_prompt_version = \"{SYNTHESIS_PROMPT_VERSION}\""
+        )),
+        "round11 pins another synthesis prompt version"
+    );
+    assert!(
+        source.contains(&format!(
+            "synthesis_prompt_sha256 = \"{}\"",
+            synthesis_prompt_sha256()
+        )),
+        "round11 pins another synthesis prompt digest"
+    );
+    ProfileLayer::named("round11").expect("round11 pins the prompts this build renders");
+}
+
 #[test]
 fn each_layer_outranks_the_ones_below_it() {
     let profile = ProfileLayer::named("round11").expect("built-in profile");
