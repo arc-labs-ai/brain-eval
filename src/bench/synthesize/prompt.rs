@@ -59,8 +59,8 @@ pub const CONTESTED: &str = "contested — another memory states otherwise";
 const STALE_FLAG: u32 = 1 << 3;
 
 /// The recall flag bit Brain sets on a memory that evidences a claim in a
-/// contested cell.
-const CONTESTED_FLAG: u32 = 1 << 4;
+/// contested cell or a fact in an unordered conflict over the cue's premise.
+const CONTESTED_FLAG: u32 = brain_db_sdk::wire::types::recall_hit_flags::CONTESTED;
 
 /// Whether the memory states something that no longer holds: Brain flagged
 /// its claims stale, or the memory itself was superseded.

@@ -189,6 +189,7 @@ impl From<&PremiseWire> for Premise {
             PremiseStateWire::Supported => Self::Supported,
             PremiseStateWire::Contradicted => Self::Contradicted,
             PremiseStateWire::NoEvidence => Self::NoEvidence,
+            PremiseStateWire::Contested => Self::Contested,
         }
     }
 }
@@ -252,6 +253,23 @@ mod tests {
                 serde_json::from_str::<AnswerKind>(&json).expect("deserialize answer kind"),
                 kind
             );
+        }
+    }
+
+    #[test]
+    fn every_premise_state_on_the_wire_reaches_the_reader() {
+        for (state, premise) in [
+            (PremiseStateWire::Supported, Premise::Supported),
+            (PremiseStateWire::Contradicted, Premise::Contradicted),
+            (PremiseStateWire::NoEvidence, Premise::NoEvidence),
+            (PremiseStateWire::Contested, Premise::Contested),
+        ] {
+            let wire = PremiseWire {
+                state,
+                asked: vec![[0x11; 16]],
+                found: Vec::new(),
+            };
+            assert_eq!(Premise::from(&wire), premise);
         }
     }
 
