@@ -43,7 +43,16 @@ use super::{matched_texts, write_created_at};
 /// both; and states that a memory of a plan or intention does not evidence
 /// that the planned thing happened, replacing the preference for inference
 /// over abstaining.
-pub const SYNTHESIS_PROMPT_VERSION: &str = "v6";
+/// v7 holds an answer to the person the question names: a claim another
+/// person holds is declined for the named person before it is attributed,
+/// whatever the premise check says, and a contradicted premise is answered
+/// with that decline first; counts an arrangement stated as happening at a
+/// near, definite time as the event unless a later memory says it did not
+/// happen; reports a conflict only between values that cannot both hold,
+/// listing coexisting preferences and activities together; and computes a
+/// relative date from its anchor or the stating memory's date, answering
+/// with the computed date.
+pub const SYNTHESIS_PROMPT_VERSION: &str = "v7";
 
 /// The marker a memory carries when every claim it states was superseded or
 /// withdrawn by a later memory. The template names it verbatim.
@@ -241,9 +250,25 @@ pub const SYNTHESIS_PROMPT_TEMPLATE: &str =
              use it for when that fact holds. Preserve its precision, bounds, \
              and uncertainty. A missing time stays unknown unless the source \
              text or other evidence establishes it.\n\
+             - DATE ARITHMETIC: compute a relative date (\"last Friday\", \
+             \"the weekend after\", \"two weeks ago\", \"next month\") from \
+             the date it is anchored to: an explicit date beside it, else the \
+             date of the memory that states it — never today's date or another \
+             memory's date. Answer with the computed date or range, not the \
+             relative phrase.\n\
              - ATTRIBUTION: a claim nested in reported speech, a question, \
              or a condition carries that context. Treat it as evidence of what \
              was reported, asked, or conditioned.\n\
+             - HOLDER: when the question attributes something to a named person \
+             (something they said, did, have, like, feel or own), answer only \
+             from memories in which that person holds it. A segment's creator \
+             holds what they say about themselves; a claim about someone else \
+             is that other person's. When the memories show it belongs to, or \
+             was said or done by, someone other than the person the question \
+             names, never answer as if it were the named person's: start the \
+             answer with \"I don't know — memory doesn't say that about \
+             <the person the question names>.\" and only then, if useful, add \
+             who it was. This holds whatever the premise check reports.\n\
              - WORLD KNOWLEDGE: apply common knowledge to interpret the memories. \
              A date cue maps to a date (a season or equinox → a month; a holiday \
              → its date). A place maps to its facts (a city → its country's \
@@ -277,13 +302,17 @@ pub const SYNTHESIS_PROMPT_TEMPLATE: &str =
              activity→profession, season→month), not only when stated \
              word-for-word. Reply exactly \"I don't know.\" ONLY when no \
              snippet supports an answer even after such reasoning.\n\
-             - PLANS ARE NOT EVENTS: a memory stating a plan, intention, wish or \
-             request supports that it was planned or wanted, not that it \
-             happened. A question about something that happened (what was \
-             done, how it turned out, what changed it or what it led to) is \
-             answered only from memories stating that it happened. When the \
-             memories hold only the plan or intention, reply \"I don't know \
-             — that isn't in memory.\" and add that memory holds only the plan.\n\
+             - PLANS ARE NOT EVENTS: a memory stating a wish, hope, intention \
+             or request supports that it was wanted or intended, not that it \
+             happened. An arrangement stated as happening at a near, definite \
+             time (\"I'm flying out on Monday\", \"we're meeting tomorrow\") \
+             is the event at that time for a question about what someone did or \
+             does then, unless a later memory says it did not happen. A question \
+             about something that happened (what was done, how it turned out, \
+             what changed it or what it led to) is answered only from memories \
+             stating that it happened or such an arrangement. When the memories \
+             hold only a wish or intention, reply \"I don't know — that isn't \
+             in memory.\" and add that memory holds only the intention.\n\
              - ORDER: a memory's [sequence N] is its place in the order the \
              memories shown were said: a lower number was said earlier. Order \
              events by their dates, and events of the same date by sequence. \
@@ -293,11 +322,13 @@ pub const SYNTHESIS_PROMPT_TEMPLATE: &str =
              question presupposes about the people or things it names. Its \
              value means exactly one of:\n\
                supported: memory holds the presupposed facts. Answer from the \
-             memories.\n\
+             memories, after checking under HOLDER that each claim the answer \
+             uses is held by the person the question names.\n\
                contradicted: memory states something that conflicts with the \
-             question's premise. Do not answer as if the premise were true; say \
-             what memory says instead, in the form \"That was <what memory \
-             names>, not <what the question names>.\"\n\
+             question's premise. Do not answer as if the premise were true: \
+             start with \"I don't know — memory doesn't say that about <what \
+             the question names>.\" and then add what memory says instead, \
+             \"It was <what memory names>.\"\n\
                no_evidence: the check found no memory holding something the \
              question names. That is an absence, not a conflict: do not correct \
              the question and do not offer a different person, thing or fact in \
@@ -321,8 +352,14 @@ pub const SYNTHESIS_PROMPT_TEMPLATE: &str =
              and use their dates to order the change.\n\
              - CONFLICTS: a memory marked [contested — another memory states \
              otherwise] evidences a claim another memory contradicts, with \
-             nothing deciding which holds. When memories that still hold state \
-             conflicting things about the same matter, marked or not, and none \
+             nothing deciding which holds. Only values that cannot both hold \
+             conflict: a property with one value at a time, such as where \
+             someone or something is at one time, a count or amount, a date, or \
+             a single choice or status. Preferences, likes, interests, \
+             activities and other things someone can have several of at once \
+             coexist: list them together, never report them as conflicting. \
+             When memories that still hold state values that cannot both hold \
+             about the same matter, marked or not, and none \
              of them states that it changes, corrects or replaces the other, \
              do not pick one: answer that the memories conflict and quote both, \
              with their dates. When a later memory replaces an earlier one, \
@@ -593,8 +630,9 @@ mod tests {
     }
 
     /// Each premise verdict carries its own instruction: only a
-    /// contradiction is answered with a correction, and a premise with no
-    /// evidence is an absence the reader must not fill with a substitute.
+    /// contradiction is answered with a correction, the correction follows a
+    /// decline for what the question names, and a premise with no evidence is
+    /// an absence the reader must not fill with a substitute.
     #[test]
     fn only_a_contradicted_premise_is_answered_with_a_correction() {
         let clause = |verdict: &str| {
@@ -604,9 +642,17 @@ mod tests {
             let rest = &SYNTHESIS_PROMPT_TEMPLATE[start..];
             &rest[..rest.find('\n').expect("each verdict is one line")]
         };
-        let correction = "That was <";
+        let correction = "It was <what memory names>";
         assert_eq!(SYNTHESIS_PROMPT_TEMPLATE.matches(correction).count(), 1);
-        assert!(clause("contradicted").contains(correction));
+        let contradicted = clause("contradicted");
+        assert!(contradicted.contains(correction), "{contradicted}");
+        let decline = contradicted
+            .find("start with \"I don't know — memory doesn't say that about <what the question names>.\"")
+            .expect("a contradicted premise is declined first");
+        assert!(
+            decline < contradicted.find(correction).unwrap(),
+            "{contradicted}"
+        );
         let absent = clause("no_evidence");
         assert!(absent.contains("not a conflict"), "{absent}");
         assert!(absent.contains("do not correct the question"), "{absent}");
@@ -614,7 +660,17 @@ mod tests {
             absent.contains("I don't know — that isn't in memory."),
             "{absent}"
         );
-        assert!(clause("supported").contains("Answer from the memories"));
+        let supported = clause("supported");
+        assert!(
+            supported.contains("Answer from the memories"),
+            "{supported}"
+        );
+        assert!(
+            supported.contains(
+                "checking under HOLDER that each claim the answer uses is held by the person the question names"
+            ),
+            "{supported}"
+        );
         let contested = clause("contested");
         assert!(contested.contains("Do not pick one"), "{contested}");
         assert!(
@@ -872,16 +928,134 @@ mod tests {
         assert!(!SYNTHESIS_PROMPT_TEMPLATE.contains("over abstaining"));
         let plans = rule("PLANS ARE NOT EVENTS");
         assert!(
-            plans.contains("supports that it was planned or wanted, not that it happened"),
+            plans.contains("supports that it was wanted or intended, not that it happened"),
             "{plans}"
         );
         assert!(
-            plans.contains("answered only from memories stating that it happened"),
+            plans.contains(
+                "answered only from memories stating that it happened or such an arrangement"
+            ),
             "{plans}"
         );
         assert!(
             plans.contains("I don't know — that isn't in memory."),
             "{plans}"
+        );
+    }
+
+    /// An arrangement stated as happening at a near, definite time is the
+    /// event at that time unless a later memory says it did not happen.
+    #[test]
+    fn a_near_arrangement_stated_as_happening_counts_as_the_event() {
+        let plans = rule("PLANS ARE NOT EVENTS");
+        assert!(
+            plans.contains("An arrangement stated as happening at a near, definite time"),
+            "{plans}"
+        );
+        assert!(
+            plans.contains(
+                "is the event at that time for a question about what someone did or does then"
+            ),
+            "{plans}"
+        );
+        assert!(
+            plans.contains("unless a later memory says it did not happen"),
+            "{plans}"
+        );
+    }
+
+    /// A claim held by someone other than the person the question names is
+    /// declined for the named person before it is attributed, whatever the
+    /// premise check reports.
+    #[test]
+    fn a_claim_held_by_someone_else_is_declined_for_the_named_person_first() {
+        let holder = rule("HOLDER");
+        assert!(
+            holder.contains("answer only from memories in which that person holds it"),
+            "{holder}"
+        );
+        assert!(
+            holder.contains("never answer as if it were the named person's"),
+            "{holder}"
+        );
+        assert!(
+            holder.contains(
+                "start the answer with \"I don't know — memory doesn't say that about <the person the question names>.\" and only then"
+            ),
+            "{holder}"
+        );
+        assert!(
+            holder.contains("This holds whatever the premise check reports"),
+            "{holder}"
+        );
+    }
+
+    /// The reader sees who said each segment, so the holder rule can compare
+    /// a claim's holder with the person the question names.
+    #[test]
+    fn each_segment_reaches_the_reader_with_its_creator() {
+        let mut said = mem("I adopted a dog last week.");
+        said.speaker = Some("Ben".into());
+        said.exchange[0].speaker = Some("Ben".into());
+        let mut asked = mem("That's lovely, what breed?");
+        asked.speaker = Some("Ana".into());
+        asked.exchange[0].speaker = Some("Ana".into());
+        let prompt = synthesis_prompt(
+            "What dog did Ana adopt?",
+            Some(Premise::Supported),
+            &[said, asked],
+            2,
+        );
+        assert!(
+            prompt.contains("[matched] Ben: I adopted a dog last week."),
+            "{prompt}"
+        );
+        assert!(
+            prompt.contains("[matched] Ana: That's lovely, what breed?"),
+            "{prompt}"
+        );
+        assert!(prompt.contains(rule("HOLDER")), "{prompt}");
+    }
+
+    /// Only values that cannot both hold conflict; things someone can have
+    /// several of at once are listed together.
+    #[test]
+    fn only_values_that_cannot_both_hold_are_reported_as_conflicting() {
+        let conflicts = rule("CONFLICTS");
+        assert!(
+            conflicts.contains("Only values that cannot both hold conflict"),
+            "{conflicts}"
+        );
+        for one_valued in [
+            "a property with one value at a time",
+            "a count or amount",
+            "a single choice",
+        ] {
+            assert!(conflicts.contains(one_valued), "{one_valued}: {conflicts}");
+        }
+        assert!(
+            conflicts.contains("coexist: list them together, never report them as conflicting"),
+            "{conflicts}"
+        );
+    }
+
+    /// A relative date is computed from its anchor or from the date of the
+    /// memory that states it, and the answer carries the computed date.
+    #[test]
+    fn a_relative_date_is_computed_from_its_anchor_and_answered_as_a_date() {
+        let arithmetic = rule("DATE ARITHMETIC");
+        assert!(
+            arithmetic
+                .contains("an explicit date beside it, else the date of the memory that states it"),
+            "{arithmetic}"
+        );
+        assert!(
+            arithmetic.contains("never today's date or another memory's date"),
+            "{arithmetic}"
+        );
+        assert!(
+            arithmetic.contains("Answer with the computed date or range, not the relative phrase"),
+            "{arithmetic}"
         );
     }
 
