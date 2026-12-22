@@ -5,6 +5,7 @@ use std::io::{self, Write};
 use super::graph::write_graph;
 use super::markup::{field, field_with, observed, optional, text, write_list};
 use super::timing::{ingest_latency, read_latency};
+use crate::bench::synthesize::evidence::{claim_line, facet_block};
 use crate::report::run_report::{QuestionRecord, RunMode, RunReport};
 
 pub fn write_reads<W: Write>(report: &RunReport, out: &mut W) -> io::Result<()> {
@@ -110,6 +111,11 @@ fn write_question<W: Write>(
         "Ingest / retrieval failed",
         format!("{} / {}", result.ingestion_failed, result.retrieval_failed),
     )?;
+    if !record.facets.is_empty() {
+        out.write_all(b"<dt>Facets</dt><dd><pre>")?;
+        text(out, &facet_block(&record.facets, ""))?;
+        out.write_all(b"</pre></dd>")?;
+    }
     out.write_all(b"</dl><h4>Retrieved memories</h4>")?;
     if result.retrieval_failed {
         out.write_all(b"<p>Retrieval evidence unavailable (recall failed or was skipped).</p>")?;
@@ -150,6 +156,12 @@ fn write_question<W: Write>(
                     |out, value| out.write_all(value.as_bytes()),
                 )
             })?;
+            if !memory.claims.is_empty() {
+                let lines: Vec<String> = memory.claims.iter().map(claim_line).collect();
+                out.write_all(b"<dt>Claims</dt><dd><pre>")?;
+                text(out, &lines.join("\n"))?;
+                out.write_all(b"</pre></dd>")?;
+            }
             if let Some(graph) = &memory.graph {
                 write_graph(out, "Captured graph", graph)?;
             } else {

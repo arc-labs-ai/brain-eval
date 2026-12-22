@@ -5,6 +5,7 @@ use brain_db_sdk::{CallOptions, RecallBuilder};
 use crate::bench::core::instance::EvalInstance;
 use crate::bench::core::outcome::Verdict;
 use crate::bench::probe::{answer_kind_name, render_recall_trace};
+use crate::bench::synthesize::evidence::{claim_line, facet_block};
 use crate::bench::synthesize::synthesize_answer;
 use crate::client::harness::BrainEvalHarness;
 
@@ -113,9 +114,12 @@ pub async fn focus_read(
         );
     }
     for memory in frames.iter().flat_map(|frame| &frame.memories).take(6) {
-        for statement in &memory.matched_statements {
-            println!("    {}: {}", statement.subject, statement.text);
+        for claim in &memory.claims {
+            println!("    {}", claim_line(claim));
         }
+    }
+    if let Some(last) = frames.last() {
+        print!("{}", facet_block(&last.facets, "    "));
     }
 
     // Verdict + support attribution.

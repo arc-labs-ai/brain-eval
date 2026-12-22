@@ -1019,7 +1019,7 @@ fn q1_oracle_reply(empty: &[u8]) -> Vec<u8> {
     response.memories.push(MemoryResult {
         attachments: Vec::new(),
         speaker: None,
-        matched_statements: Vec::new(),
+        claims: Default::default(),
         matched_question: None,
         exchange: vec![brain_db_sdk::wire::types::ExchangeMember {
             attachments: Vec::new(),

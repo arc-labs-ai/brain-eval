@@ -486,7 +486,7 @@ mod tests {
             speaker: Some("Nate".to_owned()),
             memory_id: 1,
             text: dated.content.clone(),
-            matched_statements: Vec::new(),
+            claims: Default::default(),
             matched_question: None,
             exchange: Vec::new(),
             similarity_score: 0.0,

@@ -111,6 +111,7 @@ fn sdk_optional_graph_answer_display_uses_the_harness_shape_owner() {
         let outcome = RecallOutcome {
             shape,
             memories: Vec::new(),
+            facets: Default::default(),
             premise: None,
             degraded: None,
             latency_ms: 0,

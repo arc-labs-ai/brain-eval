@@ -18,6 +18,7 @@
 //!     is reported as not in memory only when no retrieved memory states the
 //!     answer directly. Falls back to the heuristic on a failed call.
 
+pub mod evidence;
 pub mod prompt;
 
 use std::fmt::Write as _;
@@ -53,8 +54,8 @@ pub struct SynthOutput {
 
 /// Build a candidate answer from a RECALL outcome (heuristic path).
 ///
-/// Render the top-`cap` memories and their matched assertion evidence, or
-/// abstain when no memories were returned.
+/// Render the top-`cap` memories and the claims each evidences, or abstain
+/// when no memories were returned.
 #[must_use]
 pub fn synthesize_answer(
     question: &str,
@@ -78,19 +79,11 @@ fn numbered_block(results: &[MemoryResult], cap: usize) -> String {
             out.push('\n');
         }
         write!(out, "{}. {}", i + 1, m.text).expect("writing to String");
-        for text in matched_texts(m) {
-            write!(out, "\n   {text}").expect("writing to String");
+        for claim in &m.claims {
+            write!(out, "\n   {}", evidence::claim_line(claim)).expect("writing to String");
         }
     }
     out
-}
-
-fn matched_texts(memory: &MemoryResult) -> impl Iterator<Item = &str> {
-    memory
-        .matched_statements
-        .iter()
-        .map(|statement| statement.text.as_str())
-        .filter(|text| !text.trim().is_empty())
 }
 
 const NANOS_PER_SECOND: i128 = 1_000_000_000;
@@ -272,7 +265,7 @@ impl LlmSynthesizer {
                 tokens: None,
             };
         }
-        let context = prompt::memory_block(&outcome.memories, episodic_cap);
+        let context = prompt::reader_context(&outcome.memories, &outcome.facets, episodic_cap);
         let prompt = prompt::render_reader_prompt(question, outcome.premise, &context);
         let span = tracing::Span::current();
         let context_tokens = tokio::task::spawn_blocking(move || {
@@ -334,7 +327,7 @@ mod tests {
         MemoryResult {
             attachments: Vec::new(),
             speaker: None,
-            matched_statements: Vec::new(),
+            claims: Default::default(),
             matched_question: None,
             exchange: vec![brain_db_sdk::wire::types::ExchangeMember {
                 attachments: Vec::new(),
@@ -381,6 +374,7 @@ mod tests {
         RecallOutcome {
             shape,
             memories: texts.iter().map(|t| mem(t)).collect(),
+            facets: Default::default(),
             premise: None,
             degraded: None,
             latency_ms: 0,
@@ -391,6 +385,7 @@ mod tests {
         RecallOutcome {
             shape: AnswerShapeWire::Empty,
             memories: Vec::new(),
+            facets: Default::default(),
             premise: None,
             degraded: None,
             latency_ms: 0,

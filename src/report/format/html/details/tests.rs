@@ -1095,3 +1095,39 @@ fn complete_page_propagates_final_buffered_flush_errors() {
     assert_eq!(error.to_string(), "final flush failure");
     assert!(destination.buffer().is_empty());
 }
+
+/// A question shows the claims each retrieved memory evidences and the
+/// recall's facets, escaped, and the raw report keeps both.
+#[test]
+fn a_question_shows_its_memories_claims_and_the_recall_facets() {
+    use crate::bench::synthesize::evidence::tests::{claim, literal, pets_facet};
+
+    let mut value = serde_json::to_value(report()).expect("base fixture");
+    let question = &mut value["read"]["per_question"][0];
+    question["retrieved"][0]["claims"] = serde_json::to_value(vec![claim(
+        "Alice <b>",
+        "lives in",
+        literal("Paris & suburbs"),
+    )])
+    .expect("claims");
+    question["facets"] =
+        serde_json::to_value(vec![pets_facet(&[("Rex", vec![0])], 2, true)]).expect("facets");
+    let report: RunReport = serde_json::from_value(value).expect("claims fixture");
+    let mut bytes = Vec::new();
+    write(&report, &mut bytes).expect("write audit");
+    let html = String::from_utf8(bytes).expect("UTF-8 HTML");
+    let entry = typed_entry(&html, "audit-question-0");
+    assert!(
+        entry.contains(
+            "<dt>Claims</dt><dd><pre>Alice &lt;b&gt; · lives in · Paris &amp; suburbs</pre></dd>"
+        ),
+        "{entry}"
+    );
+    assert!(
+        entry.contains(
+            "<dt>Facets</dt><dd><pre>[facet] Ana · class pet — 2 members, 1 listed (truncated)\n  - adopted · Rex — 2023-05-07 &quot;Rex came home&quot;\n</pre></dd>"
+        ),
+        "{entry}"
+    );
+    assert_raw_round_trip(&report, &html);
+}

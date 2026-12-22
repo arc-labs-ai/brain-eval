@@ -12,12 +12,13 @@
 use std::fmt::Write as _;
 
 use brain_db_sdk::wire::types::{
-    Attachment, CreatedAt, MemoryLifecycleWire, MemoryResult, PromotedAssertion,
+    Attachment, CreatedAt, FacetView, MemoryLifecycleWire, MemoryResult, PromotedAssertion,
 };
 
 use crate::client::harness::Premise;
 
-use super::{matched_texts, write_created_at};
+use super::evidence::{claim_line, facet_block};
+use super::write_created_at;
 
 /// Bumped whenever the synthesis prompt's wording changes. Reports carry it
 /// so a change to how answers are composed is never silent. v1 is the rule
@@ -56,7 +57,12 @@ use super::{matched_texts, write_created_at};
 /// with the computed date.
 /// v8 renders what a segment's attachments are described as on `[attached]`
 /// lines under it, and states that they are part of what that segment says.
-pub const SYNTHESIS_PROMPT_VERSION: &str = "v8";
+/// v9 renders each memory's claims as `[claim]` lines (holder · relation ·
+/// value, with what qualifies a claim that is not a plain current
+/// affirmation) and the recall's facets as `[facet]` lists under `Facets:`,
+/// states what both mean, and drops the HOLDER rule: who holds a claim is
+/// now in the claim itself.
+pub const SYNTHESIS_PROMPT_VERSION: &str = "v9";
 
 /// The marker a memory carries when every claim it states was superseded or
 /// withdrawn by a later memory. The template names it verbatim.
@@ -150,9 +156,22 @@ fn write_no_longer_holds(out: &mut String, memory: &MemoryResult) {
     out.push(']');
 }
 
-/// Render the top-`cap` recall hits as numbered evidence for the reader and
-/// support judge. A hit without an exchange contributes its own text. Each
-/// hit with a write position carries its sequence among the rendered hits.
+/// The reader's and support judge's evidence: the top-`cap` hits as
+/// [`memory_block`], then the recall's facets under `Facets:` when it has any.
+#[must_use]
+pub fn reader_context(results: &[MemoryResult], facets: &[FacetView], cap: usize) -> String {
+    let mut out = memory_block(results, cap);
+    if !facets.is_empty() {
+        out.push_str("Facets:\n");
+        out.push_str(&facet_block(facets, "   "));
+    }
+    out
+}
+
+/// Render the top-`cap` recall hits as numbered evidence. A hit without an
+/// exchange contributes its own text; each claim a hit evidences follows it
+/// on a `[claim]` line. Each hit with a write position carries its sequence
+/// among the rendered hits.
 pub fn memory_block(results: &[MemoryResult], cap: usize) -> String {
     let shown = &results[..results.len().min(cap.max(1))];
     let sequence = write_sequence(shown);
@@ -189,8 +208,8 @@ pub fn memory_block(results: &[MemoryResult], cap: usize) -> String {
                 write_assertion_time(&mut out, turn.promoted_assertion.as_ref());
             }
         }
-        for text in matched_texts(m) {
-            writeln!(out, "   [matched statement] {text}").expect("writing to String");
+        for claim in &m.claims {
+            writeln!(out, "   [claim] {}", claim_line(claim)).expect("writing to String");
         }
     }
     out
@@ -257,6 +276,16 @@ pub const SYNTHESIS_PROMPT_TEMPLATE: &str =
              A source segment can have a bracketed created_at and a creator. \
              An [attached] line under a segment describes something attached \
              to it, such as a photo; it is part of what that segment says. \
+             A [claim] line under a memory states one claim that memory \
+             evidences, as holder · relation · value; brackets after it \
+             qualify a claim that is not a plain, current affirmation: denied, \
+             its modality (intended, possible, scheduled, ...), ended, \
+             superseded or contested, one value at a time, and the date it \
+             happened. Under Facets, a [facet] line names a holder, a relation \
+             or class, and how many members memory holds for that holder under \
+             it, across all of memory and not only the memories shown; each \
+             member follows with the dates and quotes of its occurrences, and \
+             (truncated) marks a facet that lists fewer members than its count. \
              Read the segments in order and keep claims attributed to their source.\n\n\
              Rules:\n\
              - Give just the answer, concise and direct — no explanation.\n\
@@ -279,16 +308,6 @@ pub const SYNTHESIS_PROMPT_TEMPLATE: &str =
              - ATTRIBUTION: a claim nested in reported speech, a question, \
              or a condition carries that context. Treat it as evidence of what \
              was reported, asked, or conditioned.\n\
-             - HOLDER: when the question attributes something to a named person \
-             (something they said, did, have, like, feel or own), answer only \
-             from memories in which that person holds it. A segment's creator \
-             holds what they say about themselves; a claim about someone else \
-             is that other person's. When the memories show it belongs to, or \
-             was said or done by, someone other than the person the question \
-             names, never answer as if it were the named person's: start the \
-             answer with \"I don't know — memory doesn't say that about \
-             <the person the question names>.\" and only then, if useful, add \
-             who it was. This holds whatever the premise check reports.\n\
              - WORLD KNOWLEDGE: apply common knowledge to interpret the memories. \
              A date cue maps to a date (a season or equinox → a month; a holiday \
              → its date). A place maps to its facts (a city → its country's \
@@ -342,8 +361,7 @@ pub const SYNTHESIS_PROMPT_TEMPLATE: &str =
              question presupposes about the people or things it names. Its \
              value means exactly one of:\n\
                supported: memory holds the presupposed facts. Answer from the \
-             memories, after checking under HOLDER that each claim the answer \
-             uses is held by the person the question names.\n\
+             memories.\n\
                contradicted: memory states something that conflicts with the \
              question's premise. Do not answer as if the premise were true: \
              start with \"I don't know — memory doesn't say that about <what \
@@ -389,28 +407,35 @@ pub const SYNTHESIS_PROMPT_TEMPLATE: &str =
              Memories:\n{memories}\n\
              Answer:";
 
-/// The evidence the support judge grades: exactly the block the reader was
-/// given, over the same hits and cap. `None` when no answer is synthesised
-/// (retrieval-only) or recall returned nothing.
+/// The evidence the support judge grades: exactly the context the reader was
+/// given, over the same hits, facets and cap. `None` when no answer is
+/// synthesised (retrieval-only) or recall returned nothing.
 #[must_use]
 pub fn support_judge_context(
     memories: &[MemoryResult],
+    facets: &[FacetView],
     episodic_cap: usize,
     retrieval_only: bool,
 ) -> Option<String> {
-    (!retrieval_only && !memories.is_empty()).then(|| memory_block(memories, episodic_cap))
+    (!retrieval_only && !memories.is_empty())
+        .then(|| reader_context(memories, facets, episodic_cap))
 }
 
 /// Render the synthesis prompt for `question` over the top-`episodic_cap`
-/// memory snippets and the recall's premise check.
+/// memory snippets, the recall's facets and its premise check.
 #[must_use]
 pub fn synthesis_prompt(
     question: &str,
     premise: Option<Premise>,
     memories: &[MemoryResult],
+    facets: &[FacetView],
     episodic_cap: usize,
 ) -> String {
-    render_reader_prompt(question, premise, &memory_block(memories, episodic_cap))
+    render_reader_prompt(
+        question,
+        premise,
+        &reader_context(memories, facets, episodic_cap),
+    )
 }
 
 /// Render the prompt from its question, premise check and retrieved context.
@@ -425,8 +450,11 @@ pub fn render_reader_prompt(question: &str, premise: Option<Premise>, context: &
 
 #[cfg(test)]
 mod tests {
+    use brain_db_sdk::wire::types::{Capped, ClaimCurrencyWire, ClaimValueWire, Modality};
+
     use super::*;
     use crate::bench::datasets::ContentDigest;
+    use crate::bench::synthesize::evidence::tests::{claim, entity, literal, pets_facet};
     use crate::bench::synthesize::tests::mem;
 
     #[test]
@@ -485,7 +513,7 @@ mod tests {
         // model that is not in the hashed template, apart from the question
         // and the memory block.
         let memories = [mem("Berlin is the capital"), mem("Paris is not")];
-        let rendered = synthesis_prompt("where?", Some(Premise::Supported), &memories, 5);
+        let rendered = synthesis_prompt("where?", Some(Premise::Supported), &memories, &[], 5);
         let expected = SYNTHESIS_PROMPT_TEMPLATE
             .replace("{question}", "where?")
             .replace("{premise}", "supported")
@@ -531,7 +559,7 @@ mod tests {
                 matched: false,
             },
         );
-        let rendered = synthesis_prompt("q", None, &[memory], 1);
+        let rendered = synthesis_prompt("q", None, &[memory], &[], 1);
         let exchange =
             "1.\n   [created_at=2022-11-11T00:06] Ana: preceding turn\n   [matched] matched turn\n";
         assert!(rendered.contains(exchange));
@@ -564,9 +592,7 @@ mod tests {
 
     #[test]
     fn reader_prompt_keeps_ordered_exchange_statements_and_assertion_time() {
-        use brain_db_sdk::wire::types::{
-            ExchangeMember, MatchedStatement, TimePoint, TimePrecision,
-        };
+        use brain_db_sdk::wire::types::{ExchangeMember, TimePoint, TimePrecision};
 
         let mut hydrated = mem("I moved it this morning.");
         hydrated.memory_id = hydrated.exchange[0].memory_id;
@@ -593,12 +619,12 @@ mod tests {
             speaker: None,
             matched: false,
         });
-        hydrated.matched_statements.push(MatchedStatement {
-            text: "The relay belongs to the test bench.".into(),
-            subject: "relay".into(),
-            event_at_unix_nanos: Some(1),
-            polarity: brain_db_sdk::wire::types::Polarity::Positive,
-        });
+        hydrated.claims = Capped::new(vec![claim(
+            "relay",
+            "belongs to",
+            literal("the test bench"),
+        )])
+        .unwrap();
 
         let mut anchor = mem("The cabinet is locked.");
         anchor.memory_id = 4 << 16;
@@ -627,12 +653,12 @@ mod tests {
         let memories = [hydrated, anchor, mem("The switch is off.")];
         let expected = format!(
             "1.\n   The relay is in the workshop.\n   [matched] I moved it this morning.\n\
-             \x20  It is beside the spare cable.\n   [matched statement] The relay belongs to the test bench.\n\
+             \x20  It is beside the spare cable.\n   [claim] relay · belongs to · the test bench\n\
              2.\n   [created_at=2025-06-12T09:40Z] [matched] The cabinet is locked.\n\
              \x20    assertion.time {time}\n"
         );
         assert_eq!(memory_block(&memories, 2), expected);
-        let prompt = synthesis_prompt("Where is the relay?", None, &memories, 2);
+        let prompt = synthesis_prompt("Where is the relay?", None, &memories, &[], 2);
         assert!(prompt.ends_with(&format!("Memories:\n{expected}\nAnswer:")));
     }
 
@@ -643,18 +669,18 @@ mod tests {
             mem("Bob lives in Rome."),
             mem("Carol lives in Oslo."),
         ];
-        let context = support_judge_context(&memories, 2, false).expect("reader context");
+        let context = support_judge_context(&memories, &[], 2, false).expect("reader context");
         assert_eq!(context, memory_block(&memories, 2));
-        let prompt = synthesis_prompt("Where does Alice live?", None, &memories, 2);
+        let prompt = synthesis_prompt("Where does Alice live?", None, &memories, &[], 2);
         assert!(prompt.contains(&format!("Memories:\n{context}\nAnswer:")));
         assert!(!context.contains("Carol"));
     }
 
     #[test]
     fn support_judge_has_no_context_without_hits_or_in_retrieval_only_runs() {
-        assert_eq!(support_judge_context(&[], 5, false), None);
+        assert_eq!(support_judge_context(&[], &[], 5, false), None);
         assert_eq!(
-            support_judge_context(&[mem("Alice lives in Paris.")], 5, true),
+            support_judge_context(&[mem("Alice lives in Paris.")], &[], 5, true),
             None
         );
     }
@@ -669,7 +695,7 @@ mod tests {
             (Some(Premise::Contested), "contested"),
             (None, "not_checked"),
         ] {
-            let prompt = synthesis_prompt("Who adopted a dog?", premise, &memories, 1);
+            let prompt = synthesis_prompt("Who adopted a dog?", premise, &memories, &[], 1);
             assert!(
                 prompt.contains(&format!("Premise check: {rendered}\n")),
                 "{prompt}"
@@ -711,12 +737,6 @@ mod tests {
         let supported = clause("supported");
         assert!(
             supported.contains("Answer from the memories"),
-            "{supported}"
-        );
-        assert!(
-            supported.contains(
-                "checking under HOLDER that each claim the answer uses is held by the person the question names"
-            ),
             "{supported}"
         );
         let contested = clause("contested");
@@ -768,6 +788,7 @@ mod tests {
             "How many days passed between the two museum visits?",
             Some(Premise::NoEvidence),
             &memories,
+            &[],
             2,
         );
         assert!(prompt.contains("Premise check: no_evidence\n"), "{prompt}");
@@ -1012,39 +1033,23 @@ mod tests {
         );
     }
 
-    /// A claim held by someone other than the person the question names is
-    /// declined for the named person before it is attributed, whatever the
-    /// premise check reports.
+    /// Who holds a claim reaches the reader in the claim itself, so the
+    /// template carries no prose rule asking the reader to work it out.
     #[test]
-    fn a_claim_held_by_someone_else_is_declined_for_the_named_person_first() {
-        let holder = rule("HOLDER");
-        assert!(
-            holder.contains("answer only from memories in which that person holds it"),
-            "{holder}"
-        );
-        assert!(
-            holder.contains("never answer as if it were the named person's"),
-            "{holder}"
-        );
-        assert!(
-            holder.contains(
-                "start the answer with \"I don't know — memory doesn't say that about <the person the question names>.\" and only then"
-            ),
-            "{holder}"
-        );
-        assert!(
-            holder.contains("This holds whatever the premise check reports"),
-            "{holder}"
-        );
-    }
-
-    /// The reader sees who said each segment, so the holder rule can compare
-    /// a claim's holder with the person the question names.
-    #[test]
-    fn each_segment_reaches_the_reader_with_its_creator() {
+    fn ownership_reaches_the_reader_as_the_claim_holder_not_a_prose_rule() {
+        assert!(!SYNTHESIS_PROMPT_TEMPLATE.contains("HOLDER"));
         let mut said = mem("I adopted a dog last week.");
         said.speaker = Some("Ben".into());
         said.exchange[0].speaker = Some("Ben".into());
+        said.claims = Capped::new(vec![claim(
+            "Ben",
+            "adopted",
+            ClaimValueWire::Entity {
+                entity: entity("Max"),
+                classes: Capped::new(vec!["dog".into()]).unwrap(),
+            },
+        )])
+        .unwrap();
         let mut asked = mem("That's lovely, what breed?");
         asked.speaker = Some("Ana".into());
         asked.exchange[0].speaker = Some("Ana".into());
@@ -1052,17 +1057,77 @@ mod tests {
             "What dog did Ana adopt?",
             Some(Premise::Supported),
             &[said, asked],
+            &[],
             2,
         );
         assert!(
-            prompt.contains("[matched] Ben: I adopted a dog last week."),
+            prompt.contains(
+                "[matched] Ben: I adopted a dog last week.\n   [claim] Ben · adopted · Max (dog)\n"
+            ),
             "{prompt}"
         );
         assert!(
-            prompt.contains("[matched] Ana: That's lovely, what breed?"),
+            prompt.contains("[matched] Ana: That's lovely, what breed?\n"),
             "{prompt}"
         );
-        assert!(prompt.contains(rule("HOLDER")), "{prompt}");
+        assert!(!prompt.contains("[claim] Ana"), "{prompt}");
+    }
+
+    /// Each claim renders under the hit that evidences it, with the holder
+    /// and every qualifier that makes it other than a plain current fact.
+    #[test]
+    fn a_hit_lists_its_claims_with_holder_modality_and_currency() {
+        let mut plan = claim("Ben", "move to", literal("Lisbon"));
+        plan.modality = Modality::Intended;
+        let mut old = claim("Ben", "live in", literal("Porto"));
+        old.currency = ClaimCurrencyWire::Superseded;
+        let mut hit = mem("I'm thinking of moving to Lisbon; Porto was home for years.");
+        hit.claims = Capped::new(vec![plan, old]).unwrap();
+        assert_eq!(
+            memory_block(&[hit], 1),
+            "1.\n   [matched] I'm thinking of moving to Lisbon; Porto was home for years.\n\
+             \x20  [claim] Ben · move to · Lisbon [intended]\n\
+             \x20  [claim] Ben · live in · Porto [superseded]\n"
+        );
+    }
+
+    /// Facets follow the hits under `Facets:`, each with its count, and a
+    /// truncated facet says it lists fewer members than it counts.
+    #[test]
+    fn the_reader_sees_facets_after_the_hits_with_their_truncation() {
+        let memories = [mem("Rex came home today.")];
+        let facets = [pets_facet(&[("Rex", vec![0]), ("Bella", vec![2])], 4, true)];
+        let context = reader_context(&memories, &facets, 1);
+        assert_eq!(
+            context,
+            "1.\n   [matched] Rex came home today.\n\
+             Facets:\n\
+             \x20  [facet] Ana · class pet — 4 members, 2 listed (truncated)\n\
+             \x20    - adopted · Rex — 2023-05-07 \"Rex came home\"\n\
+             \x20    - adopted · Bella — 2023-05-09 \"Bella came home\"\n"
+        );
+        let prompt = synthesis_prompt("Which pets does Ana have?", None, &memories, &facets, 1);
+        assert!(
+            prompt.contains(&format!("Memories:\n{context}\nAnswer:")),
+            "{prompt}"
+        );
+        assert_eq!(
+            support_judge_context(&memories, &facets, 1, false).as_deref(),
+            Some(context.as_str())
+        );
+    }
+
+    /// A recall without claims or facets renders its hits alone: no claim
+    /// lines and no Facets heading.
+    #[test]
+    fn hits_without_claims_or_facets_render_as_hits_only() {
+        let memories = [mem("Alice lives in Paris."), mem("Bob lives in Rome.")];
+        let context = reader_context(&memories, &[], 2);
+        assert_eq!(
+            context,
+            "1.\n   [matched] Alice lives in Paris.\n2.\n   [matched] Bob lives in Rome.\n"
+        );
+        assert_eq!(context, memory_block(&memories, 2));
     }
 
     /// Only values that cannot both hold conflict; things someone can have
@@ -1110,7 +1175,7 @@ mod tests {
     #[test]
     fn the_memory_block_is_capped() {
         let memories = [mem("one"), mem("two"), mem("three")];
-        let rendered = synthesis_prompt("q", None, &memories, 2);
+        let rendered = synthesis_prompt("q", None, &memories, &[], 2);
         assert!(rendered.contains("1.\n   [matched] one"));
         assert!(rendered.contains("2.\n   [matched] two"));
         assert!(!rendered.contains("three"));

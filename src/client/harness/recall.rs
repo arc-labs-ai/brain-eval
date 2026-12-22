@@ -3,8 +3,8 @@
 use std::time::Instant;
 
 use brain_db_sdk::wire::types::{
-    permissions, AnswerShapeWire, MemoryResult, PremiseStateWire, PremiseWire, RecallDegradedWire,
-    RecallTrace,
+    permissions, AnswerShapeWire, Facets, MemoryResult, PremiseStateWire, PremiseWire,
+    RecallDegradedWire, RecallTrace,
 };
 use brain_db_sdk::RecallBuilder;
 use brain_db_sdk::{BrainError, CallOptions};
@@ -45,7 +45,7 @@ impl BrainEvalHarness {
         // The final frame carries the answer's shape, premise and trace. A
         // server that sent no frame said nothing about the shape, and
         // `Passages` is what an undeclared want resolves to.
-        let (shape, premise, degraded, trace) = match frames.last_mut() {
+        let (shape, premise, degraded, facets, trace) = match frames.last_mut() {
             Some(last) => {
                 let trace = last.trace.take().filter(|_| trace);
                 let degraded = RecallDegradation::of(
@@ -58,13 +58,20 @@ impl BrainEvalHarness {
                     last.shape,
                     last.premise.as_ref().map(Premise::from),
                     degraded,
+                    std::mem::take(&mut last.facets),
                     trace,
                 )
             }
             None if trace => {
                 return Err(BrainError::Protocol("traced RECALL returned no frames".into()).into())
             }
-            None => (AnswerShapeWire::Passages, None, None, None),
+            None => (
+                AnswerShapeWire::Passages,
+                None,
+                None,
+                Facets::default(),
+                None,
+            ),
         };
         let memories = frames
             .into_iter()
@@ -74,6 +81,7 @@ impl BrainEvalHarness {
             RecallOutcome {
                 shape,
                 memories,
+                facets,
                 premise,
                 degraded,
                 latency_ms: elapsed_ms(start),
@@ -120,6 +128,10 @@ pub struct RecallOutcome {
     pub shape: AnswerShapeWire,
     /// The memories the router surfaced.
     pub memories: Vec<MemoryResult>,
+    /// What each holder the cue binds has under each key the cue binds,
+    /// read past the hit limit; from the final frame.
+    #[serde(default, skip_serializing_if = "Facets::is_empty")]
+    pub facets: Facets,
     /// Whether the evidence holds the premise the cue states about the
     /// entities it names. `None` when the recall did not check.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -298,6 +310,7 @@ mod tests {
         let outcome = RecallOutcome {
             shape: Empty,
             memories: Vec::new(),
+            facets: Facets::default(),
             premise: Option::None,
             degraded: Option::None,
             latency_ms: 0,

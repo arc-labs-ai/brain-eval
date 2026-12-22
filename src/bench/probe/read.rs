@@ -3,6 +3,7 @@
 use brain_db_sdk::wire::types::{MemoryResult, RecallTrace, RecallTraceLaneBudget};
 use brain_db_sdk::{CallOptions, RecallBuilder};
 
+use crate::bench::synthesize::evidence::claim_line;
 use crate::client::harness::{answer_kind, BrainEvalHarness};
 
 use super::render::{answer_kind_name, plural, render_rows, token_in, StageRow};
@@ -42,9 +43,9 @@ pub async fn probe_read(harness: &BrainEvalHarness) -> Result<bool, ProbeError> 
         .any(|memory| {
             token_in(&memory.text, EXPECT_EMPLOYER)
                 || memory
-                    .matched_statements
+                    .claims
                     .iter()
-                    .any(|statement| token_in(&statement.text, EXPECT_EMPLOYER))
+                    .any(|claim| token_in(&claim_line(claim), EXPECT_EMPLOYER))
         });
     rows.push(StageRow::check(
         "R8 shape",
@@ -113,6 +114,9 @@ pub fn render_recall_trace(trace: Option<&RecallTrace>) {
         "    filter survivors: {} → {}",
         trace.filter_chain.before, trace.filter_chain.after_limit
     );
+    for part in &trace.diagnostics.omitted_evidence {
+        println!("    evidence omitted by a read fault: {part:?}");
+    }
 }
 
 /// One line per multihop lane budget row, named by the lane's wire name

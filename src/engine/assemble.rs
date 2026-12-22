@@ -175,6 +175,7 @@ mod report_write_tests {
                     result: report.per_question[0].clone(),
                     reader_context_tokens: 0,
                     retrieved: Vec::new(),
+                    facets: Default::default(),
                     fail_stage: None,
                     recall_trace: None,
                     premise: None,

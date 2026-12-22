@@ -18,7 +18,7 @@ fn outcome(judge_tokens: Option<u64>) -> QuestionRun {
         result: failed_question_result(&instance, "read refused".into(), false),
         retrieved: vec![RetrievedMemory {
             attachments: Vec::new(),
-            matched_statements: Vec::new(),
+            claims: Vec::new(),
             exchange: Vec::new(),
             memory_id: "42".into(),
             text: "evidence".into(),
@@ -32,6 +32,7 @@ fn outcome(judge_tokens: Option<u64>) -> QuestionRun {
             contributing_retrievers: vec!["semantic".into()],
             graph: None,
         }],
+        facets: Default::default(),
         fail_stage: Some(FailStage::Unattributed),
         recall_trace: None,
         premise: Some(Premise::Contradicted),

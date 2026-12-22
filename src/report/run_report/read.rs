@@ -4,7 +4,7 @@
 use serde::{Deserialize, Serialize};
 
 use brain_db_sdk::wire::types::{
-    Attachment, CreatedAt, ExchangeMember, MatchedStatement, MemoryResult, PromotedAssertion,
+    Attachment, CreatedAt, ExchangeMember, Facets, HitClaim, MemoryResult, PromotedAssertion,
     RecallTrace, RetrieverNameWire,
 };
 
@@ -40,6 +40,10 @@ pub struct QuestionRecord {
     /// The full retrieved memories — every scored field the SDK returned,
     /// not just `.text`.
     pub retrieved: Vec<RetrievedMemory>,
+    /// What each holder the cue binds has under each key the cue binds, read
+    /// past the hit limit; from the recall's final frame.
+    #[serde(default, skip_serializing_if = "Facets::is_empty")]
+    pub facets: Facets,
     /// Which stage lost a non-correct answer, if attributable.
     pub fail_stage: Option<FailStage>,
     /// Rendered query diagnostic recorded in existing reports.
@@ -92,9 +96,10 @@ pub struct RetrievedMemory {
     /// Identity and optional fact time of the assertion that promoted the hit.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub assertion: Option<PromotedAssertion>,
-    /// Statement evidence surfaced by this recall, including its subjects.
+    /// The claims this memory evidences that helped retrieve it, each
+    /// attributed to its holder.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub matched_statements: Vec<MatchedStatement>,
+    pub claims: Vec<HitClaim>,
     /// Source turns in session order, with the recalled turn marked.
     pub exchange: Vec<RetrievedExchangeMember>,
     /// Cosine similarity of the semantic retriever.
@@ -161,7 +166,7 @@ impl RetrievedMemory {
             created_at: m.created_at.clone(),
             assertion: m.promoted_assertion.clone(),
             ingested_at: m.ingested_at,
-            matched_statements: m.matched_statements.clone(),
+            claims: m.claims.to_vec(),
             exchange: m
                 .exchange
                 .iter()
@@ -193,7 +198,9 @@ fn retriever_name(r: RetrieverNameWire) -> &'static str {
 
 #[cfg(test)]
 mod tests {
-    use brain_db_sdk::wire::types::{Modality, Polarity, Recurrence};
+    use brain_db_sdk::wire::types::{Capped, Facets, Modality, Polarity, Recurrence};
+
+    use crate::bench::synthesize::evidence::tests::pets_facet;
 
     use super::{PlanTrace, QuestionRecord, RetrievedMemory};
     use crate::report::run_report::{
@@ -257,7 +264,7 @@ mod tests {
             reader_context_tokens: 0,
             retrieved: vec![RetrievedMemory {
                 attachments: Vec::new(),
-                matched_statements: Vec::new(),
+                claims: Vec::new(),
                 exchange: Vec::new(),
                 memory_id: "42".to_owned(),
                 text: "Alice works at Acme".to_owned(),
@@ -271,6 +278,10 @@ mod tests {
                 contributing_retrievers: vec!["semantic".to_owned()],
                 graph: Some(graph.clone()),
             }],
+            facets: Facets::new(
+                Capped::new(vec![pets_facet(&[("Rex", vec![0])], 3, true)]).unwrap(),
+            )
+            .unwrap(),
             fail_stage: None,
             recall_trace: None,
             premise: None,
@@ -284,6 +295,9 @@ mod tests {
         let json = serde_json::to_string(&record).expect("serialize");
         let back: QuestionRecord = serde_json::from_str(&json).expect("deserialize");
 
+        assert_eq!(back.facets, record.facets);
+        assert_eq!(back.facets[0].total(), 3);
+        assert!(back.facets[0].truncated());
         let pt = back.plan_trace.expect("plan_trace preserved");
         assert!(pt.trace_text.contains("fusion: rrf"));
         assert!((pt.total_latency_ms - 4.2).abs() < 1e-9);
@@ -298,10 +312,12 @@ mod tests {
     #[test]
     fn recall_exchange_and_retrievers_survive_wire_projection_and_json() {
         use brain_db_sdk::wire::types::{
-            CreatedAt, ExchangeMember, Known, MemoryKindWire, MemoryLifecycleWire,
+            Capped, CreatedAt, ExchangeMember, Known, MemoryKindWire, MemoryLifecycleWire,
             MemoryPipelineWire, MemoryResult, PromotedAssertion, RetrieverNameWire, TimePoint,
             TimePrecision, UnknownReason,
         };
+
+        use crate::bench::synthesize::evidence::tests::{claim, literal};
 
         let memory_id = 42_u64 << 16;
         let created_at = CreatedAt {
@@ -325,7 +341,8 @@ mod tests {
         let wire = MemoryResult {
             attachments: Vec::new(),
             speaker: None,
-            matched_statements: Vec::new(),
+            claims: Capped::new(vec![claim("Operator", "deploys at", literal("02:10 UTC"))])
+                .unwrap(),
             matched_question: None,
             exchange: vec![
                 ExchangeMember {
@@ -396,6 +413,8 @@ mod tests {
         assert!(json["exchange"][1].get("created_at").is_none());
         assert!(json["exchange"][1].get("assertion").is_none());
         assert!(json["rerank_score"].is_null());
+        assert_eq!(json["claims"][0]["holder"]["name"], "Operator");
+        assert_eq!(json["claims"][0]["relation"]["label"], "deploys at");
         let restored: RetrievedMemory = serde_json::from_value(json).unwrap();
         assert_eq!(restored.contributing_retrievers, ["semantic", "statement"]);
         assert_eq!(restored.created_at, Some(created_at.clone()));
@@ -405,5 +424,6 @@ mod tests {
         assert_eq!(restored.exchange[1].ingested_at, 2);
         assert_eq!(restored.exchange[1].created_at, None);
         assert_eq!(restored.exchange[1].assertion, None);
+        assert_eq!(restored.claims, wire.claims.to_vec());
     }
 }

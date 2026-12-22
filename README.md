@@ -647,8 +647,11 @@ does not download, and the BEAM conversion.
 For a full pass, replace `--limit 10` with `--limit all`.
 Add `full` to the trace (`--trace write,stages,full`) to save the measured RECALL’s structured trace in the
 `*.run.json` sidecar. It includes retriever lanes and statement-sourced
-promotions. Returned memories carry matched statement text, subject, and event
-time when Brain supplies them.
+promotions, and names any evidence part a read fault left out. Returned memories
+carry the claims they evidence (holder, relation, value, polarity, modality,
+currency, event time and citing memories), and each question carries the
+recall's facets: what a holder has under one relation or class, with dated
+occurrences and the total count.
 [Read report](src/report/run_report/read.rs).
 
 ### Follow a run and inspect a question

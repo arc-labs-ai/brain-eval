@@ -5,7 +5,7 @@ use crate::bench::core::instance::EvalInstance;
 use crate::bench::core::outcome::QuestionResult;
 use crate::client::harness::Premise;
 use crate::report::run_report::{FailStage, PlanTrace, QuestionRecord, RetrievedMemory};
-use brain_db_sdk::wire::types::RecallTrace;
+use brain_db_sdk::wire::types::{Facets, RecallTrace};
 
 mod memory_list;
 mod question;
@@ -19,6 +19,8 @@ pub use question::run_question;
 pub struct QuestionRun {
     result: QuestionResult,
     retrieved: Vec<RetrievedMemory>,
+    /// The recall's facets, from its final frame.
+    facets: Facets,
     fail_stage: Option<FailStage>,
     plan_trace: Option<PlanTrace>,
     recall_trace: Option<Box<RecallTrace>>,
@@ -53,6 +55,7 @@ impl QuestionRun {
         let Self {
             result,
             retrieved,
+            facets,
             fail_stage,
             plan_trace,
             recall_trace,
@@ -65,6 +68,7 @@ impl QuestionRun {
             result: result.clone(),
             reader_context_tokens,
             retrieved,
+            facets,
             fail_stage,
             plan_trace,
             recall_trace,
