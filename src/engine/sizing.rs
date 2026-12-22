@@ -38,7 +38,10 @@ pub async fn execution_policies(config: &RunConfig) -> (IngestPolicy, PoolLimits
         .or(brain)
         .unwrap_or_else(IngestPolicy::machine_window);
     (
-        IngestPolicy::new(window, ingest.terminal_timeout_secs()),
+        IngestPolicy::new(
+            window,
+            Duration::from_secs(ingest.stall_timeout_secs().get().into()),
+        ),
         pools.resolve(execution.fallback(), brain),
     )
 }

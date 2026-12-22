@@ -32,6 +32,8 @@ const IO_TIMEOUT: Duration = Duration::from_secs(18);
 const MAX_CONNECTIONS: usize = 16;
 const MAX_SCRAPES: usize = 64;
 const MAX_FRAMES: usize = 9;
+/// Writes the slow-settlement fixture acknowledges before settling any.
+const SLOW_WRITES: u64 = 6;
 pub const WRITE_LSN: u64 = 1;
 const MAX_PAYLOAD: usize = 8192;
 
@@ -54,7 +56,16 @@ pub enum Scenario {
     StageAck,
     StageAckLagged,
     StageAckFailed,
-    SlidingWindow { stuck: bool },
+    /// The lifecycle stream ends after the first ACK; events arrive only on
+    /// the subscription that replaces it.
+    StageAckClosed,
+    /// The lifecycle stream stays open and silent and the space never settles.
+    StageAckStalled,
+    SlidingWindow {
+        stuck: bool,
+    },
+    /// Six writes settle one by one, 400 ms apart, after the sixth ACK.
+    SlowSettlement,
     AckWithoutPending,
 }
 
@@ -65,7 +76,10 @@ impl Scenario {
             Self::StageAck
                 | Self::StageAckLagged
                 | Self::StageAckFailed
+                | Self::StageAckClosed
+                | Self::StageAckStalled
                 | Self::SlidingWindow { .. }
+                | Self::SlowSettlement
         )
     }
 }
@@ -388,6 +402,8 @@ fn serve(
     let mut refused = false;
     let mut subscription = None;
     let mut status_polls = 0;
+    let mut stream_ended = false;
+    let mut slow_settled = 0u64;
     let mut writes = 0;
     let mut journal_position = 0;
     let mut settled_through_lsn = None;
@@ -408,8 +424,10 @@ fn serve(
     ];
     let frame_budget = MAX_FRAMES
         + match scenario {
-            Scenario::StageAckLagged => 2,
+            Scenario::StageAckLagged | Scenario::StageAckClosed => 2,
+            Scenario::StageAckStalled | Scenario::SettlementDeadline => 64,
             Scenario::SlidingWindow { .. } => 5,
+            Scenario::SlowSettlement => 16,
             Scenario::Existing => 16,
             _ => 0,
         };
@@ -529,6 +547,11 @@ fn serve(
                     assert_eq!(cursor, fixture_cursor(1));
                     resumed = true;
                 }
+                if stream_ended {
+                    assert!(matches!(scenario, Scenario::StageAckClosed));
+                    assert_eq!(request.from_cursor, None, "no event preceded the end");
+                    resumed = true;
+                }
                 assert!(subscription.replace(frame.stream_id).is_none());
                 (Opcode::SubscribeEvent, 0, Vec::new())
             }
@@ -601,7 +624,10 @@ fn serve(
                     "../../../../brain-sdk/conformance/corpus/resp_encode.bin"
                 )));
                 writes += 1;
-                response.lsn = if matches!(scenario, Scenario::SlidingWindow { .. }) {
+                response.lsn = if matches!(
+                    scenario,
+                    Scenario::SlidingWindow { .. } | Scenario::SlowSettlement
+                ) {
                     response.memory_id = u128::from(writes);
                     writes
                 } else {
@@ -642,7 +668,8 @@ fn serve(
                     Scenario::PendingThenSettled
                     | Scenario::FailedPendingAck
                     | Scenario::SlidingWindow { stuck: false } => status_polls <= 2,
-                    Scenario::SettlementDeadline => true,
+                    Scenario::SettlementDeadline | Scenario::StageAckStalled => true,
+                    Scenario::SlowSettlement => writes != 0 && slow_settled < SLOW_WRITES,
                     _ => false,
                 };
                 // A terminal failure settles its write: only pending work
@@ -650,6 +677,8 @@ fn serve(
                 let settled = !pending;
                 let accepted = if matches!(scenario, Scenario::SlidingWindow { .. }) {
                     4
+                } else if matches!(scenario, Scenario::SlowSettlement) {
+                    SLOW_WRITES
                 } else {
                     WRITE_LSN
                 };
@@ -707,6 +736,7 @@ fn serve(
                         | Scenario::FailedPendingAck
                         | Scenario::FailedAckWithoutPending
                         | Scenario::SlidingWindow { .. }
+                        | Scenario::SlowSettlement
                 ) =>
             {
                 let empty = response_body(
@@ -808,6 +838,48 @@ fn serve(
                     );
                 }
             }
+            continue;
+        }
+        if matches!(scenario, Scenario::SlowSettlement) {
+            if response_opcode == Opcode::EncodeResp && writes == SLOW_WRITES {
+                for write_lsn in 1..=SLOW_WRITES {
+                    thread::sleep(Duration::from_millis(400));
+                    journal_position += 1;
+                    send_journal(
+                        &mut stream,
+                        subscription.expect("subscribe before encode"),
+                        SubscriptionJournalEvent::Lifecycle(LifecycleEvent {
+                            cursor: fixture_cursor(journal_position),
+                            memory_id: None,
+                            write_lsn,
+                            member: 0,
+                            attempt: 0,
+                            state: LifecycleState::Settled,
+                        }),
+                    );
+                    slow_settled += 1;
+                }
+            }
+            continue;
+        }
+        if matches!(scenario, Scenario::StageAckStalled) {
+            continue;
+        }
+        if matches!(scenario, Scenario::StageAckClosed)
+            && response_opcode == Opcode::EncodeResp
+            && !stream_ended
+        {
+            let stream_id = subscription.take().expect("subscribe before encode");
+            let end = Frame::new(
+                Opcode::SubscribeEvent.as_u16(),
+                FLAG_EOS,
+                stream_id,
+                Vec::new(),
+            );
+            stream
+                .write_all(&end.encode().expect("encode stream end"))
+                .expect("end fixture subscription");
+            stream_ended = true;
             continue;
         }
         if scenario.streams_lifecycle() && (response_opcode == Opcode::EncodeResp || resumed) {

@@ -127,13 +127,8 @@ impl SpaceJournal {
                     turn: *turn,
                 })
                 .is_some(),
-            Event::WriteTimedOut { session, turn, .. } => {
-                self.previous(Unit::Write {
-                    session: *session,
-                    turn: *turn,
-                }) == Some(UnitState::TimedOut)
-            }
             Event::MemorySettled { session, turn, .. }
+            | Event::WriteSettledUnobserved { session, turn, .. }
             | Event::ExtractionFailed { session, turn, .. } => matches!(
                 self.previous(Unit::Write {
                     session: *session,

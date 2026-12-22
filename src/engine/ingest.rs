@@ -10,7 +10,7 @@ use crate::bench::core::outcome::{AnswerKind, QuestionResult, Verdict};
 use crate::bench::datasets::TurnRef;
 use crate::bench::score::TurnMemories;
 use crate::client::drain::DeclaredStageLedger;
-use crate::client::harness::{AcknowledgedTurn, BrainEvalHarness};
+use crate::client::harness::{AcknowledgedTurn, BrainEvalHarness, SettlementStall};
 use crate::client::turn::TurnRecord;
 use crate::domain::TurnCap;
 use crate::report::run_report::QuestionRecord;
@@ -37,6 +37,9 @@ pub struct IngestAggregate {
     /// registered, so the benchmark cannot produce a meaningful result.
     missing_llm_credential: bool,
     stage_events_subscribed: bool,
+    /// Why waiting for this conversation's writes stopped, when the run
+    /// stopped progressing.
+    stall: Option<SettlementStall>,
 }
 
 impl IngestAggregate {
@@ -125,6 +128,7 @@ pub async fn ingest_sessions(
                 declared_stages: None,
                 missing_llm_credential: is_missing_llm_credential(&error),
                 stage_events_subscribed: false,
+                stall: None,
             };
         }
     };
@@ -148,6 +152,7 @@ pub async fn ingest_sessions(
         declared_stages,
         missing_llm_credential,
         stage_events_subscribed: out.stage_events_subscribed,
+        stall: out.stall,
     }
 }
 
@@ -185,6 +190,10 @@ pub struct ConvWrite {
     /// Declared-stage evidence for the write-drain barrier, or `None` when a
     /// session wrote with no subscription open.
     declared_stages: Option<DeclaredStageLedger>,
+    /// Why waiting for the writes stopped; never journaled, because a
+    /// stalled ingest is never complete.
+    #[serde(skip)]
+    stall: Option<SettlementStall>,
 }
 
 impl ConvWrite {
@@ -228,6 +237,10 @@ impl ConvWrite {
     pub fn completion_observation_incomplete(&self) -> bool {
         self.completion_observation_incomplete
     }
+    /// Why waiting for the writes stopped, when the run stopped progressing.
+    pub fn stall(&self) -> Option<&SettlementStall> {
+        self.stall.as_ref()
+    }
     /// Transfer the optional stage knowledge once to the report barrier.
     pub fn take_declared_stages(&mut self) -> Option<DeclaredStageLedger> {
         self.declared_stages.take()
@@ -251,6 +264,7 @@ impl ConvWrite {
             turn_memories: TurnMemories::new(),
             completion_observation_incomplete: false,
             declared_stages: Some(DeclaredStageLedger::default()),
+            stall: None,
         }
     }
 
@@ -275,6 +289,7 @@ impl ConvWrite {
             turn_memories: ingest.turn_memories,
             completion_observation_incomplete: ingest.completion_observation_incomplete,
             declared_stages: ingest.declared_stages,
+            stall: ingest.stall,
         }
     }
 }
@@ -362,6 +377,7 @@ mod tests {
             completion_observation_incomplete: true,
             declared_stages,
             missing_llm_credential: true,
+            stall: None,
         }
     }
 

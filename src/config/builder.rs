@@ -78,7 +78,7 @@ pub struct Files {
 #[derive(Debug, Clone)]
 pub struct IngestTuning {
     window: Option<NonZeroUsize>,
-    terminal_timeout_secs: NonZeroU32,
+    stall_timeout_secs: NonZeroU32,
     bounds_url: Option<HttpUrl>,
     bounds_token_env: Option<KeyEnv>,
 }

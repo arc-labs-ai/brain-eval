@@ -51,8 +51,8 @@ impl Snapshot {
         for row in &self.spaces {
             let window = row.write_window.map_or_else(String::new, |capacity| {
                 format!(
-                    "  window {}/{}  timed out {}",
-                    row.writes_in_window, capacity, row.writes_timed_out
+                    "  window {}/{}  unobserved {}",
+                    row.writes_in_window, capacity, row.writes_unobserved
                 )
             });
             let _ = writeln!(

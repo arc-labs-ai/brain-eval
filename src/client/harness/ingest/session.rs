@@ -11,6 +11,7 @@ use tracing::{debug, info};
 
 use crate::client::turn::TurnRecord;
 
+use super::super::settlement::{LifecycleStream, SettlementProgress, SettlementStall};
 use super::super::stages::{lifecycle_from_response, JournalEvent, MemoryWriteLifecycle};
 use super::super::{elapsed_ms, wall_clock_nanos, BrainEvalHarness, HarnessError, HarnessIdentity};
 use super::window::{PendingWrite, StageFeed, WriteWindow};
@@ -90,6 +91,7 @@ impl BrainEvalHarness {
             acknowledged: Vec::new(),
             completion_incomplete: false,
             stage_events_subscribed: false,
+            stall: None,
         };
         let mut errors = Vec::new();
         let mut eligible = turns
@@ -101,7 +103,7 @@ impl BrainEvalHarness {
 
         let delegated = matches!(&self.identity, HarnessIdentity::Delegated(..));
         let options = self.identity.ingest_options();
-        let policy = options.ingest_policy.unwrap_or_default();
+        let policy = options.ingest_policy();
         let mut request = options.stage_subscription_request(&self.identity);
         let replay_capacity = observer.history_capacity();
         if let Some(request) = &mut request {
@@ -132,45 +134,28 @@ impl BrainEvalHarness {
                 .await?;
         }
 
+        let progress = policy.progress();
+        let probe = policy.status_probe();
         let mut window = WriteWindow::new(policy.window, replay_capacity);
         let mut target = 0;
         let mut stop_sending = false;
         let mut released = false;
+        let mut last_status = None;
         loop {
             if !released && (stop_sending || eligible.peek().is_none()) {
                 observer.writes_sent(window.outstanding() > 0).await;
                 released = true;
             }
-            let now = Deadline::now();
             if let Some(event) = feed.next().now_or_never() {
-                let deadline = window
-                    .next_deadline()
-                    .unwrap_or(now + policy.terminal_timeout);
                 self.apply_stage_event(
                     event,
                     &mut feed,
                     &mut window,
                     &mut out.memory_lifecycles,
                     observer,
-                    deadline,
+                    &progress,
                 )
                 .await?;
-                continue;
-            }
-            if let Some(write) = window.expire(now) {
-                let lifecycle = &out.memory_lifecycles[write.evidence];
-                tracing::warn!(
-                    memory_id = %format_args!("{:032x}", lifecycle.memory_id),
-                    write_lsn = lifecycle.lsn,
-                    "write lifecycle terminal deadline expired"
-                );
-                observer
-                    .observe(WriteObservation::TimedOut(
-                        write.session,
-                        write.turn,
-                        lifecycle,
-                    ))
-                    .await?;
                 continue;
             }
             if !stop_sending && window.has_room() {
@@ -214,6 +199,7 @@ impl BrainEvalHarness {
                     };
                     match ack {
                         Ok(write) => {
+                            progress.advanced();
                             let lsn = write.lsn;
                             observer
                                 .observe(WriteObservation::Ack(session, ordinal, &write))
@@ -249,9 +235,6 @@ impl BrainEvalHarness {
                                             session,
                                             turn: ordinal,
                                             evidence,
-                                            deadline: Some(
-                                                Deadline::now() + policy.terminal_timeout,
-                                            ),
                                         },
                                     );
                                     if let Some(event) = window.take_historical(lsn) {
@@ -278,54 +261,83 @@ impl BrainEvalHarness {
                 }
                 stop_sending = true;
             }
-            let Some(deadline) = window.next_deadline() else {
+            if window.outstanding() == 0 {
                 break;
-            };
-            if let Ok(event) = tokio::time::timeout_at(deadline, feed.next()).await {
+            }
+            let wake = (Deadline::now() + probe).min(progress.stall_deadline());
+            if let Ok(event) = tokio::time::timeout_at(wake, feed.next()).await {
                 self.apply_stage_event(
                     event,
                     &mut feed,
                     &mut window,
                     &mut out.memory_lifecycles,
                     observer,
-                    deadline,
+                    &progress,
                 )
                 .await?;
+                if !progress.stalled() {
+                    continue;
+                }
+            }
+            match self.space_settlement().await {
+                Ok(status) => {
+                    while let Some(event) = feed.next().now_or_never() {
+                        self.apply_stage_event(
+                            event,
+                            &mut feed,
+                            &mut window,
+                            &mut out.memory_lifecycles,
+                            observer,
+                            &progress,
+                        )
+                        .await?;
+                    }
+                    let settled = window.settle_through(status.settled_through_lsn);
+                    if !settled.is_empty() {
+                        progress.advanced();
+                    }
+                    for write in settled {
+                        observer
+                            .observe(WriteObservation::SettledUnobserved(
+                                write.session,
+                                write.turn,
+                                &out.memory_lifecycles[write.evidence],
+                            ))
+                            .await?;
+                    }
+                    last_status = Some(status);
+                }
+                Err(error) => tracing::warn!(%error, "space settlement status unavailable"),
+            }
+            if window.outstanding() != 0 && progress.stalled() {
+                let stall = SettlementStall::in_ingest(
+                    &progress,
+                    window.outstanding(),
+                    window
+                        .oldest()
+                        .map(|(lsn, write)| (lsn, out.memory_lifecycles[write.evidence].memory_id)),
+                    last_status.as_ref(),
+                    if feed.is_subscribed() {
+                        LifecycleStream::Open
+                    } else {
+                        LifecycleStream::Lost
+                    },
+                );
+                tracing::warn!(%stall, "space settlement stalled");
+                out.stall = Some(stall);
+                break;
             }
         }
 
         if out.stage_events_subscribed && target != 0 {
-            let deadline = Deadline::now() + policy.terminal_timeout;
-            let catch_up = async {
-                while window.outstanding() > 0 && feed.is_subscribed() {
-                    let Ok(event) = tokio::time::timeout_at(deadline, feed.next()).await else {
-                        break;
-                    };
-                    self.apply_stage_event(
-                        event,
-                        &mut feed,
-                        &mut window,
-                        &mut out.memory_lifecycles,
-                        observer,
-                        deadline,
-                    )
-                    .await?;
-                }
-                Ok::<_, HarnessError>(())
-            };
-            let failed = if observer.confirms_status_in_ingest() {
-                let (caught_up, settlement) = tokio::join!(
-                    catch_up,
-                    self.wait_settled(Some(target), policy.terminal_timeout),
-                );
-                caught_up?;
+            let failed = if out.stall.is_none() && observer.confirms_status_in_ingest() {
+                let settlement = self.await_settlement(Some(target)).await;
                 if let Err(error) = &settlement {
                     tracing::warn!(%error, "space settlement could not confirm ingest");
                 }
                 settlement.is_err()
             } else {
-                catch_up.await?;
-                false
+                out.stall.is_some()
             };
             out.completion_incomplete = failed
                 || out
@@ -360,14 +372,21 @@ impl BrainEvalHarness {
         window: &mut WriteWindow,
         writes: &mut [MemoryWriteLifecycle],
         observer: &impl WriteObserver,
-        deadline: Deadline,
+        progress: &SettlementProgress,
     ) -> Result<(), HarnessError> {
         match event {
-            JournalEvent::Lifecycle(event) => window.record(event, writes, observer).await?,
-            JournalEvent::Lagged(cursor) => {
-                feed.resume(&self.client, cursor, deadline).await;
+            JournalEvent::Lifecycle(event) => {
+                if window.record(event, writes, observer).await? {
+                    progress.advanced();
+                }
             }
-            JournalEvent::Closed => feed.close(),
+            JournalEvent::Lagged(cursor) => {
+                feed.resume(&self.client, cursor, progress.stall_deadline())
+                    .await;
+            }
+            JournalEvent::Closed => {
+                feed.reopen(&self.client, progress.stall_deadline()).await;
+            }
             JournalEvent::Other => {}
         }
         Ok(())

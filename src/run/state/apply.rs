@@ -26,7 +26,7 @@ impl RunState {
             Some(UnitState::Running) if state == UnitState::Running => {
                 return Err(invalid("unit already running"))
             }
-            Some(UnitState::Acknowledged(_) | UnitState::TimedOut)
+            Some(UnitState::Acknowledged(_))
                 if matches!(state, UnitState::Acknowledged(_) | UnitState::Running) =>
             {
                 return Err(invalid("write already acknowledged"));
@@ -47,15 +47,13 @@ impl RunState {
         unit: Unit,
         terminal: UnitState,
     ) -> io::Result<()> {
-        let active = match self.unit(space, unit) {
-            Some(UnitState::Acknowledged(_)) => true,
-            Some(UnitState::TimedOut) => false,
-            _ => return Err(invalid("write terminal without acknowledgement")),
-        };
+        if !matches!(self.unit(space, unit), Some(UnitState::Acknowledged(_))) {
+            return Err(invalid("write terminal without acknowledgement"));
+        }
         self.transition(space, unit, terminal)?;
         let counts = &mut self.space(space)?.counts;
         if counts.write_window.is_some() {
-            counts.writes_in_window -= usize::from(active);
+            counts.writes_in_window -= 1;
         }
         Ok(())
     }
@@ -94,7 +92,7 @@ impl RunState {
                     space_settled: false,
                     write_window: None,
                     writes_in_window: 0,
-                    writes_timed_out: 0,
+                    writes_unobserved: 0,
                     reads: 0,
                     judged: 0,
                     finished: 0,
@@ -166,7 +164,7 @@ impl RunState {
                 }
                 self.activity.at(at).writes += 1;
             }
-            Event::WriteTimedOut {
+            Event::WriteSettledUnobserved {
                 space,
                 session,
                 turn,
@@ -176,13 +174,10 @@ impl RunState {
                     session: *session,
                     turn: *turn,
                 };
-                if !matches!(self.unit(space, unit), Some(UnitState::Acknowledged(_))) {
-                    return Err(invalid("timeout without active write acknowledgement"));
-                }
-                self.transition(space, unit, UnitState::TimedOut)?;
+                self.finish_acknowledged(space, unit, UnitState::Done)?;
                 let counts = &mut self.space(space)?.counts;
-                counts.writes_in_window -= 1;
-                counts.writes_timed_out += 1;
+                counts.settled += 1;
+                counts.writes_unobserved += 1;
             }
             Event::MemorySettled {
                 space,
@@ -216,9 +211,10 @@ impl RunState {
             Event::SpaceSettled { space } => {
                 let state = self.space(space)?;
                 if state.counts.write_window.is_some()
-                    && state.units.values().any(|unit| {
-                        matches!(unit, UnitState::Acknowledged(_) | UnitState::TimedOut)
-                    })
+                    && state
+                        .units
+                        .values()
+                        .any(|unit| matches!(unit, UnitState::Acknowledged(_)))
                 {
                     return Err(invalid("space settlement before all write terminals"));
                 }

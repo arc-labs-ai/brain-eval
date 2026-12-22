@@ -51,9 +51,9 @@ pub enum EvalError {
     Settlement {
         /// Benchmark conversation whose writes were being checked.
         conversation: String,
-        /// The SDK's refusal, terminal write failure, or deadline error.
+        /// Brain's refusal, or the stall that ended the wait.
         #[source]
-        source: brain_db_sdk::error::WaitSettledError,
+        source: crate::client::harness::SettlementError,
     },
     /// Generic pipeline failure with a free-text description.
     #[error("pipeline error: {0}")]

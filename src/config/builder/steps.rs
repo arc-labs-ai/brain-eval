@@ -300,11 +300,11 @@ impl Builder<'_> {
 
     pub fn ingest(&mut self, endpoint: SocketAddr) -> Result<IngestTuning, ConfigError> {
         let window = self.number::<NonZeroUsize>("ingest.window")?;
-        let key = "ingest.terminal_timeout_secs";
-        let terminal_timeout_secs = match self.number::<NonZeroU32>(key)? {
+        let key = "ingest.stall_timeout_secs";
+        let stall_timeout_secs = match self.number::<NonZeroU32>(key)? {
             Some(seconds) => seconds,
             None => {
-                let seconds = IngestPolicy::DEFAULT_TERMINAL_TIMEOUT_SECS;
+                let seconds = IngestPolicy::DEFAULT_STALL_SECS;
                 self.derived(key, Value::Integer(seconds.get().into()));
                 seconds
             }
@@ -321,7 +321,7 @@ impl Builder<'_> {
         }
         Ok(IngestTuning {
             window,
-            terminal_timeout_secs,
+            stall_timeout_secs,
             bounds_url,
             bounds_token_env,
         })

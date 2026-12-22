@@ -17,7 +17,7 @@
       "ingest": {
         "bounds_token_env": null,
         "bounds_url": null,
-        "terminal_timeout_secs": 300,
+        "stall_timeout_secs": 1200,
         "wait": "ack",
         "window": null
       },
@@ -92,7 +92,7 @@
       "ingest": {
         "bounds_token_env": null,
         "bounds_url": null,
-        "terminal_timeout_secs": 300,
+        "stall_timeout_secs": 1200,
         "wait": "ack",
         "window": null
       },
@@ -166,7 +166,7 @@
       "ingest": {
         "bounds_token_env": null,
         "bounds_url": null,
-        "terminal_timeout_secs": 300,
+        "stall_timeout_secs": 1200,
         "wait": "ack",
         "window": null
       },
@@ -241,7 +241,7 @@
       "ingest": {
         "bounds_token_env": null,
         "bounds_url": null,
-        "terminal_timeout_secs": 300,
+        "stall_timeout_secs": 1200,
         "wait": "ack",
         "window": null
       },
@@ -316,7 +316,7 @@
       "ingest": {
         "bounds_token_env": "BRAIN_EVAL_FIXTURE_BOUNDS_TOKEN",
         "bounds_url": "http://127.0.0.1:9092/v1/bounds",
-        "terminal_timeout_secs": 45,
+        "stall_timeout_secs": 45,
         "wait": "ack",
         "window": 6
       },
@@ -390,7 +390,7 @@
       "ingest": {
         "bounds_token_env": null,
         "bounds_url": null,
-        "terminal_timeout_secs": 300,
+        "stall_timeout_secs": 1200,
         "wait": "ack",
         "window": null
       },
@@ -463,7 +463,7 @@
       "ingest": {
         "bounds_token_env": null,
         "bounds_url": null,
-        "terminal_timeout_secs": 300,
+        "stall_timeout_secs": 1200,
         "wait": "ack",
         "window": null
       },
@@ -536,7 +536,7 @@
       "ingest": {
         "bounds_token_env": null,
         "bounds_url": null,
-        "terminal_timeout_secs": 300,
+        "stall_timeout_secs": 1200,
         "wait": "ack",
         "window": null
       },
@@ -611,7 +611,7 @@
       "ingest": {
         "bounds_token_env": null,
         "bounds_url": null,
-        "terminal_timeout_secs": 300,
+        "stall_timeout_secs": 1200,
         "wait": "ack",
         "window": null
       },
@@ -687,7 +687,7 @@
       "ingest": {
         "bounds_token_env": null,
         "bounds_url": null,
-        "terminal_timeout_secs": 300,
+        "stall_timeout_secs": 1200,
         "wait": "ack",
         "window": null
       },
@@ -762,7 +762,7 @@
       "ingest": {
         "bounds_token_env": null,
         "bounds_url": null,
-        "terminal_timeout_secs": 300,
+        "stall_timeout_secs": 1200,
         "wait": "ack",
         "window": null
       },
@@ -837,7 +837,7 @@
       "ingest": {
         "bounds_token_env": null,
         "bounds_url": null,
-        "terminal_timeout_secs": 300,
+        "stall_timeout_secs": 1200,
         "wait": "ack",
         "window": null
       },

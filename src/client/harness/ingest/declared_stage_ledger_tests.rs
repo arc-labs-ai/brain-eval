@@ -56,6 +56,7 @@ fn outcome(
         acknowledged: Vec::new(),
         completion_incomplete: incomplete,
         stage_events_subscribed: subscribed,
+        stall: None,
     }
 }
 

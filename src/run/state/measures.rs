@@ -143,7 +143,8 @@ pub struct SpaceProgress {
     pub space_settled: bool,
     pub write_window: Option<usize>,
     pub writes_in_window: usize,
-    pub writes_timed_out: usize,
+    /// Writes the space status settled whose lifecycle terminal never arrived.
+    pub writes_unobserved: usize,
     pub reads: usize,
     pub judged: usize,
     pub finished: usize,

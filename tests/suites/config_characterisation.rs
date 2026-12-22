@@ -79,7 +79,7 @@ latency_samples = 11
 
 [ingest]
 window = 6
-terminal_timeout_secs = 45
+stall_timeout_secs = 45
 bounds_token_env = "BRAIN_EVAL_FIXTURE_BOUNDS_TOKEN"
 "#;
 
@@ -328,7 +328,7 @@ fn plan_facts(plan: &Value) -> Value {
         "ingest": {
             "wait": "ack",
             "window": value("ingest.window"),
-            "terminal_timeout_secs": value("ingest.terminal_timeout_secs"),
+            "stall_timeout_secs": value("ingest.stall_timeout_secs"),
             "bounds_url": value("ingest.bounds_url"),
             "bounds_token_env": variable("ingest.bounds_token_env"),
         },

@@ -89,9 +89,9 @@ impl WriteObserver for ConversationObserver<'_, '_> {
                     .fail(Unit::Write { session, turn }, Failure::Write)
                     .await
             }
-            WriteObservation::TimedOut(session, turn, entry) => {
+            WriteObservation::SettledUnobserved(session, turn, entry) => {
                 journal
-                    .record(|space| Event::WriteTimedOut {
+                    .record(|space| Event::WriteSettledUnobserved {
                         space,
                         session,
                         turn,

@@ -92,8 +92,6 @@ pub enum UnitState {
     Running,
     /// Brain acknowledged an ENCODE and assigned this write position.
     Acknowledged(u64),
-    /// The write released its window slot without a terminal event.
-    TimedOut,
     /// The unit's work finished.
     Done,
     /// Execution failed with a classified cause.
@@ -234,7 +232,9 @@ pub enum Event {
         turn: usize,
         lsn: u64,
     },
-    WriteTimedOut {
+    /// The space status settled through the write; its lifecycle terminal
+    /// was never observed.
+    WriteSettledUnobserved {
         space: SpaceKey,
         session: usize,
         turn: usize,

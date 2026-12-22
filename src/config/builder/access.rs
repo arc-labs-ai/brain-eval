@@ -223,10 +223,11 @@ impl IngestTuning {
         self.window
     }
 
-    /// Seconds a write may take to reach its terminal stage.
+    /// Seconds the run may go without Brain acknowledging or settling any
+    /// of its writes before a settlement wait fails.
     #[must_use]
-    pub const fn terminal_timeout_secs(&self) -> NonZeroU32 {
-        self.terminal_timeout_secs
+    pub const fn stall_timeout_secs(&self) -> NonZeroU32 {
+        self.stall_timeout_secs
     }
 
     /// Where Brain advertises its bounds.

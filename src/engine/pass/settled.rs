@@ -8,7 +8,6 @@
 
 use super::{Ingested, PassWork};
 use crate::bench::core::benchmark::EvalError;
-use crate::client::drain::DRAIN_MAX_WAIT;
 use crate::client::harness::BrainEvalHarness;
 use crate::engine::access::ConversationAccess;
 use crate::engine::ingest::ConvWrite;
@@ -59,9 +58,8 @@ impl<'run> Ingested<'run> {
     /// Reconnect and wait until the conversation's writes are searchable.
     ///
     /// # Errors
-    /// Refuses a reconnect failure, writes with no terminal
-    /// lifecycle evidence, a settlement that never completes, and failed
-    /// writes in a space this corpus filled.
+    /// Refuses a reconnect failure, an ingest or settlement wait that
+    /// stalled, and failed writes in a space this corpus filled.
     pub async fn settle(self, work: &PassWork<'run>) -> Result<Settled<'run>, EvalError> {
         let (conv_key, idxs, access, cw, settlement) = self.into_parts();
         let runner = work.runner();
@@ -139,10 +137,6 @@ async fn wait_settled(
         .map(|write| write.lsn)
         .max()
         .filter(|&lsn| lsn != 0);
-    let all_terminals_observed = cw
-        .memory_lifecycles()
-        .iter()
-        .all(|write| write.lsn == 0 || write.terminal().is_some());
     if let Some(journal) = journal {
         journal
             .record(|space| Event::UnitStarted {
@@ -151,17 +145,15 @@ async fn wait_settled(
             })
             .await?;
     }
-    let wait = harness
-        .wait_for_question_context(target, DRAIN_MAX_WAIT)
-        .await;
-    if cw.completion_observation_incomplete() && !all_terminals_observed {
+    if let Some(stall) = cw.stall() {
         if let Some(journal) = journal {
             journal.fail(Unit::Settle, Failure::Settlement).await?;
         }
         return Err(EvalError::Pipeline(format!(
-            "conversation {conv_key} has writes without terminal lifecycle evidence",
+            "conversation {conv_key} ingest stalled: {stall}",
         )));
     }
+    let wait = harness.await_settlement(target).await;
     if let Some(journal) = journal {
         match &wait {
             Ok(status) if status_only_diagnostic => {

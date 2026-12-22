@@ -14,12 +14,11 @@
 //!   `Many` (a set), or `None` (abstention). A traced read exposes its
 //!   retrieval lanes through the native response.
 
-use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
-use brain_db_sdk::error::WaitSettledError;
 use brain_db_sdk::wire::types::{
     permissions, ActAs, MemoryListDirWire, MemoryListRequest, MemoryListSortWire,
-    MemoryListStateWire, SpaceStatusRequest, SpaceStatusResponse, WireUuid,
+    MemoryListStateWire, SpaceStatusRequest, WireUuid,
 };
 use brain_db_sdk::{derive_space_id, BrainClient, BrainError, CallOptions, EncodeBuilder};
 
@@ -29,11 +28,13 @@ use crate::client::CredentialError;
 mod connect;
 mod ingest;
 mod recall;
+mod settlement;
 mod stages;
 
 pub use connect::CheckedService;
 pub use ingest::{AcknowledgedTurn, IngestOutcome, IngestPolicy, WriteObservation, WriteObserver};
 pub use recall::{answer_kind, AnswerKind, Premise, RecallDegradation, RecallOutcome};
+pub use settlement::{LifecycleStream, SettlementError, SettlementProgress, SettlementStall};
 pub use stages::{
     MemoryStageCompletion, MemoryWriteLifecycle, MemoryWriteStage, ObservedLifecycleEvent,
     ENV_STAGE_SUBSCRIBE,
@@ -91,7 +92,7 @@ pub enum HarnessError {
 }
 
 /// Resolved observation settings for delegated ingestion.
-#[derive(Clone, Copy)]
+#[derive(Clone)]
 pub struct HarnessOptions {
     write_trace: bool,
     stage_subscribe: bool,
@@ -111,9 +112,15 @@ impl HarnessOptions {
 
     /// Set the resolved per-space ingest policy.
     #[must_use]
-    pub const fn with_ingest_policy(mut self, policy: IngestPolicy) -> Self {
+    pub fn with_ingest_policy(mut self, policy: IngestPolicy) -> Self {
         self.ingest_policy = Some(policy);
         self
+    }
+
+    /// The resolved ingest policy, or the machine default with a fresh
+    /// progress clock.
+    fn ingest_policy(&self) -> IngestPolicy {
+        self.ingest_policy.clone().unwrap_or_default()
     }
 }
 
@@ -158,7 +165,7 @@ impl HarnessIdentity {
     fn ingest_options(&self) -> HarnessOptions {
         match self {
             Self::Direct(_) => HarnessOptions::new(true, true),
-            Self::Delegated(_, options) => *options,
+            Self::Delegated(_, options) => options.clone(),
         }
     }
 
@@ -257,41 +264,6 @@ impl BrainEvalHarness {
             }
             cursor = page.next_cursor;
         }
-    }
-
-    /// Wait until Brain can search accepted writes through the target LSN.
-    /// With no target, use the space's accepted watermark from the first snapshot.
-    pub async fn wait_settled(
-        &self,
-        target: Option<u64>,
-        timeout: Duration,
-    ) -> Result<(), WaitSettledError> {
-        let request = SpaceStatusRequest {
-            act_as: self.act_as(permissions::RECALL),
-        };
-        self.client
-            .wait_settled(&request, &CallOptions::default(), timeout, target)
-            .await
-            .map(|_| ())
-    }
-
-    /// Return the space snapshot once every write through the target is
-    /// settled. A write whose derivation failed terminally is settled with its
-    /// failure, so the snapshot's `failed_writes`, `first_failure` and
-    /// `latest_failure` report it; whether a failure stops the run is the
-    /// caller's decision.
-    pub async fn wait_for_question_context(
-        &self,
-        target: Option<u64>,
-        timeout: Duration,
-    ) -> Result<SpaceStatusResponse, WaitSettledError> {
-        let request = SpaceStatusRequest {
-            act_as: self.act_as(permissions::RECALL),
-        };
-        self.client
-            .wait_settled(&request, &CallOptions::default(), timeout, target)
-            .await
-            .map(|answer| answer.value)
     }
 
     /// Borrow the underlying SDK client (escape hatch for tests touching

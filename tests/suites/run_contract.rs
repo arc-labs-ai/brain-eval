@@ -897,6 +897,73 @@ async fn lifecycle_ingest_resumes_lagged_subscription() {
     assert_ingest_lifecycle(Scenario::StageAckLagged, false, 2).await;
 }
 
+#[tokio::test]
+async fn lifecycle_ingest_reopens_an_ended_subscription_and_still_observes_the_terminal() {
+    assert_ingest_lifecycle(Scenario::StageAckClosed, false, 2).await;
+}
+
+#[tokio::test]
+async fn ingest_stops_waiting_and_names_the_stall_when_brain_settles_nothing() {
+    use brain_db_sdk::wire::cbor::from_cbor_bytes;
+    use brain_db_sdk::wire::types::AuthOkPayload;
+    use brain_eval::client::{
+        harness::{CheckedService, HarnessOptions, IngestPolicy},
+        turn::TurnRecord,
+        Secret,
+    };
+
+    let peer = Peer::start(Scenario::StageAckStalled);
+    let principal: AuthOkPayload = from_cbor_bytes(include_bytes!(
+        "../../../brain-sdk/conformance/corpus/resp_auth_ok_act_as.bin"
+    ))
+    .unwrap();
+    let stall_window = Duration::from_millis(400);
+    let service = CheckedService::connect(
+        peer.endpoint(),
+        "acme".into(),
+        principal.space_id,
+        Secret::new(TOKEN),
+        false,
+    )
+    .await
+    .unwrap()
+    .with_harness_options(
+        HarnessOptions::new(false, true)
+            .with_ingest_policy(IngestPolicy::new(std::num::NonZeroUsize::MIN, stall_window)),
+    );
+    let harness = service
+        .connect_conversation("fixture:stalled".into())
+        .await
+        .unwrap();
+    assert!(harness.create_space().await.unwrap());
+    let started = std::time::Instant::now();
+    let ingest = harness
+        .ingest(&[TurnRecord {
+            session_id: 0,
+            role: "user".into(),
+            content: "Brain acknowledges this write and never settles it.".into(),
+            source_context: None,
+        }])
+        .await
+        .unwrap();
+    let waited = started.elapsed();
+    assert!(waited >= stall_window, "{waited:?}");
+    assert!(waited < stall_window * 10, "{waited:?}");
+    assert!(ingest.completion_incomplete);
+    let stall = ingest.stall.expect("named stall").to_string();
+    assert!(
+        stall.contains("1 writes of this space unsettled, oldest lsn"),
+        "{stall}"
+    );
+    assert!(stall.contains("space settled through lsn 0 of"), "{stall}");
+    assert!(stall.ends_with("lifecycle stream open"), "{stall}");
+    harness.close().await.unwrap();
+    let events = peer.finish();
+    assert!(events
+        .iter()
+        .any(|event| event.opcode() == Opcode::SpaceStatusReq));
+}
+
 async fn assert_ingest_lifecycle(scenario: Scenario, failed: bool, subscriptions: usize) {
     use brain_db_sdk::wire::cbor::from_cbor_bytes;
     use brain_db_sdk::wire::types::{
@@ -999,9 +1066,9 @@ fn run_sliding_ingest(stuck: bool) -> (Output, Vec<Event>, Vec<Value>) {
                 "--ingest-window=2"
             },
             if stuck {
-                "--ingest-timeout-secs=1"
+                "--ingest-stall-secs=1"
             } else {
-                "--ingest-timeout-secs=4"
+                "--ingest-stall-secs=4"
             },
         ],
     );
@@ -1092,23 +1159,79 @@ fn sliding_ingest_refills_in_order_across_sessions_and_settles_before_reads() {
 }
 
 #[test]
-fn sliding_ingest_reports_stuck_memory_and_reuses_its_slot_without_settling() {
-    let (output, ops, records) = run_sliding_ingest(true);
-    assert_eq!(output.status.code(), Some(1));
-    assert_eq!(ops.iter().filter(|op| op.accepted_write()).count(), 4);
-    assert!(ops.iter().any(|op| op.settled_through_lsn() == Some(4)));
-    assert!(!ops.iter().any(|op| op.opcode() == Opcode::RecallReq));
-    let timeout = records
+fn a_write_may_wait_longer_than_the_stall_window_while_the_run_keeps_settling() {
+    let sandbox = Sandbox::new();
+    fs::create_dir_all(sandbox.0.join("datasets/dmr")).unwrap();
+    let turns: Vec<_> = (0..6)
+        .map(|turn| serde_json::json!({"role": "user", "content": format!("turn {turn}")}))
+        .collect();
+    let row = serde_json::json!({
+        "id": "q1",
+        "conversation_id": "c1",
+        "question": "Color?",
+        "answer": "blue",
+        "sessions": [{"turns": turns}]
+    });
+    fs::write(sandbox.0.join("datasets/dmr/dmr.jsonl"), format!("{row}\n")).unwrap();
+    let (output, ops) = online_run(
+        &sandbox,
+        Scenario::SlowSettlement,
+        "reports",
+        &[
+            "--trace",
+            "stages",
+            "--ingest-window=6",
+            "--ingest-stall-secs=1",
+        ],
+    );
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let directory = fs::read_dir(sandbox.0.join("runs/dmr"))
+        .unwrap()
+        .next()
+        .unwrap()
+        .unwrap()
+        .path();
+    let records: Vec<Value> = fs::read_to_string(directory.join("events.jsonl"))
+        .unwrap()
+        .lines()
+        .map(|line| serde_json::from_str(line).unwrap())
+        .collect();
+    let lags: Vec<u64> = records
         .iter()
-        .position(|record| record["event"] == "write_timed_out")
-        .unwrap();
+        .filter(|record| record["event"] == "memory_settled")
+        .map(|record| record["lag_ms"].as_u64().unwrap())
+        .collect();
+    assert_eq!(lags.len(), 6);
+    assert!(lags.iter().any(|&lag| lag > 2_000), "{lags:?}");
+    assert!(!records
+        .iter()
+        .any(|record| record["event"] == "write_settled_unobserved"));
+    assert!(records
+        .iter()
+        .any(|record| record["event"] == "space_settled"));
+    assert!(ops.iter().any(|op| op.opcode() == Opcode::RecallReq));
+}
+
+#[test]
+fn a_write_whose_terminal_never_arrives_frees_its_slot_once_the_space_settles_through_it() {
+    let (output, ops, records) = run_sliding_ingest(true);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert_eq!(ops.iter().filter(|op| op.accepted_write()).count(), 4);
+    let released = records
+        .iter()
+        .position(|record| record["event"] == "write_settled_unobserved")
+        .expect("status-settled write");
     let second_ack = records
         .iter()
         .position(|record| record["event"] == "write_acked" && record["lsn"] == 2)
         .unwrap();
-    assert!(timeout < second_ack);
+    assert!(released < second_ack);
     assert_eq!(
-        records[timeout]["memory_id"],
+        records[released]["memory_id"],
         "00000000000000000000000000000001"
     );
     assert_eq!(
@@ -1118,9 +1241,17 @@ fn sliding_ingest_reports_stuck_memory_and_reuses_its_slot_without_settling() {
             .count(),
         3
     );
-    assert!(!records
+    assert!(records
         .iter()
         .any(|record| record["event"] == "space_settled"));
+    assert!(ops.iter().any(|op| op.opcode() == Opcode::RecallReq));
+    // The space settled, but one write's declared stage never reported, so
+    // the run reads every question and then refuses to publish.
+    assert_eq!(output.status.code(), Some(1), "{stderr}");
+    assert!(
+        stderr.contains("the write pipeline did not settle; see the report"),
+        "{stderr}"
+    );
 }
 
 fn benchmark_events(events: &[Event]) -> Vec<&Event> {
@@ -2165,12 +2296,44 @@ fn online_ack_repetition_carries_corpus_wait_identity() {
     }
 }
 
+#[test]
+fn a_run_whose_space_never_settles_fails_naming_the_stall_instead_of_reading() {
+    let sandbox = Sandbox::new();
+    write_online_dataset(&sandbox);
+    let started = std::time::Instant::now();
+    let (output, events) = online_run_with_peer(
+        &sandbox,
+        Peer::start(Scenario::SettlementDeadline),
+        "reports",
+        false,
+        &["--limit", "1", "--ingest-stall-secs=1"],
+    );
+    assert!(started.elapsed() < Duration::from_secs(60));
+    assert_eq!(output.status.code(), Some(1));
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        stderr.contains(
+            "conversation c1 settlement failed: settlement stalled: Brain neither acknowledged \
+             nor settled any write of the run for 1 s"
+        ),
+        "{stderr}"
+    );
+    assert!(
+        stderr.contains(&format!(
+            "space settled through lsn 0 of {WRITE_LSN} accepted"
+        )),
+        "{stderr}"
+    );
+    assert!(!events
+        .iter()
+        .any(|event| event.opcode() == Opcode::RecallReq));
+}
+
 #[tokio::test]
 async fn runner_waits_for_space_settlement_before_first_question() {
-    use brain_db_sdk::error::WaitSettledError;
     use brain_db_sdk::wire::types::{AuthOkPayload, LifecycleFailureCause, LifecycleStage};
     use brain_eval::client::{
-        harness::{CheckedService, HarnessOptions},
+        harness::{CheckedService, HarnessOptions, IngestPolicy, SettlementError},
         turn::TurnRecord,
         Secret,
     };
@@ -2325,6 +2488,7 @@ async fn runner_waits_for_space_settlement_before_first_question() {
     }
 
     let peer = Peer::start(Scenario::SettlementDeadline);
+    let stall_window = Duration::from_millis(125);
     let principal: AuthOkPayload = brain_db_sdk::wire::cbor::from_cbor_bytes(include_bytes!(
         "../../../brain-sdk/conformance/corpus/resp_auth_ok_act_as.bin"
     ))
@@ -2338,7 +2502,10 @@ async fn runner_waits_for_space_settlement_before_first_question() {
     )
     .await
     .expect("connect fixture service")
-    .with_harness_options(HarnessOptions::new(false, false));
+    .with_harness_options(
+        HarnessOptions::new(false, false)
+            .with_ingest_policy(IngestPolicy::new(std::num::NonZeroUsize::MIN, stall_window)),
+    );
     let harness = service
         .connect_conversation("fixture:deadline".into())
         .await
@@ -2355,11 +2522,18 @@ async fn runner_waits_for_space_settlement_before_first_question() {
         .expect("accept deadline fixture write");
     let target = ingest.memory_lifecycles[0].lsn;
     assert_eq!(target, WRITE_LSN);
-    let timeout = Duration::from_millis(125);
-    assert!(matches!(
-        harness.wait_settled(Some(target), timeout).await,
-        Err(WaitSettledError::Timeout(elapsed)) if elapsed == timeout
-    ));
+    let started = std::time::Instant::now();
+    let stall = match harness.await_settlement(Some(target)).await {
+        Err(SettlementError::Stalled(stall)) => stall.to_string(),
+        other => panic!("expected a stall, got {other:?}"),
+    };
+    assert!(started.elapsed() >= stall_window);
+    assert!(
+        stall.contains(&format!(
+            "waiting for the space to settle through lsn {WRITE_LSN}; space settled through lsn 0 of {WRITE_LSN} accepted"
+        )),
+        "{stall}"
+    );
     harness.close().await.expect("close deadline space");
     let events = peer.finish();
     assert!(events

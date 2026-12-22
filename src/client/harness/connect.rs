@@ -101,7 +101,7 @@ impl CheckedService {
         let client = tokio::time::timeout(PREFLIGHT_TIMEOUT, self.connect_principal()).await??;
         Ok(BrainEvalHarness {
             client,
-            identity: HarnessIdentity::Delegated(identity, self.options),
+            identity: HarnessIdentity::Delegated(identity, self.options.clone()),
         })
     }
 

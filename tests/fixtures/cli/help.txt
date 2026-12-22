@@ -83,8 +83,8 @@ Ingest:
           all | none | turns:<N> [env: BRAIN_EVAL_INGEST] [default: all]
       --ingest-window <WINDOW>
           writes in flight per space (default Brain bounds, else machine) [env: BRAIN_EVAL_INGEST_WINDOW]
-      --ingest-timeout-secs <TERMINAL_TIMEOUT_SECS>
-          seconds a write may take to reach its terminal stage (default 300) [env: BRAIN_EVAL_INGEST_TERMINAL_TIMEOUT_SECS]
+      --ingest-stall-secs <STALL_TIMEOUT_SECS>
+          seconds the run may go without Brain acknowledging or settling any of its writes before a settlement wait fails (default 1200) [env: BRAIN_EVAL_INGEST_STALL_TIMEOUT_SECS]
       --ingest-bounds-url <BOUNDS_URL>
           Brain bounds URL (default derived from the endpoint when a token is set) [env: BRAIN_EVAL_INGEST_BOUNDS_URL]
       --ingest-bounds-token-env <BOUNDS_TOKEN_ENV>
@@ -193,8 +193,8 @@ Ingest:
           all | none | turns:<N> [env: BRAIN_EVAL_INGEST] [default: all]
       --ingest-window <WINDOW>
           writes in flight per space (default Brain bounds, else machine) [env: BRAIN_EVAL_INGEST_WINDOW]
-      --ingest-timeout-secs <TERMINAL_TIMEOUT_SECS>
-          seconds a write may take to reach its terminal stage (default 300) [env: BRAIN_EVAL_INGEST_TERMINAL_TIMEOUT_SECS]
+      --ingest-stall-secs <STALL_TIMEOUT_SECS>
+          seconds the run may go without Brain acknowledging or settling any of its writes before a settlement wait fails (default 1200) [env: BRAIN_EVAL_INGEST_STALL_TIMEOUT_SECS]
       --ingest-bounds-url <BOUNDS_URL>
           Brain bounds URL (default derived from the endpoint when a token is set) [env: BRAIN_EVAL_INGEST_BOUNDS_URL]
       --ingest-bounds-token-env <BOUNDS_TOKEN_ENV>

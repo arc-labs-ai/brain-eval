@@ -126,10 +126,11 @@ fn resume_clears_a_failed_read_before_a_question_outcome_has_arrived() {
 }
 
 #[test]
-fn ingest_window_tracks_expiry_and_late_terminal_without_double_releasing() {
+fn a_write_the_space_status_settled_frees_its_slot_and_counts_as_settled_unobserved() {
     let mut state = RunState::default();
     let space = SpaceKey::new(1.try_into().unwrap(), "conversation".into());
     let key = || space.clone();
+    let write = |session| Unit::Write { session, turn: 0 };
     for (i, event) in [
         Event::SpaceSelected {
             space: key(),
@@ -146,7 +147,7 @@ fn ingest_window_tracks_expiry_and_late_terminal_without_double_releasing() {
             turn: 0,
             lsn: 10,
         },
-        Event::WriteTimedOut {
+        Event::WriteSettledUnobserved {
             space: key(),
             session: 0,
             turn: 0,
@@ -158,12 +159,6 @@ fn ingest_window_tracks_expiry_and_late_terminal_without_double_releasing() {
             turn: 0,
             lsn: 11,
         },
-        Event::MemorySettled {
-            space: key(),
-            session: 0,
-            turn: 0,
-            lag_ms: 700,
-        },
     ]
     .into_iter()
     .enumerate()
@@ -171,28 +166,48 @@ fn ingest_window_tracks_expiry_and_late_terminal_without_double_releasing() {
         state
             .apply(&JournalRecord::new(i as u64 + 1, 100, event))
             .unwrap();
-        if i == 3 {
-            assert_eq!(
-                state.unit(
-                    &space,
-                    Unit::Write {
-                        session: 0,
-                        turn: 0
-                    }
-                ),
-                Some(UnitState::TimedOut)
-            );
-            assert_eq!(state.snapshot(100).spaces[0].settled, 0);
-        }
     }
+    assert_eq!(state.unit(&space, write(0)), Some(UnitState::Done));
     let snapshot = state.snapshot(100);
-    assert!(snapshot.render().contains("window 1/1  timed out 1"));
+    assert!(snapshot.render().contains("window 1/1  unobserved 1"));
     assert_eq!(snapshot.spaces[0].settled, 1);
-    assert_eq!(snapshot.mean_settle_lag_ms, Some(700.0));
-    assert!(!snapshot.spaces[0].space_settled);
     assert!(state
-        .apply(&JournalRecord::new(7, 100, Event::SpaceSettled { space },))
+        .apply(&JournalRecord::new(
+            6,
+            100,
+            Event::MemorySettled {
+                space: key(),
+                session: 0,
+                turn: 0,
+                lag_ms: 5,
+            },
+        ))
         .is_err());
+    assert!(state
+        .apply(&JournalRecord::new(
+            6,
+            100,
+            Event::SpaceSettled { space: key() }
+        ))
+        .is_err());
+    state
+        .apply(&JournalRecord::new(
+            6,
+            100,
+            Event::MemorySettled {
+                space: key(),
+                session: 1,
+                turn: 0,
+                lag_ms: 700,
+            },
+        ))
+        .unwrap();
+    let snapshot = state.snapshot(100);
+    assert_eq!(snapshot.spaces[0].settled, 2);
+    assert_eq!(snapshot.mean_settle_lag_ms, Some(700.0));
+    state
+        .apply(&JournalRecord::new(7, 100, Event::SpaceSettled { space }))
+        .unwrap();
 }
 
 #[test]

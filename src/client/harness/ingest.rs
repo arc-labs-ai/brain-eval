@@ -12,6 +12,7 @@ use brain_db_sdk::EncodeBuilder;
 use crate::client::drain::DeclaredStageLedger;
 use crate::client::turn::TurnRecord;
 
+use super::settlement::{SettlementProgress, SettlementStall};
 use super::stages::MemoryWriteLifecycle;
 #[cfg(doc)]
 use super::BrainEvalHarness;
@@ -20,19 +21,22 @@ use super::{HarnessIdentity, HarnessOptions};
 mod session;
 mod window;
 
-/// Per-space admission bound and deadline measured from each write's ACK.
-#[derive(Clone, Copy)]
+/// Per-space admission bound and the run's settlement progress clock. A
+/// window slot is held from a write's ACK until Brain settles the write:
+/// its lifecycle terminal arrives or the space status settles through it.
+#[derive(Clone)]
 pub struct IngestPolicy {
     window: NonZeroUsize,
-    terminal_timeout: Duration,
+    progress: SettlementProgress,
 }
 
 impl IngestPolicy {
-    /// Build from a positive window and timeout in seconds.
-    pub const fn new(window: NonZeroUsize, terminal_timeout_secs: NonZeroU32) -> Self {
+    /// A window of unsettled writes per space and a run-wide clock that
+    /// stalls after `stall_window` without progress.
+    pub fn new(window: NonZeroUsize, stall_window: Duration) -> Self {
         Self {
             window,
-            terminal_timeout: Duration::from_secs(terminal_timeout_secs.get() as u64),
+            progress: SettlementProgress::new(stall_window),
         }
     }
 
@@ -41,13 +45,31 @@ impl IngestPolicy {
         std::thread::available_parallelism().unwrap_or(NonZeroUsize::MIN)
     }
 
-    /// Default time to observe a terminal after an ACK, in seconds.
-    pub const DEFAULT_TERMINAL_TIMEOUT_SECS: NonZeroU32 = NonZeroU32::new(300).unwrap();
+    /// The run's progress clock, shared by every space ingested under this
+    /// policy.
+    #[must_use]
+    pub fn progress(&self) -> SettlementProgress {
+        self.progress.clone()
+    }
+
+    /// How long a quiet lifecycle stream waits before the space status is
+    /// read: a quarter of the stall window, at most five seconds.
+    fn status_probe(&self) -> Duration {
+        (self.progress.window() / 4).min(Duration::from_secs(5))
+    }
+
+    /// Default seconds without progress before a wait fails. Brain bounds
+    /// one composition at 900 s, and an extraction cycle settles nothing
+    /// while its slowest composition runs.
+    pub const DEFAULT_STALL_SECS: NonZeroU32 = NonZeroU32::new(1200).unwrap();
 }
 
 impl Default for IngestPolicy {
     fn default() -> Self {
-        Self::new(Self::machine_window(), Self::DEFAULT_TERMINAL_TIMEOUT_SECS)
+        Self::new(
+            Self::machine_window(),
+            Duration::from_secs(Self::DEFAULT_STALL_SECS.get().into()),
+        )
     }
 }
 
@@ -61,8 +83,9 @@ pub enum WriteObservation<'a> {
     Failed(usize, usize),
     /// The subscription observed a terminal lifecycle.
     Terminal(usize, usize, &'a MemoryWriteLifecycle),
-    /// A write released its slot after the observation deadline.
-    TimedOut(usize, usize, &'a MemoryWriteLifecycle),
+    /// The space status settled through the write, whose lifecycle terminal
+    /// never arrived.
+    SettledUnobserved(usize, usize, &'a MemoryWriteLifecycle),
 }
 
 /// Receives write evidence as the space is ingested.
@@ -116,11 +139,11 @@ impl WriteObserver for SilentObserver {
 }
 
 impl HarnessOptions {
-    fn captured_trace(self, trace: Option<&EncodeTrace>) -> Option<&EncodeTrace> {
+    fn captured_trace<'t>(&self, trace: Option<&'t EncodeTrace>) -> Option<&'t EncodeTrace> {
         trace.filter(|_| self.write_trace)
     }
 
-    fn stage_subscription_request(self, identity: &HarnessIdentity) -> Option<SubscribeRequest> {
+    fn stage_subscription_request(&self, identity: &HarnessIdentity) -> Option<SubscribeRequest> {
         self.stage_subscribe.then(|| SubscribeRequest {
             filter: SubscriptionFilter {
                 session_filter: None,
@@ -188,6 +211,9 @@ pub struct IngestOutcome {
     /// ingest. `false` means no event evidence exists either way — see
     /// [`Self::declared_stage_ledger`].
     pub stage_events_subscribed: bool,
+    /// Set when the run stopped progressing while writes of this space were
+    /// unsettled.
+    pub stall: Option<SettlementStall>,
 }
 
 impl IngestOutcome {
