@@ -14,7 +14,10 @@ use crate::client::turn::TurnRecord;
 use super::super::stages::{lifecycle_from_response, JournalEvent, MemoryWriteLifecycle};
 use super::super::{elapsed_ms, wall_clock_nanos, BrainEvalHarness, HarnessError, HarnessIdentity};
 use super::window::{PendingWrite, StageFeed, WriteWindow};
-use super::{encode_request, IngestOutcome, SilentObserver, WriteObservation, WriteObserver};
+use super::{
+    encode_request, AcknowledgedTurn, IngestOutcome, SilentObserver, WriteObservation,
+    WriteObserver,
+};
 
 type SessionRefusals = Vec<(usize, HarnessError)>;
 
@@ -84,6 +87,7 @@ impl BrainEvalHarness {
             deduplicated: 0,
             latency_ms: 0,
             memory_lifecycles: Vec::new(),
+            acknowledged: Vec::new(),
             completion_incomplete: false,
             stage_events_subscribed: false,
         };
@@ -214,6 +218,11 @@ impl BrainEvalHarness {
                             observer
                                 .observe(WriteObservation::Ack(session, ordinal, &write))
                                 .await?;
+                            out.acknowledged.push(AcknowledgedTurn {
+                                session,
+                                turn: ordinal,
+                                memory_id: write.memory_id,
+                            });
                             if lsn == 0 {
                                 out.deduplicated += 1;
                             } else {

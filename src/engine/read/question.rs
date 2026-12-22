@@ -7,6 +7,7 @@ use crate::bench::config::EvalArm;
 use crate::bench::core::benchmark::EvalError;
 use crate::bench::core::instance::EvalInstance;
 use crate::bench::core::outcome::{AnswerKind, JudgeResult, QuestionResult, SupportGrade, Verdict};
+use crate::bench::score::{EvidenceRanks, TurnMemories};
 use crate::bench::synthesize::prompt::support_judge_context;
 use crate::bench::synthesize::SynthOutput;
 use crate::client::harness::RecallOutcome;
@@ -31,6 +32,7 @@ pub async fn run_question(
     full_trace: bool,
     evidence: Option<(&SpaceJournal, usize)>,
     observe: bool,
+    turn_memories: &TurnMemories,
 ) -> Result<QuestionRun, EvalError> {
     let observed = evidence.filter(|_| observe);
     let harness = space.harness();
@@ -123,9 +125,14 @@ pub async fn run_question(
         recall_trace,
         premise,
         recall_degraded,
+        evidence_ranks,
     ) = match recall {
         Ok((outcome, trace)) => {
             let answer_kind = outcome.answer_kind();
+            let evidence_ranks = EvidenceRanks::rank(
+                &turn_memories.holding(instance.evidence.turn_refs()),
+                outcome.memories.iter().map(|memory| memory.memory_id),
+            );
             let premise = outcome.premise;
             let recall_degraded = outcome.degraded;
             let retrieved: Vec<RetrievedMemory> = outcome
@@ -183,6 +190,7 @@ pub async fn run_question(
                 trace,
                 premise,
                 recall_degraded,
+                evidence_ranks,
             )
         }
         Err(e) => {
@@ -199,6 +207,7 @@ pub async fn run_question(
                 String::new(),
                 None,
                 0,
+                None,
                 None,
                 None,
                 None,
@@ -303,6 +312,7 @@ pub async fn run_question(
         FailStage::attribute(
             matches!(judged.verdict, Verdict::Correct),
             memories_retrieved,
+            evidence_ranks.as_ref(),
             context_supported,
         )
     };
@@ -336,6 +346,7 @@ pub async fn run_question(
         write_stored,
         write_deduplicated,
         recall_degraded,
+        evidence_ranks,
     };
     let run = QuestionRun {
         result,

@@ -1,4 +1,5 @@
 {
+  "keep-space-with-replay": { "exit": 2, "setting": "target.keep_space" },
   "list-only-repeated": { "exit": 2, "setting": "scoring.list_only" },
   "list-only-with-read": { "exit": 2, "setting": "scoring.list_only" },
   "list-only-with-replay": { "exit": 2, "setting": "scoring.list_only" },

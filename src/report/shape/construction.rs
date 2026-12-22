@@ -220,6 +220,7 @@ impl BenchmarkReport {
     /// #     context_supported: Some(true), context_support_reasoning: String::new(),
     /// #     ingestion_failed: false, retrieval_failed: false, write_attempted: 0,
     /// #     write_stored: 0, write_deduplicated: 0, recall_degraded: None,
+    /// #     evidence_ranks: None,
     /// # };
     /// # let results = vec![question];
     /// # let meta = BenchmarkMeta {

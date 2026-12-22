@@ -1241,6 +1241,47 @@ fn online_ingest_and_external_replay_reuse_conversation_selectors() {
     }
 }
 
+/// The spaces a fresh run created are deleted once its reports are written,
+/// each through the delegation under FORGET; `--keep-space` leaves them.
+#[test]
+fn a_fresh_run_deletes_the_spaces_it_created_unless_kept() {
+    let sandbox = Sandbox::new();
+    write_online_dataset(&sandbox);
+    for (reports, extra, deletes) in [
+        ("scratch", &[][..], true),
+        ("kept", &["--keep-space"][..], false),
+    ] {
+        let (output, events) = online_run(&sandbox, Scenario::Normal, reports, extra);
+        assert_success(&output);
+        assert_online_report(&sandbox, reports);
+        let spaces = |opcode: Opcode| {
+            let mut spaces: Vec<_> = events
+                .iter()
+                .filter(|event| event.opcode() == opcode)
+                .map(|event| event.identity().space.clone())
+                .collect();
+            spaces.sort_unstable();
+            spaces.dedup();
+            spaces
+        };
+        let created = spaces(Opcode::SpaceCreateReq);
+        assert_eq!(created.len(), 2, "{reports}");
+        let deleted = spaces(Opcode::SpaceDeleteReq);
+        if deletes {
+            assert_eq!(deleted, created, "{reports}");
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            assert_eq!(
+                stderr.matches("eval: deleted space ").count(),
+                2,
+                "{stderr}"
+            );
+            assert!(!stderr.contains("could not delete"), "{stderr}");
+        } else {
+            assert!(deleted.is_empty(), "{reports}: {deleted:?}");
+        }
+    }
+}
+
 fn assert_dataset_contributors(bench: &str, dataset: &str, file: &str, rows: Vec<Value>) {
     use std::collections::{BTreeMap, BTreeSet};
 

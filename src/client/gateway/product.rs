@@ -149,6 +149,23 @@ impl ProductNamespace {
         }
         Ok(space.space_id.hyphenated().to_string())
     }
+
+    /// Erase the named product space and everything stored under it.
+    pub async fn delete_space(&self, slug: &str) -> Result<(), String> {
+        let url = self.gateway.join("/v1/spaces").expect("validated gateway");
+        let response = self
+            .client
+            .delete(url)
+            .bearer_auth(self.namespace_key.expose_secret())
+            .header("x-brain-space", slug)
+            .send()
+            .await
+            .map_err(|_| "could not delete the product space")?;
+        if !response.status().is_success() {
+            return Err(other_status("product space deletion", &response));
+        }
+        Ok(())
+    }
 }
 
 #[cfg(test)]
@@ -224,5 +241,50 @@ mod tests {
         assert!(requests[2].starts_with("GET /v1/llm-credential "));
         assert!(requests[3].starts_with("POST /v1/spaces "));
         assert!(requests[3].contains("x-brain-space: eval-locomo-conv-42-fixture"));
+    }
+
+    /// Deleting a product space names it to the gateway under the namespace
+    /// key, and a refusal names the operation and status.
+    #[tokio::test]
+    async fn deleting_a_product_space_names_it_under_the_namespace_key() {
+        use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = Url::parse(&format!("http://{}", listener.local_addr().unwrap())).unwrap();
+        let product =
+            ProductNamespace::new(base, Secret::new("synthetic-namespace-key"), None).unwrap();
+        let requests = tokio::spawn(async move {
+            let mut requests = Vec::new();
+            for status in ["200 OK", "404 Not Found"] {
+                let (stream, _) = listener.accept().await.unwrap();
+                let mut stream = BufReader::new(stream);
+                let mut request = String::new();
+                loop {
+                    let mut line = String::new();
+                    assert_ne!(stream.read_line(&mut line).await.unwrap(), 0);
+                    request.push_str(&line);
+                    if line == "\r\n" {
+                        break;
+                    }
+                }
+                requests.push(request);
+                let body = "{}";
+                let reply = format!("HTTP/1.1 {status}\r\nConnection: close\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}", body.len());
+                stream.get_mut().write_all(reply.as_bytes()).await.unwrap();
+            }
+            requests
+        });
+        product
+            .delete_space("eval-locomo-conv-42-fixture")
+            .await
+            .unwrap();
+        let refused = product
+            .delete_space("eval-locomo-conv-43-fixture")
+            .await
+            .unwrap_err();
+        assert_eq!(refused, "product space deletion returned HTTP 404");
+        let requests = requests.await.unwrap();
+        assert!(requests[0].starts_with("DELETE /v1/spaces "));
+        assert!(requests[0].contains("authorization: Bearer synthetic-namespace-key"));
+        assert!(requests[0].contains("x-brain-space: eval-locomo-conv-42-fixture"));
     }
 }

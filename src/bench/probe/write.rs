@@ -211,11 +211,14 @@ pub fn describe_graph_facts(graph: &MemoryGraph) -> String {
     let mut parts: Vec<String> = Vec::new();
     for s in &graph.statements {
         let subject = s.subject.as_str();
+        let confidence = s
+            .confidence
+            .map(|confidence| format!(" (conf {confidence:.2})"))
+            .unwrap_or_default();
         parts.push(format!(
-            "stmt[{subject}]: {subject} --{}--> {} (conf {:.2})",
+            "stmt[{subject}]: {subject} --{}--> {}{confidence}",
             s.predicate,
             s.object.as_str(),
-            s.confidence
         ));
     }
     for r in &graph.relations {

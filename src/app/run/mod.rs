@@ -12,6 +12,7 @@ use self::verify::verify_report;
 use crate::bench::core::benchmark::{Benchmark, EvalError};
 use crate::client::harness::CheckedService;
 use crate::config::RunConfig;
+use crate::domain::RunTarget;
 use crate::engine::{
     checked_service, EvalRunner, PoolLimits, PreparedDataset, RunInputs, RunSettings,
 };
@@ -261,10 +262,19 @@ async fn execute(
         .map_err(|error| format!("could not configure eval runner: {error}"))?
         .with_journal(journal)
         .with_pools(pools);
-    runner
-        .run_prepared(benchmark.as_ref(), dataset)
-        .await
-        .map_err(|error| format!("eval run failed: {error}"))
+    let result = runner.run_prepared(benchmark.as_ref(), dataset).await;
+    if deletes_spaces(config) {
+        for line in runner.release_spaces().await.lines() {
+            eprintln!("{}", config.redactor().text(&line));
+        }
+    }
+    result.map_err(|error| format!("eval run failed: {error}"))
+}
+
+/// Whether the run deletes the spaces it created once it ends, whether it
+/// succeeded or failed. An interrupted run keeps them so it can resume.
+fn deletes_spaces(config: &RunConfig) -> bool {
+    matches!(config.target(), RunTarget::Fresh(fresh) if fresh.deletes_spaces())
 }
 
 /// Select the dataset on a blocking worker, inside the caller's span.

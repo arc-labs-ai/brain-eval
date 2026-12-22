@@ -22,9 +22,15 @@ pub fn retrieval_block(f: &mut impl Write, report: &BenchmarkReport) -> std::io:
             "  Context recall (headline) : n/a  (no LLM judge; run with --features live-llm)"
         )?,
     }
-    // Rank of the memories holding the gold string.
+    // Rank of the memories holding the cited evidence, else the gold string.
     if let Some(r) = &m.retrieval {
-        writeln!(f, "  Gold-string retrieval rank:")?;
+        writeln!(
+            f,
+            "  Retrieval rank: {} of {} queries by cited evidence turns, {} by gold string",
+            r.evidence_query_count,
+            r.query_count,
+            r.query_count.saturating_sub(r.evidence_query_count)
+        )?;
         writeln!(
             f,
             "    NDCG@5    : {} ({}/{} queries)    NDCG@10   : {} ({}/{} queries)",

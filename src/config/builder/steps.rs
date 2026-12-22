@@ -84,6 +84,17 @@ impl Builder<'_> {
         connection: &Connection,
         selection: &Selection,
     ) -> Result<RunTarget, ConfigError> {
+        let keep_space = self.required("target.keep_space", bool::from_str)?;
+        Ok(self
+            .target_spaces(connection, selection)?
+            .keeping_spaces(keep_space)?)
+    }
+
+    fn target_spaces(
+        &mut self,
+        connection: &Connection,
+        selection: &Selection,
+    ) -> Result<RunTarget, ConfigError> {
         let spec = self.required("target", |text| Ok::<_, &str>(text.to_owned()))?;
         let ingest = self
             .raw("ingest")?

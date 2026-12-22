@@ -45,7 +45,7 @@ use self::access::RunAccess;
 use self::manifest_publication::ManifestPublisher;
 use self::pass::RunPass;
 use self::scoring::Scoring;
-use self::target::TargetSource;
+use self::target::{release_spaces, CreatedSpaces, SpaceRelease, TargetSource};
 use crate::bench::config::IngestWaitMode;
 use crate::bench::core::benchmark::{Benchmark, EvalError};
 use crate::bench::core::instance::EvalInstance;
@@ -67,6 +67,7 @@ pub struct EvalRunner {
     access: RunAccess,
     journal: Option<Journal>,
     pools: Option<PoolLimits>,
+    created: CreatedSpaces,
 }
 
 impl EvalRunner {
@@ -91,6 +92,7 @@ impl EvalRunner {
             manifest_publisher: ManifestPublisher::new(),
             journal: None,
             pools: None,
+            created: CreatedSpaces::default(),
             access: RunAccess::new(
                 service,
                 inputs.target().clone(),
@@ -136,7 +138,19 @@ impl EvalRunner {
             ),
             journal: self.journal.clone(),
             pools: self.pools,
+            created: self.created.clone(),
         }
+    }
+
+    /// Delete every space the run created, each through the route that
+    /// created it. Best effort: a space left in place is named with why.
+    pub async fn release_spaces(&self) -> SpaceRelease {
+        release_spaces(
+            self.access.target(),
+            self.access.service(),
+            self.created.take(),
+        )
+        .await
     }
 
     /// The target of a pass that ingests the corpus and records it at

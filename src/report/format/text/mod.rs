@@ -109,6 +109,7 @@ mod tests {
             ndcg_at_5_count: 13,
             ndcg_at_10_count: 13,
             query_count: 199,
+            evidence_query_count: 0,
             mrr: 0.0912,
         });
         let meta = BenchmarkMeta::new("locomo", "LoCoMo", "", "llm:openai:gpt-4o-mini@v3", 199);

@@ -142,6 +142,32 @@ impl MemoryWriteLifecycle {
         })
     }
 
+    /// Milliseconds from issuing the ENCODE to receiving its acknowledgement.
+    pub fn ack_latency_ms(&self) -> u64 {
+        nanos_to_ms(
+            self.returned_at_unix_nanos
+                .saturating_sub(self.issued_at_unix_nanos),
+        )
+    }
+
+    /// Milliseconds from issuing the ENCODE to observing it settled. `None`
+    /// for a deduplicated ACK, which writes nothing, and for a write whose
+    /// settlement was not observed or that failed.
+    pub fn settle_latency_ms(&self) -> Option<u64> {
+        if self.lsn == 0 {
+            return None;
+        }
+        self.terminal()
+            .filter(|entry| entry.event.state == LifecycleState::Settled)
+            .map(|entry| {
+                nanos_to_ms(
+                    entry
+                        .observed_at_unix_nanos
+                        .saturating_sub(self.issued_at_unix_nanos),
+                )
+            })
+    }
+
     /// Deduplicated ACKs introduce no journal write.
     pub fn is_settled(&self) -> bool {
         self.lsn == 0
@@ -216,6 +242,7 @@ pub fn record_stage_event(write: &mut MemoryWriteLifecycle, event: LifecycleEven
     let observed_at_unix_nanos = wall_clock_nanos();
     let completion = match event.state {
         LifecycleState::Completed { obligation, .. } => Some((obligation.stage, StageOutcome::Ok)),
+        LifecycleState::Skipped { obligation } => Some((obligation.stage, StageOutcome::Empty)),
         LifecycleState::Failed { stage, .. } => Some((stage, StageOutcome::Failed)),
         _ => None,
     };
@@ -224,6 +251,7 @@ pub fn record_stage_event(write: &mut MemoryWriteLifecycle, event: LifecycleEven
             LifecycleStage::Extraction => Some(StageKind::Extractor),
             LifecycleStage::AutoEdges => Some(StageKind::AutoEdge),
             LifecycleStage::TemporalEdges => Some(StageKind::TemporalEdge),
+            LifecycleStage::Embedding => Some(StageKind::Embedding),
             _ => None,
         };
         if let Some(stage_kind) = stage_kind {
@@ -247,6 +275,10 @@ pub fn record_stage_event(write: &mut MemoryWriteLifecycle, event: LifecycleEven
 fn stable_text_hash(text: &str) -> String {
     let digest = Sha256::digest(text.as_bytes());
     digest.iter().map(|byte| format!("{byte:02x}")).collect()
+}
+
+fn nanos_to_ms(nanos: u128) -> u64 {
+    u64::try_from(nanos / 1_000_000).unwrap_or(u64::MAX)
 }
 
 #[cfg(test)]
@@ -308,6 +340,72 @@ mod tests {
     }
 
     #[test]
+    fn every_stage_the_ack_names_pending_is_observed_by_its_terminal_event() {
+        let mut write = lifecycle_from_response(
+            1,
+            43,
+            "test",
+            0,
+            0,
+            vec![
+                StageKind::Embedding,
+                StageKind::AutoEdge,
+                StageKind::TemporalEdge,
+                StageKind::Extractor,
+            ],
+            None,
+        );
+        let obligation = |stage| LifecycleObligation {
+            stage,
+            item: [0; 16],
+            token: 1,
+        };
+        let completed = |stage| LifecycleState::Completed {
+            obligation: obligation(stage),
+            count: 1,
+            extracted: None,
+        };
+        let states = [
+            completed(LifecycleStage::Embedding),
+            completed(LifecycleStage::AutoEdges),
+            LifecycleState::Skipped {
+                obligation: obligation(LifecycleStage::TemporalEdges),
+            },
+            completed(LifecycleStage::Extraction),
+        ];
+        for (position, state) in (1..).zip(states) {
+            assert!(!record_stage_event(&mut write, event(43, position, state)));
+        }
+        assert_eq!(
+            write.unobserved_pending_stage_count(),
+            0,
+            "{:?}",
+            write.observed_completions
+        );
+        let skipped = write
+            .observed_completions
+            .iter()
+            .find(|completion| completion.stage_kind == StageKind::TemporalEdge)
+            .expect("a skipped stage is observed");
+        assert_eq!(skipped.outcome, StageOutcome::Empty);
+    }
+
+    #[test]
+    fn an_unended_embedding_stays_unobserved() {
+        let mut write =
+            lifecycle_from_response(1, 44, "test", 0, 0, vec![StageKind::Embedding], None);
+        let started = LifecycleState::Started {
+            obligation: LifecycleObligation {
+                stage: LifecycleStage::Embedding,
+                item: [0; 16],
+                token: 1,
+            },
+        };
+        assert!(!record_stage_event(&mut write, event(44, 1, started)));
+        assert_eq!(write.unobserved_pending_stage_count(), 1);
+    }
+
+    #[test]
     fn failed_terminal_keeps_stage_and_cause() {
         let mut write = write(42);
         let failed = LifecycleState::Failed {
@@ -317,5 +415,54 @@ mod tests {
         assert!(record_stage_event(&mut write, event(42, 1, failed)));
         assert_eq!(write.terminal().unwrap().event.state, failed);
         assert!(!write.is_settled());
+    }
+
+    fn timed(lsn: u64, issued_ms: u128, acked_ms: u128) -> MemoryWriteLifecycle {
+        lifecycle_from_response(
+            1,
+            lsn,
+            "test",
+            issued_ms * 1_000_000,
+            acked_ms * 1_000_000,
+            Vec::new(),
+            None,
+        )
+    }
+
+    fn observed(write: &mut MemoryWriteLifecycle, state: LifecycleState, at_ms: u128) {
+        write.journal.push(ObservedLifecycleEvent {
+            event: event(write.lsn, 1, state),
+            observed_at_unix_nanos: at_ms * 1_000_000,
+        });
+    }
+
+    /// A write's acknowledgement and its settlement are timed separately,
+    /// both from the moment the ENCODE was issued.
+    #[test]
+    fn a_write_is_timed_to_its_ack_and_separately_to_its_settlement() {
+        let mut write = timed(7, 1_000, 1_012);
+        assert_eq!(write.ack_latency_ms(), 12);
+        assert_eq!(write.settle_latency_ms(), None);
+        observed(&mut write, LifecycleState::Settled, 3_500);
+        assert_eq!(write.settle_latency_ms(), Some(2_500));
+    }
+
+    /// A deduplicated acknowledgement writes nothing to settle, and a failed
+    /// write never settled.
+    #[test]
+    fn deduplicated_and_failed_writes_have_no_settle_latency() {
+        let deduplicated = timed(0, 0, 3);
+        assert_eq!(deduplicated.ack_latency_ms(), 3);
+        assert_eq!(deduplicated.settle_latency_ms(), None);
+        let mut failed = timed(9, 0, 3);
+        observed(
+            &mut failed,
+            LifecycleState::Failed {
+                stage: LifecycleStage::LexicalPublication,
+                cause: LifecycleFailureCause::PublicationFailed,
+            },
+            50,
+        );
+        assert_eq!(failed.settle_latency_ms(), None);
     }
 }

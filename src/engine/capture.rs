@@ -271,7 +271,7 @@ fn memory_graph_from_fetch(capture: &GraphCapture) -> MemoryGraph {
                 object: labels
                     .get(&(GraphNodeKindWire::Entity as u8, edge.to_id))?
                     .to_string(),
-                confidence: 0.0,
+                confidence: None,
             })
         })
         .collect();

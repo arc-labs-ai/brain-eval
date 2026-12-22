@@ -15,9 +15,9 @@ use brain_db_sdk::wire::types::{
     LifecycleFailureCause, LifecycleObligation, LifecycleStage, LifecycleState, MemoryKindWire,
     MemoryLifecycleWire, MemoryListResponseFrame, MemoryPipelineWire, MemoryResult, RecallRequest,
     RecallResponseFrame, SchemaGetRequest, SchemaRederivationState, SchemaRederivationStatus,
-    SpaceCreateResponse, SpaceStatusFailure, SpaceStatusResponse, StageKind, SubscribeRequest,
-    SubscriptionCursor, SubscriptionEvent, SubscriptionJournalEvent, UnknownReason,
-    UnsubscribeRequest, UnsubscribeResponse, WaitMode,
+    SpaceCreateResponse, SpaceDeleteResponse, SpaceStatusFailure, SpaceStatusResponse, StageKind,
+    SubscribeRequest, SubscriptionCursor, SubscriptionEvent, SubscriptionJournalEvent,
+    UnknownReason, UnsubscribeRequest, UnsubscribeResponse, WaitMode,
 };
 use brain_db_sdk::wire::{Frame, Opcode};
 use brain_db_sdk::{Receipt, RequestEnvelope, ResponseEnvelope, ServerRequestId};
@@ -391,13 +391,14 @@ fn serve(
     let mut writes = 0;
     let mut journal_position = 0;
     let mut settled_through_lsn = None;
-    const ALLOWED: [Opcode; 12] = [
+    const ALLOWED: [Opcode; 13] = [
         Opcode::Hello,
         Opcode::Auth,
         Opcode::Bye,
         Opcode::GetCapabilitiesReq,
         Opcode::SchemaGetReq,
         Opcode::SpaceCreateReq,
+        Opcode::SpaceDeleteReq,
         Opcode::SubscribeReq,
         Opcode::UnsubscribeReq,
         Opcode::EncodeReq,
@@ -450,6 +451,7 @@ fn serve(
             Opcode::SpaceCreateReq | Opcode::EncodeReq => {
                 Some(delegation(body, permissions::ENCODE))
             }
+            Opcode::SpaceDeleteReq => Some(delegation(body, permissions::FORGET)),
             _ => None,
         };
         let encode = if opcode == Opcode::EncodeReq {
@@ -538,6 +540,24 @@ fn serve(
                     final_cursor: None,
                 };
                 (Opcode::UnsubscribeResp, FLAG_EOS, to_cbor_bytes(&response))
+            }
+            Opcode::SpaceDeleteReq => {
+                let existed = events
+                    .lock()
+                    .expect("recording peer events")
+                    .iter()
+                    .any(|event| {
+                        event.opcode == Opcode::SpaceCreateReq && event.identity == identity
+                    });
+                let space = identity
+                    .as_ref()
+                    .map_or("direct", |scope| scope.space.as_str());
+                let response = SpaceDeleteResponse {
+                    space: space.to_owned(),
+                    existed,
+                    memories_forgotten: 0,
+                };
+                (Opcode::SpaceDeleteResp, FLAG_EOS, to_cbor_bytes(&response))
             }
             Opcode::SpaceCreateReq => {
                 let created = !events

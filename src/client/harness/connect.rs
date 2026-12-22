@@ -6,7 +6,7 @@ use std::time::Duration;
 
 use brain_db_sdk::wire::types::{
     permissions, ErrorCodeWire, ExtractionMode, GetCapabilitiesRequest, SchemaGetRequest,
-    SpaceCreateRequest, WireUuid,
+    SpaceCreateRequest, SpaceDeleteRequest, WireUuid,
 };
 use brain_db_sdk::CallOptions;
 use brain_db_sdk::{Auth, BrainClient, BrainError, ClientConfig};
@@ -188,6 +188,19 @@ impl BrainEvalHarness {
             .await
             .map_err(HarnessError::SpaceCreate)?;
         Ok(response.value.created)
+    }
+
+    /// Erase the effective space and everything stored under it. Returns
+    /// whether the space existed.
+    pub async fn delete_space(&self) -> Result<bool, HarnessError> {
+        let request = SpaceDeleteRequest {
+            act_as: self.act_as(permissions::FORGET),
+        };
+        let response = self
+            .client
+            .delete_space(&request, &CallOptions::default())
+            .await?;
+        Ok(response.value.existed)
     }
 
     /// Connect with an explicit space id against an external server, minting

@@ -10,7 +10,7 @@
 //! [`super::metric_stability`] computes over repetition values.
 //!
 //! [`crate::bench::score::latency::compute_latency_stats`] ranks its
-//! `write_p50_ms` / `read_p50_ms` and `*_p95_ms` identically, and
+//! `write_ack_p50_ms` / `read_p50_ms` and `*_p95_ms` identically, and
 //! `stage_latency_ranks_match_the_score_latency_convention` holds the two
 //! together: the crate's two latency aggregators must not publish different
 //! p50s for the same durations.
@@ -248,7 +248,7 @@ mod tests {
     }
 
     /// The crate's two latency aggregators rank identically. A change to
-    /// either that moved `p50_us` off `write_p50_ms` would publish two
+    /// either that moved `p50_us` off `write_ack_p50_ms` would publish two
     /// different p50s for the same durations. Units differ (µs here, ms
     /// there); the ranks must not.
     #[test]
@@ -263,23 +263,20 @@ mod tests {
             vec![10, 20, 100, 30, 40],
             (1..=100).collect::<Vec<u64>>(),
         ] {
-            let writes: Vec<ConversationWriteCounts> = durations
-                .iter()
-                .map(|&latency_ms| ConversationWriteCounts {
-                    latency_ms,
-                    ..ConversationWriteCounts::default()
-                })
-                .collect();
+            let writes = [ConversationWriteCounts {
+                ack_ms: durations.clone(),
+                ..ConversationWriteCounts::default()
+            }];
             let latency = compute_latency_stats(&[], &writes);
             let stage = aggregate_stage_latency(&stage_samples(&durations));
             assert_eq!(
                 Some(stage[0].p50_us),
-                latency.write_p50_ms,
+                latency.write_ack_p50_ms,
                 "p50 rank differs for {durations:?}"
             );
             assert_eq!(
                 Some(stage[0].p95_us),
-                latency.write_p95_ms,
+                latency.write_ack_p95_ms,
                 "p95 rank differs for {durations:?}"
             );
         }

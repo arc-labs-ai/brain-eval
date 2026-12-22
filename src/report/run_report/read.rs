@@ -206,7 +206,7 @@ mod tests {
                 subject: "Alice Johnson".to_owned(),
                 predicate: "worksAt".to_owned(),
                 object: "Acme Corporation".to_owned(),
-                confidence: 0.91,
+                confidence: Some(0.91),
             }],
             relations: vec![GraphRelationView {
                 subject: "Alice Johnson".to_owned(),
@@ -244,6 +244,7 @@ mod tests {
                 write_stored: 1,
                 write_deduplicated: 0,
                 recall_degraded: None,
+                evidence_ranks: None,
             },
             reader_context_tokens: 0,
             retrieved: vec![RetrievedMemory {
@@ -281,7 +282,7 @@ mod tests {
         let g = back.retrieved[0].graph.as_ref().expect("graph preserved");
         assert_eq!(g.entities[0].name, "Alice Johnson");
         assert_eq!(g.statements[0].predicate, "worksAt");
-        assert!((g.statements[0].confidence - 0.91).abs() < 1e-6);
+        assert!((g.statements[0].confidence.expect("confidence kept") - 0.91).abs() < 1e-6);
         assert_eq!(g.relations[0].object, "Acme Corporation");
     }
 

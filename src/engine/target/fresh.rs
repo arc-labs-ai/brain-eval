@@ -22,7 +22,9 @@ use crate::engine::manifest_publication::{ManifestPublisher, PublicationReceipt}
 use crate::engine::provision::save_space_manifest;
 use crate::run::{RunId, SpaceJournal};
 
-use super::{bound_secret, OpenedSpace, PassScope, PreparedSpaces, SpacePlan, SpaceSource};
+use super::{
+    bound_secret, CreatedSpace, OpenedSpace, PassScope, PreparedSpaces, SpacePlan, SpaceSource,
+};
 
 /// The longest space name the gateway accepts.
 const GATEWAY_SLUG_BYTES: usize = 63;
@@ -149,7 +151,28 @@ impl SpaceSource for FreshSource {
                 .await
                 .map_err(EvalError::Pipeline)?,
         };
-        Ok(OpenedSpace::new(selector, false))
+        Ok(OpenedSpace {
+            created: Some(CreatedSpace::Product {
+                slug: slug.clone(),
+                selector: selector.clone(),
+            }),
+            selector,
+            create: false,
+        })
+    }
+}
+
+impl FreshSource {
+    /// Delete a dashboard space this run created.
+    ///
+    /// # Errors
+    /// Refuses a source with no dashboard provisioner and a gateway refusal.
+    pub async fn delete_product_space(&self, slug: &str) -> Result<(), String> {
+        let product = self
+            .product
+            .as_ref()
+            .ok_or("the run's target has no dashboard provisioner")?;
+        product.delete_space(slug).await
     }
 }
 

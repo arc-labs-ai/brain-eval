@@ -39,7 +39,10 @@ pub fn write_graph_rows<W: Write>(out: &mut W, graph: &MemoryGraph) -> io::Resul
         text(out, &statement.predicate)?;
         out.write_all(b" -> ")?;
         text(out, &statement.object)?;
-        write!(out, " (confidence {:.4})</p>", statement.confidence)?;
+        match statement.confidence {
+            Some(confidence) => write!(out, " (confidence {confidence:.4})</p>")?,
+            None => out.write_all(b"</p>")?,
+        }
     }
     for relation in &graph.relations {
         out.write_all(b"<p>Relation: ")?;

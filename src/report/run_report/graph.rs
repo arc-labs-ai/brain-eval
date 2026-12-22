@@ -42,7 +42,7 @@ impl MemoryGraph {
                     subject: s.subject_name.clone().unwrap_or_default(),
                     predicate: s.predicate.clone(),
                     object: s.object_label.clone().unwrap_or_default(),
-                    confidence: s.confidence,
+                    confidence: Some(s.confidence),
                 })
                 .collect(),
             relations: g
@@ -88,8 +88,10 @@ pub struct GraphStatementView {
     pub predicate: String,
     /// Rendered object label.
     pub object: String,
-    /// Extraction confidence.
-    pub confidence: f32,
+    /// The statement's stored confidence, when the source of the view
+    /// reports one; a graph export carries none, and none is invented.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub confidence: Option<f32>,
 }
 
 /// A typed relation with its endpoint names, predicate and qualifiers.
@@ -180,5 +182,19 @@ mod tests {
         let restored: MemoryGraph = serde_json::from_value(json).unwrap();
         assert!(!restored.is_empty());
         assert_eq!(restored.entities.len(), 2);
+    }
+
+    #[test]
+    fn a_statement_whose_source_reports_no_confidence_carries_none() {
+        let view = GraphStatementView {
+            subject: "Nate".to_owned(),
+            predicate: "own".to_owned(),
+            object: "turtles".to_owned(),
+            confidence: None,
+        };
+        let json = serde_json::to_value(&view).unwrap();
+        assert!(json.get("confidence").is_none(), "{json}");
+        let restored: GraphStatementView = serde_json::from_value(json).unwrap();
+        assert_eq!(restored.confidence, None);
     }
 }

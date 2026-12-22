@@ -152,6 +152,19 @@ fn encode_request(
     identity.delegate_encode(builder).wait(wait).build()
 }
 
+/// A turn Brain acknowledged: its session and turn ordinals in the ingested
+/// sessions, and the memory it was acknowledged as. A deduplicated turn names
+/// the memory that already held its text.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct AcknowledgedTurn {
+    /// Session ordinal, counted from zero.
+    pub session: usize,
+    /// Turn ordinal within the session, counted from zero.
+    pub turn: usize,
+    /// The acknowledged memory.
+    pub memory_id: WireMemoryId,
+}
+
 /// Outcome of one [`BrainEvalHarness::ingest`] call.
 #[derive(Debug, Clone)]
 pub struct IngestOutcome {
@@ -165,6 +178,9 @@ pub struct IngestOutcome {
     pub latency_ms: u64,
     /// Client-observed lifecycle and server-reported stage timeline per encode.
     pub memory_lifecycles: Vec<MemoryWriteLifecycle>,
+    /// Every acknowledged turn, by its session and turn ordinals, with the
+    /// memory Brain acknowledged it as.
+    pub acknowledged: Vec<AcknowledgedTurn>,
     /// Whether completion observation was unavailable or ended before all
     /// pending stages could be reconciled.
     pub completion_incomplete: bool,

@@ -14,6 +14,7 @@
 mod existing;
 mod fresh;
 mod recorded;
+mod release;
 mod replay;
 
 use std::future::Future;
@@ -32,6 +33,7 @@ use crate::run::{Journal, RunId, SpaceJournal};
 pub use existing::ExistingSource;
 pub use fresh::{product_namespace, space_slug, CorpusRecorder, FreshSource};
 pub use recorded::{held_memories, recorded_spaces, space_exists, RecordedSource, RecordedSpace};
+pub use release::{release_spaces, CreatedSpace, CreatedSpaces, SpaceRelease};
 pub use replay::ReplaySource;
 
 /// How one conversation reaches its space.
@@ -53,7 +55,13 @@ impl SpacePlan {
     pub fn open_delegated(self) -> Result<OpenedSpace, EvalError> {
         match self {
             Self::Ready(selector) => Ok(OpenedSpace::new(selector, false)),
-            Self::Create(selector) => Ok(OpenedSpace::new(selector, true)),
+            Self::Create(selector) => Ok(OpenedSpace {
+                created: Some(CreatedSpace::Delegated {
+                    selector: selector.clone(),
+                }),
+                selector,
+                create: true,
+            }),
             Self::Product(slug) => Err(EvalError::Pipeline(format!(
                 "dashboard space {slug} has no gateway provisioner"
             ))),
@@ -66,11 +74,22 @@ impl SpacePlan {
 pub struct OpenedSpace {
     selector: String,
     create: bool,
+    created: Option<CreatedSpace>,
 }
 
 impl OpenedSpace {
     fn new(selector: String, create: bool) -> Self {
-        Self { selector, create }
+        Self {
+            selector,
+            create,
+            created: None,
+        }
+    }
+
+    /// The space this run created, when it created this one.
+    #[must_use]
+    pub fn created(&self) -> Option<&CreatedSpace> {
+        self.created.as_ref()
     }
 
     /// The delegated selector.

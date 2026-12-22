@@ -187,6 +187,9 @@ impl<'run> ConversationPlan<'run> {
         } else {
             harness.create_space().await
         };
+        if let (Ok(_), Some(space)) = (&creation, opened.created()) {
+            runner.created.record(space.clone());
+        }
         let cw = if read_only || creation.is_err() {
             ConvWrite::skipped()
         } else {

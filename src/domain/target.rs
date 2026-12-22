@@ -34,6 +34,9 @@ pub enum TargetError {
     /// Answerability is judged against the turns this run ingests.
     #[error("answerable questions require a target this run ingests into")]
     AnswerableWithoutIngest,
+    /// Only a fresh target creates spaces to keep.
+    #[error("requires a fresh target")]
+    KeepWithoutFresh,
 }
 
 impl TargetError {
@@ -47,6 +50,7 @@ impl TargetError {
             | Self::ExistingWithoutConversation => "target",
             Self::TurnCap | Self::TurnCapScoresAll => "ingest",
             Self::AnswerableWithoutIngest => "select.answerable",
+            Self::KeepWithoutFresh => "target.keep_space",
         }
     }
 }
@@ -180,6 +184,7 @@ pub struct FreshCorpus {
     provisioning: Provisioning,
     record: Option<ManifestPath>,
     ingest: IngestScope,
+    keep_spaces: bool,
 }
 
 impl FreshCorpus {
@@ -199,6 +204,14 @@ impl FreshCorpus {
     #[must_use]
     pub fn ingest(&self) -> IngestScope {
         self.ingest
+    }
+
+    /// Whether the run deletes the spaces it created once it ends. A
+    /// recorded corpus is kept for the runs that read it, and the operator
+    /// can keep any corpus for inspection.
+    #[must_use]
+    pub fn deletes_spaces(&self) -> bool {
+        !self.keep_spaces && self.record.is_none()
     }
 }
 
@@ -289,7 +302,24 @@ impl RunTarget {
             provisioning,
             record,
             ingest: ingest.admits(selection)?,
+            keep_spaces: false,
         }))
+    }
+
+    /// The same target, keeping the spaces a fresh corpus creates after the
+    /// run ends when `keep` is set.
+    ///
+    /// # Errors
+    /// Refuses keeping spaces for a target that creates none.
+    pub fn keeping_spaces(self, keep: bool) -> Result<Self, TargetError> {
+        match self {
+            Self::Fresh(corpus) => Ok(Self::Fresh(FreshCorpus {
+                keep_spaces: keep,
+                ..corpus
+            })),
+            other if !keep => Ok(other),
+            _ => Err(TargetError::KeepWithoutFresh),
+        }
     }
 
     /// An existing space in the run namespace.

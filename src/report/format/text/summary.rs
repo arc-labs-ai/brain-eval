@@ -187,14 +187,23 @@ pub fn latency_block(f: &mut impl Write, report: &BenchmarkReport) -> std::io::R
     writeln!(f, "Latency (ms)")?;
     writeln!(
         f,
-        "  write  : p50 {}  p95 {}  mean {}",
-        latency(m.latency.write_p50_ms),
-        latency(m.latency.write_p95_ms),
-        latency(m.latency.write_mean_ms)
+        "  write ack    : p50 {}  p95 {}  mean {}  ({} writes, ENCODE to acknowledgement)",
+        latency(m.latency.write_ack_p50_ms),
+        latency(m.latency.write_ack_p95_ms),
+        latency(m.latency.write_ack_mean_ms),
+        m.latency.write_ack_count
     )?;
     writeln!(
         f,
-        "  read   : p50 {}  p95 {}  mean {}",
+        "  write settle : p50 {}  p95 {}  mean {}  ({} writes, ENCODE to observed settlement)",
+        latency(m.latency.write_settle_p50_ms),
+        latency(m.latency.write_settle_p95_ms),
+        latency(m.latency.write_settle_mean_ms),
+        m.latency.write_settle_count
+    )?;
+    writeln!(
+        f,
+        "  read         : p50 {}  p95 {}  mean {}",
         latency(m.latency.read_p50_ms),
         latency(m.latency.read_p95_ms),
         latency(m.latency.read_mean_ms)

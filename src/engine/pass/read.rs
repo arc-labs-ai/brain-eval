@@ -47,7 +47,16 @@ impl<'run> GroupOutcome<'run> {
             latency: Vec::new(),
             conversation_write: None,
             write_counts: ConversationWriteCounts {
-                latency_ms: cw.latency_ms(),
+                ack_ms: cw
+                    .memory_lifecycles()
+                    .iter()
+                    .map(|write| write.ack_latency_ms())
+                    .collect(),
+                settle_ms: cw
+                    .memory_lifecycles()
+                    .iter()
+                    .filter_map(|write| write.settle_latency_ms())
+                    .collect(),
                 attempted: cw.attempted(),
                 stored: cw.stored(),
                 deduplicated: cw.deduplicated(),
@@ -187,6 +196,7 @@ async fn read_question(
             work.full_trace(),
             journal.map(|journal| (journal, idx)),
             arm == EvalArm::Measured,
+            cw.turn_memories(),
         )
         .await?;
         // Every arm is graded, so every arm's grading is billed.

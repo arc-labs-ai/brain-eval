@@ -53,6 +53,7 @@ fn outcome(
         deduplicated: 0,
         latency_ms: 0,
         memory_lifecycles: lifecycles,
+        acknowledged: Vec::new(),
         completion_incomplete: incomplete,
         stage_events_subscribed: subscribed,
     }

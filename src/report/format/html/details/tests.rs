@@ -557,8 +557,8 @@ fn read_only_timing_preserves_a_completed_zero_ms_read() {
     question["write_attempted"] = json!(0);
     question["write_stored"] = json!(0);
     question["read_latency_ms"] = json!(0);
-    value["metrics"]["latency"]["write_p50_ms"] = json!(0);
-    value["metrics"]["latency"]["write_p95_ms"] = json!(0);
+    value["metrics"]["latency"]["write_ack_p50_ms"] = json!(0);
+    value["metrics"]["latency"]["write_ack_p95_ms"] = json!(0);
     value["metrics"]["latency"]["read_p50_ms"] = json!(0);
     value["metrics"]["latency"]["read_p95_ms"] = json!(0);
     let report = serde_json::from_value(value).expect("read-only timing fixture");
@@ -572,7 +572,7 @@ fn read_only_timing_preserves_a_completed_zero_ms_read() {
         html.contains("Conversation write records: Unavailable (read-only run skipped writes).")
     );
     assert!(metrics.contains(
-        "Write latency p50 / p95 (ms)</dt><dd>Unavailable (read-only run skipped writes)</dd>"
+        "Write ack latency p50 / p95 (ms)</dt><dd>Unavailable (read-only run skipped writes)</dd>"
     ));
     assert!(metrics.contains("Read latency p50 / p95 (ms)</dt><dd>0 / 0</dd>"));
     assert!(metrics.contains(
@@ -662,8 +662,8 @@ fn write_timing_uses_recorded_evidence_for_questions_and_conversations() {
             conversation["stored_memory_ids"] = json!([]);
             conversation["memory_lifecycles"] = json!([]);
         }
-        value["metrics"]["latency"]["write_p50_ms"] = json!(latency);
-        value["metrics"]["latency"]["write_p95_ms"] = json!(latency);
+        value["metrics"]["latency"]["write_ack_p50_ms"] = json!(latency);
+        value["metrics"]["latency"]["write_ack_p95_ms"] = json!(latency);
 
         let report = serde_json::from_value(value).expect("write timing fixture");
         let html = production_page(&report, label);
@@ -691,7 +691,7 @@ fn write_timing_uses_recorded_evidence_for_questions_and_conversations() {
         };
         assert!(
             metrics.contains(&format!(
-                "Write latency p50 / p95 (ms)</dt><dd>{expected_percentiles}</dd>"
+                "Write ack latency p50 / p95 (ms)</dt><dd>{expected_percentiles}</dd>"
             )),
             "{label}"
         );
@@ -758,7 +758,7 @@ fn write_percentiles_qualify_a_sample_missing_from_the_ledger() {
         &results,
         &[
             ConversationWriteCounts {
-                latency_ms: 17,
+                ack_ms: vec![17],
                 attempted: 1,
                 stored: 1,
                 ..Default::default()
@@ -772,7 +772,7 @@ fn write_percentiles_qualify_a_sample_missing_from_the_ledger() {
         typed_entry(&html, "audit-conversation-0").contains("Write latency (ms)</dt><dd>17</dd>")
     );
     let metrics = typed_entry(&html, "audit-metrics");
-    assert!(metrics.contains("Write latency p50 / p95 (ms)</dt><dd>17 / 17</dd>"));
+    assert!(metrics.contains("Write ack latency p50 / p95 (ms)</dt><dd>17 / 17</dd>"));
     assert!(metrics.contains(
             "Latency percentile coverage</dt><dd>Write: 0 of 1 recorded conversation samples are placeholders (full percentile coverage unavailable). Read: 1 of 2 samples are placeholders.</dd>"
         ));

@@ -5,13 +5,18 @@
 //!   over ranked ids and a relevant set, for any caller that has one.
 //! - [`compute_retrieval_stats`] — rank-sensitive aggregates over the full run.
 //!
-//! In the run aggregate a retrieved memory is relevant when it contains the
-//! ground truth (case-insensitive), so the figures measure where a memory
-//! holding the gold string ranks, never whether the gold string appears.
+//! In the run aggregate a question that cites its evidence turns is scored
+//! by where the memories holding those turns ranked ([`EvidenceRanks`]):
+//! relevance is the memory's identity. A question without cited evidence
+//! falls back to the gold string: a retrieved memory is relevant when it
+//! contains the ground truth (case-insensitive), so those figures measure
+//! where a memory holding the gold string ranks, never whether the gold
+//! string appears.
 
 use serde::{Deserialize, Serialize};
 
 use crate::bench::core::outcome::QuestionResult;
+use crate::bench::score::EvidenceRanks;
 
 /// Rank-sensitive retrieval quality: NDCG at 5 and 10 results, and MRR.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -24,9 +29,13 @@ pub struct RetrievalStats {
     pub ndcg_at_5_count: usize,
     /// Number of queries contributing to NDCG@10.
     pub ndcg_at_10_count: usize,
-    /// Number of queries in the retrieval population: a ranked list and a
-    /// ground truth, with neither ingestion nor retrieval failed.
+    /// Number of queries in the retrieval population: questions with
+    /// neither ingestion nor retrieval failed that either cite ingested
+    /// evidence turns, or returned a ranked list and carry a ground truth.
     pub query_count: usize,
+    /// Queries in the population scored by their cited evidence turns; the
+    /// rest are scored by the gold string.
+    pub evidence_query_count: usize,
     /// Mean Reciprocal Rank over the whole ranked list: 1.0 at rank 1, 0.5 at
     /// rank 2, 0.2 at rank 5, so it separates runs that move the relevant
     /// memory within the top results.
@@ -35,15 +44,74 @@ pub struct RetrievalStats {
     pub mrr: f64,
 }
 
+/// How one question's retrieval is scored.
+enum Relevance<'a> {
+    /// The memories holding its cited evidence turns.
+    Evidence(&'a EvidenceRanks),
+    /// Memories whose text contains the lowercased ground truth.
+    GoldString { ranked: Vec<String>, ground: String },
+}
+
+impl<'a> Relevance<'a> {
+    /// The question's relevance, or `None` when it is outside the
+    /// retrieval population.
+    fn of(result: &'a QuestionResult) -> Option<Self> {
+        if result.retrieval_failed || result.ingestion_failed {
+            return None;
+        }
+        if let Some(ranks) = &result.evidence_ranks {
+            return Some(Self::Evidence(ranks));
+        }
+        let ground = result.ground_truth.to_lowercase();
+        if result.retrieved_memory_contents.is_empty() || ground.is_empty() {
+            return None;
+        }
+        Some(Self::GoldString {
+            ranked: result
+                .retrieved_memory_contents
+                .iter()
+                .map(|content| content.to_lowercase())
+                .collect(),
+            ground,
+        })
+    }
+
+    /// NDCG@k; `None` for a gold-string question with no relevant memory,
+    /// whose ideal ranking is undefined.
+    fn ndcg_at(&self, k: usize) -> Option<f64> {
+        match self {
+            Self::Evidence(ranks) => Some(ranks.ndcg_at(k)),
+            Self::GoldString { ranked, ground } => {
+                let relevant: Vec<String> = ranked
+                    .iter()
+                    .filter(|content| content.contains(ground.as_str()))
+                    .cloned()
+                    .collect();
+                ndcg_at_k(ranked, &relevant, k)
+            }
+        }
+    }
+
+    fn reciprocal_rank(&self) -> f64 {
+        match self {
+            Self::Evidence(ranks) => ranks.reciprocal_rank(),
+            Self::GoldString { ranked, ground } => {
+                reciprocal_rank(ranked, |content| content.contains(ground.as_str()))
+            }
+        }
+    }
+}
+
 /// Aggregate retrieval stats over the run. Returns `None` when no question
 /// belongs to the scoreable retrieval population.
 #[must_use]
 pub fn compute_retrieval_stats(results: &[QuestionResult]) -> Option<RetrievalStats> {
-    if retrieval_query_count(results) == 0 {
+    let population: Vec<Relevance<'_>> = results.iter().filter_map(Relevance::of).collect();
+    if population.is_empty() {
         return None;
     }
-    let (mut ndcg_at_5, ndcg_at_5_count) = mean_ndcg_at_k(results, 5);
-    let (mut ndcg_at_10, ndcg_at_10_count) = mean_ndcg_at_k(results, 10);
+    let (mut ndcg_at_5, ndcg_at_5_count) = mean_ndcg_at_k(&population, 5);
+    let (mut ndcg_at_10, ndcg_at_10_count) = mean_ndcg_at_k(&population, 10);
     // An NDCG@10 of exactly zero means no query ranked a relevant memory in
     // its top 10. Publishing NDCG then would turn an undefined no-hit
     // comparison into a claim about ranking quality.
@@ -52,99 +120,37 @@ pub fn compute_retrieval_stats(results: &[QuestionResult]) -> Option<RetrievalSt
         ndcg_at_5 = None;
         ndcg_at_10 = None;
     }
+    #[allow(clippy::cast_precision_loss)]
+    let mrr = population
+        .iter()
+        .map(Relevance::reciprocal_rank)
+        .sum::<f64>()
+        / population.len() as f64;
     Some(RetrievalStats {
         ndcg_at_5,
         ndcg_at_10,
         ndcg_at_5_count,
         ndcg_at_10_count,
-        query_count: retrieval_query_count(results),
-        mrr: mean_reciprocal_rank(results),
+        query_count: population.len(),
+        evidence_query_count: population
+            .iter()
+            .filter(|relevance| matches!(relevance, Relevance::Evidence(_)))
+            .count(),
+        mrr,
     })
 }
 
-fn retrieval_query_count(results: &[QuestionResult]) -> usize {
-    results
+fn mean_ndcg_at_k(population: &[Relevance<'_>], k: usize) -> (Option<f64>, usize) {
+    let scores: Vec<f64> = population
         .iter()
-        .filter(|r| {
-            !r.retrieval_failed
-                && !r.ingestion_failed
-                && !r.retrieved_memory_contents.is_empty()
-                && !r.ground_truth.is_empty()
-        })
-        .count()
-}
-
-fn mean_ndcg_at_k(results: &[QuestionResult], k: usize) -> (Option<f64>, usize) {
-    let mut total = 0.0_f64;
-    let mut count = 0_usize;
-    for r in results {
-        if r.retrieval_failed || r.ingestion_failed {
-            continue;
-        }
-        if r.retrieved_memory_contents.is_empty() {
-            continue;
-        }
-        let ground = r.ground_truth.to_lowercase();
-        if ground.is_empty() {
-            continue;
-        }
-        let retrieved_ids: Vec<String> = r
-            .retrieved_memory_contents
-            .iter()
-            .map(|c| c.to_lowercase())
-            .collect();
-        let relevant: Vec<String> = retrieved_ids
-            .iter()
-            .filter(|c| c.contains(&ground))
-            .cloned()
-            .collect();
-        if let Some(score) = ndcg_at_k(&retrieved_ids, &relevant, k) {
-            total += score;
-            count += 1;
-        }
-    }
-    if count == 0 {
+        .filter_map(|relevance| relevance.ndcg_at(k))
+        .collect();
+    if scores.is_empty() {
         (None, 0)
     } else {
         #[allow(clippy::cast_precision_loss)]
-        let denom = count as f64;
-        (Some(total / denom), count)
-    }
-}
-
-/// Mean Reciprocal Rank across the run.
-///
-/// Scored over the retrieval population — a question is counted only when it
-/// produced a ranked list and carries a ground truth, so grounded and
-/// abstention answers stay excluded exactly as they are from NDCG.
-fn mean_reciprocal_rank(results: &[QuestionResult]) -> f64 {
-    let mut total = 0.0_f64;
-    let mut count = 0_usize;
-    for r in results {
-        if r.retrieval_failed || r.ingestion_failed {
-            continue;
-        }
-        if r.retrieved_memory_contents.is_empty() {
-            continue;
-        }
-        let ground = r.ground_truth.to_lowercase();
-        if ground.is_empty() {
-            continue;
-        }
-        let ranked: Vec<String> = r
-            .retrieved_memory_contents
-            .iter()
-            .map(|c| c.to_lowercase())
-            .collect();
-        total += reciprocal_rank(&ranked, |c| c.contains(&ground));
-        count += 1;
-    }
-    if count == 0 {
-        0.0
-    } else {
-        #[allow(clippy::cast_precision_loss)]
-        let denom = count as f64;
-        total / denom
+        let denom = scores.len() as f64;
+        (Some(scores.iter().sum::<f64>() / denom), scores.len())
     }
 }
 
@@ -245,6 +251,7 @@ mod tests {
             write_stored: 0,
             write_deduplicated: 0,
             recall_degraded: None,
+            evidence_ranks: None,
             dataset_category: None,
         }
     }
@@ -317,6 +324,66 @@ mod tests {
         assert!((stats.mrr - 1.0 / 11.0).abs() < 1e-12, "{}", stats.mrr);
         assert!(stats.ndcg_at_5.is_none());
         assert!(stats.ndcg_at_10.is_none());
+    }
+
+    fn cited(relevant: &[u128], recalled: &[u128]) -> Option<EvidenceRanks> {
+        EvidenceRanks::rank(
+            &relevant.iter().copied().collect(),
+            recalled.iter().copied(),
+        )
+    }
+
+    /// A temporal answer ("2019") is never spelled by the memory that grounds
+    /// it ("around 3 years ago"); its cited evidence at rank 1 is a perfect
+    /// retrieval, not an unranked one.
+    #[test]
+    fn a_question_citing_evidence_is_ranked_by_its_evidence_not_the_gold_string() {
+        let mut result = question("I first watched it around 3 years ago", "2019");
+        result.evidence_ranks = cited(&[7], &[7, 8]);
+        let stats = compute_retrieval_stats(&[result]).expect("retrieval population");
+        assert!((stats.mrr - 1.0).abs() < f64::EPSILON, "{}", stats.mrr);
+        assert_eq!(stats.ndcg_at_5, Some(1.0));
+        assert_eq!(stats.ndcg_at_5_count, 1);
+        assert_eq!(stats.query_count, 1);
+        assert_eq!(stats.evidence_query_count, 1);
+    }
+
+    /// Cited evidence that did not come back is a known miss: it stays in
+    /// the NDCG population and scores zero beside a hit.
+    #[test]
+    fn missed_cited_evidence_scores_zero_inside_the_population() {
+        let mut hit = question("x", "gold");
+        hit.evidence_ranks = cited(&[1], &[1]);
+        let mut miss = question("gold", "gold");
+        miss.evidence_ranks = cited(&[2], &[3]);
+        let stats = compute_retrieval_stats(&[hit, miss]).expect("retrieval population");
+        assert_eq!(stats.ndcg_at_10_count, 2);
+        assert_eq!(stats.ndcg_at_10, Some(0.5));
+        assert!((stats.mrr - 0.5).abs() < f64::EPSILON);
+    }
+
+    /// A question citing evidence whose recall came back empty is still
+    /// measured: the evidence was not retrieved.
+    #[test]
+    fn an_empty_recall_against_cited_evidence_is_a_measured_miss() {
+        let mut result = question("", "gold");
+        result.evidence_ranks = cited(&[2], &[]);
+        let stats = compute_retrieval_stats(&[result]).expect("retrieval population");
+        assert_eq!(stats.query_count, 1);
+        assert!(stats.mrr.abs() < f64::EPSILON);
+    }
+
+    /// Questions with and without cited evidence share one population, each
+    /// scored by its own relevance.
+    #[test]
+    fn questions_without_cited_evidence_fall_back_to_the_gold_string() {
+        let mut evidence = question("unrelated", "missing");
+        evidence.evidence_ranks = cited(&[4], &[9, 4]);
+        let gold = question("the gold string", "gold");
+        let stats = compute_retrieval_stats(&[evidence, gold]).expect("retrieval population");
+        assert_eq!(stats.query_count, 2);
+        assert_eq!(stats.evidence_query_count, 1);
+        assert!((stats.mrr - 0.75).abs() < 1e-12, "{}", stats.mrr);
     }
 
     #[test]

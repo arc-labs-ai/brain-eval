@@ -423,6 +423,21 @@ What changes in the report:
 - The retrieval metrics carry the signal: **nDCG@k** and **MRR** (mean
   reciprocal rank).
 
+A question whose dataset cites the turns its answer is grounded in (LoCoMo's
+`evidence`, LongMemEval's marked turns) is ranked by those turns: the run
+records which memory each ingested turn became, and a memory is relevant
+when it holds a cited turn. Such a question is always in the population —
+cited evidence that did not come back scores zero — so a temporal answer
+("2019") grounded in a memory that never spells it ("around 3 years ago") is
+ranked where that memory came back. A question without cited evidence falls
+back to the gold string: a memory is relevant when its text contains the
+answer. Reports state how many queries each rule ranked.
+
+Cited evidence also decides which stage lost a wrong answer: when every
+evidence memory came back the answer dropped it (`answer_dropped_it`), when
+one did not retrieval missed it (`retrieval_missed_gold`). The LLM support
+judge decides only for questions that cite nothing.
+
 MRR is sensitive to *where* in the ranking the first relevant memory lands,
 not merely whether it appeared in the top k. Two runs that both surface the
 right memory in the top 5 can differ sharply in MRR — one putting it first,
@@ -505,6 +520,17 @@ spaces already recorded for the run namespace. `existing:<ns>/<space>`,
 `--ingest turns:<N>` and `--answerable` are part of the grammar and are
 refused by `run` until the runner supports them.
 
+Every selected conversation gets its own new space, so a full LoCoMo run
+creates ten. A fresh run deletes the spaces it created once its reports are
+written — whether it succeeded or failed — and prints one line per space,
+naming any space it could not delete and why. An interrupted run keeps them
+so `resume` can continue. `--keep-space` keeps them for inspection, and a
+corpus recorded with `--record` is always kept for the runs that replay it.
+Use `fresh` (service provisioning, the default) for multi-conversation runs:
+dashboard provisioning counts every space against the namespace's plan, and a
+plan that allows fewer spaces than the run selects conversations refuses the
+rest (`402 space.limit_reached`).
+
 Dashboard provisioning (`--target fresh:dashboard`) uses the key in the
 variable named by `--namespace-key-env`, with `space:create` and
 provider-credential permissions. Set `--gateway-url` if the product gateway is
@@ -521,6 +547,11 @@ per-space write window uses `[ingest].window`. Supply `provider_rpm` and
 `provider_tpm` under `[scheduler]` when your account has explicit rate
 limits. Synthesis and both judges share these limits. Token admission reserves
 the prompt byte count plus the requested output token limit for each attempt.
+
+Write latency is reported per write, as two distributions measured from the
+moment each ENCODE is issued: to its acknowledgement, and to the observed
+settlement of everything the write started. Deduplicated, failed and
+unobserved writes have no settle time and are counted out.
 
 Accuracy work overlaps across settled spaces. A separate serial recall
 sample runs after the accuracy pass and records its concurrency and raw
@@ -890,9 +921,10 @@ brain-eval/
 │   │   │   │                        (see Judge meta-evaluation)
 │   │   │   ├── context_recall.rs  — LLM-judged "did retrieval surface the supporting context" metric
 │   │   │   ├── metrics/           — EvalMetrics, compute_full_metrics
-│   │   │   ├── retrieval.rs       — RetrievalStats: NDCG@5/10 and MRR of the gold-string memory
+│   │   │   ├── evidence.rs        — which memory each cited turn became; where it ranked
+│   │   │   ├── retrieval.rs       — RetrievalStats: NDCG@5/10 and MRR of the cited-evidence (else gold-string) memory
 │   │   │   ├── stats/             — bootstrap CIs, StabilityReport, StageLatencyStats
-│   │   │   └── latency.rs         — LatencyStats, percentile helpers
+│   │   │   └── latency.rs         — LatencyStats: per-write ack and settle, per-question read
 │   │   │
 │   │   └── datasets/              — which benchmarks can we load?
 │   │       ├── smoke.rs           — compiled-in Aurora corpus (zero download)

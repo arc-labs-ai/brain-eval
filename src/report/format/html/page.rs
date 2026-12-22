@@ -167,9 +167,9 @@ fn headline_cards(h: &mut String, report: &BenchmarkReport) -> bool {
         "read latency p50",
         &latency(m.latency.read_p50_ms),
         &format!(
-            "p95 {} · write p50 {}",
+            "p95 {} · write ack p50 {}",
             latency(m.latency.read_p95_ms),
-            latency(m.latency.write_p50_ms)
+            latency(m.latency.write_ack_p50_ms)
         ),
         "muted",
         "",
@@ -202,10 +202,19 @@ fn latency_and_tokens(h: &mut String, report: &BenchmarkReport) {
     h.push_str("<thead><tr><th></th><th>p50</th><th>p95</th><th>mean</th></tr></thead><tbody>");
     let _ = write!(
         h,
-        "<tr><th>write (ms)</th><td>{}</td><td>{}</td><td>{}</td></tr>",
-        latency(m.latency.write_p50_ms),
-        latency(m.latency.write_p95_ms),
-        latency(m.latency.write_mean_ms)
+        "<tr><th>write ack (ms, {} writes)</th><td>{}</td><td>{}</td><td>{}</td></tr>",
+        m.latency.write_ack_count,
+        latency(m.latency.write_ack_p50_ms),
+        latency(m.latency.write_ack_p95_ms),
+        latency(m.latency.write_ack_mean_ms)
+    );
+    let _ = write!(
+        h,
+        "<tr><th>write settle (ms, {} writes)</th><td>{}</td><td>{}</td><td>{}</td></tr>",
+        m.latency.write_settle_count,
+        latency(m.latency.write_settle_p50_ms),
+        latency(m.latency.write_settle_p95_ms),
+        latency(m.latency.write_settle_mean_ms)
     );
     let _ = write!(
         h,
@@ -258,7 +267,7 @@ fn retrieval_quality(h: &mut String, report: &BenchmarkReport) {
     if let Some(r) = &m.retrieval {
         h.push_str(
             "<div class=\"tbl-wrap\"><table class=\"kv\"><thead><tr>\
-            <th>gold-string retrieval rank</th><th>value</th></tr></thead><tbody>",
+            <th>retrieval rank</th><th>value</th></tr></thead><tbody>",
         );
         for (label, v) in [
             ("ndcg@5", r.ndcg_at_5),
@@ -271,8 +280,14 @@ fn retrieval_quality(h: &mut String, report: &BenchmarkReport) {
         h.push_str("</tbody></table>");
         let _ = write!(
             h,
-            "<p class=\"note\">NDCG sample: @5 {}/{} queries · @10 {}/{} queries</p>",
-            r.ndcg_at_5_count, r.query_count, r.ndcg_at_10_count, r.query_count
+            "<p class=\"note\">NDCG sample: @5 {}/{} queries · @10 {}/{} queries · \
+             ranked by cited evidence turns {}/{}, the rest by gold string</p>",
+            r.ndcg_at_5_count,
+            r.query_count,
+            r.ndcg_at_10_count,
+            r.query_count,
+            r.evidence_query_count,
+            r.query_count
         );
         h.push_str("</div>");
     } else {

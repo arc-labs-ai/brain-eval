@@ -645,6 +645,7 @@ mod arm_tests {
             write_stored: 0,
             write_deduplicated: 0,
             recall_degraded: None,
+            evidence_ranks: None,
         }
     }
 

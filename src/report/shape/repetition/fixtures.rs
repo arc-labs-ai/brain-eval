@@ -75,6 +75,7 @@ pub fn test_report_with_judge_temperature(
         write_stored: 0,
         write_deduplicated: 0,
         recall_degraded: None,
+        evidence_ranks: None,
     };
     let results = vec![result];
     let meta = BenchmarkMeta::new_with_judge_temperature(

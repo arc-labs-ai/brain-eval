@@ -32,7 +32,7 @@ mod recall;
 mod stages;
 
 pub use connect::CheckedService;
-pub use ingest::{IngestOutcome, IngestPolicy, WriteObservation, WriteObserver};
+pub use ingest::{AcknowledgedTurn, IngestOutcome, IngestPolicy, WriteObservation, WriteObserver};
 pub use recall::{answer_kind, AnswerKind, Premise, RecallDegradation, RecallOutcome};
 pub use stages::{
     MemoryStageCompletion, MemoryWriteLifecycle, MemoryWriteStage, ObservedLifecycleEvent,

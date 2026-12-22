@@ -7,8 +7,10 @@ use super::observed::ConversationObserver;
 use super::provision::is_missing_llm_credential;
 use crate::bench::core::instance::{EvalInstance, Session};
 use crate::bench::core::outcome::{AnswerKind, QuestionResult, Verdict};
+use crate::bench::datasets::TurnRef;
+use crate::bench::score::TurnMemories;
 use crate::client::drain::DeclaredStageLedger;
-use crate::client::harness::BrainEvalHarness;
+use crate::client::harness::{AcknowledgedTurn, BrainEvalHarness};
 use crate::client::turn::TurnRecord;
 use crate::domain::TurnCap;
 use crate::report::run_report::QuestionRecord;
@@ -25,6 +27,8 @@ pub struct IngestAggregate {
     /// discarded after counting, now retained for the run report.
     stored_ids: Vec<WireMemoryId>,
     memory_lifecycles: Vec<crate::client::harness::MemoryWriteLifecycle>,
+    /// The memory each dataset-identified turn was acknowledged as.
+    turn_memories: TurnMemories,
     completion_observation_incomplete: bool,
     /// What this conversation's writes declared outstanding and how much of
     /// it the completion stream reported.
@@ -116,6 +120,7 @@ pub async fn ingest_sessions(
                 failed: true,
                 stored_ids: Vec::new(),
                 memory_lifecycles: Vec::new(),
+                turn_memories: TurnMemories::new(),
                 completion_observation_incomplete: true,
                 declared_stages: None,
                 missing_llm_credential: is_missing_llm_credential(&error),
@@ -129,6 +134,7 @@ pub async fn ingest_sessions(
         missing_llm_credential |= is_missing_llm_credential(error);
     }
     let declared_stages = Some(out.declared_stage_ledger());
+    let turn_memories = turn_memories(&sessions, &out.acknowledged);
 
     IngestAggregate {
         latency_ms: out.latency_ms,
@@ -137,11 +143,28 @@ pub async fn ingest_sessions(
         failed: !errors.is_empty(),
         stored_ids: out.stored_ids,
         memory_lifecycles: out.memory_lifecycles,
+        turn_memories,
         completion_observation_incomplete: out.completion_incomplete,
         declared_stages,
         missing_llm_credential,
         stage_events_subscribed: out.stage_events_subscribed,
     }
+}
+
+/// The memory each acknowledged turn that carries a dataset turn id became.
+fn turn_memories(sessions: &[&[TurnRecord]], acknowledged: &[AcknowledgedTurn]) -> TurnMemories {
+    let mut memories = TurnMemories::new();
+    for ack in acknowledged {
+        let turn = sessions
+            .get(ack.session)
+            .and_then(|turns| turns.get(ack.turn))
+            .and_then(TurnRecord::source_turn_id)
+            .and_then(TurnRef::parse);
+        if let Some(turn) = turn {
+            memories.record(turn, ack.memory_id);
+        }
+    }
+    memories
 }
 
 /// Per-conversation write state threaded from ingest through to the
@@ -156,6 +179,8 @@ pub struct ConvWrite {
     stage_events_subscribed: bool,
     stored_ids: Vec<WireMemoryId>,
     memory_lifecycles: Vec<crate::client::harness::MemoryWriteLifecycle>,
+    /// The memory each dataset-identified turn was acknowledged as.
+    turn_memories: TurnMemories,
     completion_observation_incomplete: bool,
     /// Declared-stage evidence for the write-drain barrier, or `None` when a
     /// session wrote with no subscription open.
@@ -195,6 +220,10 @@ impl ConvWrite {
     pub fn memory_lifecycles(&self) -> &[crate::client::harness::MemoryWriteLifecycle] {
         &self.memory_lifecycles
     }
+    /// The memory each dataset-identified turn was acknowledged as.
+    pub fn turn_memories(&self) -> &TurnMemories {
+        &self.turn_memories
+    }
     /// Whether any session lacked complete stage observation.
     pub fn completion_observation_incomplete(&self) -> bool {
         self.completion_observation_incomplete
@@ -219,6 +248,7 @@ impl ConvWrite {
             stage_events_subscribed: false,
             stored_ids: Vec::new(),
             memory_lifecycles: Vec::new(),
+            turn_memories: TurnMemories::new(),
             completion_observation_incomplete: false,
             declared_stages: Some(DeclaredStageLedger::default()),
         }
@@ -242,6 +272,7 @@ impl ConvWrite {
             stage_events_subscribed: ingest.stage_events_subscribed,
             stored_ids: ingest.stored_ids,
             memory_lifecycles: ingest.memory_lifecycles,
+            turn_memories: ingest.turn_memories,
             completion_observation_incomplete: ingest.completion_observation_incomplete,
             declared_stages: ingest.declared_stages,
         }
@@ -281,6 +312,7 @@ pub fn failed_question_result(
         write_stored: 0,
         write_deduplicated: 0,
         recall_degraded: None,
+        evidence_ranks: None,
     }
 }
 
@@ -323,6 +355,7 @@ mod tests {
                 observed_completions: Vec::new(),
                 journal: Vec::new(),
             }],
+            turn_memories: TurnMemories::new(),
             completion_observation_incomplete: true,
             declared_stages,
             missing_llm_credential: true,
@@ -434,5 +467,43 @@ mod tests {
         assert_eq!(capped_writes(&sessions, first(99)), 5);
         assert_eq!(capped_writes(&sessions, TurnCap::All), 5);
         assert_eq!(texts(TurnCap::All).len(), 3);
+    }
+
+    fn identified(id: &str) -> TurnRecord {
+        TurnRecord {
+            source_context: Some(brain_db_sdk::wire::types::SourceContext {
+                source: Some(brain_db_sdk::wire::types::Source {
+                    id: Some(id.into()),
+                    title: None,
+                    part_of: None,
+                }),
+                ..Default::default()
+            }),
+            ..turn("user", id)
+        }
+    }
+
+    /// Each acknowledged turn that carries a dataset turn id resolves to the
+    /// memory it was acknowledged as; unidentified turns and ordinals the
+    /// sessions do not hold resolve to nothing.
+    #[test]
+    fn acknowledged_turns_resolve_their_dataset_turn_ids_to_memories() {
+        let first = [identified("D1:1"), turn("user", "plain")];
+        let second = [identified("D2:3")];
+        let sessions: Vec<&[TurnRecord]> = vec![&first, &second];
+        let ack = |session, turn, memory_id| AcknowledgedTurn {
+            session,
+            turn,
+            memory_id,
+        };
+        let memories = turn_memories(
+            &sessions,
+            &[ack(0, 0, 11), ack(0, 1, 12), ack(1, 0, 13), ack(4, 0, 14)],
+        );
+        assert_eq!(
+            memories.holding(&[TurnRef::new(1, 1), TurnRef::new(2, 3)]),
+            std::collections::BTreeSet::from([11, 13])
+        );
+        assert!(memories.holding(&[TurnRef::new(1, 2)]).is_empty());
     }
 }

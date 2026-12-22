@@ -296,3 +296,49 @@ fn a_replayed_manifest_is_read_and_refuses_answerable_only_scoring() {
     assert_eq!(error, TargetError::AnswerableWithoutIngest);
     assert_eq!(error.setting(), "select.answerable");
 }
+
+fn fresh_deletes(record: Option<&str>, keep: bool) -> bool {
+    let target = RunTarget::fresh(
+        Provisioning::Service,
+        record.map(|path| path.parse::<ManifestPath>().expect("manifest")),
+        ALL,
+        &selection(None, Answerability::Any),
+    )
+    .expect("fresh corpus")
+    .keeping_spaces(keep)
+    .expect("a fresh target keeps its spaces");
+    let RunTarget::Fresh(fresh) = target else {
+        panic!("fresh target");
+    };
+    fresh.deletes_spaces()
+}
+
+/// A fresh corpus is scratch and is deleted when the run ends, unless it is
+/// recorded for later runs or the operator keeps it.
+#[test]
+fn a_fresh_corpus_is_deleted_unless_recorded_or_kept() {
+    assert!(fresh_deletes(None, false));
+    assert!(!fresh_deletes(None, true));
+    assert!(!fresh_deletes(Some("runs/m.json"), false));
+}
+
+/// Only a fresh target creates spaces, so only it can keep them.
+#[test]
+fn keeping_spaces_refuses_a_target_that_creates_none() {
+    let existing = || {
+        RunTarget::existing(
+            space("eval/conv-42"),
+            key(),
+            None,
+            &namespace("eval"),
+            &selection(Some("conv-42"), Answerability::Any),
+        )
+        .expect("existing space")
+    };
+    assert!(existing().keeping_spaces(false).is_ok());
+    let error = existing()
+        .keeping_spaces(true)
+        .expect_err("nothing to keep");
+    assert_eq!(error, TargetError::KeepWithoutFresh);
+    assert_eq!(error.setting(), "target.keep_space");
+}

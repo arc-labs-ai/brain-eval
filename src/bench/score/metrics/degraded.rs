@@ -52,6 +52,7 @@ mod tests {
     fn degraded(reason: Option<RecallDegradation>) -> QuestionResult {
         QuestionResult {
             recall_degraded: reason,
+            evidence_ranks: None,
             ..qr(AnswerKind::Single, Verdict::Correct, "a")
         }
     }

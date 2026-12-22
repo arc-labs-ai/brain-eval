@@ -63,12 +63,18 @@ pub fn print_metrics(m: &EvalMetrics) {
         println!("mrr       : {:.4}", r.mrr);
     }
     println!(
-        "latency   : write p50/p95 {}/{}    read p50/p95 {}/{}",
+        "latency   : write ack p50/p95 {}/{}    write settle p50/p95 {}/{}    read p50/p95 {}/{}",
         m.latency
-            .write_p50_ms
+            .write_ack_p50_ms
             .map_or_else(|| "unavailable".to_owned(), |v| format!("{v} ms")),
         m.latency
-            .write_p95_ms
+            .write_ack_p95_ms
+            .map_or_else(|| "unavailable".to_owned(), |v| format!("{v} ms")),
+        m.latency
+            .write_settle_p50_ms
+            .map_or_else(|| "unavailable".to_owned(), |v| format!("{v} ms")),
+        m.latency
+            .write_settle_p95_ms
             .map_or_else(|| "unavailable".to_owned(), |v| format!("{v} ms")),
         m.latency
             .read_p50_ms

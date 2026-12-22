@@ -6,11 +6,13 @@
 //! - [`meta_judge`]      — meta-evaluation of a judge against a gold set.
 //! - [`metrics`]         — aggregate `EvalMetrics` + `compute_full_metrics`.
 //! - [`context_recall`]  — answer-supporting context recall (headline).
+//! - [`evidence`]        — where a question's cited evidence ranked in recall.
 //! - [`retrieval`]       — rank-sensitive retrieval quality: NDCG@K, MRR.
 //! - [`latency`]         — `LatencyStats` + percentile computation.
 //! - [`stats`]           — bootstrap CIs + run-to-run noise-band regression.
 
 pub mod context_recall;
+pub mod evidence;
 pub mod judge;
 pub mod judge_prompt;
 pub mod latency;
@@ -22,6 +24,7 @@ pub mod retrieval;
 pub mod stats;
 
 pub use context_recall::{compute_context_recall, ContextRecallStats};
+pub use evidence::{EvidenceRanks, TurnMemories};
 pub use judge::judge_answer_heuristic;
 pub use latency::{compute_latency_stats, LatencyStats};
 pub use meta_judge::{disagreement_rate, meta_evaluate, JudgeMetaReport, LabeledVerdict};

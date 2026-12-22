@@ -33,6 +33,7 @@ fn question(id: &str, qtype: QuestionType, verdict: Verdict) -> QuestionResult {
         write_stored: 0,
         write_deduplicated: 0,
         recall_degraded: None,
+        evidence_ranks: None,
     }
 }
 

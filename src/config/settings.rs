@@ -208,6 +208,7 @@ table! {
     "target.space_key_env", Some("space-key-env"), Some("target.space_key_env"), Text, Secret, "KeyEnv", None, "variable holding an existing space's key";
     "target.namespace_key_env", Some("namespace-key-env"), Some("target.namespace_key_env"), Text, Secret, "KeyEnv", None, "variable holding the dashboard namespace key";
     "target.record", Some("record"), Some("target.record"), Text, Plain, "ManifestPath", None, "record a fresh corpus's spaces to this manifest";
+    "target.keep_space", Some("keep-space"), Some("target.keep_space"), Bool, Plain, "bool", Some("false"), "keep the spaces a fresh run creates instead of deleting them when it ends";
     "ingest", Some("ingest"), Some("ingest.turns"), Text, Plain, "IngestScope", Some("all"), "all | none | turns:<N>";
     "ingest.window", Some("ingest-window"), Some("ingest.window"), Integer, Plain, "NonZeroUsize", None, "writes in flight per space (default Brain bounds, else machine)";
     "ingest.terminal_timeout_secs", Some("ingest-timeout-secs"), Some("ingest.terminal_timeout_secs"), Integer, Plain, "NonZeroU32", None, "seconds a write may take to reach its terminal stage (default 300)";

@@ -74,6 +74,8 @@ Target:
           variable holding the dashboard namespace key [env: BRAIN_EVAL_TARGET_NAMESPACE_KEY_ENV]
       --record <RECORD>
           record a fresh corpus's spaces to this manifest [env: BRAIN_EVAL_TARGET_RECORD]
+      --keep-space[=<KEEP_SPACE>]
+          keep the spaces a fresh run creates instead of deleting them when it ends [env: BRAIN_EVAL_TARGET_KEEP_SPACE] [default: false]
 
 Ingest:
       --ingest <INGEST>
@@ -182,6 +184,8 @@ Target:
           variable holding the dashboard namespace key [env: BRAIN_EVAL_TARGET_NAMESPACE_KEY_ENV]
       --record <RECORD>
           record a fresh corpus's spaces to this manifest [env: BRAIN_EVAL_TARGET_RECORD]
+      --keep-space[=<KEEP_SPACE>]
+          keep the spaces a fresh run creates instead of deleting them when it ends [env: BRAIN_EVAL_TARGET_KEEP_SPACE] [default: false]
 
 Ingest:
       --ingest <INGEST>

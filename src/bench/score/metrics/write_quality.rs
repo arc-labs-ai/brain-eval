@@ -23,10 +23,13 @@ pub struct WriteQualityMetrics {
 }
 
 /// Write counters recorded once for each ingested conversation.
-#[derive(Debug, Clone, Copy, Default)]
+#[derive(Debug, Clone, Default)]
 pub struct ConversationWriteCounts {
-    /// Total ingest latency for the conversation, in milliseconds.
-    pub latency_ms: u64,
+    /// Each acknowledged write's ENCODE → acknowledgement time, in milliseconds.
+    pub ack_ms: Vec<u64>,
+    /// Each write's ENCODE → observed settlement time, in milliseconds, for
+    /// the writes observed settled.
+    pub settle_ms: Vec<u64>,
     /// Total ENCODE attempts for the conversation.
     pub attempted: u64,
     /// Total ENCODEs that produced a fresh memory for the conversation.
@@ -87,10 +90,9 @@ mod tests {
             })
             .collect();
         let conversation_writes = [ConversationWriteCounts {
-            latency_ms: 0,
             attempted: 419,
             stored: 419,
-            deduplicated: 0,
+            ..ConversationWriteCounts::default()
         }];
 
         let metrics = compute_full_metrics(&results, &conversation_writes);

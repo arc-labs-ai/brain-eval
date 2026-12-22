@@ -5,6 +5,7 @@
 
 use serde::{Deserialize, Serialize};
 
+use crate::bench::score::EvidenceRanks;
 use crate::domain::QuestionType;
 
 // ---------------------------------------------------------------------------
@@ -222,6 +223,11 @@ pub struct QuestionResult {
     /// when the recall ran whole, failed, or did not run.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub recall_degraded: Option<RecallDegradation>,
+    /// Where the memories holding the question's cited evidence turns ranked
+    /// in the recall. `None` when the dataset cites no turn or none of the
+    /// cited turns was ingested.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub evidence_ranks: Option<EvidenceRanks>,
 }
 
 // Report scores must be representable as finite f64 values.
@@ -263,6 +269,7 @@ mod tests {
             write_stored: 0,
             write_deduplicated: 0,
             recall_degraded: None,
+            evidence_ranks: None,
         }
     }
 

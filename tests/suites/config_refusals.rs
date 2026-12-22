@@ -20,6 +20,7 @@ use super::config_characterisation::{Case, PlanSandbox};
 /// target combined with a manifest record is refused on either setting.
 const SETTING_SPELLING: &[(&str, &[&str])] = &[
     ("target.record", &["target.record"]),
+    ("target.keep_space", &["target.keep_space"]),
     ("target.replay", &["target"]),
     ("target.read", &["target", "target.record"]),
     ("scoring.list_only", &["scoring.mode"]),
@@ -109,6 +110,10 @@ const REFUSALS: &[Case] = &[
         ],
     ),
     refusal("read-other-namespace", &["--target", "recorded:other"]),
+    refusal(
+        "keep-space-with-replay",
+        &["--target", "replay:b.json", "--keep-space"],
+    ),
     refusal(
         "scoring-without-key",
         &["--provider", "openai=http://127.0.0.1:4000/v1"],
