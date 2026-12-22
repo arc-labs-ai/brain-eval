@@ -6,50 +6,75 @@ use std::time::Duration;
 
 use serde::Deserialize;
 
-use crate::client::harness::IngestPolicy;
+use crate::client::harness::{IngestPolicy, IngestWindow};
 use crate::config::RunConfig;
 use crate::engine::PoolLimits;
 
 /// The largest bounds document read.
 const MAX_BOUNDS_BYTES: usize = 64 * 1024;
 
-#[derive(Deserialize)]
+/// The bounds Brain advertises, as far as the run reads them.
+#[derive(Clone, Copy, Default, Deserialize)]
 struct AdvertisedBounds {
     tenant_llm_calls: Option<usize>,
     inflight_memories: Option<usize>,
 }
 
+impl AdvertisedBounds {
+    /// Memories one shard keeps resident while they compose: the run-wide
+    /// bound on unsettled writes, since every space of a run lives in one
+    /// namespace on one shard.
+    fn resident(self) -> Option<NonZeroUsize> {
+        self.inflight_memories.and_then(NonZeroUsize::new)
+    }
+
+    /// The smaller of the model-call and in-flight-memory bounds, the
+    /// default for Brain-facing pools.
+    fn pool_default(self) -> Option<NonZeroUsize> {
+        [self.tenant_llm_calls, self.inflight_memories]
+            .into_iter()
+            .flatten()
+            .filter_map(NonZeroUsize::new)
+            .min()
+    }
+
+    /// Each space's window: the configured one, else a share of Brain's
+    /// resident bound, else the space's own lag budget.
+    fn ingest_window(self, configured: Option<NonZeroUsize>) -> IngestWindow {
+        match (configured, self.resident()) {
+            (Some(window), _) => IngestWindow::configured(window),
+            (None, Some(capacity)) => IngestWindow::resident(capacity),
+            (None, None) => IngestWindow::lag_budget(),
+        }
+    }
+}
+
 /// The ingest policy and pool limits of `config`. Brain's bounds are asked
 /// once, only when a pool or the ingest window is left to them; the ingest
-/// window is not asked for a run that writes nothing. Without an answer the
-/// machine's parallelism applies.
+/// window is not asked for a run that writes nothing. Without an answer
+/// pools take the machine's parallelism and each space its lag budget.
 pub async fn execution_policies(config: &RunConfig) -> (IngestPolicy, PoolLimits) {
     let ingest = config.ingest();
     let execution = config.execution();
     let pools = execution.pools();
     let writes = config.target().ingest().is_some();
-    let brain = if pools.needs_brain_defaults() || (writes && ingest.window().is_none()) {
-        advertised_window(config).await
+    let bounds = if pools.needs_brain_defaults() || (writes && ingest.window().is_none()) {
+        advertised_bounds(config).await.unwrap_or_default()
     } else {
-        None
+        AdvertisedBounds::default()
     };
-    let window = ingest
-        .window()
-        .or(brain)
-        .unwrap_or_else(IngestPolicy::machine_window);
     (
         IngestPolicy::new(
-            window,
+            bounds.ingest_window(ingest.window()),
             Duration::from_secs(ingest.stall_timeout_secs().get().into()),
         ),
-        pools.resolve(execution.fallback(), brain),
+        pools.resolve(execution.fallback(), bounds.pool_default()),
     )
 }
 
-/// The smaller of Brain's advertised model-call and in-flight-memory bounds;
-/// `None` when no bounds URL is set or the answer is missing, slow (over
-/// 2 s), larger than 64 KiB or malformed.
-async fn advertised_window(config: &RunConfig) -> Option<NonZeroUsize> {
+/// Brain's advertised bounds; `None` when no bounds URL is set or the
+/// answer is missing, slow (over 2 s), larger than 64 KiB or malformed.
+async fn advertised_bounds(config: &RunConfig) -> Option<AdvertisedBounds> {
     let ingest = config.ingest();
     let url = ingest.bounds_url()?;
     let client = reqwest::Client::builder()
@@ -73,10 +98,54 @@ async fn advertised_window(config: &RunConfig) -> Option<NonZeroUsize> {
         }
         body.extend_from_slice(&chunk);
     }
-    let bounds: AdvertisedBounds = serde_json::from_slice(&body).ok()?;
-    [bounds.tenant_llm_calls, bounds.inflight_memories]
-        .into_iter()
-        .flatten()
-        .filter_map(NonZeroUsize::new)
-        .min()
+    serde_json::from_slice(&body).ok()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn bounds(document: &str) -> AdvertisedBounds {
+        serde_json::from_str(document).unwrap()
+    }
+
+    #[test]
+    fn the_ingest_window_is_the_resident_bound_not_the_model_call_bound() {
+        let bounds = bounds(r#"{"inflight_memories":64,"tenant_llm_calls":15,"llm_fanout":30}"#);
+        assert_eq!(bounds.resident(), NonZeroUsize::new(64));
+        assert_eq!(bounds.ingest_window(None).open_for_test(), 64);
+        assert_eq!(
+            bounds.ingest_window(NonZeroUsize::new(6)).open_for_test(),
+            6
+        );
+    }
+
+    #[test]
+    fn pools_still_default_to_the_smaller_advertised_bound() {
+        let bounds = bounds(r#"{"inflight_memories":64,"tenant_llm_calls":15}"#);
+        assert_eq!(bounds.pool_default(), NonZeroUsize::new(15));
+    }
+
+    #[test]
+    fn without_a_resident_bound_each_space_takes_its_lag_budget() {
+        let bounds = bounds(r#"{"tenant_llm_calls":15}"#);
+        assert_eq!(bounds.resident(), None);
+        assert_eq!(bounds.ingest_window(None).open_for_test(), 1);
+        assert_eq!(
+            AdvertisedBounds::default()
+                .ingest_window(None)
+                .open_for_test(),
+            1
+        );
+    }
+
+    trait OpenForTest {
+        fn open_for_test(&self) -> usize;
+    }
+
+    impl OpenForTest for IngestWindow {
+        fn open_for_test(&self) -> usize {
+            self.open().limit().get()
+        }
+    }
 }

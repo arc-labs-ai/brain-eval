@@ -1,7 +1,6 @@
 //! The admission window and the lifecycle subscription feed of one space ingest.
 
 use std::collections::{BTreeMap, HashMap};
-use std::num::NonZeroUsize;
 
 use brain_db_sdk::wire::types::{LifecycleState, SubscribeRequest, SubscriptionCursor};
 use brain_db_sdk::CallOptions;
@@ -10,6 +9,7 @@ use tokio::time::Instant as Deadline;
 use super::super::stages::{
     next_stage_event, record_stage_event, JournalEvent, MemoryWriteLifecycle,
 };
+use super::capacity::SpaceWindow;
 use super::{WriteObservation, WriteObserver};
 
 type StageSubscription = brain_db_sdk::Subscription<brain_db_sdk::transport::BrainStream>;
@@ -22,16 +22,16 @@ pub struct PendingWrite {
 }
 
 /// Unsettled writes of one space by LSN. Each holds a slot until Brain
-/// settles it.
+/// settles it; the space's window decides how many slots there are now.
 pub struct WriteWindow {
-    capacity: NonZeroUsize,
+    capacity: SpaceWindow,
     pending: BTreeMap<u64, PendingWrite>,
     historical: HashMap<u64, brain_db_sdk::wire::types::LifecycleEvent>,
     replay_capacity: usize,
 }
 
 impl WriteWindow {
-    pub fn new(capacity: NonZeroUsize, replay_capacity: usize) -> Self {
+    pub fn new(capacity: SpaceWindow, replay_capacity: usize) -> Self {
         Self {
             capacity,
             pending: BTreeMap::new(),
@@ -50,7 +50,17 @@ impl WriteWindow {
     }
 
     pub fn has_room(&self) -> bool {
-        self.pending.len() < self.capacity.get()
+        self.pending.len() < self.capacity.limit().get()
+    }
+
+    /// The space's window, to size from a status or report.
+    pub fn capacity(&mut self) -> &mut SpaceWindow {
+        &mut self.capacity
+    }
+
+    /// The unsettled writes the space may hold now.
+    pub fn limit(&self) -> usize {
+        self.capacity.limit().get()
     }
 
     pub fn outstanding(&self) -> usize {

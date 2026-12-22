@@ -128,19 +128,31 @@ impl BrainEvalHarness {
         };
         let mut feed = StageFeed::new(request, subscription);
         out.stage_events_subscribed = feed.is_subscribed();
+        let mut window = WriteWindow::new(policy.window.open(), replay_capacity);
+        let mut last_status = None;
         if out.stage_events_subscribed {
+            if window.capacity().needs_status() {
+                match self.space_settlement().await {
+                    Ok(status) => {
+                        window
+                            .capacity()
+                            .observe_lag_budget(status.processing_lag_budget);
+                        last_status = Some(status);
+                    }
+                    Err(error) => tracing::warn!(%error, "space lag budget unavailable"),
+                }
+            }
+            window.capacity().log_opened();
             observer
-                .observe(WriteObservation::WindowOpened(policy.window.get()))
+                .observe(WriteObservation::WindowOpened(window.limit()))
                 .await?;
         }
 
         let progress = policy.progress();
         let probe = policy.status_probe();
-        let mut window = WriteWindow::new(policy.window, replay_capacity);
         let mut target = 0;
         let mut stop_sending = false;
         let mut released = false;
-        let mut last_status = None;
         loop {
             if !released && (stop_sending || eligible.peek().is_none()) {
                 observer.writes_sent(window.outstanding() > 0).await;
@@ -292,6 +304,9 @@ impl BrainEvalHarness {
                         )
                         .await?;
                     }
+                    window
+                        .capacity()
+                        .observe_lag_budget(status.processing_lag_budget);
                     let settled = window.settle_through(status.settled_through_lsn);
                     if !settled.is_empty() {
                         progress.advanced();
@@ -358,7 +373,7 @@ impl BrainEvalHarness {
         info!(
             attempted = out.attempted,
             writes_outstanding = window.outstanding(),
-            window = policy.window.get(),
+            window = window.limit(),
             elapsed_ms = out.latency_ms,
             "space ingest finished"
         );

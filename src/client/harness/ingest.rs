@@ -1,6 +1,6 @@
 //! One ENCODE per user turn, and what the whole ingest reports.
 
-use std::num::{NonZeroU32, NonZeroUsize};
+use std::num::NonZeroU32;
 use std::time::Duration;
 
 use brain_db_sdk::wire::types::{
@@ -18,31 +18,29 @@ use super::stages::MemoryWriteLifecycle;
 use super::BrainEvalHarness;
 use super::{HarnessIdentity, HarnessOptions};
 
+mod capacity;
 mod session;
 mod window;
+
+pub use capacity::IngestWindow;
 
 /// Per-space admission bound and the run's settlement progress clock. A
 /// window slot is held from a write's ACK until Brain settles the write:
 /// its lifecycle terminal arrives or the space status settles through it.
 #[derive(Clone)]
 pub struct IngestPolicy {
-    window: NonZeroUsize,
+    window: IngestWindow,
     progress: SettlementProgress,
 }
 
 impl IngestPolicy {
-    /// A window of unsettled writes per space and a run-wide clock that
-    /// stalls after `stall_window` without progress.
-    pub fn new(window: NonZeroUsize, stall_window: Duration) -> Self {
+    /// A source of each space's window of unsettled writes and a run-wide
+    /// clock that stalls after `stall_window` without progress.
+    pub fn new(window: IngestWindow, stall_window: Duration) -> Self {
         Self {
             window,
             progress: SettlementProgress::new(stall_window),
         }
-    }
-
-    /// CPU-derived admission bound when Brain's sizing is unavailable.
-    pub fn machine_window() -> NonZeroUsize {
-        std::thread::available_parallelism().unwrap_or(NonZeroUsize::MIN)
     }
 
     /// The run's progress clock, shared by every space ingested under this
@@ -67,7 +65,7 @@ impl IngestPolicy {
 impl Default for IngestPolicy {
     fn default() -> Self {
         Self::new(
-            Self::machine_window(),
+            IngestWindow::default(),
             Duration::from_secs(Self::DEFAULT_STALL_SECS.get().into()),
         )
     }
@@ -75,7 +73,8 @@ impl Default for IngestPolicy {
 
 /// Write observations identify the original session and turn ordinals.
 pub enum WriteObservation<'a> {
-    /// The space opened a subscribed ingest window.
+    /// The space opened a subscribed ingest window of this many unsettled
+    /// writes.
     WindowOpened(usize),
     /// Brain acknowledged a write. A zero LSN denotes a deduplicated ACK.
     Ack(usize, usize, &'a MemoryWriteLifecycle),

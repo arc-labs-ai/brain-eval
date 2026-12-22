@@ -31,7 +31,7 @@ pub const Q1_ORACLE_MEMORY: &str = "q1 oracle-only fixture memory";
 const IO_TIMEOUT: Duration = Duration::from_secs(18);
 const MAX_CONNECTIONS: usize = 16;
 const MAX_SCRAPES: usize = 64;
-const MAX_FRAMES: usize = 9;
+const MAX_FRAMES: usize = 10;
 /// Writes the slow-settlement fixture acknowledges before settling any.
 const SLOW_WRITES: u64 = 6;
 pub const WRITE_LSN: u64 = 1;
@@ -66,6 +66,12 @@ pub enum Scenario {
     },
     /// Six writes settle one by one, 400 ms apart, after the sixth ACK.
     SlowSettlement,
+    /// Writes stay unsettled, with no lifecycle event, until the next space
+    /// status read, which settles every acknowledged write and reports
+    /// this processing-lag budget.
+    Backlog {
+        lag_budget: u64,
+    },
     AckWithoutPending,
 }
 
@@ -80,6 +86,7 @@ impl Scenario {
                 | Self::StageAckStalled
                 | Self::SlidingWindow { .. }
                 | Self::SlowSettlement
+                | Self::Backlog { .. }
         )
     }
 }
@@ -429,6 +436,7 @@ fn serve(
             Scenario::SlidingWindow { .. } => 5,
             Scenario::SlowSettlement => 16,
             Scenario::Existing => 16,
+            Scenario::Backlog { .. } => 512,
             _ => 0,
         };
     for _ in 0..frame_budget {
@@ -626,7 +634,9 @@ fn serve(
                 writes += 1;
                 response.lsn = if matches!(
                     scenario,
-                    Scenario::SlidingWindow { .. } | Scenario::SlowSettlement
+                    Scenario::SlidingWindow { .. }
+                        | Scenario::SlowSettlement
+                        | Scenario::Backlog { .. }
                 ) {
                     response.memory_id = u128::from(writes);
                     writes
@@ -679,6 +689,8 @@ fn serve(
                     4
                 } else if matches!(scenario, Scenario::SlowSettlement) {
                     SLOW_WRITES
+                } else if matches!(scenario, Scenario::Backlog { .. }) {
+                    writes
                 } else {
                     WRITE_LSN
                 };
@@ -709,7 +721,10 @@ fn serve(
                         failed: 0,
                     },
                     processing_lag: u64::from(pending),
-                    processing_lag_budget: 1024,
+                    processing_lag_budget: match scenario {
+                        Scenario::Backlog { lag_budget } => lag_budget,
+                        _ => 1024,
+                    },
                 };
                 settled_through_lsn = Some(response.settled_through_lsn);
                 (Opcode::SpaceStatusResp, FLAG_EOS, to_cbor_bytes(&response))
@@ -862,7 +877,10 @@ fn serve(
             }
             continue;
         }
-        if matches!(scenario, Scenario::StageAckStalled) {
+        if matches!(
+            scenario,
+            Scenario::StageAckStalled | Scenario::Backlog { .. }
+        ) {
             continue;
         }
         if matches!(scenario, Scenario::StageAckClosed)

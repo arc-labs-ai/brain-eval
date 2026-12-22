@@ -907,7 +907,7 @@ async fn ingest_stops_waiting_and_names_the_stall_when_brain_settles_nothing() {
     use brain_db_sdk::wire::cbor::from_cbor_bytes;
     use brain_db_sdk::wire::types::AuthOkPayload;
     use brain_eval::client::{
-        harness::{CheckedService, HarnessOptions, IngestPolicy},
+        harness::{CheckedService, HarnessOptions, IngestPolicy, IngestWindow},
         turn::TurnRecord,
         Secret,
     };
@@ -928,8 +928,10 @@ async fn ingest_stops_waiting_and_names_the_stall_when_brain_settles_nothing() {
     .await
     .unwrap()
     .with_harness_options(
-        HarnessOptions::new(false, true)
-            .with_ingest_policy(IngestPolicy::new(std::num::NonZeroUsize::MIN, stall_window)),
+        HarnessOptions::new(false, true).with_ingest_policy(IngestPolicy::new(
+            IngestWindow::configured(std::num::NonZeroUsize::MIN),
+            stall_window,
+        )),
     );
     let harness = service
         .connect_conversation("fixture:stalled".into())
@@ -962,6 +964,117 @@ async fn ingest_stops_waiting_and_names_the_stall_when_brain_settles_nothing() {
     assert!(events
         .iter()
         .any(|event| event.opcode() == Opcode::SpaceStatusReq));
+}
+
+/// Ingest `turns` writes against a peer that settles nothing until it is
+/// asked for the space status, and return the most writes sent between two
+/// status reads: the writes the space held unsettled at once.
+async fn most_unsettled_writes_admitted(
+    lag_budget: u64,
+    window: brain_eval::client::harness::IngestWindow,
+    turns: usize,
+) -> usize {
+    use brain_db_sdk::wire::cbor::from_cbor_bytes;
+    use brain_db_sdk::wire::types::AuthOkPayload;
+    use brain_eval::client::{
+        harness::{CheckedService, HarnessOptions, IngestPolicy},
+        turn::TurnRecord,
+        Secret,
+    };
+
+    let peer = Peer::start(Scenario::Backlog { lag_budget });
+    let principal: AuthOkPayload = from_cbor_bytes(include_bytes!(
+        "../../../brain-sdk/conformance/corpus/resp_auth_ok_act_as.bin"
+    ))
+    .unwrap();
+    let service = CheckedService::connect(
+        peer.endpoint(),
+        "acme".into(),
+        principal.space_id,
+        Secret::new(TOKEN),
+        false,
+    )
+    .await
+    .unwrap()
+    .with_harness_options(
+        HarnessOptions::new(false, true)
+            .with_ingest_policy(IngestPolicy::new(window, Duration::from_millis(400))),
+    );
+    let harness = service
+        .connect_conversation("fixture:backlog".into())
+        .await
+        .unwrap();
+    assert!(harness.create_space().await.unwrap());
+    let records: Vec<_> = (0..turns)
+        .map(|turn| TurnRecord {
+            session_id: 0,
+            role: "user".into(),
+            content: format!("Backlogged write number {turn}."),
+            source_context: None,
+        })
+        .collect();
+    let ingest = harness.ingest(&records).await.unwrap();
+    assert_eq!(ingest.stored_ids.len(), turns);
+    assert!(ingest.stall.is_none());
+    harness.close().await.unwrap();
+    let mut most = 0;
+    let mut since_status = 0;
+    for event in peer.finish() {
+        match event.opcode() {
+            Opcode::EncodeReq => {
+                since_status += 1;
+                most = most.max(since_status);
+            }
+            Opcode::SpaceStatusReq => since_status = 0,
+            _ => {}
+        }
+    }
+    most
+}
+
+fn more_than_the_host_cpus() -> usize {
+    std::thread::available_parallelism().map_or(1, std::num::NonZeroUsize::get) + 1
+}
+
+#[tokio::test]
+async fn a_space_holds_more_unsettled_writes_than_host_cpus_when_its_lag_budget_allows() {
+    use brain_eval::client::harness::IngestWindow;
+    let turns = more_than_the_host_cpus();
+    let budget = u64::try_from(turns).unwrap();
+    assert_eq!(
+        most_unsettled_writes_admitted(budget, IngestWindow::lag_budget(), turns).await,
+        turns
+    );
+}
+
+#[tokio::test]
+async fn a_space_holds_more_unsettled_writes_than_host_cpus_when_brain_keeps_more_resident() {
+    use brain_eval::client::harness::IngestWindow;
+    let turns = more_than_the_host_cpus();
+    let resident = std::num::NonZeroUsize::new(turns).unwrap();
+    assert_eq!(
+        most_unsettled_writes_admitted(1, IngestWindow::resident(resident), turns).await,
+        turns
+    );
+}
+
+#[tokio::test]
+async fn a_space_stops_admitting_writes_at_its_lag_budget_until_brain_settles_them() {
+    use brain_eval::client::harness::IngestWindow;
+    assert_eq!(
+        most_unsettled_writes_admitted(2, IngestWindow::lag_budget(), 5).await,
+        2
+    );
+}
+
+#[tokio::test]
+async fn a_space_stops_admitting_writes_at_its_share_of_the_resident_bound() {
+    use brain_eval::client::harness::IngestWindow;
+    let resident = std::num::NonZeroUsize::new(2).unwrap();
+    assert_eq!(
+        most_unsettled_writes_admitted(1024, IngestWindow::resident(resident), 5).await,
+        2
+    );
 }
 
 async fn assert_ingest_lifecycle(scenario: Scenario, failed: bool, subscriptions: usize) {
@@ -2333,7 +2446,7 @@ fn a_run_whose_space_never_settles_fails_naming_the_stall_instead_of_reading() {
 async fn runner_waits_for_space_settlement_before_first_question() {
     use brain_db_sdk::wire::types::{AuthOkPayload, LifecycleFailureCause, LifecycleStage};
     use brain_eval::client::{
-        harness::{CheckedService, HarnessOptions, IngestPolicy, SettlementError},
+        harness::{CheckedService, HarnessOptions, IngestPolicy, IngestWindow, SettlementError},
         turn::TurnRecord,
         Secret,
     };
@@ -2503,8 +2616,10 @@ async fn runner_waits_for_space_settlement_before_first_question() {
     .await
     .expect("connect fixture service")
     .with_harness_options(
-        HarnessOptions::new(false, false)
-            .with_ingest_policy(IngestPolicy::new(std::num::NonZeroUsize::MIN, stall_window)),
+        HarnessOptions::new(false, false).with_ingest_policy(IngestPolicy::new(
+            IngestWindow::configured(std::num::NonZeroUsize::MIN),
+            stall_window,
+        )),
     );
     let harness = service
         .connect_conversation("fixture:deadline".into())

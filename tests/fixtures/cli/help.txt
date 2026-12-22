@@ -82,7 +82,7 @@ Ingest:
       --ingest <INGEST>
           all | none | turns:<N> [env: BRAIN_EVAL_INGEST] [default: all]
       --ingest-window <WINDOW>
-          writes in flight per space (default Brain bounds, else machine) [env: BRAIN_EVAL_INGEST_WINDOW]
+          writes in flight per space (default: Brain's resident bound shared by the run's spaces, else the space's lag budget) [env: BRAIN_EVAL_INGEST_WINDOW]
       --ingest-stall-secs <STALL_TIMEOUT_SECS>
           seconds the run may go without Brain acknowledging or settling any of its writes before a settlement wait fails (default 1200) [env: BRAIN_EVAL_INGEST_STALL_TIMEOUT_SECS]
       --ingest-bounds-url <BOUNDS_URL>
@@ -192,7 +192,7 @@ Ingest:
       --ingest <INGEST>
           all | none | turns:<N> [env: BRAIN_EVAL_INGEST] [default: all]
       --ingest-window <WINDOW>
-          writes in flight per space (default Brain bounds, else machine) [env: BRAIN_EVAL_INGEST_WINDOW]
+          writes in flight per space (default: Brain's resident bound shared by the run's spaces, else the space's lag budget) [env: BRAIN_EVAL_INGEST_WINDOW]
       --ingest-stall-secs <STALL_TIMEOUT_SECS>
           seconds the run may go without Brain acknowledging or settling any of its writes before a settlement wait fails (default 1200) [env: BRAIN_EVAL_INGEST_STALL_TIMEOUT_SECS]
       --ingest-bounds-url <BOUNDS_URL>

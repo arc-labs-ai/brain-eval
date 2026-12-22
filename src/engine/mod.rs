@@ -35,7 +35,7 @@ pub use capture::capture_conversation_graph;
 pub use inputs::{checked_service, RunInputs};
 pub use latency::LatencyPass;
 pub use prepared::{compiled_bundle, PreparedDataset};
-pub use scheduler::{PoolConfig, PoolLimits};
+pub use scheduler::{machine_parallelism, PoolConfig, PoolLimits};
 pub use settings::RunSettings;
 pub use sizing::execution_policies;
 

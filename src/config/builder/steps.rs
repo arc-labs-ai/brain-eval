@@ -19,7 +19,7 @@ use crate::domain::{
     Provisioning, Repetition, Role, RunTarget, Scorers, ScoringMode, Selection, SpaceRef, TurnCap,
     TypeSet, Window,
 };
-use crate::engine::PoolConfig;
+use crate::engine::{machine_parallelism, PoolConfig};
 use crate::llm::DEFAULT_OPENAI_MODEL;
 
 const POOLS: [&str; 6] = [
@@ -331,7 +331,7 @@ impl Builder<'_> {
         let fallback = match self.number::<NonZeroUsize>("scheduler.fallback")? {
             Some(fallback) => fallback,
             None => {
-                let machine = IngestPolicy::machine_window();
+                let machine = machine_parallelism();
                 let shown = i64::try_from(machine.get()).unwrap_or(i64::MAX);
                 self.derived("scheduler.fallback", Value::Integer(shown));
                 machine

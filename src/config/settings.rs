@@ -210,7 +210,7 @@ table! {
     "target.record", Some("record"), Some("target.record"), Text, Plain, "ManifestPath", None, "record a fresh corpus's spaces to this manifest";
     "target.keep_space", Some("keep-space"), Some("target.keep_space"), Bool, Plain, "bool", Some("false"), "keep the spaces a fresh run creates instead of deleting them when it ends";
     "ingest", Some("ingest"), Some("ingest.turns"), Text, Plain, "IngestScope", Some("all"), "all | none | turns:<N>";
-    "ingest.window", Some("ingest-window"), Some("ingest.window"), Integer, Plain, "NonZeroUsize", None, "writes in flight per space (default Brain bounds, else machine)";
+    "ingest.window", Some("ingest-window"), Some("ingest.window"), Integer, Plain, "NonZeroUsize", None, "writes in flight per space (default: Brain's resident bound shared by the run's spaces, else the space's lag budget)";
     "ingest.stall_timeout_secs", Some("ingest-stall-secs"), Some("ingest.stall_timeout_secs"), Integer, Plain, "NonZeroU32", None, "seconds the run may go without Brain acknowledging or settling any of its writes before a settlement wait fails (default 1200)";
     "ingest.bounds_url", Some("ingest-bounds-url"), Some("ingest.bounds_url"), Text, Plain, "Url", None, "Brain bounds URL (default derived from the endpoint when a token is set)";
     "ingest.bounds_token_env", Some("ingest-bounds-token-env"), Some("ingest.bounds_token_env"), Text, Secret, "KeyEnv", None, "variable holding the bounds token";

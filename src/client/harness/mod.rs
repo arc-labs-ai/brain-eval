@@ -32,7 +32,9 @@ mod settlement;
 mod stages;
 
 pub use connect::CheckedService;
-pub use ingest::{AcknowledgedTurn, IngestOutcome, IngestPolicy, WriteObservation, WriteObserver};
+pub use ingest::{
+    AcknowledgedTurn, IngestOutcome, IngestPolicy, IngestWindow, WriteObservation, WriteObserver,
+};
 pub use recall::{answer_kind, AnswerKind, Premise, RecallDegradation, RecallOutcome};
 pub use settlement::{LifecycleStream, SettlementError, SettlementProgress, SettlementStall};
 pub use stages::{
@@ -117,7 +119,7 @@ impl HarnessOptions {
         self
     }
 
-    /// The resolved ingest policy, or the machine default with a fresh
+    /// The resolved ingest policy, or each space's lag budget with a fresh
     /// progress clock.
     fn ingest_policy(&self) -> IngestPolicy {
         self.ingest_policy.clone().unwrap_or_default()
