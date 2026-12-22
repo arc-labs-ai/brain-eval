@@ -2068,7 +2068,6 @@ fn remove_question_timing(read: &mut Value) {
 const QUIET_METRICS: &str = concat!(
     "brain_worker_pending_work{worker=\"extractor\"} 0\n",
     "brain_extractor_items_written_total{item_kind=\"entity\"} 11\n",
-    "brain_statement_embed_rows_embedded_total 0\n",
 );
 
 #[test]

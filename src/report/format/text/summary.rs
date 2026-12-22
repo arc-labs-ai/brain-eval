@@ -232,14 +232,24 @@ pub fn latency_block(f: &mut impl Write, report: &BenchmarkReport) -> std::io::R
     )?;
     if !report.write_stage_latency.is_empty() {
         writeln!(f)?;
-        writeln!(f, "Encode stage latency (per-memory trace, µs)")?;
-        writeln!(f, "------------------------------------------")?;
+        writeln!(
+            f,
+            "Write stage latency (encode trace and lifecycle journal, µs)"
+        )?;
+        writeln!(
+            f,
+            "-----------------------------------------------------------"
+        )?;
         for stage in &report.write_stage_latency {
-            writeln!(
+            write!(
                 f,
-                "  {:<16} p50 {:>8}  p95 {:>8}  failures {:>4}  timeouts {:>4}",
+                "  {:<20} p50 {:>8}  p95 {:>8}  failures {:>4}  timeouts {:>4}",
                 stage.stage, stage.p50_us, stage.p95_us, stage.failure_count, stage.timeout_count
             )?;
+            match stage.items {
+                Some(items) => writeln!(f, "  items {items}")?,
+                None => writeln!(f)?,
+            }
         }
     }
     Ok(())

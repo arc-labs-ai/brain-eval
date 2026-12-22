@@ -522,16 +522,13 @@ mod resolved_metrics_tests {
 
     #[tokio::test]
     async fn settled_observation_keeps_exact_counts_from_the_terminal_scrape() {
-        let body = format!(
-            "{GAUGE}brain_extractor_items_written_total{{item_kind=\"entity\"}} {EXACT}\n\
-             brain_statement_embed_rows_embedded_total 0\n"
-        );
+        let body =
+            format!("{GAUGE}brain_extractor_items_written_total{{item_kind=\"entity\"}} {EXACT}\n");
         let initial = format!("{GAUGE}{LLM}");
         let (outcome, health) = observe_responses([("200 OK", &initial), ("200 OK", &body)]).await;
         assert_eq!(outcome.verdict, DrainVerdict::QueuesEmpty);
         assert!(outcome.stats.flushed);
         assert_eq!(outcome.stats.extractor_items_written, Some(EXACT));
-        assert_eq!(outcome.stats.statement_rows_embedded, Some(0));
         let health = health.expect("terminal extraction");
         let health = serde_json::to_value(health).expect("serialize extraction health");
         assert_eq!(health["entities"], EXACT);
@@ -548,7 +545,6 @@ mod resolved_metrics_tests {
         assert!(outcome.stats.flushed);
         let stats = serde_json::to_value(&outcome.stats).expect("serialize drain");
         assert!(stats["extractor_items_written"].is_null());
-        assert!(stats["statement_rows_embedded"].is_null());
         let health = health.expect("earlier extraction");
         let health = serde_json::to_value(health).expect("serialize extraction health");
         assert_eq!(health["entities"], 0);
@@ -574,7 +570,6 @@ mod resolved_metrics_tests {
         assert_eq!(outcome.verdict, DrainVerdict::PendingWorkGaugeMissing);
         assert!(!outcome.stats.flushed);
         assert_eq!(outcome.stats.extractor_items_written, None);
-        assert_eq!(outcome.stats.statement_rows_embedded, None);
         let health = serde_json::to_value(health.expect("LLM extraction observation"))
             .expect("serialize extraction health");
         assert_eq!(health["tier_ran_llm"], 7);
@@ -598,7 +593,6 @@ mod resolved_metrics_tests {
         assert_eq!(outcome.verdict, DrainVerdict::PendingWorkGaugeMissing);
         assert!(!outcome.stats.flushed);
         assert_eq!(outcome.stats.extractor_items_written, None);
-        assert_eq!(outcome.stats.statement_rows_embedded, None);
         assert!(health.is_none());
     }
 }

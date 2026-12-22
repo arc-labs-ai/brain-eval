@@ -104,22 +104,21 @@ pub fn publication_bar_refusal(report: &BenchmarkReport) -> Option<String> {
 
 /// What the drain counters are allowed to say, which is less than they look.
 ///
-/// Both fields are cumulative per-process Prometheus counters read absolutely,
-/// not deltas over this run: two archived runs of the same corpus report 5527
+/// The figure is a cumulative per-process Prometheus counter read absolutely,
+/// not a delta over this run: two archived runs of the same corpus report 5527
 /// and 5315 extractor items — it went DOWN, so those were separate server
-/// processes. Attributing either figure to this run would manufacture a
-/// per-run measurement out of a server-lifetime total.
+/// processes. Attributing it to this run would manufacture a per-run
+/// measurement out of a server-lifetime total.
 ///
 /// An absent counter stays unknown. Verdicts that describe unavailable
 /// settlement evidence have their own wording.
 fn drain_counter_clause(drain: &DrainBarrierStats) -> String {
-    let (Some(items), Some(rows)) = (drain.extractor_items_written, drain.statement_rows_embedded)
-    else {
+    let Some(items) = drain.extractor_items_written else {
         return "No drain counter was observed.".to_owned();
     };
     format!(
-        "At the last scrape the server's counters stood at {items} extractor item(s) written \
-         and {rows} statement row(s) embedded — cumulative per-process totals over everything \
-         that server has ingested, not this run's output."
+        "At the last scrape the server's counter stood at {items} extractor item(s) written — \
+         a cumulative per-process total over everything that server has ingested, not this \
+         run's output."
     )
 }

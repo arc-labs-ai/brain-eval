@@ -28,6 +28,34 @@ impl fmt::Display for SpaceKey {
     }
 }
 
+/// A space a run created, and the route that deletes it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "route", rename_all = "snake_case")]
+pub enum CreatedSpace {
+    /// Created through the service delegation; deleted through it.
+    Delegated {
+        /// The delegated selector.
+        selector: String,
+    },
+    /// Created by the dashboard gateway; deleted through it.
+    Product {
+        /// The gateway space name.
+        slug: String,
+        /// The delegated selector the gateway returned.
+        selector: String,
+    },
+}
+
+impl CreatedSpace {
+    /// The delegated selector of the space.
+    #[must_use]
+    pub fn selector(&self) -> &str {
+        match self {
+            Self::Delegated { selector } | Self::Product { selector, .. } => selector,
+        }
+    }
+}
+
 /// Work whose completion can be recovered from the journal.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -257,5 +285,15 @@ pub enum Event {
     RunFailed {
         unit: Option<(SpaceKey, Unit)>,
         cause: Failure,
+    },
+    /// The run created this space; it stays the run's until deleted.
+    SpaceCreated {
+        space: SpaceKey,
+        created: CreatedSpace,
+    },
+    /// A space the run created was deleted. Recorded after the run ended
+    /// too, by `cleanup`.
+    SpaceDeleted {
+        selector: String,
     },
 }

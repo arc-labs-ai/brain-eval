@@ -11,6 +11,7 @@ fn stage_sample(stage: &str, latency_us: u64) -> StageLatencySample {
         latency_us,
         failed: false,
         timed_out: false,
+        items: None,
     }
 }
 
@@ -40,11 +41,15 @@ fn the_stage_latency_table_names_the_percentile_it_prints() {
         .expect("raw fixture assembly");
     let html = render(&report);
     assert!(
-        html.contains("<th>stage</th><th>p50</th><th>p95</th><th>failures</th><th>timeouts</th>"),
+        html.contains(
+            "<th>stage</th><th>p50</th><th>p95</th><th>failures</th><th>timeouts</th><th>items</th>"
+        ),
         "{html}"
     );
     assert!(
-        html.contains("<tr><th>persist</th><td>30</td><td>40</td><td>0</td><td>0</td></tr>"),
+        html.contains(
+            "<tr><th>persist</th><td>30</td><td>40</td><td>0</td><td>0</td><td>—</td></tr>"
+        ),
         "the row under that heading is the p50 rank: {html}"
     );
     assert!(

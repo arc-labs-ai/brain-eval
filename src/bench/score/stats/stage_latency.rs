@@ -48,6 +48,10 @@ pub struct StageLatencyStats {
     pub failure_count: usize,
     /// Timed-out stage count, kept separate from ordinary failures.
     pub timeout_count: usize,
+    /// Items the stage reported writing, summed over its samples: the
+    /// statement vectors embedded, for `statement_vectors`. `None` for a
+    /// stage whose samples carry no count (encode-trace stages).
+    pub items: Option<u64>,
 }
 
 /// One raw stage observation used by [`aggregate_stage_latency`].
@@ -61,6 +65,8 @@ pub struct StageLatencySample {
     pub failed: bool,
     /// Whether the stage timed out.
     pub timed_out: bool,
+    /// Items the stage reported writing, when it reports a count.
+    pub items: Option<u64>,
 }
 
 /// Compute per-stage duration percentiles and terminal counts for a run.
@@ -95,6 +101,10 @@ pub fn aggregate_stage_latency(samples: &[StageLatencySample]) -> Vec<StageLaten
                 p95_us: latencies[index(0.95)],
                 failure_count: entries.iter().filter(|entry| entry.failed).count(),
                 timeout_count: entries.iter().filter(|entry| entry.timed_out).count(),
+                items: entries
+                    .iter()
+                    .filter_map(|entry| entry.items)
+                    .reduce(u64::saturating_add),
             }
         })
         .collect()
@@ -112,18 +122,21 @@ mod tests {
                 latency_us: 10,
                 failed: false,
                 timed_out: false,
+                items: None,
             },
             StageLatencySample {
                 stage: "persist".into(),
                 latency_us: 20,
                 failed: false,
                 timed_out: false,
+                items: None,
             },
             StageLatencySample {
                 stage: "persist".into(),
                 latency_us: 100,
                 failed: false,
                 timed_out: true,
+                items: None,
             },
         ];
         let stats = aggregate_stage_latency(&samples_a);
@@ -139,12 +152,14 @@ mod tests {
                 latency_us: 10,
                 failed: false,
                 timed_out: false,
+                items: None,
             },
             StageLatencySample {
                 stage: "persist".into(),
                 latency_us: 20,
                 failed: false,
                 timed_out: false,
+                items: None,
             },
             // A timeout bounds the ENCODE waiter's drain budget rather than the worker, so it is not a failure.
             StageLatencySample {
@@ -152,17 +167,43 @@ mod tests {
                 latency_us: 100,
                 failed: false,
                 timed_out: true,
+                items: None,
             },
             StageLatencySample {
                 stage: "persist".into(),
                 latency_us: 30,
                 failed: true,
                 timed_out: false,
+                items: None,
             },
         ];
         let stats = aggregate_stage_latency(&samples_b);
         assert_eq!(stats[0].failure_count, 1);
         assert_eq!(stats[0].timeout_count, 1);
+    }
+
+    /// A stage that reports what it wrote sums it across its samples; a
+    /// stage that reports no count stays without one rather than reading 0.
+    #[test]
+    fn a_stage_sums_the_items_its_samples_report() {
+        let sample = |stage: &str, items| StageLatencySample {
+            stage: stage.into(),
+            latency_us: 5,
+            failed: false,
+            timed_out: false,
+            items,
+        };
+        let stats = aggregate_stage_latency(&[
+            sample("persist", None),
+            sample("statement_vectors", Some(1)),
+            sample("statement_vectors", Some(0)),
+            sample("statement_vectors", Some(4)),
+        ]);
+        assert_eq!(stats[0].stage, "persist");
+        assert_eq!(stats[0].items, None);
+        assert_eq!(stats[1].stage, "statement_vectors");
+        assert_eq!(stats[1].items, Some(5));
+        assert_eq!(stats[1].samples, 3);
     }
 
     /// One healthy stage per listed duration.
@@ -174,6 +215,7 @@ mod tests {
                 latency_us,
                 failed: false,
                 timed_out: false,
+                items: None,
             })
             .collect()
     }

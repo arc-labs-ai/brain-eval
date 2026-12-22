@@ -84,6 +84,8 @@ pub enum Command {
     Plan(PlanCommand),
     /// Continue an interrupted run from its recorded settings.
     Resume(RunIdArgs),
+    /// Delete the spaces an ended run created and could not delete.
+    Cleanup(RunIdArgs),
     /// List the recorded runs.
     Runs(RunsArgs),
     /// Show one run's state (the latest run by default).

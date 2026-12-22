@@ -189,6 +189,14 @@ impl<'run> ConversationPlan<'run> {
         };
         if let (Ok(_), Some(space)) = (&creation, opened.created()) {
             runner.created.record(space.clone());
+            if let Some(journal) = &journal {
+                journal
+                    .record(|key| Event::SpaceCreated {
+                        space: key,
+                        created: space.clone(),
+                    })
+                    .await?;
+            }
         }
         let cw = if read_only || creation.is_err() {
             ConvWrite::skipped()

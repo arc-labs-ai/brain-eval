@@ -18,7 +18,8 @@ pub use reason::DrainVerdict;
 /// stores [`DrainOutcome::stats`] and discards the rest. So everything a
 /// reporter needs in order to say WHY the barrier gave up has to be in here,
 /// which is why [`Self::verdict`] travels alongside [`Self::flushed`] and
-/// why the two counters are optional rather than zero-initialised.
+/// why the counter is optional rather than zero-initialised. What the run's
+/// own writes embedded is per write, in the write report's stage latency.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct DrainBarrierStats {
     /// `brain_extractor_items_written_total` when the wait ended (all item
@@ -31,11 +32,6 @@ pub struct DrainBarrierStats {
     /// LoCoMo run in `reports/conv26-final`. They are not comparable
     /// figures, however adjacent a report prints them.
     pub extractor_items_written: Option<u64>,
-    /// `brain_statement_embed_rows_embedded_total` when the wait ended.
-    ///
-    /// Sampled alongside [`Self::extractor_items_written`]. Each resolved
-    /// counter is reported only when its own measurement is available.
-    pub statement_rows_embedded: Option<u64>,
     /// `true` if the pipeline was observed settled; `false` if the wait
     /// stopped for any other reason — which one is [`Self::verdict`],
     /// because this field alone cannot distinguish "the queues were still
@@ -52,7 +48,6 @@ impl DrainBarrierStats {
     pub fn declared_stages_unconfirmed_at_read() -> Self {
         Self {
             extractor_items_written: None,
-            statement_rows_embedded: None,
             flushed: false,
             verdict: DrainVerdict::DeclaredStagesUnconfirmedAtRead,
         }
@@ -66,7 +61,6 @@ impl DrainBarrierStats {
     pub fn verdict_only(verdict: DrainVerdict) -> Self {
         Self {
             extractor_items_written: None,
-            statement_rows_embedded: None,
             flushed: verdict.settled(),
             verdict,
         }

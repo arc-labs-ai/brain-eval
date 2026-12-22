@@ -806,7 +806,6 @@ brain_extractor_items_written_total{item_kind="relation"} 0
         let mut report = sample_report();
         let observed_write_path = Some(DrainBarrierStats {
             extractor_items_written: Some(5315),
-            statement_rows_embedded: Some(369),
             flushed: false,
             verdict: DrainVerdict::QueuesNotEmpty,
         });
@@ -817,7 +816,7 @@ brain_extractor_items_written_total{item_kind="relation"} 0
         assert!(text.contains("DRAIN"), "{text}");
         assert!(text.contains("NOT proven settled"), "{text}");
         assert!(text.contains("floor, not a measurement"), "{text}");
-        assert!(text.contains("cumulative per-process totals"), "{text}");
+        assert!(text.contains("cumulative per-process total"), "{text}");
         assert!(
             !text.contains("(5315 extractor item(s) written"),
             "a server-lifetime total must not be printed as this run's count: {text}"
@@ -844,7 +843,6 @@ brain_extractor_items_written_total{item_kind="relation"} 0
             let mut report = sample_report();
             let observed_write_path = Some(DrainBarrierStats {
                 extractor_items_written: Some(5315),
-                statement_rows_embedded: Some(369),
                 flushed: false,
                 verdict,
             });
@@ -872,7 +870,6 @@ brain_extractor_items_written_total{item_kind="relation"} 0
         let mut report = sample_report();
         let observed_write_path = Some(DrainBarrierStats {
             extractor_items_written: None,
-            statement_rows_embedded: None,
             flushed: false,
             verdict: DrainVerdict::NeverScraped,
         });
@@ -930,7 +927,6 @@ brain_extractor_items_written_total{item_kind="relation"} 0
         );
         let observed_write_path = Some(DrainBarrierStats {
             extractor_items_written: Some(5315),
-            statement_rows_embedded: Some(369),
             flushed: false,
             verdict: DrainVerdict::QueuesNotEmpty,
         });
@@ -952,7 +948,6 @@ brain_extractor_items_written_total{item_kind="relation"} 0
         let mut report = sample_report();
         let observed_write_path = Some(DrainBarrierStats {
             extractor_items_written: Some(10),
-            statement_rows_embedded: Some(10),
             flushed: true,
             verdict: DrainVerdict::QueuesEmpty,
         });
@@ -1055,6 +1050,7 @@ mod stage_latency_tests {
             latency_us,
             failed: false,
             timed_out: false,
+            items: None,
         }
     }
 
@@ -1093,14 +1089,17 @@ mod stage_latency_tests {
         let _ = std::fs::remove_file(&out);
 
         let table = text
-            .split_once("Encode stage latency (per-memory trace, µs)\n")
+            .split_once("Write stage latency (encode trace and lifecycle journal, µs)\n")
             .expect("the stage table renders")
             .1;
         let rows: Vec<&str> = table.lines().take(2).collect();
-        assert_eq!(rows[0], "------------------------------------------");
+        assert_eq!(
+            rows[0],
+            "-----------------------------------------------------------"
+        );
         assert_eq!(
             rows[1],
-            "  persist          p50       30  p95       40  failures    0  timeouts    0"
+            "  persist              p50       30  p95       40  failures    0  timeouts    0"
         );
         assert!(
             !rows[1].contains("median"),

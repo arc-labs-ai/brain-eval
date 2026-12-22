@@ -16,7 +16,6 @@ use super::{
 /// The metric family every extractor write lands in, including the HyPE
 /// question vectors the refresh sweep regenerates.
 const ITEMS_WRITTEN: &str = "brain_extractor_items_written_total";
-const ROWS_EMBEDDED: &str = "brain_statement_embed_rows_embedded_total";
 
 /// The `item_kind` label HyPE question vectors are counted under
 /// (`brain-ops/src/metrics/histograms.rs`: `ITEM_KIND_LABELS`).
@@ -32,7 +31,7 @@ pub async fn drain_with_source(
     let started = Instant::now();
     let mut stable: u32 = 0;
     let resolved = matches!(&source, MetricsSource::Resolved { .. });
-    let mut counters = (None, None);
+    let mut items_written = None;
     let mut scrapes_ok: u64 = 0;
     let mut activity_seen = false;
     let mut pending_at_end: Option<f64> = None;
@@ -56,17 +55,12 @@ pub async fn drain_with_source(
             continue;
         };
         on_scrape(&m);
-        if resolved {
-            counters = (
-                m.counter(ITEMS_WRITTEN).value(),
-                m.counter(ROWS_EMBEDDED).value(),
-            );
-        }
         let ex = m.sum(ITEMS_WRITTEN).unwrap_or(0.0) as u64;
-        let em = m.sum(ROWS_EMBEDDED).unwrap_or(0.0) as u64;
-        if !resolved {
-            counters = (Some(ex), Some(em));
-        }
+        items_written = if resolved {
+            m.counter(ITEMS_WRITTEN).value()
+        } else {
+            Some(ex)
+        };
         // An absent `hype` series reads as 0 and therefore as quiescent: a
         // server that never writes HyPE must not be made to wait for it.
         // Only MOVEMENT resets the counter, so the first observation is
@@ -83,7 +77,14 @@ pub async fn drain_with_source(
                 verdict = verdict.as_str(),
                 "the server publishes no pending-work gauge for the write-path workers"
             );
-            return DrainOutcome::new(verdict, counters, waited_ms, None, Vec::new(), hype_written);
+            return DrainOutcome::new(
+                verdict,
+                items_written,
+                waited_ms,
+                None,
+                Vec::new(),
+                hype_written,
+            );
         };
         scrapes_ok += 1;
         busy_workers.clear();
@@ -156,7 +157,6 @@ pub async fn drain_with_source(
                 tracing::info!(
                     conversation = %conv,
                     extracted = ex,
-                    statement_rows_embedded = em,
                     hype_written,
                     waited_ms,
                     verdict = verdict.as_str(),
@@ -180,7 +180,7 @@ pub async fn drain_with_source(
             }
             return DrainOutcome::new(
                 verdict,
-                counters,
+                items_written,
                 waited_ms,
                 Some(pending),
                 busy_workers,
@@ -218,7 +218,7 @@ pub async fn drain_with_source(
     );
     DrainOutcome::new(
         verdict,
-        counters,
+        items_written,
         waited_ms,
         pending_at_end,
         busy_workers,

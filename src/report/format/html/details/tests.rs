@@ -171,7 +171,6 @@ fn captured_report() -> RunReport {
     });
     value["write"]["drain"] = serde_json::json!({
         "extractor_items_written": 0,
-        "statement_rows_embedded": 0,
         "flushed": true,
         "verdict": "queues_empty"
     });
@@ -235,7 +234,6 @@ fn partial_report() -> RunReport {
     let mut value = serde_json::to_value(captured_report()).expect("captured fixture");
     value["write"]["drain"]["flushed"] = serde_json::json!(false);
     value["write"]["drain"]["extractor_items_written"] = serde_json::json!(0);
-    value["write"]["drain"]["statement_rows_embedded"] = serde_json::Value::Null;
     value["write"]["drain"]["verdict"] = serde_json::json!("queues_not_empty");
     value["write"]["extraction"] = serde_json::json!({
         "tier_ran_pattern": 3,

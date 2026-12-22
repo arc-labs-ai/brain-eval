@@ -13,12 +13,15 @@ use crate::bench::core::benchmark::{Benchmark, EvalError};
 use crate::client::harness::CheckedService;
 use crate::config::RunConfig;
 use crate::domain::RunTarget;
+use crate::engine::target::{release_spaces, DeleteRetry, SpaceRelease, TargetSource};
 use crate::engine::{
     checked_service, EvalRunner, PoolLimits, PreparedDataset, RunInputs, RunSettings,
 };
 use crate::report::shape::DatasetBundle;
 use crate::report::BenchmarkReport;
-use crate::run::{BuildIdentity, Event, Failure, Journal, Phase, RunFolder, RunSpec, RunWriter};
+use crate::run::{
+    BuildIdentity, CreatedSpace, Event, Failure, Journal, Phase, RunFolder, RunSpec, RunWriter,
+};
 
 /// `run`: start a durable run of `config`. Exit 0 when every selected
 /// question completed, 1 when the run failed or is not a result, 2 when the
@@ -45,6 +48,59 @@ pub async fn resume(config: RunConfig, folder: RunFolder) -> ExitCode {
         }
     };
     report_exit(&config, resume_durable(&config, &inputs, folder).await)
+}
+
+/// `cleanup`: delete the spaces the ended run recorded in `folder` created
+/// and did not delete, each retried, recording each deletion in its journal.
+/// Exit 0 when the run holds no space afterwards, 1 when one is left.
+pub async fn cleanup(config: RunConfig, folder: RunFolder) -> ExitCode {
+    report_exit(&config, cleanup_spaces(&config, folder).await)
+}
+
+async fn cleanup_spaces(config: &RunConfig, folder: RunFolder) -> Result<ExitCode, String> {
+    let id = folder.identity().id();
+    let (state, _) = crate::run::replay(&folder.journal_path())
+        .map_err(|error| format!("could not read the run journal: {error}"))?;
+    let spaces = state.spaces_left().to_vec();
+    if spaces.is_empty() {
+        println!("eval: run {id} holds no spaces");
+        return Ok(ExitCode::SUCCESS);
+    }
+    let writer = RunWriter::reopen_ended(folder, config.redactor().clone())
+        .await
+        .map_err(|error| format!("could not reopen run {id}: {error}"))?;
+    let release = release_recorded(config, &writer, spaces).await;
+    writer
+        .close()
+        .await
+        .map_err(|error| format!("could not record the deletions: {error}"))?;
+    let release = release?;
+    for line in release.lines() {
+        println!("{}", config.redactor().text(&line));
+    }
+    Ok(if release.complete() {
+        ExitCode::SUCCESS
+    } else {
+        ExitCode::from(1)
+    })
+}
+
+async fn release_recorded(
+    config: &RunConfig,
+    writer: &RunWriter,
+    spaces: Vec<CreatedSpace>,
+) -> Result<SpaceRelease, String> {
+    let (service, _) = checked_service(config).await?;
+    let target = TargetSource::from_config(config).map_err(|error| error.to_string())?;
+    let journal = writer.journal();
+    Ok(release_spaces(
+        &target,
+        &service,
+        spaces,
+        Some(&journal),
+        DeleteRetry::RUN_END,
+    )
+    .await)
 }
 
 fn report_exit(config: &RunConfig, result: Result<ExitCode, String>) -> ExitCode {

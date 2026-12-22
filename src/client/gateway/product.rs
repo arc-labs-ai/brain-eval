@@ -150,7 +150,8 @@ impl ProductNamespace {
         Ok(space.space_id.hyphenated().to_string())
     }
 
-    /// Erase the named product space and everything stored under it.
+    /// Erase the named product space and everything stored under it. A
+    /// space the gateway no longer holds is already deleted.
     pub async fn delete_space(&self, slug: &str) -> Result<(), String> {
         let url = self.gateway.join("/v1/spaces").expect("validated gateway");
         let response = self
@@ -161,6 +162,9 @@ impl ProductNamespace {
             .send()
             .await
             .map_err(|_| "could not delete the product space")?;
+        if response.status() == StatusCode::NOT_FOUND {
+            return Ok(());
+        }
         if !response.status().is_success() {
             return Err(other_status("product space deletion", &response));
         }
@@ -244,7 +248,8 @@ mod tests {
     }
 
     /// Deleting a product space names it to the gateway under the namespace
-    /// key, and a refusal names the operation and status.
+    /// key; a space the gateway no longer holds is already deleted, and a
+    /// refusal names the operation and status.
     #[tokio::test]
     async fn deleting_a_product_space_names_it_under_the_namespace_key() {
         use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
@@ -254,7 +259,7 @@ mod tests {
             ProductNamespace::new(base, Secret::new("synthetic-namespace-key"), None).unwrap();
         let requests = tokio::spawn(async move {
             let mut requests = Vec::new();
-            for status in ["200 OK", "404 Not Found"] {
+            for status in ["200 OK", "404 Not Found", "403 Forbidden"] {
                 let (stream, _) = listener.accept().await.unwrap();
                 let mut stream = BufReader::new(stream);
                 let mut request = String::new();
@@ -277,11 +282,15 @@ mod tests {
             .delete_space("eval-locomo-conv-42-fixture")
             .await
             .unwrap();
-        let refused = product
+        product
             .delete_space("eval-locomo-conv-43-fixture")
             .await
+            .expect("an absent space is already deleted");
+        let refused = product
+            .delete_space("eval-locomo-conv-44-fixture")
+            .await
             .unwrap_err();
-        assert_eq!(refused, "product space deletion returned HTTP 404");
+        assert_eq!(refused, "product space deletion returned HTTP 403");
         let requests = requests.await.unwrap();
         assert!(requests[0].starts_with("DELETE /v1/spaces "));
         assert!(requests[0].contains("authorization: Bearer synthetic-namespace-key"));

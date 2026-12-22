@@ -240,15 +240,23 @@ fn latency_and_tokens(h: &mut String, report: &BenchmarkReport) {
     h.push_str("</div></section>");
 }
 
-/// Per-stage encode latency from the per-memory trace, when recorded.
+/// Per-stage write latency from the encode trace and the lifecycle journal,
+/// when recorded.
 fn stage_latency(h: &mut String, report: &BenchmarkReport) {
     if !report.write_stage_latency.is_empty() {
-        h.push_str("<section class=\"panel\"><h2>Encode stage latency <span class=\"note\">(per-memory trace, µs)</span></h2><div class=\"tbl-wrap\"><table class=\"kv\"><thead><tr><th>stage</th><th>p50</th><th>p95</th><th>failures</th><th>timeouts</th></tr></thead><tbody>");
+        h.push_str("<section class=\"panel\"><h2>Write stage latency <span class=\"note\">(encode trace and lifecycle journal, µs)</span></h2><div class=\"tbl-wrap\"><table class=\"kv\"><thead><tr><th>stage</th><th>p50</th><th>p95</th><th>failures</th><th>timeouts</th><th>items</th></tr></thead><tbody>");
         for stage in &report.write_stage_latency {
             let _ = write!(
                 h,
-                "<tr><th>{}</th><td>{}</td><td>{}</td><td>{}</td><td>{}</td></tr>",
-                stage.stage, stage.p50_us, stage.p95_us, stage.failure_count, stage.timeout_count
+                "<tr><th>{}</th><td>{}</td><td>{}</td><td>{}</td><td>{}</td><td>{}</td></tr>",
+                stage.stage,
+                stage.p50_us,
+                stage.p95_us,
+                stage.failure_count,
+                stage.timeout_count,
+                stage
+                    .items
+                    .map_or_else(|| "—".to_owned(), |items| items.to_string())
             );
         }
         h.push_str("</tbody></table></div></section>");

@@ -61,6 +61,16 @@ fn dispatch(command: Command) -> ExitCode {
                 ExitCode::from(2)
             }
         },
+        Command::Cleanup(args) => match app::resolve_recorded_run(&args) {
+            Ok((config, folder)) => {
+                app::init_tracing(config.redactor().clone());
+                block_on(app::cleanup(config, folder))
+            }
+            Err(error) => {
+                eprintln!("error: {error}");
+                ExitCode::from(2)
+            }
+        },
         Command::Runs(args) => inspected(app::inspect::runs(&args)),
         Command::Status(args) => inspected(app::inspect::status(&args)),
         Command::Watch(args) => inspected(app::inspect::watch(&args)),

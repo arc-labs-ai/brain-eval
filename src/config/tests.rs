@@ -401,3 +401,40 @@ fn recorded_settings_resolve_the_same_run_without_any_other_layer() {
             .replace("dir = \"reports\"", "dir = \"/work/reports\""),
     );
 }
+
+/// The profile pins the content of every compiled-in dataset, so a profiled
+/// run of one scores exactly the questions and gold answers this build
+/// compiles in; editing a compiled-in dataset needs a new pin.
+#[test]
+fn the_profile_pins_every_compiled_in_dataset_as_compiled() {
+    let profile = ProfileLayer::named("round11").expect("built-in profile");
+    for (name, _) in crate::cli::BENCHMARKS {
+        let (benchmark, _) = crate::config::resolve_benchmark(name).expect("listed benchmark");
+        if benchmark.requires_datasets_dir() {
+            continue;
+        }
+        let bundle = crate::engine::compiled_bundle(benchmark.as_ref(), std::path::Path::new("."))
+            .expect("compiled-in dataset loads");
+        assert_eq!(
+            profile.dataset_pin(benchmark.id()),
+            Some(bundle.sha256.as_str()),
+            "{} is compiled as {}",
+            benchmark.id(),
+            bundle.sha256
+        );
+    }
+}
+
+/// Every file-backed benchmark this build ships is pinned too, so the same
+/// models and `top_k` apply to every benchmark a profiled run can select.
+#[test]
+fn the_profile_pins_every_file_backed_dataset_it_has_measured() {
+    let profile = ProfileLayer::named("round11").expect("built-in profile");
+    for id in ["locomo", "longmemeval-s", "beam"] {
+        let pin = profile
+            .dataset_pin(id)
+            .unwrap_or_else(|| panic!("{id} is unpinned"));
+        assert_eq!(pin.len(), 64, "{id}");
+        assert!(pin.bytes().all(|byte| byte.is_ascii_hexdigit()), "{id}");
+    }
+}

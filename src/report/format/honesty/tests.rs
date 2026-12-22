@@ -225,7 +225,6 @@ fn a_partial_credit_comparison_carries_the_binary_re_score() {
 fn a_never_scraped_drain_is_not_reported_as_a_racing_extractor() {
     let caveat = drain_caveat(&DrainBarrierStats {
         extractor_items_written: None,
-        statement_rows_embedded: None,
         flushed: false,
         verdict: DrainVerdict::NeverScraped,
     });
@@ -251,7 +250,6 @@ fn assert_unobserved(outcome: crate::client::drain::DrainOutcome) {
             "verdict": "unobserved",
             "flushed": false,
             "extractor_items_written": null,
-            "statement_rows_embedded": null,
         })
     );
     let caveat = drain_caveat(&outcome.stats);
@@ -306,13 +304,12 @@ async fn unsuccessful_metrics_response_is_unobserved() {
 fn an_unsettled_drain_bounds_the_figures_from_underneath() {
     let caveat = drain_caveat(&DrainBarrierStats {
         extractor_items_written: Some(5315),
-        statement_rows_embedded: Some(369),
         flushed: false,
         verdict: DrainVerdict::QueuesNotEmpty,
     });
     assert!(caveat.contains("NOT proven settled"), "{caveat}");
     assert!(caveat.contains("floor, not a measurement"), "{caveat}");
-    assert!(caveat.contains("cumulative per-process totals"), "{caveat}");
+    assert!(caveat.contains("cumulative per-process total"), "{caveat}");
     assert!(
         !caveat.contains("(5315 extractor item(s) written"),
         "a server-lifetime total must not read as this run's count: {caveat}"
@@ -331,7 +328,6 @@ fn every_unsettled_verdict_names_itself() {
     ] {
         let caveat = drain_caveat(&DrainBarrierStats {
             extractor_items_written: Some(5315),
-            statement_rows_embedded: Some(369),
             flushed: false,
             verdict,
         });

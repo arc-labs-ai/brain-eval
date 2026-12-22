@@ -8,7 +8,7 @@ mod run;
 use std::path::Path;
 
 pub use plan::plan;
-pub use run::{resume, run};
+pub use run::{cleanup, resume, run};
 
 use crate::cli::{RunArgs, RunIdArgs};
 use crate::config::{
@@ -36,6 +36,24 @@ pub fn resolve(args: &RunArgs) -> Result<RunConfig, ConfigError> {
 /// resolves, and one whose scoring method or benchmark now resolves
 /// differently from the record.
 pub fn resolve_resume(args: &RunIdArgs) -> Result<(RunConfig, RunFolder), String> {
+    let (config, folder) = resolve_recorded_run(args)?;
+    let identity = folder.identity();
+    if config.profile_sha256() != identity.profile_hash()
+        || config.benchmark().id() != identity.suite()
+    {
+        return Err("the recorded scoring method or benchmark changed".into());
+    }
+    Ok((config, folder))
+}
+
+/// Resolve the recorded run `args` names from its `config.resolved.toml`
+/// alone, reading only secrets from the environment, for a verb that acts on
+/// the run's spaces rather than its scores.
+///
+/// # Errors
+/// Refuses a run that cannot be found and a recorded file that no longer
+/// resolves.
+pub fn resolve_recorded_run(args: &RunIdArgs) -> Result<(RunConfig, RunFolder), String> {
     let folder =
         inspect::folder(args.root(), Some(args.id())).map_err(|error| error.to_string())?;
     let text = folder
@@ -46,12 +64,6 @@ pub fn resolve_resume(args: &RunIdArgs) -> Result<(RunConfig, RunFolder), String
         TomlLayer::parse(&file.display().to_string(), &text).map_err(|error| error.to_string())?;
     let config =
         resolve_recorded(&toml, &EnvLayer::process_secrets()).map_err(|error| error.to_string())?;
-    let identity = folder.identity();
-    if config.profile_sha256() != identity.profile_hash()
-        || config.benchmark().id() != identity.suite()
-    {
-        return Err("the recorded scoring method or benchmark changed".into());
-    }
     Ok((config, folder))
 }
 

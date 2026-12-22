@@ -160,7 +160,6 @@ fn a_cross_comparable_verdict_is_rendered_as_cleared() {
 fn the_publication_line_names_which_half_of_the_bar_failed() {
     let observed_write_path = Some(DrainBarrierStats {
         extractor_items_written: Some(5315),
-        statement_rows_embedded: Some(369),
         flushed: false,
         verdict: DrainVerdict::QueuesNotEmpty,
     });
@@ -183,7 +182,6 @@ fn the_publication_line_names_which_half_of_the_bar_failed() {
 fn an_unsettled_drain_refuses_the_figures_below_it() {
     let observed_write_path = Some(DrainBarrierStats {
         extractor_items_written: Some(5315),
-        statement_rows_embedded: Some(369),
         flushed: false,
         verdict: DrainVerdict::QueuesNotEmpty,
     });
@@ -195,7 +193,7 @@ fn an_unsettled_drain_refuses_the_figures_below_it() {
     );
     assert!(html.contains("floor, not a measurement"), "{html}");
     assert!(
-        html.contains("cumulative per-process totals"),
+        html.contains("cumulative per-process total"),
         "a server-lifetime total must not read as this run's count: {html}"
     );
 }
@@ -206,7 +204,6 @@ fn an_unsettled_drain_refuses_the_figures_below_it() {
 fn a_never_scraped_drain_is_not_reported_as_a_racing_extractor() {
     let observed_write_path = Some(DrainBarrierStats {
         extractor_items_written: None,
-        statement_rows_embedded: None,
         flushed: false,
         verdict: DrainVerdict::NeverScraped,
     });
@@ -228,7 +225,6 @@ fn a_never_scraped_drain_is_not_reported_as_a_racing_extractor() {
 fn a_flushed_drain_is_silent() {
     let observed_write_path = Some(DrainBarrierStats {
         extractor_items_written: Some(10),
-        statement_rows_embedded: Some(10),
         flushed: true,
         verdict: DrainVerdict::QueuesEmpty,
     });

@@ -31,13 +31,10 @@ impl SpaceManifest {
                 // from a metrics endpoint that was never reachable. The
                 // verdict is what separates the two, so it goes in the
                 // message rather than being inferred from the counters.
-                let counters = (drain.extractor_items_written, drain.statement_rows_embedded);
-                let observed = match counters {
-                    (Some(items), Some(rows)) => format!(
-                        "{items} extractor item(s) written, {rows} statement row(s) embedded"
-                    ),
-                    _ => "no counters were read at all".to_owned(),
-                };
+                let observed = drain.extractor_items_written.map_or_else(
+                    || "no counters were read at all".to_owned(),
+                    |items| format!("{items} extractor item(s) written"),
+                );
                 let why = drain.verdict.as_str();
                 out.push(format!(
                     "the ingest that filled these spaces never proved its write path \
@@ -100,7 +97,6 @@ mod tests {
         let mut m = manifest();
         m.record_drain(DrainBarrierStats {
             extractor_items_written: Some(675),
-            statement_rows_embedded: Some(370),
             ..DrainBarrierStats::verdict_only(DrainVerdict::QueuesEmpty)
         });
         m.record_ingest(
@@ -122,7 +118,6 @@ mod tests {
         let mut m = manifest();
         m.record_drain(DrainBarrierStats {
             extractor_items_written: Some(5315),
-            statement_rows_embedded: Some(369),
             ..DrainBarrierStats::verdict_only(DrainVerdict::QueuesNotEmpty)
         });
         m.record_ingest(
@@ -136,9 +131,7 @@ mod tests {
         let caveats = m.reuse_caveats();
         assert_eq!(caveats.len(), 1, "{caveats:?}");
         assert!(caveats[0].contains("never proved its write path settled"));
-        assert!(
-            caveats[0].contains("5315 extractor item(s) written, 369 statement row(s) embedded")
-        );
+        assert!(caveats[0].contains("(5315 extractor item(s) written)"));
         assert!(caveats[0].contains("a floor, not a measurement"));
     }
 
@@ -187,7 +180,6 @@ mod tests {
         let mut m = manifest();
         m.record_drain(DrainBarrierStats {
             extractor_items_written: None,
-            statement_rows_embedded: None,
             flushed: false,
             verdict: DrainVerdict::NeverScraped,
         });

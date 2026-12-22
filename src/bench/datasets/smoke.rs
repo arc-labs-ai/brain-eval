@@ -3,10 +3,7 @@
 //! Unlike the file-backed datasets (DMR, LongMemEval, LoCoMo), the
 //! smoke corpus ships in the binary: 18 short memories about a single
 //! fictional engineer ("Sarah Chen" at "Aurora Robotics") plus 12
-//! questions whose ground-truth answer is a substring that appears in
-//! exactly one memory. That uniqueness is what makes the corpus a
-//! clean retrieval signal — Recall@1 == 1.0 iff every question's
-//! single best hit is the intended memory.
+//! questions, each citing the corpus memories its answer rests on.
 //!
 //! ## Why it exists
 //!
@@ -16,18 +13,20 @@
 //! canary: if a substrate change regresses recall, `brain-eval smoke`
 //! catches it before any real benchmark run.
 //!
-//! ## Design rules for the gold answers
+//! ## Gold answers and citations
 //!
-//! Each `answer` is a verbatim substring of its target memory and of
-//! NO other memory in the corpus. The heuristic judge and the
-//! Recall@K metric both reduce to "did the target memory surface?" —
-//! so a green smoke run is an unambiguous statement about retrieval,
-//! not about answer synthesis.
+//! Each `answer` is the answer to its question, as the judge grades it.
+//! Each corpus memory is ingested as turn `D1:<n>` (its 1-based position),
+//! and each question cites the turns its answer rests on, so retrieval is
+//! scored by where those memories rank — never by matching answer text.
 
 use std::path::Path;
 use std::sync::Arc;
 
 use crate::bench::core::benchmark::{Benchmark, EvalError};
+use brain_db_sdk::wire::types::{Source, SourceContext};
+
+use super::{Evidence, EvidenceKind, Reach, TurnRef};
 use crate::bench::core::instance::{EvalInstance, Session};
 use crate::bench::score::metrics::SignalMetric;
 use crate::client::turn::TurnRecord;
@@ -63,96 +62,145 @@ const CORPUS: &[&str] = &[
     "On a typical morning Sarah reviews overnight alerts, triages the team's open pull requests, then blocks two hours for focused architecture work on Phoenix.",
 ];
 
-/// `(question_id, cue text, gold substring, question type)`. The gold
-/// substring is verbatim-unique to one corpus memory; the
-/// `corpus_uniqueness` test enforces that invariant at build time.
-const QUESTIONS: &[(&str, &str, &str, QuestionType)] = &[
-    (
-        "smoke-01",
-        "Who leads the payments team at Aurora?",
-        "leads the payments platform team",
-        QuestionType::SingleHop,
-    ),
-    (
-        "smoke-02",
-        "What language does Sarah prefer for backend work?",
-        "prefers Rust over Go",
-        QuestionType::Preference,
-    ),
-    (
-        "smoke-03",
-        "What does Sarah think about morning meetings?",
-        "dislikes synchronous daily standup",
-        QuestionType::Preference,
-    ),
-    (
-        "smoke-04",
-        "When did the Phoenix project ship its first service?",
-        "invoice generator",
-        QuestionType::Temporal,
-    ),
-    (
-        "smoke-05",
-        "Who is the technical lead of Phoenix?",
-        "technical lead of the Phoenix project",
-        QuestionType::SingleHop,
-    ),
-    (
-        "smoke-06",
-        "How much did Aurora raise in its Series B?",
-        "40 million dollar Series B",
-        QuestionType::SingleHop,
-    ),
-    (
-        "smoke-07",
-        "How was Aurora Robotics funded?",
-        "Sequoia Capital",
-        QuestionType::SingleHop,
-    ),
-    (
-        "smoke-08",
-        "What music does Sarah practice?",
-        "learning to play the cello",
-        QuestionType::Preference,
-    ),
-    (
-        "smoke-09",
-        "Who handles incident response at Aurora?",
-        "staff site reliability engineer",
-        QuestionType::SingleHop,
-    ),
-    (
-        "smoke-10",
-        "What databases does Aurora use?",
-        "PostgreSQL for transactional data",
-        QuestionType::SingleHop,
-    ),
-    (
-        "smoke-11",
-        "How does Sarah debug regressions?",
-        "bisecting with git",
-        QuestionType::Preference,
-    ),
-    (
-        "smoke-12",
-        "What is the biggest risk in the Phoenix migration?",
-        "dual-write consistency",
-        QuestionType::MultiHop,
-    ),
+/// One question: its id, the question, its gold answer, its type, and the
+/// corpus memories (1-based positions in [`CORPUS`]) the answer rests on.
+struct SmokeQuestion {
+    id: &'static str,
+    question: &'static str,
+    answer: &'static str,
+    question_type: QuestionType,
+    evidence: &'static [u32],
+}
+
+/// The questions. Each gold answer is the answer to its question, grounded
+/// in the memories it cites; retrieval is scored by where those memories
+/// rank, not by matching the answer text.
+const QUESTIONS: &[SmokeQuestion] = &[
+    SmokeQuestion {
+        id: "smoke-01",
+        question: "Who leads the payments team at Aurora?",
+        answer: "Sarah Chen",
+        question_type: QuestionType::SingleHop,
+        evidence: &[1],
+    },
+    SmokeQuestion {
+        id: "smoke-02",
+        question: "What language does Sarah prefer for backend work?",
+        answer: "Rust",
+        question_type: QuestionType::Preference,
+        evidence: &[2],
+    },
+    SmokeQuestion {
+        id: "smoke-03",
+        question: "What does Sarah think about morning meetings?",
+        answer: "She dislikes synchronous daily standup meetings",
+        question_type: QuestionType::Preference,
+        evidence: &[3],
+    },
+    SmokeQuestion {
+        id: "smoke-04",
+        question: "When did the Phoenix project ship its first service?",
+        answer: "March 14th 2026",
+        question_type: QuestionType::Temporal,
+        evidence: &[6],
+    },
+    SmokeQuestion {
+        id: "smoke-05",
+        question: "Who is the technical lead of Phoenix?",
+        answer: "Sarah Chen",
+        question_type: QuestionType::MultiHop,
+        evidence: &[5, 1],
+    },
+    SmokeQuestion {
+        id: "smoke-06",
+        question: "How much did Aurora raise in its Series B?",
+        answer: "40 million dollars",
+        question_type: QuestionType::SingleHop,
+        evidence: &[8],
+    },
+    SmokeQuestion {
+        id: "smoke-07",
+        question: "How was Aurora Robotics funded?",
+        answer: "A 40 million dollar Series B round led by Sequoia Capital",
+        question_type: QuestionType::SingleHop,
+        evidence: &[8],
+    },
+    SmokeQuestion {
+        id: "smoke-08",
+        question: "What instrument is Sarah learning to play?",
+        answer: "The cello",
+        question_type: QuestionType::Preference,
+        evidence: &[10],
+    },
+    SmokeQuestion {
+        id: "smoke-09",
+        question: "Who handles incident response at Aurora?",
+        answer: "Marcus Lee",
+        question_type: QuestionType::SingleHop,
+        evidence: &[11],
+    },
+    SmokeQuestion {
+        id: "smoke-10",
+        question: "What databases does Aurora use?",
+        answer: "PostgreSQL and ClickHouse",
+        question_type: QuestionType::SingleHop,
+        evidence: &[12],
+    },
+    SmokeQuestion {
+        id: "smoke-11",
+        question: "How does Sarah debug regressions?",
+        answer: "Writing a failing test first, then bisecting with git to find the commit that introduced the regression",
+        question_type: QuestionType::Preference,
+        evidence: &[16],
+    },
+    SmokeQuestion {
+        id: "smoke-12",
+        question: "What is the biggest risk in the Phoenix migration?",
+        answer: "Dual-write consistency between the old monolith and the new event store during the cutover",
+        question_type: QuestionType::MultiHop,
+        evidence: &[17],
+    },
 ];
+
+/// The one session's number in a citation (`D1:<turn>`).
+const SESSION: u32 = 1;
+
+impl SmokeQuestion {
+    /// The cited corpus memories, as turns of the one session. Memory `n`
+    /// is the `n`-th turn ingested, so the furthest cited one is the reach.
+    fn evidence(&self) -> Evidence {
+        let refs: Vec<TurnRef> = self
+            .evidence
+            .iter()
+            .map(|&turn| TurnRef::new(SESSION, turn))
+            .collect();
+        let furthest = self.evidence.iter().copied().max().unwrap_or(0);
+        Evidence::Turns {
+            refs,
+            reach: Reach::Through(furthest as usize),
+        }
+    }
+}
 
 impl SmokeBenchmark {
     /// Build the shared session — every corpus memory as one user turn.
     fn corpus_session() -> Session {
         Session {
             session_id: "smoke-session-0".to_owned(),
-            turns: CORPUS
-                .iter()
-                .map(|line| TurnRecord {
+            turns: (1..)
+                .zip(CORPUS)
+                .map(|(turn, line)| TurnRecord {
                     session_id: 0,
                     role: "user".to_owned(),
                     content: (*line).to_owned(),
-                    source_context: None,
+                    source_context: Some(SourceContext {
+                        source: Some(Source {
+                            id: Some(TurnRef::new(SESSION, turn).to_string().into()),
+                            title: None,
+                            part_of: None,
+                        }),
+                        ..SourceContext::default()
+                    }),
                 })
                 .collect(),
         }
@@ -179,6 +227,10 @@ impl Benchmark for SmokeBenchmark {
         false
     }
 
+    fn evidence(&self) -> EvidenceKind {
+        EvidenceKind::Turns
+    }
+
     fn load(&self, _datasets_dir: &Path) -> Result<Vec<EvalInstance>, EvalError> {
         // Every instance carries the same conversation so the runner
         // ingests the corpus once (off the first instance) and runs all
@@ -186,12 +238,12 @@ impl Benchmark for SmokeBenchmark {
         let sessions: Arc<[Session]> = vec![Self::corpus_session()].into();
         let instances = QUESTIONS
             .iter()
-            .map(|(qid, cue, gold, qtype)| EvalInstance {
-                evidence: super::Evidence::Unknown,
-                question_id: (*qid).to_owned(),
-                question: (*cue).to_owned(),
-                answer: (*gold).to_owned(),
-                question_type: *qtype,
+            .map(|question| EvalInstance {
+                evidence: question.evidence(),
+                question_id: question.id.to_owned(),
+                question: question.question.to_owned(),
+                answer: question.answer.to_owned(),
+                question_type: question.question_type,
                 dataset_category: None,
                 conversation_id: Some(CONVERSATION_ID.to_owned()),
                 sessions: Arc::clone(&sessions),
@@ -231,22 +283,62 @@ mod tests {
         assert!(insts.iter().all(|i| i.sessions[0].turns.len() == 18));
     }
 
-    /// The core invariant: each gold substring appears in EXACTLY one
-    /// corpus memory. If this fails, the smoke score stops being an
-    /// unambiguous retrieval signal — two memories could satisfy the
-    /// same question and Recall@1 would be meaningless.
+    /// A gold answer is an answer to its question, grounded in the
+    /// memories it cites: every word of it of three or more letters is a
+    /// word of a cited memory (allowing a plural or inflected ending).
     #[test]
-    fn corpus_uniqueness() {
-        for (qid, _cue, gold, _qtype) in QUESTIONS {
-            let gold_lower = gold.to_lowercase();
-            let matches = CORPUS
-                .iter()
-                .filter(|m| m.to_lowercase().contains(&gold_lower))
-                .count();
-            assert_eq!(
-                matches, 1,
-                "gold substring for {qid} ({gold:?}) matched {matches} memories; must be exactly 1",
+    fn every_gold_answer_is_grounded_in_its_cited_memories() {
+        let words = |text: &str| -> Vec<String> {
+            text.split(|c: char| !c.is_alphanumeric())
+                .filter(|word| word.chars().count() >= 3 || word.chars().all(char::is_numeric))
+                .filter(|word| !word.is_empty())
+                .map(str::to_lowercase)
+                .collect()
+        };
+        for question in QUESTIONS {
+            assert!(
+                !question.evidence.is_empty(),
+                "{} cites nothing",
+                question.id
             );
+            let cited: Vec<String> = question
+                .evidence
+                .iter()
+                .flat_map(|&turn| words(CORPUS[turn as usize - 1]))
+                .collect();
+            for word in words(question.answer) {
+                assert!(
+                    cited
+                        .iter()
+                        .any(|known| word.starts_with(known.as_str()) || known.starts_with(&word)),
+                    "{}: {word:?} is not in its cited memories",
+                    question.id
+                );
+            }
+        }
+    }
+
+    /// Every citation names a corpus memory, and ingesting through the
+    /// citation's reach ingests it, so retrieval is scored by where the
+    /// cited memories rank.
+    #[test]
+    fn every_question_cites_corpus_memories_it_can_be_scored_by() {
+        let instances = SmokeBenchmark.load(Path::new(".")).expect("load");
+        let turns = &instances[0].sessions[0].turns;
+        for instance in &instances {
+            let Evidence::Turns { refs, reach } = &instance.evidence else {
+                panic!("{} cites no turns", instance.question_id);
+            };
+            for cited in refs {
+                assert_eq!(cited.session(), SESSION);
+                let turn = &turns[cited.turn() as usize - 1];
+                assert_eq!(turn.source_turn_id(), Some(cited.to_string().as_str()));
+                assert!(
+                    matches!(reach, Reach::Through(n) if *n >= cited.turn() as usize),
+                    "{}: reach {reach:?} stops before {cited}",
+                    instance.question_id
+                );
+            }
         }
     }
 

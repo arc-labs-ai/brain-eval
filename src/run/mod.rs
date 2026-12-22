@@ -5,7 +5,7 @@ mod journal;
 mod state;
 mod writer;
 
-pub use event::{Event, Failure, Phase, SpaceKey, Unit, UnitState};
+pub use event::{CreatedSpace, Event, Failure, Phase, SpaceKey, Unit, UnitState};
 pub use folder::{BuildIdentity, RunFolder, RunId, RunIdentity, RunSpec};
 pub use journal::{replay, JournalReader, JournalRecord};
 pub use state::{RunState, Snapshot};

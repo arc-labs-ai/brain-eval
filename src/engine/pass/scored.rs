@@ -19,8 +19,8 @@ use crate::engine::assemble::{
     restore_instance_order,
 };
 use crate::report::run_report::{
-    ConversationWrite, ExtractionHealth, FailureAttribution, QuestionRecord, ReadReport,
-    RunMetadata, RunReport, WriteReport,
+    BackgroundStageEnd, ConversationWrite, ExtractionHealth, FailureAttribution, QuestionRecord,
+    ReadReport, RunMetadata, RunReport, WriteReport,
 };
 use crate::report::shape::{
     measured_at_or_below_floor, ArmReport, BenchmarkReport, CapabilityBracket, ContractEvidence,
@@ -262,19 +262,33 @@ fn capability_brackets(arm_reports: &[ArmReport], retrieval_only: bool) -> Vec<C
         .collect()
 }
 
-/// Every write stage's latency over the pass's conversations.
+/// Every write stage's latency over the pass's conversations: the stages an
+/// ENCODE trace reported, and the background stages each write's journal
+/// shows ending.
 fn stage_samples(conversations: &[ConversationWrite]) -> Vec<StageLatencySample> {
     conversations
         .iter()
-        .flat_map(|conversation| {
-            conversation.memory_lifecycles.iter().flat_map(|memory| {
-                memory.stages.iter().map(|stage| StageLatencySample {
-                    stage: stage.name.clone(),
-                    latency_us: stage.latency_us,
-                    failed: stage.status == "failed",
-                    timed_out: stage.status == "timeout",
-                })
-            })
+        .flat_map(|conversation| &conversation.memory_lifecycles)
+        .flat_map(|memory| {
+            let traced = memory.stages.iter().map(|stage| StageLatencySample {
+                stage: stage.name.clone(),
+                latency_us: stage.latency_us,
+                failed: stage.status == "failed",
+                timed_out: stage.status == "timeout",
+                items: None,
+            });
+            let background =
+                memory
+                    .background_stages()
+                    .into_iter()
+                    .map(|stage| StageLatencySample {
+                        stage: stage.name().to_owned(),
+                        latency_us: stage.latency_us,
+                        failed: stage.end == BackgroundStageEnd::Failed,
+                        timed_out: false,
+                        items: Some(stage.items),
+                    });
+            traced.chain(background).collect::<Vec<_>>()
         })
         .collect()
 }
@@ -374,6 +388,5 @@ mod write_evidence_tests {
         assert_eq!(summary["drain"]["flushed"], false);
         assert_eq!(summary["extraction"], detailed["extraction"]);
         assert_eq!(summary["extraction"]["tier_ran_llm"], 7);
-        assert!(summary["drain"]["statement_rows_embedded"].is_null());
     }
 }

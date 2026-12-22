@@ -25,8 +25,10 @@ use super::{matched_texts, write_created_at};
 /// decline with exactly "I don't know." when no snippet supports an answer.
 /// v2 adds the recall's premise check: a contradicted premise is corrected
 /// instead of answered, and a premise with no evidence is reported as not in
-/// memory.
-pub const SYNTHESIS_PROMPT_VERSION: &str = "v2";
+/// memory. v3 states one meaning per premise verdict: only `contradicted`
+/// takes the correction form; `no_evidence` is an absence that is answered
+/// only from a memory stating the answer, never with a substitute.
+pub const SYNTHESIS_PROMPT_VERSION: &str = "v3";
 
 /// Render the top-`cap` recall hits as numbered evidence for the reader and
 /// support judge. A hit without an exchange contributes its own text.
@@ -164,18 +166,22 @@ pub const SYNTHESIS_PROMPT_TEMPLATE: &str =
              word-for-word. Prefer a well-grounded inference over abstaining. \
              Reply exactly \"I don't know.\" ONLY when no snippet supports an \
              answer even after such reasoning.\n\
-             - PREMISE: the premise check reports whether memory holds the \
-             facts the question asks about for the people or things it names. \
-             supported: answer normally. contradicted: memory attributes those \
-             facts to someone or something other than what the question names, \
-             so do not answer as if the question's premise were true; correct \
-             it instead, naming from the memories who or what it actually was, \
-             in the form \"That was <who or what>, not <the one named>.\" \
-             no_evidence: the check matched no fact for the question, but a \
-             retrieved memory that states the answer directly takes precedence: \
-             answer from it. Reply exactly \"I don't know — that isn't in \
-             memory.\" only when no retrieved memory supports an answer. \
-             not_checked: apply the rules above.\n\n\
+             - PREMISE CHECK: the check reports whether memory holds what the \
+             question presupposes about the people or things it names. Its \
+             value means exactly one of:\n\
+               supported: memory holds the presupposed facts. Answer from the \
+             memories.\n\
+               contradicted: memory states something that conflicts with the \
+             question's premise. Do not answer as if the premise were true; say \
+             what memory says instead, in the form \"That was <what memory \
+             names>, not <what the question names>.\"\n\
+               no_evidence: the memories do not state what the question \
+             presupposes. That is an absence, not a conflict: do not correct the \
+             question and do not offer a different person, thing or fact in \
+             place of the one it asks about. Answer only from a memory that \
+             itself states the answer to the question as asked; otherwise reply \
+             exactly \"I don't know — that isn't in memory.\"\n\
+               not_checked: no check was made. Apply the rules above.\n\n\
              Question: {question}\n\n\
              Premise check: {premise}\n\n\
              Memories:\n{memories}\n\
@@ -438,6 +444,32 @@ mod tests {
                 "{prompt}"
             );
         }
+    }
+
+    /// Each premise verdict carries its own instruction: only a
+    /// contradiction is answered with a correction, and a premise with no
+    /// evidence is an absence the reader must not fill with a substitute.
+    #[test]
+    fn only_a_contradicted_premise_is_answered_with_a_correction() {
+        let clause = |verdict: &str| {
+            let start = SYNTHESIS_PROMPT_TEMPLATE
+                .find(&format!("{verdict}: "))
+                .unwrap_or_else(|| panic!("the template defines {verdict}"));
+            let rest = &SYNTHESIS_PROMPT_TEMPLATE[start..];
+            &rest[..rest.find('\n').expect("each verdict is one line")]
+        };
+        let correction = "That was <";
+        assert_eq!(SYNTHESIS_PROMPT_TEMPLATE.matches(correction).count(), 1);
+        assert!(clause("contradicted").contains(correction));
+        let absent = clause("no_evidence");
+        assert!(absent.contains("not a conflict"), "{absent}");
+        assert!(absent.contains("do not correct the question"), "{absent}");
+        assert!(
+            absent.contains("I don't know — that isn't in memory."),
+            "{absent}"
+        );
+        assert!(clause("supported").contains("Answer from the memories"));
+        assert!(clause("not_checked").contains("Apply the rules above"));
     }
 
     #[test]

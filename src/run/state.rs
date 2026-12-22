@@ -2,7 +2,7 @@ use std::collections::BTreeMap;
 
 use serde::{Deserialize, Serialize};
 
-use super::{Event, Failure, JournalRecord, Phase, SpaceKey, Unit, UnitState};
+use super::{CreatedSpace, Event, Failure, JournalRecord, Phase, SpaceKey, Unit, UnitState};
 
 // The rolling window includes the current Unix second and the previous 59.
 const RATE_SECONDS: usize = 60;
@@ -119,6 +119,7 @@ pub struct RunState {
     settle_count: u64,
     settle_sum_ms: u64,
     activity: Rolling,
+    spaces_left: Vec<CreatedSpace>,
 }
 
 impl RunState {
@@ -142,6 +143,12 @@ impl RunState {
         self.spaces
             .get(key)
             .is_some_and(|space| space.counts.write_window.is_some())
+    }
+
+    /// The spaces the run created and has not recorded deleting, in
+    /// creation order.
+    pub fn spaces_left(&self) -> &[CreatedSpace] {
+        &self.spaces_left
     }
 
     /// Return the last complete event sequence number and timestamp.

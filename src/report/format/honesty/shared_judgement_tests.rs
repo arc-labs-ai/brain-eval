@@ -85,7 +85,6 @@ fn partial_credit() -> BenchmarkReport {
 fn unsettled_drain() -> BenchmarkReport {
     let observed_write_path = Some(DrainBarrierStats {
         extractor_items_written: Some(5315),
-        statement_rows_embedded: Some(369),
         flushed: false,
         verdict: DrainVerdict::QueuesNotEmpty,
     });
@@ -97,7 +96,6 @@ fn unsettled_drain() -> BenchmarkReport {
 fn never_scraped() -> BenchmarkReport {
     let observed_write_path = Some(DrainBarrierStats {
         extractor_items_written: None,
-        statement_rows_embedded: None,
         flushed: false,
         verdict: DrainVerdict::NeverScraped,
     });
@@ -109,7 +107,6 @@ fn never_scraped() -> BenchmarkReport {
 fn unobserved() -> BenchmarkReport {
     let drain = Some(DrainBarrierStats {
         extractor_items_written: None,
-        statement_rows_embedded: None,
         flushed: false,
         verdict: DrainVerdict::Unobserved,
     });
@@ -402,7 +399,6 @@ fn unconfirmed_ack_completion_is_unattested_at_read_time_in_both_formats() {
 fn neither_reporter_invents_a_drain_caveat() {
     let observed_write_path = Some(DrainBarrierStats {
         extractor_items_written: Some(10),
-        statement_rows_embedded: Some(10),
         flushed: true,
         verdict: DrainVerdict::QueuesEmpty,
     });

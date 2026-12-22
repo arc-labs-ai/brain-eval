@@ -33,7 +33,7 @@ impl RunWriter {
         let owner = tokio::task::spawn_blocking(move || {
             let folder = RunFolder::create(&root, spec, &config_toml)?;
             let control = Arc::new(RunControl::acquire(folder.path())?);
-            Ok::<_, io::Error>((Owner::open(folder, false, control)?, None))
+            Ok::<_, io::Error>((Owner::open(folder, Reopen::New, control)?, None))
         })
         .await
         .map_err(io::Error::other)??;
@@ -44,7 +44,7 @@ impl RunWriter {
     pub async fn resume(folder: RunFolder, redactor: Redactor) -> io::Result<Self> {
         let owner = tokio::task::spawn_blocking(move || {
             let control = Arc::new(RunControl::acquire(folder.path())?);
-            let owner = Owner::open(folder, true, control)?;
+            let owner = Owner::open(folder, Reopen::Resume, control)?;
             let mut state = owner.state.clone();
             state.prepare_resume();
             let recovered = Some(Arc::new(state));
@@ -55,6 +55,30 @@ impl RunWriter {
         let writer = Self::spawn(owner, redactor);
         writer.journal.record(Event::RunResumed).await?;
         Ok(writer)
+    }
+
+    /// Reopen an ended run's journal to record the deletion of the spaces
+    /// it left behind, taking exclusive process ownership. Only
+    /// [`Event::SpaceDeleted`] may be recorded; close it with [`Self::close`].
+    ///
+    /// # Errors
+    /// Refuses a run that has not ended (resume it instead) and one another
+    /// process owns.
+    pub async fn reopen_ended(folder: RunFolder, redactor: Redactor) -> io::Result<Self> {
+        let owner = tokio::task::spawn_blocking(move || {
+            let control = Arc::new(RunControl::acquire(folder.path())?);
+            Ok::<_, io::Error>((Owner::open(folder, Reopen::Ended, control)?, None))
+        })
+        .await
+        .map_err(io::Error::other)??;
+        Ok(Self::spawn(owner, redactor))
+    }
+
+    /// Flush what was recorded and release the journal without ending the
+    /// run; for a journal reopened with [`Self::reopen_ended`].
+    pub async fn close(self) -> io::Result<()> {
+        drop(self.journal);
+        self.worker.await.map_err(io::Error::other)?
     }
 
     fn spawn((owner, recovered): (Owner, Option<Arc<RunState>>), redactor: Redactor) -> Self {
@@ -143,19 +167,36 @@ struct Owner {
     control: Arc<RunControl>,
 }
 
+/// Why a journal is opened for appending.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Reopen {
+    /// A journal just created.
+    New,
+    /// An interrupted or failed run continuing its work.
+    Resume,
+    /// An ended run recording the deletion of spaces it left behind.
+    Ended,
+}
+
 impl Owner {
-    fn open(folder: RunFolder, resume: bool, control: Arc<RunControl>) -> io::Result<Self> {
+    fn open(folder: RunFolder, reopen: Reopen, control: Arc<RunControl>) -> io::Result<Self> {
         let (state, torn) = crate::run::replay(&folder.journal_path())?;
-        if !resume && torn.is_some() {
+        if reopen == Reopen::New && torn.is_some() {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidData,
                 "new journal has a torn record",
             ));
         }
-        if resume && state.phase() == crate::run::Phase::Completed {
+        if reopen == Reopen::Resume && state.phase() == crate::run::Phase::Completed {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
                 "run is already complete",
+            ));
+        }
+        if reopen == Reopen::Ended && !state.phase().is_terminal() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "run has not ended; resume it to finish and delete its spaces",
             ));
         }
         let journal = OpenOptions::new()

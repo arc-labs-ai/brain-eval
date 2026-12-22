@@ -11,6 +11,21 @@ use crate::bench::core::instance::EvalInstance;
 use crate::bench::datasets::SelectedInstances;
 use crate::report::shape::DatasetBundle;
 
+/// The digest of a compiled-in dataset: every instance it holds, whatever
+/// section a run selects, so a profile can pin its content.
+///
+/// # Errors
+/// Refuses a dataset whose loader fails.
+pub fn compiled_bundle(
+    benchmark: &dyn Benchmark,
+    datasets_dir: &Path,
+) -> Result<DatasetBundle, EvalError> {
+    Ok(generated_bundle(
+        benchmark.id(),
+        &benchmark.load(datasets_dir)?,
+    ))
+}
+
 /// Validated dataset section shared by preflight and every repetition.
 pub struct PreparedDataset {
     benchmark_id: &'static str,
@@ -39,7 +54,7 @@ impl PreparedDataset {
         if bundles.is_empty() {
             let files = benchmark.dataset_files(path);
             bundles = if files.is_empty() {
-                vec![generated_bundle(benchmark.id(), &selected.instances)]
+                vec![compiled_bundle(benchmark, path)?]
             } else {
                 file_bundles(files)?
             };

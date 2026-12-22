@@ -34,7 +34,10 @@ pub use extraction::ExtractionHealth;
 pub use graph::{
     GraphEntityView, GraphRelationView, GraphStatementView, MemoryExtraction, MemoryGraph,
 };
-pub use lifecycle::{MemoryLifecycle, MemoryLifecycleStage, ObservedStageCompletion};
+pub use lifecycle::{
+    BackgroundStage, BackgroundStageEnd, MemoryLifecycle, MemoryLifecycleStage,
+    ObservedStageCompletion,
+};
 pub use read::{PlanTrace, QuestionRecord, ReadReport, RetrievedExchangeMember, RetrievedMemory};
 pub use write::{ConversationWrite, WriteReport};
 

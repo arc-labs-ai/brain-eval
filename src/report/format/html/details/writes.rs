@@ -118,10 +118,5 @@ fn write_drain<W: Write>(
         "Extractor items written",
         observed(drain.extractor_items_written),
     )?;
-    field(
-        out,
-        "Statement rows embedded",
-        observed(drain.statement_rows_embedded),
-    )?;
     out.write_all(b"</dl></div>")
 }

@@ -20,8 +20,7 @@ fn ledger(declared: usize, unreported: usize) -> DeclaredStageLedger {
 /// `hype` HyPE question vectors written so far.
 fn idle_body_with_hype(hype: Option<u64>) -> String {
     let mut body = String::from(
-        "brain_extractor_items_written_total{shard=\"0\",item_kind=\"statement\"} 370\n\
-         brain_statement_embed_rows_embedded_total{shard=\"0\"} 370\n",
+        "brain_extractor_items_written_total{shard=\"0\",item_kind=\"statement\"} 370\n",
     );
     if let Some(hype) = hype {
         body.push_str(&format!(
@@ -48,7 +47,6 @@ fn idle_body() -> String {
 fn busy_body(pending: u32) -> String {
     format!(
         "brain_extractor_items_written_total{{shard=\"0\"}} 5315\n\
-         brain_statement_embed_rows_embedded_total{{shard=\"0\"}} 369\n\
          brain_worker_pending_work{{shard=\"0\",worker=\"extractor\"}} 0\n\
          brain_worker_pending_work{{shard=\"0\",worker=\"causal_edge\"}} {pending}\n"
     )
@@ -56,11 +54,8 @@ fn busy_body(pending: u32) -> String {
 
 /// A server that publishes progress counters but no
 /// `brain_worker_pending_work` family at all.
-fn body_without_pending_work(embedded: u32) -> String {
-    format!(
-        "brain_extractor_items_written_total{{shard=\"0\"}} 5315\n\
-         brain_statement_embed_rows_embedded_total{{shard=\"0\"}} {embedded}\n"
-    )
+fn body_without_pending_work(written: u32) -> String {
+    format!("brain_extractor_items_written_total{{shard=\"0\"}} {written}\n")
 }
 
 /// Serve `bodies` to successive scrapes, repeating the last one forever.
@@ -109,7 +104,7 @@ async fn an_empty_queue_settles() {
     assert_eq!(out.verdict, DrainVerdict::QueuesEmpty);
     assert!(out.stats.flushed);
     assert_eq!(out.stats.verdict, DrainVerdict::QueuesEmpty);
-    assert_eq!(out.stats.statement_rows_embedded, Some(370));
+    assert!(out.stats.extractor_items_written.is_some());
     out.require_settled().expect("a settled pipeline must pass");
 }
 
@@ -144,7 +139,6 @@ async fn an_unreachable_endpoint_is_never_scraped_not_unsettled() {
         out.stats.extractor_items_written, None,
         "a counter no scrape ever read is an absence, not a count of zero"
     );
-    assert_eq!(out.stats.statement_rows_embedded, None);
     assert_eq!(out.pending_at_end, None);
     let err = out.require_settled().unwrap_err();
     assert!(err.to_string().contains("never answered"), "{err}");
@@ -179,7 +173,7 @@ async fn the_stats_the_report_keeps_name_the_verdict() {
 #[test]
 fn a_drain_block_without_a_verdict_is_refused() {
     let error = serde_json::from_str::<super::DrainBarrierStats>(
-        r#"{"extractor_items_written":5315,"statement_rows_embedded":369,"flushed":false}"#,
+        r#"{"extractor_items_written":5315,"flushed":false}"#,
     )
     .expect_err("the verdict is required");
     assert!(error.to_string().contains("verdict"), "{error}");
@@ -194,9 +188,8 @@ fn the_event_path_verdicts_round_trip_through_a_drain_block() {
         ("stages_completed", DrainVerdict::StagesCompleted, true),
         ("stages_unreported", DrainVerdict::StagesUnreported, false),
     ] {
-        let json = format!(
-            r#"{{"extractor_items_written":5315,"statement_rows_embedded":369,"flushed":{flushed},"verdict":"{wire}"}}"#
-        );
+        let json =
+            format!(r#"{{"extractor_items_written":5315,"flushed":{flushed},"verdict":"{wire}"}}"#);
         let stats: super::DrainBarrierStats =
             serde_json::from_str(&json).expect("a recorded drain block must parse");
         assert_eq!(stats.verdict, verdict);
@@ -263,10 +256,9 @@ async fn a_server_without_the_pending_work_gauge_is_refused_at_once() {
             out.waited_ms
         );
         assert_eq!(out.pending_at_end, None);
-        assert_eq!(
-            out.stats.statement_rows_embedded,
-            Some(369),
-            "the counters the scrape did carry are still recorded"
+        assert!(
+            out.stats.extractor_items_written.is_some(),
+            "the counter the scrape did carry is still recorded"
         );
         let err = out.require_settled().unwrap_err().to_string();
         assert!(err.contains(super::PENDING_WORK_GAUGE), "{err}");
@@ -332,7 +324,6 @@ async fn an_unreported_declared_stage_refuses_a_settled_verdict() {
     assert_eq!(out.pending_at_end, Some(0.0), "the queues WERE empty");
     // The counters still come back, so a report of this give-up is not
     // reduced to an unobserved write path.
-    assert_eq!(out.stats.statement_rows_embedded, Some(370));
     assert!(out.stats.extractor_items_written.is_some());
     let err = out.require_settled().unwrap_err();
     assert!(

@@ -33,7 +33,7 @@ use crate::run::{Journal, RunId, SpaceJournal};
 pub use existing::ExistingSource;
 pub use fresh::{product_namespace, space_slug, CorpusRecorder, FreshSource};
 pub use recorded::{held_memories, recorded_spaces, space_exists, RecordedSource, RecordedSpace};
-pub use release::{release_spaces, CreatedSpace, CreatedSpaces, SpaceRelease};
+pub use release::{release_spaces, CreatedSpace, CreatedSpaces, DeleteRetry, SpaceRelease};
 pub use replay::ReplaySource;
 
 /// How one conversation reaches its space.

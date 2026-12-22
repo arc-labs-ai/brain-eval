@@ -3,9 +3,17 @@ synth_model = "gpt-6.2-sol"
 top_k = 10
 judge_prompt_version = "v3"
 judge_prompt_sha256 = "975031cca462adfe21e4319af8dadefc3a81ffe92fb7740c0ba81b6630dbb7c4"
-synthesis_prompt_version = "v2"
-synthesis_prompt_sha256 = "9e908dfc3d84e3748581729a3e9da16460d64b6de7aa5a881a2b0290f44a0401"
+synthesis_prompt_version = "v3"
+synthesis_prompt_sha256 = "c832c7ede28a27b91546e2b33b0bb190c5af62d381ecd6b588ce912c0fc4fd7d"
 
+# File-backed datasets: SHA-256 of the dataset file.
+# Compiled-in datasets: SHA-256 of every instance the build compiles in.
 [dataset_sha256]
+beam = "7c0bc24d29f5fd90007fa93d337e006bcd8dc5113c8946e06c213952e8dfe68b"
+lexical-stress = "0f5ee06874dc0ffd798cc38b728f9786fa8fa55c5058678e9a2386e9cb047373"
 locomo = "79fa87e90f04081343b8c8debecb80a9a6842b76a7aa537dc9fdf651ea698ff4"
 longmemeval-s = "d6f21ea9d60a0d56f34a05b609c79c88a451d2ae03597821ea3d5a9678c3a442"
+paraphrase-stress = "259bf6c8d051f72ee27abaf257fc460225db4f6d8a37667b3d6906f43cf0e34f"
+rule-execution = "8468e761465754ba8c58083a46221cf29ac2b4fc7aeb2f2658c6b1a39b2b6a91"
+smoke = "aad200b2a552230b28cb319111a04b35ba1d582e5707dcbc2d5543e3f65ff400"
+supersession-stress = "a5d05ef31ad02917324261d8078983e30dd21d275746dae21c383bbc42bcc9de"

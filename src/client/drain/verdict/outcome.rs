@@ -37,7 +37,7 @@ impl DrainOutcome {
     /// Record the final verdict and its drain evidence.
     pub fn new(
         verdict: DrainVerdict,
-        counters: (Option<u64>, Option<u64>),
+        items_written: Option<u64>,
         waited_ms: u64,
         pending_at_end: Option<f64>,
         busy_workers: Vec<(&'static str, f64)>,
@@ -45,8 +45,7 @@ impl DrainOutcome {
     ) -> Self {
         Self {
             stats: DrainBarrierStats {
-                extractor_items_written: counters.0,
-                statement_rows_embedded: counters.1,
+                extractor_items_written: items_written,
                 flushed: verdict.settled(),
                 verdict,
             },
@@ -62,7 +61,7 @@ impl DrainOutcome {
     pub fn unobserved(waited: Duration) -> Self {
         Self::new(
             DrainVerdict::Unobserved,
-            (None, None),
+            None,
             waited.as_millis() as u64,
             None,
             Vec::new(),

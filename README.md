@@ -8,7 +8,7 @@ A client-side rig that talks to a running `brain-server` over the wire (via `bra
 
 Reports record dataset-byte hashes, question counts, pipeline commit and dirty-tree state, top-k contract evidence, context-budget behavior, and task completeness. The public leaderboard does not disclose its Overall weighting, denominator rules, judge model settings, rubric, or capability-score derivation. Our per-dataset metrics can be compared with published per-dataset numbers only under a stated protocol; our overall and per-capability figures are our aggregation and must not be presented as leaderboard-comparable scores.
 
-Each benchmark declares its retrieval signal metric. Smoke and DMR, whose gold is a verbatim substring of the memory that stores it, use NDCG@5 over the memories that hold the gold string; lexical-stress and paraphrase-stress are deliberate no-overlap sets, so gold-string matching is not meaningful and context recall carries the signal; LoCoMo and LongMemEval are free-form and use context recall. Reports name this metric beside the retrieval figures.
+Each benchmark declares its retrieval signal metric. Smoke, whose questions cite the corpus memories their answers rest on, uses NDCG@5 over those memories; DMR, whose gold is a verbatim substring of the memory that stores it, uses NDCG@5 over the memories that hold the gold string; lexical-stress and paraphrase-stress are deliberate no-overlap sets, so gold-string matching is not meaningful and context recall carries the signal; LoCoMo and LongMemEval are free-form and use context recall. Reports name this metric beside the retrieval figures.
 
 Two further limits bound every figure this crate publishes, and both are
 measured — from this repo's own artifacts under [`reports/`](reports/README.md),
@@ -523,8 +523,13 @@ refused by `run` until the runner supports them.
 Every selected conversation gets its own new space, so a full LoCoMo run
 creates ten. A fresh run deletes the spaces it created once its reports are
 written — whether it succeeded or failed — and prints one line per space,
-naming any space it could not delete and why. An interrupted run keeps them
-so `resume` can continue. `--keep-space` keeps them for inspection, and a
+naming any space it could not delete and why. Each deletion is retried over a
+fresh connection with backoff (five attempts over about fifteen seconds), so a
+server that restarted under the run still has its spaces deleted. The run's
+journal records every space it created and every deletion, and
+`brain-eval cleanup RUN-ID` deletes the spaces an ended run still holds,
+with the same retries; it exits 1 while any is left. An interrupted run keeps
+its spaces so `resume` can continue. `--keep-space` keeps them for inspection, and a
 corpus recorded with `--record` is always kept for the runs that replay it.
 Use `fresh` (service provisioning, the default) for multi-conversation runs:
 dashboard provisioning counts every space against the namespace's plan, and a
@@ -609,6 +614,13 @@ refused as `pending_work_gauge_missing` rather than waited out. Its gauges
 can include unrelated traffic and omit work still in the durable
 statement-vector queue.
 [Drain](src/client/drain/mod.rs).
+
+The write report's stage latency joins two sources: the stages an ENCODE trace
+reports, and each write's background stages as its lifecycle journal shows
+them, timed from the obligation's queueing to its end on the client's clock.
+A background stage also sums the items it reported writing, so
+`statement_vectors` carries the statement rows this run's writes embedded.
+[Background stages](src/report/run_report/lifecycle.rs).
 [Durable queue](../brain-db/crates/brain-server/src/shard/space_operations/derivation.rs#L977).
 
 ### Run LoCoMo or LongMemEval-S

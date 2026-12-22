@@ -7,6 +7,7 @@ Commands:
   run       Ingest into the target, settle, score and report one benchmark
   plan      Print a verb's resolved plan offline: each setting, its source and the profile hash
   resume    Continue an interrupted run from its recorded settings
+  cleanup   Delete the spaces an ended run created and could not delete
   runs      List the recorded runs
   status    Show one run's state (the latest run by default)
   watch     Follow one run's journal until it ends
@@ -240,6 +241,19 @@ Execution:
 Continue an interrupted run from its recorded settings
 
 Usage: brain-eval resume [OPTIONS] <RUN_ID>
+
+Arguments:
+  <RUN_ID>  The run's UUIDv7 id
+
+Options:
+      --runs-dir <DIR>   Durable run folders [env: BRAIN_EVAL_OUTPUT_RUNS_DIR] [default: runs, or output.runs_dir in the settings file]
+      --config <CONFIG>  TOML file of settings read for output.runs_dir [env: BRAIN_EVAL_CONFIG] (default ./brain-eval.toml when present)
+  -h, --help             Print help
+  -V, --version          Print version
+==== brain-eval cleanup -h
+Delete the spaces an ended run created and could not delete
+
+Usage: brain-eval cleanup [OPTIONS] <RUN_ID>
 
 Arguments:
   <RUN_ID>  The run's UUIDv7 id

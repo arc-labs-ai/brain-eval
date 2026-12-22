@@ -34,7 +34,7 @@ pub mod target;
 pub use capture::capture_conversation_graph;
 pub use inputs::{checked_service, RunInputs};
 pub use latency::LatencyPass;
-pub use prepared::PreparedDataset;
+pub use prepared::{compiled_bundle, PreparedDataset};
 pub use scheduler::{PoolConfig, PoolLimits};
 pub use settings::RunSettings;
 pub use sizing::execution_policies;
@@ -45,7 +45,7 @@ use self::access::RunAccess;
 use self::manifest_publication::ManifestPublisher;
 use self::pass::RunPass;
 use self::scoring::Scoring;
-use self::target::{release_spaces, CreatedSpaces, SpaceRelease, TargetSource};
+use self::target::{release_spaces, CreatedSpaces, DeleteRetry, SpaceRelease, TargetSource};
 use crate::bench::config::IngestWaitMode;
 use crate::bench::core::benchmark::{Benchmark, EvalError};
 use crate::bench::core::instance::EvalInstance;
@@ -143,12 +143,15 @@ impl EvalRunner {
     }
 
     /// Delete every space the run created, each through the route that
-    /// created it. Best effort: a space left in place is named with why.
+    /// created it, retrying a deletion the server does not answer. A space
+    /// left in place is named with why and stays recorded in the journal.
     pub async fn release_spaces(&self) -> SpaceRelease {
         release_spaces(
             self.access.target(),
             self.access.service(),
             self.created.take(),
+            self.journal.as_ref(),
+            DeleteRetry::RUN_END,
         )
         .await
     }

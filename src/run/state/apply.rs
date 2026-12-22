@@ -63,7 +63,8 @@ impl RunState {
     /// Apply the next complete journal record.
     pub fn apply(&mut self, record: &JournalRecord) -> io::Result<()> {
         let resuming = matches!(record.event(), Event::RunResumed);
-        if (self.phase.is_terminal() && (!resuming || self.phase == Phase::Completed))
+        let deleting = matches!(record.event(), Event::SpaceDeleted { .. });
+        if (self.phase.is_terminal() && !deleting && (!resuming || self.phase == Phase::Completed))
             || record.sequence() != self.sequence + 1
             || record.at_ms() < self.last_ms
         {
@@ -292,6 +293,22 @@ impl RunState {
                 llm_in_flight,
             } => {
                 self.brain_metrics = Some((*extraction_queue, *llm_in_flight));
+            }
+            Event::SpaceCreated { created, .. } => {
+                if self.spaces_left.len() == MAX_SPACES {
+                    return Err(invalid("too many created spaces"));
+                }
+                if !self
+                    .spaces_left
+                    .iter()
+                    .any(|known| known.selector() == created.selector())
+                {
+                    self.spaces_left.push(created.clone());
+                }
+            }
+            Event::SpaceDeleted { selector } => {
+                self.spaces_left
+                    .retain(|known| known.selector() != selector.as_str());
             }
             Event::RunFailed { unit, cause } => {
                 if let Some((space, unit)) = unit {
