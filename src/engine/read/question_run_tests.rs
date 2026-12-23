@@ -5,6 +5,7 @@ use crate::engine::ingest::failed_question_result;
 
 fn outcome(judge_tokens: Option<u64>) -> QuestionRun {
     let instance = EvalInstance {
+        asked_at: None,
         evidence: crate::bench::datasets::Evidence::Unknown,
         question_id: "q1".into(),
         question: "Where?".into(),

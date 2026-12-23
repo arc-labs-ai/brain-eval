@@ -46,6 +46,7 @@ fn deterministic_single_hop(n: usize) -> Vec<EvalInstance> {
             let (answer, statement, question) = templates[i % templates.len()];
             EvalInstance {
                 evidence: brain_eval::bench::datasets::Evidence::Unknown,
+                asked_at: None,
                 question_id: format!("fixture-{i}"),
                 question: question.to_string(),
                 answer: answer.to_string(),

@@ -61,6 +61,7 @@ impl Benchmark for Fixture {
             (self.standalone_id, None, QuestionType::Temporal),
         ] {
             emit(EvalInstance {
+                asked_at: None,
                 question_id: id.into(),
                 question: String::new(),
                 answer: String::new(),

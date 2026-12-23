@@ -566,6 +566,14 @@ Accuracy work overlaps across settled spaces. A separate serial recall
 sample runs after the accuracy pass and records its concurrency and raw
 samples in the report. Set `--latency-samples 0` to omit that pass.
 
+Each recall carries `time_window: { reference_unix_nanos }`, the instant its
+question is asked, where the dataset defines one: LoCoMo's latest
+`session_<N>_date_time` and LongMemEval's `question_date`, civil times read as
+UTC. BEAM and DMR define no question time, and their recalls carry no window.
+The instant never comes from a gold answer or its evidence. Set
+`--question-time=false` (`[read] question_time = false`) for the A/B arm that
+sends none.
+
 Use `brain-eval status RUN-ID` or `brain-eval watch RUN-ID` to inspect work
 in progress. `brain-eval cancel RUN-ID` requests a stop and terminal
 checkpoint. `brain-eval resume RUN-ID` verifies the saved config and dataset

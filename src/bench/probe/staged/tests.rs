@@ -144,6 +144,7 @@ brain_extractor_items_written_total{item_kind="relation"} 0
 
 fn instance(question_id: &str, conversation_id: Option<&str>) -> EvalInstance {
     EvalInstance {
+        asked_at: None,
         evidence: crate::bench::datasets::Evidence::Unknown,
         question_id: question_id.to_owned(),
         question: "question".to_owned(),

@@ -596,6 +596,7 @@ mod tests {
     ) -> QuestionResult {
         let mut result = failed_question_result(
             &EvalInstance {
+                asked_at: None,
                 evidence: crate::bench::datasets::Evidence::Unknown,
                 question_id: id.into(),
                 question: "where".into(),

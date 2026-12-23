@@ -4,6 +4,7 @@ use std::sync::Arc;
 
 use serde::{Deserialize, Serialize};
 
+use crate::bench::core::asked_at::AskedAt;
 use crate::bench::datasets::Evidence;
 use crate::client::turn::TurnRecord;
 use crate::domain::QuestionType;
@@ -37,6 +38,10 @@ pub struct EvalInstance {
     pub sessions: Arc<[Session]>,
     /// Where the dataset records the answer to lie in `sessions`.
     pub evidence: Evidence,
+    /// When the question is asked, where the dataset defines it; omitted
+    /// otherwise.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub asked_at: Option<AskedAt>,
 }
 
 /// A "session" is a contiguous conversation — a sequence of turns
@@ -54,6 +59,7 @@ mod serialized_shape_tests {
     use serde_json::Value;
 
     use super::{EvalInstance, Session};
+    use crate::bench::core::asked_at::AskedAt;
     use crate::bench::datasets::{Evidence, Reach, TurnRef};
     use crate::client::turn::TurnRecord;
     use crate::domain::QuestionType;
@@ -102,7 +108,8 @@ mod serialized_shape_tests {
                 }
             }]
         }],
-        "evidence": {"turns": {"refs": [{"session": 1, "turn": 1}], "reach": {"through": 1}}}
+        "evidence": {"turns": {"refs": [{"session": 1, "turn": 1}], "reach": {"through": 1}}},
+        "asked_at": 1668125160000000000
     }"#;
 
     /// Run artifacts carry source metadata alongside the utterance.
@@ -135,6 +142,7 @@ mod serialized_shape_tests {
                 refs: vec![TurnRef::new(1, 1)],
                 reach: Reach::Through(1),
             },
+            asked_at: Some(AskedAt::from_unix_nanos(1_668_125_160_000_000_000)),
         };
         let json = serde_json::to_value(&instance).expect("instance serializes");
         assert_eq!(json, expected);

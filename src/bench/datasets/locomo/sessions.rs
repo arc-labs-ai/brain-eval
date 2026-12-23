@@ -7,10 +7,11 @@ use brain_db_sdk::wire::types::{
 };
 
 use crate::bench::core::instance::Session;
+use crate::bench::core::AskedAt;
 use crate::bench::datasets::{TurnReach, TurnRef};
 use crate::client::turn::TurnRecord;
 
-use super::dates::parse_locomo_datetime;
+use super::dates::{parse_locomo_datetime, session_instant};
 use super::wire::LocomoTurn;
 
 /// The numeric suffix of a `session_<N>` turn-array key, which is both the
@@ -33,6 +34,9 @@ pub struct Conversation {
     pub sessions: Vec<Session>,
     /// The reach of each turn, for placing a question's evidence.
     pub reach: TurnReach,
+    /// When the conversation's questions are asked: the latest session's
+    /// date and time. `None` when no session date reads as an instant.
+    pub asked_at: Option<AskedAt>,
 }
 
 /// Every declared session is loaded in numeric order, preserving turn order.
@@ -67,6 +71,7 @@ pub fn build_sessions(
 
     let mut session_arrays = Vec::new();
     let mut session_dates = BTreeMap::new();
+    let mut asked_at = None;
     for (label, value) in conversation {
         if let Some(session) = label
             .strip_suffix("_date_time")
@@ -76,6 +81,7 @@ pub fn build_sessions(
                 .as_str()
                 .ok_or_else(|| format!("`{label}` is not a date string for session `{session}`"))?;
             session_dates.insert(session.to_owned(), parse_locomo_datetime(date));
+            asked_at = asked_at.max(session_instant(date));
         } else if let Some(index) = session_index(&label) {
             session_arrays.push((index, label, value));
         }
@@ -118,7 +124,11 @@ pub fn build_sessions(
             session_id: label,
         });
     }
-    Ok(Conversation { sessions, reach })
+    Ok(Conversation {
+        sessions,
+        reach,
+        asked_at,
+    })
 }
 
 fn normalize_turn(

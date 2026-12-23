@@ -5,6 +5,7 @@ use brain_db_sdk::wire::types::{Audience, CivilDateTime, CreatedAt, TimePoint, T
 use serde::Deserialize;
 
 use crate::bench::core::instance::{EvalInstance, Session};
+use crate::bench::core::AskedAt;
 use crate::bench::datasets::{Evidence, TurnReach, TurnRef};
 
 use super::sessions::chronological_sessions;
@@ -21,6 +22,9 @@ pub struct LmeRow {
     // row can't reject the whole 500-question array.
     #[serde(deserialize_with = "de_flexible_string")]
     answer: String,
+    /// When the question is asked, in the haystack dates' format.
+    #[serde(default)]
+    question_date: Option<String>,
     // One timestamp per haystack session, parallel to `haystack_sessions`.
     // This is the conversation's chronology, and the release does NOT use it
     // to order the sessions array — see the module docs.
@@ -133,6 +137,23 @@ impl SessionTimestamp {
         self.clock
     }
 
+    /// The instant this civil timestamp names, read as UTC; a date alone is
+    /// its midnight.
+    pub fn asked_at(self) -> Option<AskedAt> {
+        let (hour, minute) = self.clock.unwrap_or((0, 0));
+        let time = jiff::civil::DateTime::new(
+            i16::try_from(self.year).ok()?,
+            i8::try_from(self.month).ok()?,
+            i8::try_from(self.day).ok()?,
+            i8::try_from(hour).ok()?,
+            i8::try_from(minute).ok()?,
+            0,
+            0,
+        )
+        .ok()?;
+        AskedAt::from_civil(time)
+    }
+
     pub fn created_at(self) -> CreatedAt {
         let (hour, minute, precision) = match self.clock {
             Some((hour, minute)) => (hour, minute, TimePrecision::Minute),
@@ -192,6 +213,11 @@ where
 impl LmeRow {
     pub fn into_eval_instance(self) -> EvalInstance {
         let question_type = map_question_type(&self.question_id, &self.question_type);
+        let asked_at = self
+            .question_date
+            .as_deref()
+            .and_then(SessionTimestamp::parse)
+            .and_then(SessionTimestamp::asked_at);
         let marked = marked_turns(&self.haystack_sessions);
         let sessions = chronological_sessions(
             &self.question_id,
@@ -219,6 +245,7 @@ impl LmeRow {
                 marked,
             },
             sessions: sessions.into(),
+            asked_at,
         }
     }
 }
@@ -453,5 +480,21 @@ mod tests {
             "haystack_sessions": [[{"content": "fact"}]]
         }"#;
         assert!(serde_json::from_str::<LmeRow>(missing_role).is_err());
+    }
+
+    #[test]
+    fn a_question_is_asked_at_its_question_date() {
+        let mut row: serde_json::Value = serde_json::from_str(sample_row()).expect("row");
+        row["question_date"] = serde_json::json!("2023/05/30 (Tue) 23:40");
+        let inst = instance_of(&row.to_string());
+        assert_eq!(
+            inst.asked_at,
+            Some(AskedAt::from_unix_nanos(1_685_490_000_000_000_000))
+        );
+    }
+
+    #[test]
+    fn a_row_without_a_question_date_asks_at_no_instant() {
+        assert_eq!(instance_of(sample_row()).asked_at, None);
     }
 }

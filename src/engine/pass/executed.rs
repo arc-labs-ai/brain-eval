@@ -157,7 +157,12 @@ async fn serial_latency(
         let instance = &instances[idx];
         let harness = access.connect().await?;
         let recall = harness
-            .recall_with_trace(&instance.question, runner.config.top_k(), work.full_trace())
+            .recall_with_trace(
+                &instance.question,
+                runner.config.top_k(),
+                work.full_trace(),
+                runner.config.question_window(instance),
+            )
             .await;
         harness.close().await?;
         latency.record(

@@ -68,6 +68,11 @@ tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 sha2 = "0.10"
 httpdate = "1"
 
+# Reads dataset date strings (LoCoMo's `1:56 pm on 8 May, 2023`) with strtime
+# formats, and maps a civil time to the instant Brain reads it as.
+# https://docs.rs/jiff/0.2.38/jiff/fmt/strtime/index.html
+jiff = { version = "0.2.38", default-features = false, features = ["std"] }
+
 # Bounded concurrency for the runner. Conversations and their questions are
 # independent (each conversation owns a `SpaceId`), and the work is
 # network-bound — server round-trips and LLM judge calls — so overlapping

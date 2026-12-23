@@ -176,6 +176,7 @@ impl Benchmark for LexicalStressBenchmark {
         let instances = CASES
             .iter()
             .map(|(qid, _memory, question, gold, qtype)| EvalInstance {
+                asked_at: None,
                 evidence: super::Evidence::Unknown,
                 question_id: (*qid).to_owned(),
                 question: (*question).to_owned(),

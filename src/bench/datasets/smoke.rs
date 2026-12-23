@@ -239,6 +239,7 @@ impl Benchmark for SmokeBenchmark {
         let instances = QUESTIONS
             .iter()
             .map(|question| EvalInstance {
+                asked_at: None,
                 evidence: question.evidence(),
                 question_id: question.id.to_owned(),
                 question: question.question.to_owned(),

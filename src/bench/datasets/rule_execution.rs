@@ -222,6 +222,7 @@ impl Benchmark for RuleExecutionBenchmark {
                 );
                 assert!(case.memories[operative_rule_index].contains(&case.answer));
                 EvalInstance {
+                    asked_at: None,
                     evidence: super::Evidence::Unknown,
                     question_id: case.id,
                     question: case.question,

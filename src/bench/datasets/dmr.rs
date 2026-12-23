@@ -136,6 +136,7 @@ fn default_session_id() -> String {
 impl DmrRow {
     fn into_eval_instance(self) -> EvalInstance {
         EvalInstance {
+            asked_at: None,
             evidence: super::Evidence::Unknown,
             question_id: self.id,
             question: self.question,

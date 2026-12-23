@@ -210,6 +210,7 @@ impl Benchmark for SupersessionStressBenchmark {
         let mut instances = Vec::with_capacity(pairs.len() * 2);
         for p in &pairs {
             instances.push(EvalInstance {
+                asked_at: None,
                 evidence: super::Evidence::Unknown,
                 question_id: format!("{}-current", p.pair_id),
                 question: p.current_question.clone(),
@@ -220,6 +221,7 @@ impl Benchmark for SupersessionStressBenchmark {
                 sessions: Arc::clone(&sessions),
             });
             instances.push(EvalInstance {
+                asked_at: None,
                 evidence: super::Evidence::Unknown,
                 question_id: format!("{}-prior", p.pair_id),
                 question: p.prior_question.clone(),

@@ -4,7 +4,7 @@ use std::time::Instant;
 
 use brain_db_sdk::wire::types::{
     permissions, AnswerShapeWire, Facets, MemoryResult, PremiseStateWire, PremiseWire,
-    RecallDegradedWire, RecallTrace,
+    RecallDegradedWire, RecallTimeWindowWire, RecallTrace,
 };
 use brain_db_sdk::RecallBuilder;
 use brain_db_sdk::{BrainError, CallOptions};
@@ -23,22 +23,31 @@ impl BrainEvalHarness {
     /// the returned set size — not a ranking knob; the answer's shape
     /// comes from the stored data, never from this count.
     pub async fn recall(&self, cue: &str, max_results: u32) -> Result<RecallOutcome, HarnessError> {
-        Ok(self.recall_with_trace(cue, max_results, false).await?.0)
+        Ok(self
+            .recall_with_trace(cue, max_results, false, None)
+            .await?
+            .0)
     }
 
     /// Return the result and the structured trace of that same exact-space read.
+    /// A `time_window` raises the memories said inside it; none is sent when
+    /// it is `None`.
     pub async fn recall_with_trace(
         &self,
         cue: &str,
         max_results: u32,
         trace: bool,
+        time_window: Option<RecallTimeWindowWire>,
     ) -> Result<(RecallOutcome, Option<Box<RecallTrace>>), HarnessError> {
         let start = Instant::now();
-        let mut request = RecallBuilder::new(cue)
+        let mut builder = RecallBuilder::new(cue)
             .max_results(max_results)
             .include_text(true)
-            .trace(trace)
-            .build();
+            .trace(trace);
+        if let Some(window) = time_window {
+            builder = builder.time_window(window);
+        }
+        let mut request = builder.build();
         request.act_as = self.act_as(permissions::RECALL);
         let options = CallOptions::default();
         let mut frames = self.client.recall_frames(&request, &options).await?.value;

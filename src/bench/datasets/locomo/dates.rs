@@ -4,6 +4,18 @@ use brain_db_sdk::wire::types::{
     CivilDateTime, CreatedAt, TimePoint, TimePrecision, Zone as SourceZone,
 };
 
+use crate::bench::core::AskedAt;
+
+/// How LoCoMo writes a `session_<N>_date_time`: `1:56 pm on 8 May, 2023`.
+const SESSION_DATE_TIME: &str = "%I:%M %p on %d %B, %Y";
+
+/// The instant a LoCoMo `session_<N>_date_time` names, its civil time read as
+/// UTC. `None` for text in any other shape or naming no valid time.
+#[must_use]
+pub fn session_instant(s: &str) -> Option<AskedAt> {
+    AskedAt::parse_civil(SESSION_DATE_TIME, s)
+}
+
 /// Read a date or a minute clock followed by ` on ` and a date.
 /// A known offset preserves both the instant and the supplied local offset.
 /// A date or a clock without a known offset remains civil.
@@ -372,6 +384,35 @@ mod tests {
             "12:06 am +05:30 on 11 November, 2022 Z",
         ] {
             assert_eq!(parse_locomo_datetime(date), None, "{date}");
+        }
+    }
+
+    #[test]
+    fn a_session_date_time_in_locomo_format_names_its_civil_instant_as_utc() {
+        for (text, unix_nanos) in [
+            ("1:56 pm on 8 May, 2023", 1_683_554_160_000_000_000),
+            ("12:06 am on 11 November, 2022", 1_668_125_160_000_000_000),
+            ("10:55 am on 24 June, 2022", 1_656_068_100_000_000_000),
+        ] {
+            assert_eq!(
+                session_instant(text).map(AskedAt::unix_nanos),
+                Some(unix_nanos),
+                "{text}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_session_date_time_in_another_shape_names_no_instant() {
+        for text in [
+            "",
+            "day two",
+            "2024-02-02",
+            "13:56 pm on 8 May, 2023",
+            "1:56 pm on 31 June, 2023",
+            "1:56 pm on 8 Smarch, 2023",
+        ] {
+            assert_eq!(session_instant(text), None, "{text}");
         }
     }
 }

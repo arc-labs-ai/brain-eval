@@ -58,6 +58,7 @@ pub async fn run_question(
                 .await?;
         }
         let slot = scheduler.read().await;
+        let window = runner.config.question_window(instance);
         let recall = match arm {
             EvalArm::None => Ok((
                 RecallOutcome {
@@ -72,20 +73,27 @@ pub async fn run_question(
             )),
             EvalArm::Measured => {
                 harness
-                    .recall_with_trace(&instance.question, runner.config.top_k(), full_trace)
+                    .recall_with_trace(
+                        &instance.question,
+                        runner.config.top_k(),
+                        full_trace,
+                        window,
+                    )
                     .await
             }
             EvalArm::Oracle => harness
-                .recall(oracle_cue(instance), runner.config.top_k())
+                .recall_with_trace(oracle_cue(instance), runner.config.top_k(), false, window)
                 .await
-                .map(|outcome| (outcome, None)),
+                .map(|(outcome, _)| (outcome, None)),
             EvalArm::Shuffled => harness
-                .recall(
+                .recall_with_trace(
                     shuffled_instance.map_or(instance.question.as_str(), oracle_cue),
                     runner.config.top_k(),
+                    false,
+                    window,
                 )
                 .await
-                .map(|outcome| (outcome, None)),
+                .map(|(outcome, _)| (outcome, None)),
         };
 
         drop(slot);

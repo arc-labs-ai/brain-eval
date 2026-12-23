@@ -230,6 +230,7 @@ table! {
     "providers.anthropic.base_url", None, Some("providers.anthropic.base_url"), Text, Plain, "ProviderBaseUrl", None, "Anthropic base (default the Anthropic API)";
     "providers.anthropic.key_env", None, Some("providers.anthropic.key_env"), Text, Secret, "KeyEnv", None, "variable holding the Anthropic key";
     "read.top_k", Some("top-k"), Some("read.top_k"), Integer, Profile, "NonZeroUsize", Some("10"), "memories recalled per question";
+    "read.question_time", Some("question-time"), Some("read.question_time"), Bool, Plain, "bool", Some("true"), "send each recall the instant its question is asked, where the dataset defines one";
     "repeat.count", Some("repetitions"), Some("repeat.count"), Integer, Plain, "Repetition", Some("1"), "observations of the result";
     "repeat.scope", Some("repeat-scope"), Some("repeat.scope"), Text, Plain, "RepeatScope", Some("read"), "read | full";
     "repeat.tolerance", Some("tolerance"), Some("repeat.tolerance"), Float, Plain, "Tolerance", Some("0"), "accuracy spread the stability gate accepts";

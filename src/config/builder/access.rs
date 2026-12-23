@@ -96,6 +96,13 @@ impl RunConfig {
         self.top_k
     }
 
+    /// Whether each recall carries the instant its question is asked, for a
+    /// question whose dataset defines one.
+    #[must_use]
+    pub const fn sends_question_time(&self) -> bool {
+        self.question_time
+    }
+
     /// The hashed methodology.
     #[must_use]
     pub const fn methodology(&self) -> &Methodology {

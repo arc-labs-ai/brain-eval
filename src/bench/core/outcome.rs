@@ -275,6 +275,7 @@ mod tests {
 
     fn instance(dataset_category: Option<&str>) -> EvalInstance {
         EvalInstance {
+            asked_at: None,
             evidence: crate::bench::datasets::Evidence::Unknown,
             question_id: "q".to_owned(),
             question: "Where?".to_owned(),

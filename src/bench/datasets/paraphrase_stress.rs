@@ -345,6 +345,7 @@ impl Benchmark for ParaphraseStressBenchmark {
         let instances = triples
             .iter()
             .map(|t| EvalInstance {
+                asked_at: None,
                 evidence: super::Evidence::Unknown,
                 question_id: t.question_id.clone(),
                 question: t.question.clone(),

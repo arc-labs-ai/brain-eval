@@ -268,6 +268,7 @@ impl BeamRow {
                 ));
             }
             emit(EvalInstance {
+                asked_at: None,
                 evidence: chat_turns.evidence(question.source_chat_ids.as_ref()),
                 question_id,
                 question: question.question,
@@ -990,5 +991,23 @@ mod tests {
                 assert_eq!(created_at(&turns[1]), Some(expected), "{anchor}");
             });
         }
+    }
+
+    /// BEAM dates its sessions but not its questions, so no question carries
+    /// an instant it is asked at.
+    #[test]
+    fn a_beam_question_asks_at_no_instant() {
+        let text = serde_json::json!({
+            "conversation_id": "c",
+            "sessions": [[
+                {"role": "user", "content": "s1t0", "time_anchor": "March-15-2024"}
+            ]],
+            "questions": [
+                {"category": "temporal_reasoning", "question": "q", "ideal_response": "gold"}
+            ]
+        })
+        .to_string();
+        let instances = expand_all(&text).expect("a dated BEAM conversation loads");
+        assert!(instances.iter().all(|instance| instance.asked_at.is_none()));
     }
 }

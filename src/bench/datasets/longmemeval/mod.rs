@@ -145,11 +145,10 @@
 //!   release annotated and on no turn outside them, so its presence marks
 //!   an annotated session; `true` marks the evidence. An oracle is the 896.
 //!
-//! Fields present in the release but intentionally not parsed:
-//!
-//! - `question_date` — when the question is asked rather than when anything
-//!   happened. It is at or after the newest haystack date in 424 of the 500
-//!   rows, so it is not a usable event time for the conversation.
+//! `question_date` is when the question is asked rather than when anything
+//! happened: it is at or after the newest haystack date in 424 of the 500
+//! rows, so it is no event time for the conversation. It becomes the
+//! instance's `asked_at`, read in the haystack dates' format.
 //!
 //! `answer` is a string on 468 rows and a bare JSON integer on 32, which is
 //! why `de_flexible_string` exists.

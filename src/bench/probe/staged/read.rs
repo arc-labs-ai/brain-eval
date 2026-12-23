@@ -4,6 +4,7 @@ use brain_db_sdk::{CallOptions, RecallBuilder};
 
 use crate::bench::core::instance::EvalInstance;
 use crate::bench::core::outcome::Verdict;
+use crate::bench::core::AskedAt;
 use crate::bench::probe::{answer_kind_name, render_recall_trace};
 use crate::bench::synthesize::evidence::{claim_line, facet_block};
 use crate::bench::synthesize::synthesize_answer;
@@ -68,7 +69,12 @@ pub async fn focus_read(
     println!();
 
     let (recall, trace) = harness
-        .recall_with_trace(&inst.question, EPISODIC_CAP as u32, true)
+        .recall_with_trace(
+            &inst.question,
+            EPISODIC_CAP as u32,
+            true,
+            inst.asked_at.map(AskedAt::time_window),
+        )
         .await?;
     render_recall_trace(trace.as_deref());
     println!(
@@ -163,7 +169,15 @@ pub async fn staged_read(
     judge: &crate::bench::Judge,
     inst: &EvalInstance,
 ) -> Result<ReadRecord, ProbeError> {
-    let recall = harness.recall(&inst.question, EPISODIC_CAP as u32).await?;
+    let recall = harness
+        .recall_with_trace(
+            &inst.question,
+            EPISODIC_CAP as u32,
+            false,
+            inst.asked_at.map(AskedAt::time_window),
+        )
+        .await?
+        .0;
     let r8_answered = !recall.memories.is_empty();
 
     let answer = synthesize_answer(&inst.question, &recall, inst.question_type, EPISODIC_CAP);

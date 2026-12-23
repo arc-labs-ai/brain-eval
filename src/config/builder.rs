@@ -106,6 +106,7 @@ pub struct RunConfig {
     scoring: ScoringMode,
     trace: TraceSet,
     top_k: NonZeroUsize,
+    question_time: bool,
     methodology: Methodology,
     ingest: IngestTuning,
     execution: Execution,
@@ -291,6 +292,7 @@ impl Builder<'_> {
             text.parse::<NonZeroUsize>()
                 .map_err(|_| "requires a positive number")
         })?;
+        let question_time = self.required("read.question_time", bool::from_str)?;
         self.live_llm_gate()?;
         let providers = self.providers()?;
         let scoring = self.scoring(&providers, &target, &repetition)?;
@@ -330,6 +332,7 @@ impl Builder<'_> {
             scoring,
             trace,
             top_k,
+            question_time,
             methodology,
             ingest,
             execution,

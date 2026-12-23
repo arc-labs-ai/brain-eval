@@ -135,6 +135,7 @@ impl LocomoSample {
                 conversation_id: Some(conv_id.clone()),
                 sessions: Arc::clone(&sessions),
                 evidence: Evidence::Turns { refs, reach },
+                asked_at: conversation.asked_at,
             });
         }
         Ok(())
@@ -145,6 +146,7 @@ impl LocomoSample {
 mod tests {
     use super::super::dates::parse_locomo_datetime;
     use super::*;
+    use crate::bench::core::AskedAt;
 
     #[test]
     fn questions_share_sessions_but_distinct_conversations_do_not() {
@@ -530,5 +532,41 @@ mod tests {
             rendered,
             format!("1. Nate\n   [created_at=2022-11-11T00:06] [matched] Nate: {utterance}\n2. Joanna\n   [matched] Joanna: {utterance}\n")
         );
+    }
+
+    /// Every question of a conversation is asked once its last session ends,
+    /// whatever turns its evidence cites.
+    #[test]
+    fn a_conversations_questions_are_asked_at_its_last_session() {
+        let text = r#"[{
+            "sample_id": "s",
+            "conversation": {"speaker_a": "A", "speaker_b": "B",
+                "session_2_date_time": "9:15 am on 2 February, 2024",
+                "session_2": [{"dia_id": "D2:1", "speaker": "B", "text": "later"}],
+                "session_1_date_time": "1:56 pm on 8 May, 2023",
+                "session_1": [{"dia_id": "D1:1", "speaker": "A", "text": "earlier"}]},
+            "qa": [
+                {"question": "What came first?", "answer": "earlier", "evidence": ["D1:1"], "category": 1},
+                {"question": "What came last?", "answer": "later", "evidence": ["D2:1"], "category": 1}
+            ]
+        }]"#;
+        let samples: Vec<LocomoSample> = serde_json::from_str(text).expect("parse");
+        let mut out = Vec::new();
+        for sample in samples {
+            sample.expand_into(&mut out).expect("expand");
+        }
+        let last_session = Some(AskedAt::from_unix_nanos(1_706_865_300_000_000_000));
+        assert_eq!(out.len(), 2);
+        assert!(out.iter().all(|instance| instance.asked_at == last_session));
+    }
+
+    #[test]
+    fn a_conversation_without_a_readable_session_time_asks_at_no_instant() {
+        let samples: Vec<LocomoSample> = serde_json::from_str(sample_text()).expect("parse");
+        let mut out = Vec::new();
+        for sample in samples {
+            sample.expand_into(&mut out).expect("expand");
+        }
+        assert!(out.iter().all(|instance| instance.asked_at.is_none()));
     }
 }

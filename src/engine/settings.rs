@@ -10,7 +10,10 @@ use std::net::SocketAddr;
 use std::num::NonZeroUsize;
 use std::path::{Path, PathBuf};
 
+use brain_db_sdk::wire::types::RecallTimeWindowWire;
+
 use crate::bench::config::{EvalArm, RepeatScope, ReporterKind};
+use crate::bench::core::EvalInstance;
 use crate::bench::datasets::Admission;
 use crate::bench::space_manifest::{CorpusFingerprint, CorpusSelector};
 use crate::config::{ConfigError, RunConfig};
@@ -46,6 +49,7 @@ pub struct RunSettings {
     turn_cap: TurnCap,
     answerable: Answerability,
     top_k: u32,
+    question_time: bool,
     retrieval_only: bool,
     list_only: bool,
     full_trace: bool,
@@ -111,6 +115,7 @@ impl RunSettings {
             turn_cap: target.ingest().map_or(TurnCap::All, |scope| scope.turns()),
             answerable: selection.answerable(),
             top_k,
+            question_time: config.sends_question_time(),
             retrieval_only: matches!(scoring, ScoringMode::RetrievalOnly(_)),
             list_only: matches!(scoring, ScoringMode::ListOnly(_)),
             full_trace: config.trace().contains(Trace::Full),
@@ -178,6 +183,16 @@ impl RunSettings {
     #[must_use]
     pub const fn top_k(&self) -> u32 {
         self.top_k
+    }
+
+    /// The window each recall of `instance` carries: the instant its question
+    /// is asked, when the dataset defines one and the run sends it.
+    #[must_use]
+    pub fn question_window(&self, instance: &EvalInstance) -> Option<RecallTimeWindowWire> {
+        instance
+            .asked_at
+            .filter(|_| self.question_time)
+            .map(|asked_at| asked_at.time_window())
     }
 
     /// Whether answers are neither synthesised nor judged.
@@ -346,4 +361,45 @@ pub fn settings_fixture(values: &[(&'static str, &str)]) -> RunSettings {
         .build()
         .expect("fixture settings resolve");
     RunSettings::from_config(&config).expect("fixture settings fit the engine")
+}
+
+#[cfg(test)]
+mod question_window_tests {
+    use super::settings_fixture;
+    use crate::bench::core::{AskedAt, EvalInstance};
+    use crate::bench::datasets::Evidence;
+    use crate::domain::QuestionType;
+
+    fn instance(asked_at: Option<AskedAt>) -> EvalInstance {
+        EvalInstance {
+            question_id: "q".to_owned(),
+            question: "what happened last week?".to_owned(),
+            answer: "a".to_owned(),
+            question_type: QuestionType::Temporal,
+            dataset_category: None,
+            conversation_id: None,
+            sessions: Vec::new().into(),
+            evidence: Evidence::Unknown,
+            asked_at,
+        }
+    }
+
+    #[test]
+    fn a_recall_carries_the_instant_its_question_is_asked() {
+        let asked_at = AskedAt::from_unix_nanos(1_706_865_300_000_000_000);
+        let window = settings_fixture(&[]).question_window(&instance(Some(asked_at)));
+        assert_eq!(window, Some(asked_at.time_window()));
+    }
+
+    #[test]
+    fn a_question_without_an_asked_instant_sends_no_window() {
+        assert_eq!(settings_fixture(&[]).question_window(&instance(None)), None);
+    }
+
+    #[test]
+    fn a_run_with_question_time_off_sends_no_window() {
+        let asked_at = AskedAt::from_unix_nanos(1_706_865_300_000_000_000);
+        let settings = settings_fixture(&[("read.question_time", "false")]);
+        assert_eq!(settings.question_window(&instance(Some(asked_at))), None);
+    }
 }
