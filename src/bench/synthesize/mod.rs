@@ -265,7 +265,7 @@ impl LlmSynthesizer {
                 tokens: None,
             };
         }
-        let context = prompt::reader_context(&outcome.memories, &outcome.facets, episodic_cap);
+        let context = prompt::reader_context(&outcome.memories, &outcome.sets, episodic_cap);
         let verdict = outcome
             .premise
             .and_then(crate::client::harness::Premise::verdict);
@@ -377,7 +377,7 @@ mod tests {
         RecallOutcome {
             shape,
             memories: texts.iter().map(|t| mem(t)).collect(),
-            facets: Default::default(),
+            sets: Default::default(),
             premise: None,
             degraded: None,
             latency_ms: 0,
@@ -388,7 +388,7 @@ mod tests {
         RecallOutcome {
             shape: AnswerShapeWire::Empty,
             memories: Vec::new(),
-            facets: Default::default(),
+            sets: Default::default(),
             premise: None,
             degraded: None,
             latency_ms: 0,

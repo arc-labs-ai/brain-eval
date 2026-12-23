@@ -660,8 +660,9 @@ Add `full` to the trace (`--trace write,stages,full`) to save the measured RECAL
 promotions, and names any evidence part a read fault left out. Returned memories
 carry the claims they evidence (holder, relation, value, polarity, modality,
 currency, event time and citing memories), and each question carries the
-recall's facets: what a holder has under one relation or class, with dated
-occurrences and the total count.
+recall's sets: the members a holder has under the relations or classes the cue
+bound, each with its dated occurrences and a quote or hit telling it, and the
+total count with why a listing was truncated.
 [Read report](src/report/run_report/read.rs).
 
 ### Follow a run and inspect a question

@@ -12,12 +12,12 @@
 use std::fmt::Write as _;
 
 use brain_db_sdk::wire::types::{
-    Attachment, CreatedAt, FacetView, MemoryLifecycleWire, MemoryResult, PromotedAssertion,
+    Attachment, CreatedAt, MemoryLifecycleWire, MemoryResult, PromotedAssertion, SetView,
 };
 
 use crate::client::harness::PremiseVerdict;
 
-use super::evidence::{claim_line, facet_block};
+use super::evidence::{claim_line, set_block};
 use super::write_created_at;
 
 /// Bumped whenever the synthesis prompt's wording changes. Reports carry it
@@ -59,10 +59,14 @@ use super::write_created_at;
 /// lines under it, and states that they are part of what that segment says.
 /// v9 renders each memory's claims as `[claim]` lines (holder · relation ·
 /// value, with what qualifies a claim that is not a plain current
-/// affirmation) and the recall's facets as `[facet]` lists under `Facets:`,
+/// affirmation) and the recall's sets as `[set]` lists under `Sets:`,
 /// states what both mean, and drops the HOLDER rule: who holds a claim is
 /// now in the claim itself.
-pub const SYNTHESIS_PROMPT_VERSION: &str = "v9";
+/// v10 renders each set with the spans its cue bound (readings, relaxed
+/// spans, occurrence counts), why a truncated set stopped, each member's
+/// occurrence total and the quote or hit that tells it, and states what they
+/// mean.
+pub const SYNTHESIS_PROMPT_VERSION: &str = "v10";
 
 /// The marker a memory carries when every claim it states was superseded or
 /// withdrawn by a later memory. The template names it verbatim.
@@ -157,13 +161,13 @@ fn write_no_longer_holds(out: &mut String, memory: &MemoryResult) {
 }
 
 /// The reader's and support judge's evidence: the top-`cap` hits as
-/// [`memory_block`], then the recall's facets under `Facets:` when it has any.
+/// [`memory_block`], then the recall's sets under `Sets:` when it has any.
 #[must_use]
-pub fn reader_context(results: &[MemoryResult], facets: &[FacetView], cap: usize) -> String {
+pub fn reader_context(results: &[MemoryResult], sets: &[SetView], cap: usize) -> String {
     let mut out = memory_block(results, cap);
-    if !facets.is_empty() {
-        out.push_str("Facets:\n");
-        out.push_str(&facet_block(facets, "   "));
+    if !sets.is_empty() {
+        out.push_str("Sets:\n");
+        out.push_str(&set_block(sets, "   "));
     }
     out
 }
@@ -281,11 +285,16 @@ pub const SYNTHESIS_PROMPT_TEMPLATE: &str =
              qualify a claim that is not a plain, current affirmation: denied, \
              its modality (intended, possible, scheduled, ...), ended, \
              superseded or contested, one value at a time, and the date it \
-             happened. Under Facets, a [facet] line names a holder, a relation \
-             or class, and how many members memory holds for that holder under \
-             it, across all of memory and not only the memories shown; each \
-             member follows with the dates and quotes of its occurrences, and \
-             (truncated) marks a facet that lists fewer members than its count. \
+             happened. Under Sets, a [set] line names a holder, the relations \
+             or classes its question bound, and how many members memory holds \
+             for that holder under them, across all of memory and not only the \
+             memories shown; (relaxed) marks a relation or class no member \
+             needs to satisfy, and brackets after one count the holder's \
+             occurrences under it. Each member follows with the dates of its \
+             occurrences, how many it has when more are not listed, and a quote \
+             telling it or the memory number that shows it; (truncated) marks a \
+             set that lists fewer members than its count, and \"at least\" a \
+             count the deadline cut short. \
              Read the segments in order and keep claims attributed to their source.\n\n\
              Rules:\n\
              - Give just the answer, concise and direct — no explanation.\n\
@@ -408,33 +417,32 @@ pub const SYNTHESIS_PROMPT_TEMPLATE: &str =
              Answer:";
 
 /// The evidence the support judge grades: exactly the context the reader was
-/// given, over the same hits, facets and cap. `None` when no answer is
+/// given, over the same hits, sets and cap. `None` when no answer is
 /// synthesised (retrieval-only) or recall returned nothing.
 #[must_use]
 pub fn support_judge_context(
     memories: &[MemoryResult],
-    facets: &[FacetView],
+    sets: &[SetView],
     episodic_cap: usize,
     retrieval_only: bool,
 ) -> Option<String> {
-    (!retrieval_only && !memories.is_empty())
-        .then(|| reader_context(memories, facets, episodic_cap))
+    (!retrieval_only && !memories.is_empty()).then(|| reader_context(memories, sets, episodic_cap))
 }
 
 /// Render the synthesis prompt for `question` over the top-`episodic_cap`
-/// memory snippets, the recall's facets and its premise verdict.
+/// memory snippets, the recall's sets and its premise verdict.
 #[must_use]
 pub fn synthesis_prompt(
     question: &str,
     premise: Option<PremiseVerdict>,
     memories: &[MemoryResult],
-    facets: &[FacetView],
+    sets: &[SetView],
     episodic_cap: usize,
 ) -> String {
     render_reader_prompt(
         question,
         premise,
-        &reader_context(memories, facets, episodic_cap),
+        &reader_context(memories, sets, episodic_cap),
     )
 }
 
@@ -459,7 +467,7 @@ mod tests {
 
     use super::*;
     use crate::bench::datasets::ContentDigest;
-    use crate::bench::synthesize::evidence::tests::{claim, entity, literal, pets_facet};
+    use crate::bench::synthesize::evidence::tests::{claim, entity, literal, pets_set};
     use crate::bench::synthesize::tests::mem;
 
     #[test]
@@ -1120,36 +1128,36 @@ mod tests {
         );
     }
 
-    /// Facets follow the hits under `Facets:`, each with its count, and a
-    /// truncated facet says it lists fewer members than it counts.
+    /// Sets follow the hits under `Sets:`, each with its count, and a
+    /// truncated set says it lists fewer members than it counts.
     #[test]
-    fn the_reader_sees_facets_after_the_hits_with_their_truncation() {
+    fn the_reader_sees_sets_after_the_hits_with_their_truncation() {
         let memories = [mem("Rex came home today.")];
-        let facets = [pets_facet(&[("Rex", vec![0]), ("Bella", vec![2])], 4, true)];
-        let context = reader_context(&memories, &facets, 1);
+        let sets = [pets_set(&[("Rex", vec![0]), ("Bella", vec![2])], 4, true)];
+        let context = reader_context(&memories, &sets, 1);
         assert_eq!(
             context,
             "1.\n   [matched] Rex came home today.\n\
-             Facets:\n\
-             \x20  [facet] Ana · class pet — 4 members, 2 listed (truncated)\n\
-             \x20    - adopted · Rex — 2023-05-07 \"Rex came home\"\n\
-             \x20    - adopted · Bella — 2023-05-09 \"Bella came home\"\n"
+             Sets:\n\
+             \x20  [set] Ana · class pet — 4 members, 2 listed (truncated: budget)\n\
+             \x20    - adopted · Rex — 2023-05-07 — \"Rex came home\"\n\
+             \x20    - adopted · Bella — 2023-05-09 — \"Bella came home\"\n"
         );
-        let prompt = synthesis_prompt("Which pets does Ana have?", None, &memories, &facets, 1);
+        let prompt = synthesis_prompt("Which pets does Ana have?", None, &memories, &sets, 1);
         assert!(
             prompt.contains(&format!("Memories:\n{context}\nAnswer:")),
             "{prompt}"
         );
         assert_eq!(
-            support_judge_context(&memories, &facets, 1, false).as_deref(),
+            support_judge_context(&memories, &sets, 1, false).as_deref(),
             Some(context.as_str())
         );
     }
 
-    /// A recall without claims or facets renders its hits alone: no claim
-    /// lines and no Facets heading.
+    /// A recall without claims or sets renders its hits alone: no claim
+    /// lines and no Sets heading.
     #[test]
-    fn hits_without_claims_or_facets_render_as_hits_only() {
+    fn hits_without_claims_or_sets_render_as_hits_only() {
         let memories = [mem("Alice lives in Paris."), mem("Bob lives in Rome.")];
         let context = reader_context(&memories, &[], 2);
         assert_eq!(

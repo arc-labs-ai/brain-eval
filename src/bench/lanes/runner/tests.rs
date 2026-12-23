@@ -58,6 +58,7 @@ fn trace_fixture(retrievers: Vec<RecallTraceRetriever>) -> RecallTrace {
             query_hedge_won: false,
             semantic_unavailable: false,
         },
+        walk: None,
     }
 }
 

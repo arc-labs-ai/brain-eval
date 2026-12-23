@@ -1097,10 +1097,10 @@ fn complete_page_propagates_final_buffered_flush_errors() {
 }
 
 /// A question shows the claims each retrieved memory evidences and the
-/// recall's facets, escaped, and the raw report keeps both.
+/// recall's sets, escaped, and the raw report keeps both.
 #[test]
-fn a_question_shows_its_memories_claims_and_the_recall_facets() {
-    use crate::bench::synthesize::evidence::tests::{claim, literal, pets_facet};
+fn a_question_shows_its_memories_claims_and_the_recall_sets() {
+    use crate::bench::synthesize::evidence::tests::{claim, literal, pets_set};
 
     let mut value = serde_json::to_value(report()).expect("base fixture");
     let question = &mut value["read"]["per_question"][0];
@@ -1110,8 +1110,8 @@ fn a_question_shows_its_memories_claims_and_the_recall_facets() {
         literal("Paris & suburbs"),
     )])
     .expect("claims");
-    question["facets"] =
-        serde_json::to_value(vec![pets_facet(&[("Rex", vec![0])], 2, true)]).expect("facets");
+    question["sets"] =
+        serde_json::to_value(vec![pets_set(&[("Rex", vec![0])], 2, true)]).expect("sets");
     let report: RunReport = serde_json::from_value(value).expect("claims fixture");
     let mut bytes = Vec::new();
     write(&report, &mut bytes).expect("write audit");
@@ -1125,7 +1125,7 @@ fn a_question_shows_its_memories_claims_and_the_recall_facets() {
     );
     assert!(
         entry.contains(
-            "<dt>Facets</dt><dd><pre>[facet] Ana · class pet — 2 members, 1 listed (truncated)\n  - adopted · Rex — 2023-05-07 &quot;Rex came home&quot;\n</pre></dd>"
+            "<dt>Sets</dt><dd><pre>[set] Ana · class pet — 2 members, 1 listed (truncated: budget)\n  - adopted · Rex — 2023-05-07 — &quot;Rex came home&quot;\n</pre></dd>"
         ),
         "{entry}"
     );

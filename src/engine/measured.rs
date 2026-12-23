@@ -76,7 +76,7 @@ mod tests {
             result: result.clone(),
             reader_context_tokens: 0,
             retrieved: Vec::new(),
-            facets: Default::default(),
+            sets: Default::default(),
             fail_stage: None,
             recall_trace: None,
             premise: None,

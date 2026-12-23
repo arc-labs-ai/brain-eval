@@ -6,7 +6,7 @@ use crate::bench::core::instance::EvalInstance;
 use crate::bench::core::outcome::Verdict;
 use crate::bench::core::AskedAt;
 use crate::bench::probe::{answer_kind_name, render_recall_trace};
-use crate::bench::synthesize::evidence::{claim_line, facet_block};
+use crate::bench::synthesize::evidence::{claim_line, set_block};
 use crate::bench::synthesize::synthesize_answer;
 use crate::client::harness::BrainEvalHarness;
 
@@ -125,7 +125,7 @@ pub async fn focus_read(
         }
     }
     if let Some(last) = frames.last() {
-        print!("{}", facet_block(&last.facets, "    "));
+        print!("{}", set_block(&last.sets, "    "));
     }
 
     // Verdict + support attribution.

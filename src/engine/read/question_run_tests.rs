@@ -33,7 +33,7 @@ fn outcome(judge_tokens: Option<u64>) -> QuestionRun {
             contributing_retrievers: vec!["semantic".into()],
             graph: None,
         }],
-        facets: Default::default(),
+        sets: Default::default(),
         fail_stage: Some(FailStage::Unattributed),
         recall_trace: None,
         premise: Some(Premise::Contradicted),

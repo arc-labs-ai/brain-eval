@@ -348,7 +348,7 @@ pub fn failed_record(r: QuestionResult) -> QuestionRecord {
         result: r,
         reader_context_tokens: 0,
         retrieved: Vec::new(),
-        facets: Default::default(),
+        sets: Default::default(),
         fail_stage: None,
         recall_trace: None,
         premise: None,

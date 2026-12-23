@@ -5,7 +5,7 @@ use std::io::{self, Write};
 use super::graph::write_graph;
 use super::markup::{field, field_with, observed, optional, text, write_list};
 use super::timing::{ingest_latency, read_latency};
-use crate::bench::synthesize::evidence::{claim_line, facet_block};
+use crate::bench::synthesize::evidence::{claim_line, set_block};
 use crate::report::run_report::{QuestionRecord, RunMode, RunReport};
 
 pub fn write_reads<W: Write>(report: &RunReport, out: &mut W) -> io::Result<()> {
@@ -111,9 +111,9 @@ fn write_question<W: Write>(
         "Ingest / retrieval failed",
         format!("{} / {}", result.ingestion_failed, result.retrieval_failed),
     )?;
-    if !record.facets.is_empty() {
-        out.write_all(b"<dt>Facets</dt><dd><pre>")?;
-        text(out, &facet_block(&record.facets, ""))?;
+    if !record.sets.is_empty() {
+        out.write_all(b"<dt>Sets</dt><dd><pre>")?;
+        text(out, &set_block(&record.sets, ""))?;
         out.write_all(b"</pre></dd>")?;
     }
     out.write_all(b"</dl><h4>Retrieved memories</h4>")?;

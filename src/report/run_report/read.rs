@@ -4,8 +4,8 @@
 use serde::{Deserialize, Serialize};
 
 use brain_db_sdk::wire::types::{
-    Attachment, CreatedAt, ExchangeMember, Facets, HitClaim, MemoryResult, PromotedAssertion,
-    RecallTrace, RetrieverNameWire,
+    Attachment, CreatedAt, ExchangeMember, HitClaim, MemoryResult, PromotedAssertion, RecallTrace,
+    RetrieverNameWire, Sets,
 };
 
 use crate::bench::core::outcome::QuestionResult;
@@ -40,10 +40,10 @@ pub struct QuestionRecord {
     /// The full retrieved memories — every scored field the SDK returned,
     /// not just `.text`.
     pub retrieved: Vec<RetrievedMemory>,
-    /// What each holder the cue binds has under each key the cue binds, read
-    /// past the hit limit; from the recall's final frame.
-    #[serde(default, skip_serializing_if = "Facets::is_empty")]
-    pub facets: Facets,
+    /// The members each holder the cue binds has under the spans the cue
+    /// bound, read past the hit limit; from the recall's final frame.
+    #[serde(default, skip_serializing_if = "Sets::is_empty")]
+    pub sets: Sets,
     /// Which stage lost a non-correct answer, if attributable.
     pub fail_stage: Option<FailStage>,
     /// Rendered query diagnostic recorded in existing reports.
@@ -198,9 +198,9 @@ fn retriever_name(r: RetrieverNameWire) -> &'static str {
 
 #[cfg(test)]
 mod tests {
-    use brain_db_sdk::wire::types::{Capped, Facets, Modality, Polarity, Recurrence};
+    use brain_db_sdk::wire::types::{Modality, Polarity, Recurrence, SetTruncationWire};
 
-    use crate::bench::synthesize::evidence::tests::pets_facet;
+    use crate::bench::synthesize::evidence::tests::pets_set;
 
     use super::{PlanTrace, QuestionRecord, RetrievedMemory};
     use crate::report::run_report::{
@@ -278,10 +278,7 @@ mod tests {
                 contributing_retrievers: vec!["semantic".to_owned()],
                 graph: Some(graph.clone()),
             }],
-            facets: Facets::new(
-                Capped::new(vec![pets_facet(&[("Rex", vec![0])], 3, true)]).unwrap(),
-            )
-            .unwrap(),
+            sets: vec![pets_set(&[("Rex", vec![0])], 3, true)],
             fail_stage: None,
             recall_trace: None,
             premise: None,
@@ -295,9 +292,9 @@ mod tests {
         let json = serde_json::to_string(&record).expect("serialize");
         let back: QuestionRecord = serde_json::from_str(&json).expect("deserialize");
 
-        assert_eq!(back.facets, record.facets);
-        assert_eq!(back.facets[0].total(), 3);
-        assert!(back.facets[0].truncated());
+        assert_eq!(back.sets, record.sets);
+        assert_eq!(back.sets[0].total(), 3);
+        assert_eq!(back.sets[0].truncation(), Some(SetTruncationWire::Budget));
         let pt = back.plan_trace.expect("plan_trace preserved");
         assert!(pt.trace_text.contains("fusion: rrf"));
         assert!((pt.total_latency_ms - 4.2).abs() < 1e-9);

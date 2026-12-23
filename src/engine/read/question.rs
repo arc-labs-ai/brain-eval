@@ -14,7 +14,7 @@ use crate::client::harness::RecallOutcome;
 use crate::engine::EvalRunner;
 use crate::report::run_report::{FailStage, RetrievedMemory};
 use crate::run::{Event, Failure, SpaceJournal, Unit};
-use brain_db_sdk::wire::types::{AnswerShapeWire, Facets};
+use brain_db_sdk::wire::types::{AnswerShapeWire, Sets};
 
 #[allow(clippy::too_many_arguments)]
 pub async fn run_question(
@@ -64,7 +64,7 @@ pub async fn run_question(
                 RecallOutcome {
                     shape: AnswerShapeWire::Empty,
                     memories: Vec::new(),
-                    facets: Default::default(),
+                    sets: Default::default(),
                     premise: None,
                     degraded: None,
                     latency_ms: 0,
@@ -125,7 +125,7 @@ pub async fn run_question(
     let (
         answer_kind,
         retrieved,
-        facets,
+        sets,
         read_latency_ms,
         retrieval_failed,
         system_answer,
@@ -185,14 +185,14 @@ pub async fn run_question(
             };
             let reader_context = support_judge_context(
                 &outcome.memories,
-                &outcome.facets,
+                &outcome.sets,
                 runner.config.top_k() as usize,
                 runner.config.retrieval_only(),
             );
             (
                 answer_kind,
                 retrieved,
-                outcome.facets,
+                outcome.sets,
                 latency,
                 false,
                 synth.answer,
@@ -214,7 +214,7 @@ pub async fn run_question(
             (
                 AnswerKind::Error,
                 Vec::new(),
-                Facets::default(),
+                Sets::default(),
                 0,
                 true,
                 String::new(),
@@ -363,7 +363,7 @@ pub async fn run_question(
     let run = QuestionRun {
         result,
         retrieved,
-        facets,
+        sets,
         fail_stage,
         plan_trace: None,
         recall_trace,
