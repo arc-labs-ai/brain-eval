@@ -1,8 +1,9 @@
 //! The scoring method a run's numbers depend on, and its `profile_sha256`.
 //!
 //! Two runs are comparable when their hashes match. The hash covers the
-//! profile and its dataset pins, `top_k`, the scoring mode, the judge and
-//! synthesis models and whether each is called, and the prompt pins. It never
+//! profile and its dataset pins, `top_k`, whether each recall carries the
+//! instant its question is asked, the scoring mode, the judge and synthesis
+//! models and whether each is called, and the prompt pins. It never
 //! covers the target, ingest scope or selection; those belong to the corpus
 //! selector.
 
@@ -73,6 +74,7 @@ pub struct Methodology {
     judge_model: String,
     profile: Option<String>,
     prompts: PromptPins,
+    question_time: bool,
     retrieval_only: bool,
     synth_enabled: bool,
     synth_model: String,
@@ -82,11 +84,13 @@ pub struct Methodology {
 
 impl Methodology {
     /// The methodology of a run under `profile` (if any) reading `top_k`
-    /// results and scoring by `scoring`.
+    /// results, sending each question's asked-at instant when `question_time`,
+    /// and scoring by `scoring`.
     #[must_use]
     pub fn new(
         profile: Option<ProfilePin>,
         top_k: NonZeroUsize,
+        question_time: bool,
         scoring: &ScoringMode,
         prompts: PromptPins,
     ) -> Self {
@@ -102,6 +106,7 @@ impl Methodology {
             judge_model: models.judge().as_str().to_owned(),
             profile,
             prompts,
+            question_time,
             retrieval_only: matches!(scoring, ScoringMode::RetrievalOnly(_)),
             synth_enabled,
             synth_model: models.synth().as_str().to_owned(),

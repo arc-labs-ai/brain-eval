@@ -5,6 +5,9 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 
 use crate::bench::core::instance::EvalInstance;
+use brain_db_sdk::wire::types::RecallTimeWindowWire;
+
+use crate::bench::core::AskedAt;
 use crate::bench::datasets::locomo;
 use crate::bench::datasets::TurnRef;
 
@@ -32,6 +35,20 @@ pub struct GoldQuestion {
     pub category: Option<u8>,
     /// The turns the answer is grounded in, in file order.
     pub evidence: Vec<TurnRef>,
+    /// When the question is asked: the conversation's last session time.
+    pub asked_at: Option<AskedAt>,
+}
+
+impl GoldQuestion {
+    /// The window this question's recall carries: the instant it is asked,
+    /// when the conversation defines one and `question_time` is on, as the
+    /// measured arm of a run sends it.
+    #[must_use]
+    pub fn time_window(&self, question_time: bool) -> Option<RecallTimeWindowWire> {
+        self.asked_at
+            .filter(|_| question_time)
+            .map(AskedAt::time_window)
+    }
 }
 
 /// A question's gold memory ids, resolved against one ingested space.
@@ -76,6 +93,7 @@ pub fn load_conversations(path: &Path) -> Result<Vec<LanesConversation>, String>
                     .as_deref()
                     .and_then(|category| category.parse().ok()),
                 evidence: instance.evidence.turn_refs().to_vec(),
+                asked_at: instance.asked_at,
                 question_id: instance.question_id,
                 question: instance.question,
             });
@@ -276,5 +294,26 @@ mod tests {
         let (chosen, count) = identify_conversation(&conversations, &memories).expect("match");
         assert_eq!(chosen.sample_id, conversations[0].sample_id);
         assert_eq!(count, conversations[0].turns.len());
+    }
+
+    /// A lanes recall sees the window the measured arm sends: the
+    /// conversation's last session time, and none with question time off.
+    #[test]
+    fn a_lanes_question_carries_the_measured_arms_window() {
+        let conversations = load(FIXTURE);
+        let question = &conversations[0].questions[0];
+        let asked_at = AskedAt::from_unix_nanos(1_683_554_160_000_000_000);
+        assert_eq!(question.asked_at, Some(asked_at));
+        assert_eq!(question.time_window(true), Some(asked_at.time_window()));
+        assert_eq!(question.time_window(false), None);
+    }
+
+    #[test]
+    fn a_lanes_question_without_a_session_time_carries_no_window() {
+        let conversations = load(FIXTURE_WITH_UNREFERENCED_TURN);
+        assert!(conversations[0]
+            .questions
+            .iter()
+            .all(|question| question.time_window(true).is_none()));
     }
 }

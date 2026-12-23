@@ -390,17 +390,18 @@ Retrieval-only per-lane measurement over an already-ingested space
 Usage: brain-eval diag lanes [OPTIONS] --space <UUID> --namespace <NAMESPACE>
 
 Options:
-      --space <UUID>           The ingested space measured
-      --namespace <NAMESPACE>  Namespace the space lives in
-      --endpoint <ADDR>        Brain data-plane address [default: 127.0.0.1:9090]
-      --dataset <FILE>         LoCoMo file (default locomo/locomo10.json under the datasets directory)
-      --top-k <N>              Memories recalled per question [default: 10]
-      --repeat <N>             Measurements per question [default: 3]
-      --max-questions <N>      Stop after this many questions
-      --label <LABEL>          Label written into the report file names [default: unlabelled]
-      --out <DIR>              Directory the report files are written to [default: .]
-  -h, --help                   Print help
-  -V, --version                Print version
+      --space <UUID>            The ingested space measured
+      --namespace <NAMESPACE>   Namespace the space lives in
+      --endpoint <ADDR>         Brain data-plane address [default: 127.0.0.1:9090]
+      --dataset <FILE>          LoCoMo file (default locomo/locomo10.json under the datasets directory)
+      --top-k <N>               Memories recalled per question [default: 10]
+      --repeat <N>              Measurements per question [default: 3]
+      --question-time[=<BOOL>]  Send each recall the instant its question is asked, as a run's measured arm does under `read.question_time` [default: true] [possible values: true, false]
+      --max-questions <N>       Stop after this many questions
+      --label <LABEL>           Label written into the report file names [default: unlabelled]
+      --out <DIR>               Directory the report files are written to [default: .]
+  -h, --help                    Print help
+  -V, --version                 Print version
 ==== brain-eval diag judge -h
 Measure the judge against a human-labelled gold set; no server
 

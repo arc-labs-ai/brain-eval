@@ -110,6 +110,17 @@ pub struct LanesArgs {
     /// Measurements per question.
     #[arg(long, value_name = "N", default_value = "3")]
     repeat: NonZeroUsize,
+    /// Send each recall the instant its question is asked, as a run's
+    /// measured arm does under `read.question_time`.
+    #[arg(
+        long,
+        value_name = "BOOL",
+        default_value = "true",
+        num_args = 0..=1,
+        require_equals = true,
+        default_missing_value = "true"
+    )]
+    question_time: bool,
     /// Stop after this many questions.
     #[arg(long, value_name = "N")]
     max_questions: Option<usize>,
@@ -156,6 +167,12 @@ impl LanesArgs {
     #[must_use]
     pub const fn repeat(&self) -> usize {
         self.repeat.get()
+    }
+
+    /// Whether each recall carries the instant its question is asked.
+    #[must_use]
+    pub const fn question_time(&self) -> bool {
+        self.question_time
     }
 
     /// The question cap.

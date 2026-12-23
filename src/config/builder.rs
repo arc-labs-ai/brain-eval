@@ -309,6 +309,7 @@ impl Builder<'_> {
         let methodology = Methodology::new(
             profile.map(ProfileLayer::pin),
             top_k,
+            question_time,
             &scoring,
             current_prompts(),
         );

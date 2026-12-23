@@ -212,6 +212,8 @@ pub struct LanesConfig {
     pub top_k: u32,
     /// How many times to repeat the whole question set over fixed inputs.
     pub repetitions: usize,
+    /// Whether each recall carries the instant its question is asked.
+    pub question_time: bool,
     /// Cap on questions measured; `None` measures every scoreable question.
     pub max_questions: Option<usize>,
     /// Names the engine configuration under test.
@@ -243,6 +245,8 @@ pub struct LanesReport {
     pub repetitions: usize,
     /// The RECALL cap and scoring depth used.
     pub top_k: u32,
+    /// Whether each recall carried the instant its question is asked.
+    pub question_time: bool,
     /// Per list id, per metric name, the spread of that metric's per-repetition mean.
     pub noise_floor: BTreeMap<String, BTreeMap<String, MetricSpread>>,
     /// Per list id, per LoCoMo category, the mean of each metric over every repetition.

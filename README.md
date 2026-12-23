@@ -572,7 +572,9 @@ question is asked, where the dataset defines one: LoCoMo's latest
 UTC. BEAM and DMR define no question time, and their recalls carry no window.
 The instant never comes from a gold answer or its evidence. Set
 `--question-time=false` (`[read] question_time = false`) for the A/B arm that
-sends none.
+sends none; the setting is part of the methodology hash, so the two arms never
+share one. `diag lanes --question-time` and `diag probe` send the same window
+as the measured arm.
 
 Use `brain-eval status RUN-ID` or `brain-eval watch RUN-ID` to inspect work
 in progress. `brain-eval cancel RUN-ID` requests a stop and terminal

@@ -27,6 +27,7 @@ pub async fn lanes_cmd(args: &LanesArgs) -> ExitCode {
         dataset,
         top_k: args.top_k(),
         repetitions: args.repeat(),
+        question_time: args.question_time(),
         max_questions: args.max_questions(),
         label: args.label().to_owned(),
     };

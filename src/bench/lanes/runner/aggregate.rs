@@ -86,6 +86,7 @@ pub fn aggregate(
         unmatched_evidence_turns: coverage.unmatched,
         repetitions: config.repetitions,
         top_k: config.top_k,
+        question_time: config.question_time,
         noise_floor,
         by_category,
         gold_in_some_lane,

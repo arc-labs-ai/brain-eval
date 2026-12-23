@@ -108,13 +108,16 @@ pub async fn run_lanes(
     let mut observations = Vec::new();
     for repetition in 0..config.repetitions {
         for (question, gold) in &selected {
-            let request = RecallBuilder::new(question.question.as_str())
+            let mut builder = RecallBuilder::new(question.question.as_str())
                 .max_results(config.top_k)
                 .include_text(false)
                 .include_edges(false)
                 .include_graph(false)
-                .trace(true)
-                .build();
+                .trace(true);
+            if let Some(window) = question.time_window(config.question_time) {
+                builder = builder.time_window(window);
+            }
+            let request = builder.build();
             let frames = harness
                 .client()
                 .recall_frames(&request, &CallOptions::default())

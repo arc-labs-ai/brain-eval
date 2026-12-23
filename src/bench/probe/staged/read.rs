@@ -100,16 +100,16 @@ pub async fn focus_read(
         println!("    · {}", truncate(&m.text, 130));
     }
 
+    let mut hinted = RecallBuilder::new(&inst.question)
+        .subject(subject)
+        .max_results(EPISODIC_CAP as u32)
+        .include_text(true)
+        .trace(true);
+    if let Some(window) = inst.asked_at.map(AskedAt::time_window) {
+        hinted = hinted.time_window(window);
+    }
     let frames = client
-        .recall_frames(
-            &RecallBuilder::new(&inst.question)
-                .subject(subject)
-                .max_results(EPISODIC_CAP as u32)
-                .include_text(true)
-                .trace(true)
-                .build(),
-            &CallOptions::default(),
-        )
+        .recall_frames(&hinted.build(), &CallOptions::default())
         .await?
         .value;
     println!("  ── subject-hinted RECALL ──");

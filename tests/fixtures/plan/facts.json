@@ -903,17 +903,17 @@
     }
   },
   "profile_sha256": {
-    "defaults": "3b82fce26a65cd8de3f08b86f11dfad5ad842889e32f8b8098831d2e0430b880",
-    "existing-space": "3b82fce26a65cd8de3f08b86f11dfad5ad842889e32f8b8098831d2e0430b880",
-    "fresh-recorded-repetitions": "3b82fce26a65cd8de3f08b86f11dfad5ad842889e32f8b8098831d2e0430b880",
-    "list-only-ingest": "5aa8dc09aeaf8eced12fbb037b0799aa37cd015a8300d9e871cc4b312063f698",
-    "pools-trace-ingest": "cd6766f0dae91573fed7f6dfbdb3f369d1dc17f891b769c265cf9573e918afa2",
-    "recorded-namespace": "3b82fce26a65cd8de3f08b86f11dfad5ad842889e32f8b8098831d2e0430b880",
-    "replay-manifest": "cd6766f0dae91573fed7f6dfbdb3f369d1dc17f891b769c265cf9573e918afa2",
-    "retrieval-provider-slots": "59b1135162d2b6b2ea5f58d622d2fb0a30300fcabfd223dc3a315279fb929ee6",
-    "round11-proxy-dashboard": "01de0f213c4718ae99b99ecd9d82950304f19927e9614c3a71d6be8e6305491c",
-    "round11-top-k-5": "6348bf759488118f4d89dd231dace4b09898fe04ce967cf9f2e5597439ca412c",
-    "scored-provider-slots": "2e5180b4ab9dae3803dbefba7d18919b778ed077313762fc5a1249f6dc38b447",
-    "selection-from-env": "57f12ef048f30b080c062b0c63eb3282c1e670d7cdb21b75edcc911b193b7380"
+    "defaults": "32d0e603cea518679edc2769e9e6056bec42ab3dfdbf2fb29e31a31cc1514849",
+    "existing-space": "32d0e603cea518679edc2769e9e6056bec42ab3dfdbf2fb29e31a31cc1514849",
+    "fresh-recorded-repetitions": "32d0e603cea518679edc2769e9e6056bec42ab3dfdbf2fb29e31a31cc1514849",
+    "list-only-ingest": "6491c316e71524da4d28459db8bb5ea57353e1226267d97af63810cce07ffdb2",
+    "pools-trace-ingest": "206186bae3c2b150e41846a2d509003c6377b0718419d5d6fb676af2d769723e",
+    "recorded-namespace": "32d0e603cea518679edc2769e9e6056bec42ab3dfdbf2fb29e31a31cc1514849",
+    "replay-manifest": "206186bae3c2b150e41846a2d509003c6377b0718419d5d6fb676af2d769723e",
+    "retrieval-provider-slots": "36c20741e2883de718d4bdbc41e52b1da346d423917f9c1680aedb2cc6295afd",
+    "round11-proxy-dashboard": "474d3c3090d388e5fc6d502be9d4210ea6187d3aca837a8b7b501b1cdb5bbceb",
+    "round11-top-k-5": "858307a227e9bb25bdbe47a19c72016d53cb544b6542f3dad656de334ed10615",
+    "scored-provider-slots": "17e812e678e7ce21825c1f139c4504be6c6e5af41cfee742261fd7f1863670bd",
+    "selection-from-env": "336a5e347c8e441d6cda20e2c29c9ed268dcdf804d4e82ddc613fc05f72628ba"
   }
 }
