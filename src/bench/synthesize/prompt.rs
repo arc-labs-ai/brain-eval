@@ -15,7 +15,7 @@ use brain_db_sdk::wire::types::{
     Attachment, CreatedAt, FacetView, MemoryLifecycleWire, MemoryResult, PromotedAssertion,
 };
 
-use crate::client::harness::Premise;
+use crate::client::harness::PremiseVerdict;
 
 use super::evidence::{claim_line, facet_block};
 use super::write_created_at;
@@ -422,11 +422,11 @@ pub fn support_judge_context(
 }
 
 /// Render the synthesis prompt for `question` over the top-`episodic_cap`
-/// memory snippets, the recall's facets and its premise check.
+/// memory snippets, the recall's facets and its premise verdict.
 #[must_use]
 pub fn synthesis_prompt(
     question: &str,
-    premise: Option<Premise>,
+    premise: Option<PremiseVerdict>,
     memories: &[MemoryResult],
     facets: &[FacetView],
     episodic_cap: usize,
@@ -438,9 +438,14 @@ pub fn synthesis_prompt(
     )
 }
 
-/// Render the prompt from its question, premise check and retrieved context.
-/// A recall that did not check its premise renders as `not_checked`.
-pub fn render_reader_prompt(question: &str, premise: Option<Premise>, context: &str) -> String {
+/// Render the prompt from its question, premise verdict and retrieved
+/// context. A recall with no verdict (no check made, or a premise that could
+/// not be judged) renders as `not_checked`.
+pub fn render_reader_prompt(
+    question: &str,
+    premise: Option<PremiseVerdict>,
+    context: &str,
+) -> String {
     let premise = premise.map_or_else(|| "not_checked".to_owned(), |premise| premise.to_string());
     SYNTHESIS_PROMPT_TEMPLATE
         .replace("{question}", question)
@@ -513,7 +518,8 @@ mod tests {
         // model that is not in the hashed template, apart from the question
         // and the memory block.
         let memories = [mem("Berlin is the capital"), mem("Paris is not")];
-        let rendered = synthesis_prompt("where?", Some(Premise::Supported), &memories, &[], 5);
+        let rendered =
+            synthesis_prompt("where?", Some(PremiseVerdict::Supported), &memories, &[], 5);
         let expected = SYNTHESIS_PROMPT_TEMPLATE
             .replace("{question}", "where?")
             .replace("{premise}", "supported")
@@ -689,16 +695,39 @@ mod tests {
     fn the_premise_check_reaches_the_reader_for_every_state() {
         let memories = [mem("Ana adopted a dog.")];
         for (premise, rendered) in [
-            (Some(Premise::Supported), "supported"),
-            (Some(Premise::Contradicted), "contradicted"),
-            (Some(Premise::NoEvidence), "no_evidence"),
-            (Some(Premise::Contested), "contested"),
+            (Some(PremiseVerdict::Supported), "supported"),
+            (Some(PremiseVerdict::Contradicted), "contradicted"),
+            (Some(PremiseVerdict::NoEvidence), "no_evidence"),
+            (Some(PremiseVerdict::Contested), "contested"),
             (None, "not_checked"),
         ] {
             let prompt = synthesis_prompt("Who adopted a dog?", premise, &memories, &[], 1);
             assert!(
                 prompt.contains(&format!("Premise check: {rendered}\n")),
                 "{prompt}"
+            );
+        }
+    }
+
+    /// A premise the check could not judge reaches the reader as no verdict,
+    /// the same prompt as a recall that made no check: never as an absence
+    /// or a conflict.
+    #[test]
+    fn an_unknown_premise_reads_as_no_verdict_never_as_absence_or_conflict() {
+        let memories = [mem("She started metformin.")];
+        let question = "Did Maria start metformin?";
+        let unknown = synthesis_prompt(
+            question,
+            crate::client::harness::Premise::Unknown.verdict(),
+            &memories,
+            &[],
+            1,
+        );
+        assert_eq!(unknown, synthesis_prompt(question, None, &memories, &[], 1));
+        for verdict in ["no_evidence", "contradicted"] {
+            assert!(
+                !unknown.contains(&format!("Premise check: {verdict}")),
+                "{unknown}"
             );
         }
     }
@@ -786,7 +815,7 @@ mod tests {
         ];
         let prompt = synthesis_prompt(
             "How many days passed between the two museum visits?",
-            Some(Premise::NoEvidence),
+            Some(PremiseVerdict::NoEvidence),
             &memories,
             &[],
             2,
@@ -1055,7 +1084,7 @@ mod tests {
         asked.exchange[0].speaker = Some("Ana".into());
         let prompt = synthesis_prompt(
             "What dog did Ana adopt?",
-            Some(Premise::Supported),
+            Some(PremiseVerdict::Supported),
             &[said, asked],
             &[],
             2,

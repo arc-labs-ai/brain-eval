@@ -266,7 +266,10 @@ impl LlmSynthesizer {
             };
         }
         let context = prompt::reader_context(&outcome.memories, &outcome.facets, episodic_cap);
-        let prompt = prompt::render_reader_prompt(question, outcome.premise, &context);
+        let verdict = outcome
+            .premise
+            .and_then(crate::client::harness::Premise::verdict);
+        let prompt = prompt::render_reader_prompt(question, verdict, &context);
         let span = tracing::Span::current();
         let context_tokens = tokio::task::spawn_blocking(move || {
             span.in_scope(|| tiktoken_rs::o200k_base_singleton().count_ordinary(&context) as u64)

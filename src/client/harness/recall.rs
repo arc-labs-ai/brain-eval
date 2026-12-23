@@ -185,14 +185,34 @@ impl RecallDegradation {
 pub enum Premise {
     /// A matching fact has a named entity as its subject.
     Supported,
-    /// The matching facts hold for other subjects and for none of the named
-    /// entities: the cue attributes them to the wrong one.
+    /// Corroborated evidence conflicts with the premise: another subject
+    /// holds the fact, the named subject holds another value, or its own
+    /// claims deny it.
     Contradicted,
-    /// No fact matched the cue.
+    /// The memories read are settled and no fact matched the cue.
     NoEvidence,
     /// The answering memories hold claims that affirm and deny the premise,
     /// and nothing orders them.
     Contested,
+    /// The premise could not be judged: nothing bound decides it and the
+    /// memories read cannot show that nothing matches. Unknown is not "no".
+    Unknown,
+}
+
+impl Premise {
+    /// The verdict the reader is given. An unknown premise gives none: the
+    /// reader answers from the memories exactly as for a recall that made no
+    /// check, never as from an absence or a conflict.
+    #[must_use]
+    pub const fn verdict(self) -> Option<PremiseVerdict> {
+        match self {
+            Self::Supported => Some(PremiseVerdict::Supported),
+            Self::Contradicted => Some(PremiseVerdict::Contradicted),
+            Self::NoEvidence => Some(PremiseVerdict::NoEvidence),
+            Self::Contested => Some(PremiseVerdict::Contested),
+            Self::Unknown => None,
+        }
+    }
 }
 
 impl From<&PremiseWire> for Premise {
@@ -202,11 +222,38 @@ impl From<&PremiseWire> for Premise {
             PremiseStateWire::Contradicted => Self::Contradicted,
             PremiseStateWire::NoEvidence => Self::NoEvidence,
             PremiseStateWire::Contested => Self::Contested,
+            PremiseStateWire::Unknown => Self::Unknown,
         }
     }
 }
 
 impl std::fmt::Display for Premise {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            Self::Supported => "supported",
+            Self::Contradicted => "contradicted",
+            Self::NoEvidence => "no_evidence",
+            Self::Contested => "contested",
+            Self::Unknown => "unknown",
+        })
+    }
+}
+
+/// A premise verdict the reader acts on: the check decided whether memory
+/// holds what the question presupposes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PremiseVerdict {
+    /// Memory holds the presupposed facts.
+    Supported,
+    /// Memory states something that conflicts with the premise.
+    Contradicted,
+    /// Settled memory holds nothing the question names.
+    NoEvidence,
+    /// Memory affirms and denies the premise with nothing deciding which.
+    Contested,
+}
+
+impl std::fmt::Display for PremiseVerdict {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.write_str(match self {
             Self::Supported => "supported",
@@ -275,13 +322,60 @@ mod tests {
             (PremiseStateWire::Contradicted, Premise::Contradicted),
             (PremiseStateWire::NoEvidence, Premise::NoEvidence),
             (PremiseStateWire::Contested, Premise::Contested),
+            (PremiseStateWire::Unknown, Premise::Unknown),
         ] {
             let wire = PremiseWire {
                 state,
                 asked: vec![[0x11; 16]],
                 found: Vec::new(),
+                contradiction: None,
+                unknown: None,
+                claims: Vec::new(),
+                memories: Vec::new(),
             };
             assert_eq!(Premise::from(&wire), premise);
+        }
+    }
+
+    /// A premise that cannot be judged gives the reader no verdict: it is
+    /// never read as no evidence or a contradiction, whatever its reason.
+    #[test]
+    fn an_unknown_premise_gives_the_reader_no_verdict() {
+        use brain_db_sdk::wire::types::{
+            PremiseExtractionWire, PremiseMemoryWire, PremiseUnknownWire,
+        };
+        for reason in [
+            PremiseUnknownWire::Unresolved,
+            PremiseUnknownWire::ExtractionPending,
+            PremiseUnknownWire::ExtractionFailed,
+            PremiseUnknownWire::ReadFault,
+        ] {
+            let wire = PremiseWire {
+                state: PremiseStateWire::Unknown,
+                asked: vec![[0x11; 16]],
+                found: Vec::new(),
+                contradiction: None,
+                unknown: Some(reason),
+                claims: Vec::new(),
+                memories: vec![PremiseMemoryWire {
+                    memory: 7,
+                    extraction: PremiseExtractionWire::Settled,
+                    unresolved: 1,
+                }],
+            };
+            let premise = Premise::from(&wire);
+            assert_eq!(premise, Premise::Unknown);
+            assert_eq!(premise.verdict(), None);
+            assert_eq!(premise.to_string(), "unknown");
+        }
+        for (premise, verdict) in [
+            (Premise::Supported, PremiseVerdict::Supported),
+            (Premise::Contradicted, PremiseVerdict::Contradicted),
+            (Premise::NoEvidence, PremiseVerdict::NoEvidence),
+            (Premise::Contested, PremiseVerdict::Contested),
+        ] {
+            assert_eq!(premise.verdict(), Some(verdict));
+            assert_eq!(verdict.to_string(), premise.to_string());
         }
     }
 

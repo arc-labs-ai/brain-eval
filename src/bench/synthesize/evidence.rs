@@ -73,10 +73,13 @@ fn write_facet(out: &mut String, facet: &FacetView, indent: &str) {
         write_qualifiers(out, claim, false);
         for (index, occurrence) in member.occurrences.iter().enumerate() {
             out.push_str(if index == 0 { " — " } else { "; " });
-            out.push_str(&day(occurrence.at_unix_nanos));
+            let day = occurrence.at_unix_nanos.map(day);
             let quote = occurrence.quote.as_str().trim();
-            if !quote.is_empty() {
-                write!(out, " \"{quote}\"").expect("writing to String");
+            match (day, quote.is_empty()) {
+                (Some(day), true) => out.push_str(&day),
+                (Some(day), false) => write!(out, "{day} \"{quote}\"").expect("writing to String"),
+                (None, false) => write!(out, "\"{quote}\"").expect("writing to String"),
+                (None, true) => out.push_str("undated"),
             }
         }
         out.push('\n');
@@ -157,6 +160,7 @@ const fn modality_word(modality: Modality) -> Option<&'static str> {
         Modality::Permitted => Some("permitted"),
         Modality::Counterfactual => Some("counterfactual"),
         Modality::Recommended => Some("recommended"),
+        Modality::Asked => Some("asked"),
     }
 }
 
@@ -237,7 +241,7 @@ pub mod tests {
                     .map(|day| FacetOccurrenceWire {
                         memory_id: 1,
                         session_ordinal: None,
-                        at_unix_nanos: MAY_7_2023 + day * NANOS_PER_DAY,
+                        at_unix_nanos: Some(MAY_7_2023 + day * NANOS_PER_DAY),
                         quote: OccurrenceQuote::new(format!("{value} came home")).unwrap(),
                     })
                     .collect(),
@@ -307,6 +311,46 @@ pub mod tests {
         assert_eq!(
             claim_line(&plan),
             "Ben · visit · 2–3 weeks [denied; intended; superseded; one value at a time; on 2023-05-07]"
+        );
+    }
+
+    /// An occurrence whose citing memory states no time shows its quote
+    /// without a day; a day is never invented for it.
+    #[test]
+    fn an_undated_facet_occurrence_shows_its_quote_without_a_day() {
+        let facet = FacetView::new(
+            entity("Ana"),
+            FacetKeyWire {
+                label: "pet".into(),
+                kind: FacetKeyKindWire::Class,
+            },
+            Capped::new(vec![FacetMemberWire {
+                claim: claim("Ana", "adopted", literal("Rex")),
+                occurrences: Capped::new(vec![
+                    FacetOccurrenceWire {
+                        memory_id: 1,
+                        session_ordinal: None,
+                        at_unix_nanos: None,
+                        quote: OccurrenceQuote::new("Rex came home".into()).unwrap(),
+                    },
+                    FacetOccurrenceWire {
+                        memory_id: 2,
+                        session_ordinal: None,
+                        at_unix_nanos: Some(MAY_7_2023),
+                        quote: OccurrenceQuote::new(String::new()).unwrap(),
+                    },
+                ])
+                .unwrap(),
+            }])
+            .unwrap(),
+            1,
+            false,
+        )
+        .unwrap();
+        assert_eq!(
+            facet_block(&[facet], ""),
+            "[facet] Ana · class pet — 1 member\n\
+             \x20 - adopted · Rex — \"Rex came home\"; 2023-05-07\n"
         );
     }
 

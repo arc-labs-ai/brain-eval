@@ -36,7 +36,9 @@ pub use ingest::{
     AcknowledgedTurn, BackpressureStall, IngestOutcome, IngestPolicy, IngestWindow,
     WriteObservation, WriteObserver,
 };
-pub use recall::{answer_kind, AnswerKind, Premise, RecallDegradation, RecallOutcome};
+pub use recall::{
+    answer_kind, AnswerKind, Premise, PremiseVerdict, RecallDegradation, RecallOutcome,
+};
 pub use settlement::{LifecycleStream, SettlementError, SettlementProgress, SettlementStall};
 pub use stages::{
     MemoryStageCompletion, MemoryWriteLifecycle, MemoryWriteStage, ObservedLifecycleEvent,
