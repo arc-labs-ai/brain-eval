@@ -311,6 +311,12 @@ impl Builder<'_> {
         };
         let bounds_token_env = self.parse("ingest.bounds_token_env", KeyEnv::from_str)?;
         let mut bounds_url = self.parse("ingest.bounds_url", HttpUrl::from_str)?;
+        if bounds_url.is_some() && bounds_token_env.is_none() {
+            return Err(ConfigError::new(
+                "ingest.bounds_token_env",
+                "is required because the bounds route needs its token",
+            ));
+        }
         if bounds_url.is_none() && bounds_token_env.is_some() {
             let admin = SocketAddr::new(endpoint.ip(), DEFAULT_ADMIN_PORT);
             let url = format!("http://{admin}/v1/bounds")
@@ -363,5 +369,34 @@ impl Builder<'_> {
             arms: self.arms()?,
             question_error_limit: self.number("run.question_error_limit")?,
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::config::{CliLayer, EnvLayer, Provenance, Resolver};
+
+    #[test]
+    fn a_configured_bounds_url_without_its_token_is_refused() {
+        let cli = CliLayer::new([(
+            "ingest.bounds_url",
+            "http://127.0.0.1:9092/v1/bounds".to_owned(),
+        )])
+        .unwrap();
+        let env = EnvLayer::new(|_| None).unwrap();
+        let mut builder = Builder {
+            resolver: Resolver::new(&cli, &env, None, None),
+            env: &env,
+            provenance: Provenance::default(),
+        };
+
+        let error = builder
+            .ingest("127.0.0.1:9090".parse().unwrap())
+            .unwrap_err();
+        assert_eq!(error.setting(), "ingest.bounds_token_env");
+        assert!(error
+            .to_string()
+            .contains("the bounds route needs its token"));
     }
 }

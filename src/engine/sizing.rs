@@ -13,6 +13,32 @@ use crate::engine::PoolLimits;
 /// The largest bounds document read.
 const MAX_BOUNDS_BYTES: usize = 64 * 1024;
 
+/// Why a run could not read its configured Brain bounds.
+#[derive(Debug, thiserror::Error)]
+pub enum SizingError {
+    /// The configured route has no bound credential.
+    #[error("Brain bounds require a bound ingest.bounds_token_env")]
+    MissingToken,
+    /// The HTTP client could not be built.
+    #[error("Brain bounds HTTP client unavailable: {0}")]
+    Client(#[source] reqwest::Error),
+    /// The request did not receive a response.
+    #[error("Brain bounds request failed: {0}")]
+    Request(#[source] reqwest::Error),
+    /// Brain returned a failed HTTP status.
+    #[error("Brain bounds request refused: {0}")]
+    Refused(#[source] reqwest::Error),
+    /// The response body could not be read.
+    #[error("Brain bounds body read failed: {0}")]
+    Body(#[source] reqwest::Error),
+    /// The response exceeded the bounds document size limit.
+    #[error("Brain bounds document exceeds {MAX_BOUNDS_BYTES} bytes")]
+    TooLarge,
+    /// The body could not be decoded as a bounds document.
+    #[error("Brain bounds document malformed: {0}")]
+    Decode(#[source] serde_json::Error),
+}
+
 /// The bounds Brain advertises, as far as the run reads them.
 #[derive(Clone, Copy, Default, Deserialize)]
 struct AdvertisedBounds {
@@ -50,36 +76,34 @@ impl AdvertisedBounds {
 }
 
 /// The ingest policy and pool limits of `config`. Brain's bounds are asked
-/// once, only when a pool or the ingest window is left to them; the ingest
-/// window is not asked for a run that writes nothing. Without an answer
-/// pools take the machine's parallelism and each space its lag budget.
-pub async fn execution_policies(config: &RunConfig) -> (IngestPolicy, PoolLimits) {
+/// once, when an unset pool or the window of an ingesting run needs them.
+/// Without a bounds URL, unset pools use the machine's parallelism and
+/// each space uses its own lag budget.
+///
+/// # Errors
+/// Refuses the run if the configured bounds are needed and cannot be read.
+pub async fn execution_policies(
+    config: &RunConfig,
+) -> Result<(IngestPolicy, PoolLimits), SizingError> {
     let ingest = config.ingest();
     let execution = config.execution();
     let pools = execution.pools();
     let writes = config.target().ingest().is_some();
     let bounds = if pools.needs_brain_defaults() || (writes && ingest.window().is_none()) {
         match ingest.bounds_url() {
-            Some(url) => advertised_bounds(config, url).await.unwrap_or_else(|reason| {
-                tracing::warn!(
-                    url = %url,
-                    reason,
-                    "Brain bounds unreadable; pools take the machine's parallelism and each space its lag budget"
-                );
-                AdvertisedBounds::default()
-            }),
+            Some(url) => advertised_bounds(config, url).await?,
             None => AdvertisedBounds::default(),
         }
     } else {
         AdvertisedBounds::default()
     };
-    (
+    Ok((
         IngestPolicy::new(
             bounds.ingest_window(ingest.window()),
             Duration::from_secs(ingest.stall_timeout_secs().get().into()),
         ),
         pools.resolve(execution.fallback(), bounds.pool_default()),
-    )
+    ))
 }
 
 /// Brain's advertised bounds at `url`, or why they could not be read: the
@@ -88,40 +112,42 @@ pub async fn execution_policies(config: &RunConfig) -> (IngestPolicy, PoolLimits
 async fn advertised_bounds(
     config: &RunConfig,
     url: &reqwest::Url,
-) -> Result<AdvertisedBounds, &'static str> {
-    let ingest = config.ingest();
+) -> Result<AdvertisedBounds, SizingError> {
+    let token = config
+        .ingest()
+        .bounds_token_env()
+        .and_then(|name| config.secret(name))
+        .ok_or(SizingError::MissingToken)?;
     let client = reqwest::Client::builder()
         .redirect(reqwest::redirect::Policy::none())
         .no_proxy()
         .timeout(Duration::from_secs(2))
         .build()
-        .map_err(|_| "http client unavailable")?;
-    let mut request = client.get(url.clone());
-    if let Some(token) = ingest
-        .bounds_token_env()
-        .and_then(|name| config.secret(name))
-    {
-        request = request.bearer_auth(token.expose_secret());
-    }
-    let mut response = request
+        .map_err(SizingError::Client)?;
+    let mut response = client
+        .get(url.clone())
+        .bearer_auth(token.expose_secret())
         .send()
         .await
-        .map_err(|_| "request failed")?
+        .map_err(SizingError::Request)?
         .error_for_status()
-        .map_err(|_| "request refused")?;
+        .map_err(SizingError::Refused)?;
     let mut body = Vec::new();
-    while let Some(chunk) = response.chunk().await.map_err(|_| "body read failed")? {
+    while let Some(chunk) = response.chunk().await.map_err(SizingError::Body)? {
         if chunk.len() > MAX_BOUNDS_BYTES - body.len() {
-            return Err("document too large");
+            return Err(SizingError::TooLarge);
         }
         body.extend_from_slice(&chunk);
     }
-    serde_json::from_slice(&body).map_err(|_| "malformed document")
+    serde_json::from_slice(&body).map_err(SizingError::Decode)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::config::{resolve_run, CliLayer, EnvLayer};
+    use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+    use tokio::net::TcpListener;
 
     fn bounds(document: &str) -> AdvertisedBounds {
         serde_json::from_str(document).unwrap()
@@ -155,6 +181,69 @@ mod tests {
                 .open_for_test(),
             1
         );
+    }
+
+    #[tokio::test]
+    async fn unreadable_configured_bounds_refuse_the_run() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}/v1/bounds", listener.local_addr().unwrap());
+        let cli = CliLayer::new(
+            [
+                ("bench", "smoke"),
+                ("brain.endpoint", "127.0.0.1:9090"),
+                ("brain.namespace", "eval-ns"),
+                (
+                    "brain.service_space",
+                    "15a99947-619a-4e8d-b116-0a02e1283ab1",
+                ),
+                ("brain.data_token_env", "EVAL_FIXTURE_DATA_TOKEN"),
+                ("ingest.bounds_token_env", "EVAL_FIXTURE_BOUNDS_TOKEN"),
+                ("ingest.bounds_url", &url),
+            ]
+            .map(|(key, value)| (key, value.to_owned())),
+        )
+        .unwrap();
+        let env = EnvLayer::new(|name| match name {
+            "EVAL_FIXTURE_DATA_TOKEN" => Some("fixture-data-token".into()),
+            "EVAL_FIXTURE_BOUNDS_TOKEN" => Some("fixture-bounds-token".into()),
+            _ => None,
+        })
+        .unwrap();
+        let config = resolve_run(&cli, &env, None).unwrap();
+
+        let server = tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.unwrap();
+            let mut stream = BufReader::new(stream);
+            let mut request = String::new();
+            loop {
+                let mut line = String::new();
+                assert_ne!(stream.read_line(&mut line).await.unwrap(), 0);
+                if line == "\r\n" {
+                    break;
+                }
+                request.push_str(&line);
+            }
+            assert!(request.starts_with("GET /v1/bounds "));
+            assert!(request.contains("authorization: Bearer fixture-bounds-token\r\n"));
+            stream
+                .get_mut()
+                .write_all(
+                    b"HTTP/1.1 401 Unauthorized\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                )
+                .await
+                .unwrap();
+        });
+
+        let error = execution_policies(&config)
+            .await
+            .err()
+            .expect("an unreadable bounds document refuses the run");
+        let SizingError::Refused(cause) = &error else {
+            panic!("expected an HTTP refusal, got {error}");
+        };
+        assert_eq!(cause.status(), Some(reqwest::StatusCode::UNAUTHORIZED));
+        assert!(error.to_string().contains("401"));
+        server.await.unwrap();
     }
 
     trait OpenForTest {

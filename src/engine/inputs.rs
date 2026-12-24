@@ -99,7 +99,8 @@ impl RunInputs {
 /// namespace, and size the run's admission pools.
 ///
 /// # Errors
-/// An unbound data token variable and a failed preflight.
+/// An unbound data token variable, a failed preflight or unreadable bounds
+/// required for sizing.
 pub async fn checked_service(config: &RunConfig) -> Result<(CheckedService, PoolLimits), String> {
     let connection = config.connection();
     let token = config
@@ -114,7 +115,9 @@ pub async fn checked_service(config: &RunConfig) -> Result<(CheckedService, Pool
     )
     .await
     .map_err(|error| format!("Brain service preflight failed: {error}"))?;
-    let (ingest, pools) = execution_policies(config).await;
+    let (ingest, pools) = execution_policies(config)
+        .await
+        .map_err(|error| error.to_string())?;
     let trace = config.trace();
     let options = HarnessOptions::new(trace.contains(Trace::Write), trace.contains(Trace::Stages))
         .with_ingest_policy(ingest);
