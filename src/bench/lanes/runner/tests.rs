@@ -41,7 +41,7 @@ fn trace_fixture(retrievers: Vec<RecallTraceRetriever>) -> RecallTrace {
         total_latency_ms: 0.0,
         plan_micros: None,
         plan_stats_micros: None,
-        plan_bind_micros: None,
+        bind_micros: None,
         fusion: None,
         assembly: RecallTraceAssembly {
             graph_only: vec![],

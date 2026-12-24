@@ -161,6 +161,10 @@ pub enum RecallDegradation {
     /// part of the space, so a memory it did not reach can be missing from
     /// the answer; every returned memory's rank and score are exact.
     SemanticPartial,
+    /// Binding the cue's subject slots against the space's inventory stopped
+    /// at its share before every slot was bound, so a memory reached only
+    /// through an unbound slot can be missing from the answer.
+    SlotsPartial,
     /// The semantic lane's candidates came from the space's approximate
     /// index, so a memory the index did not offer can be missing from the
     /// answer; every returned memory was re-scored exactly.
@@ -181,6 +185,7 @@ impl RecallDegradation {
         match answer {
             Some(RecallDegradedWire::SemanticUnavailable) => Some(Self::SemanticUnavailable),
             Some(RecallDegradedWire::SemanticPartial) => Some(Self::SemanticPartial),
+            Some(RecallDegradedWire::SlotsPartial) => Some(Self::SlotsPartial),
             Some(RecallDegradedWire::SemanticApproximate) => Some(Self::SemanticApproximate),
             Some(RecallDegradedWire::GraphWalk) => Some(Self::GraphWalk),
             None if trace_semantic_unavailable => Some(Self::SemanticUnavailable),
@@ -194,6 +199,7 @@ impl RecallDegradation {
         match self {
             Self::SemanticUnavailable => "semantic_unavailable",
             Self::SemanticPartial => "semantic_partial",
+            Self::SlotsPartial => "slots_partial",
             Self::SemanticApproximate => "semantic_approximate",
             Self::GraphWalk => "graph_walk",
         }
@@ -465,7 +471,7 @@ mod tests {
     /// through the approximate index, is degraded under its own reason; the
     /// trace's embed flag never replaces a reason the answer reported.
     #[test]
-    fn a_partial_or_approximate_semantic_read_is_degraded_under_its_own_reason() {
+    fn a_partial_approximate_or_slot_bound_read_is_degraded_under_its_own_reason() {
         use super::RecallDegradation;
         use brain_db_sdk::wire::types::RecallDegradedWire;
         for (wire, reason, id) in [
@@ -473,6 +479,11 @@ mod tests {
                 RecallDegradedWire::SemanticPartial,
                 RecallDegradation::SemanticPartial,
                 "semantic_partial",
+            ),
+            (
+                RecallDegradedWire::SlotsPartial,
+                RecallDegradation::SlotsPartial,
+                "slots_partial",
             ),
             (
                 RecallDegradedWire::SemanticApproximate,
