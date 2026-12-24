@@ -450,8 +450,14 @@ beam-width changes move.
 
 Every report also states, per arm and per reason, how many recalls answered
 degraded — Brain's `degraded` answer field or a trace whose cue embedding
-reports `semantic_unavailable` — because such a recall was read without the
-semantic lane (`EvalMetrics.degraded_recalls`).
+reports `semantic_unavailable` — because such a recall was read without part
+of the pipeline (`EvalMetrics.degraded_recalls`). The reasons, from most to
+least information lost: `semantic_unavailable` (no semantic lane),
+`semantic_partial` (the lane scored only part of the space before its share
+of the deadline), `semantic_approximate` (candidates came from the
+approximate index) and `graph_walk` (a relation chain stopped early). A
+degraded recall is scored like any other answer; the count is reported beside
+the score, not folded into it.
 
 MRR is reported everywhere the other retrieval stats are: the JSON report
 (`RetrievalStats.mrr`), the text and HTML reports, and the CLI summary line. A

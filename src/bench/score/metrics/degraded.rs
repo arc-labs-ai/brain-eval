@@ -8,10 +8,11 @@ use crate::bench::core::outcome::{QuestionResult, RecallDegradation};
 
 /// How many of a run's recalls answered degraded, in total and per reason.
 ///
-/// A degraded recall is a real answer read without part of the pipeline —
-/// without the semantic lane, the answer comes from term, entity and
-/// structured matches only — so a figure over such recalls measures a
-/// smaller system than the one configured.
+/// A degraded recall is a real answer read without part of the pipeline, or
+/// with the semantic lane cut short or approximate — without the semantic
+/// lane, the answer comes from term, entity and structured matches only — so
+/// a figure over such recalls measures a smaller system than the one
+/// configured.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DegradedRecalls {
     /// Recalls that reported a degradation.
@@ -103,5 +104,23 @@ mod tests {
         );
         let back: DegradedRecalls = serde_json::from_value(json).expect("deserialize");
         assert_eq!(back, counts);
+    }
+
+    /// An approximate or partial semantic read is counted under its own
+    /// reason, so it stays visible beside recalls read without the lane.
+    #[test]
+    fn partial_and_approximate_semantic_reads_are_labelled_by_information_lost() {
+        let counts = DegradedRecalls::of(&[
+            degraded(Some(RecallDegradation::GraphWalk)),
+            degraded(Some(RecallDegradation::SemanticApproximate)),
+            degraded(Some(RecallDegradation::SemanticApproximate)),
+            degraded(Some(RecallDegradation::SemanticPartial)),
+            degraded(Some(RecallDegradation::SemanticUnavailable)),
+        ]);
+        assert_eq!(counts.total, 5);
+        assert_eq!(
+            counts.reasons_label(),
+            "semantic_unavailable 1, semantic_partial 1, semantic_approximate 2, graph_walk 1"
+        );
     }
 }

@@ -139,15 +139,17 @@ pub struct RecallOutcome {
     /// entities it names. `None` when the recall did not check.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub premise: Option<Premise>,
-    /// The part of the read pipeline the answer was read without. `None`
-    /// when the recall ran whole.
+    /// The part of the read pipeline the answer was read without or read
+    /// only in part. `None` when the recall ran whole.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub degraded: Option<RecallDegradation>,
     /// Wall-clock time for the RECALL, in milliseconds.
     pub latency_ms: u64,
 }
 
-/// The part of the read pipeline a recall answered without.
+/// The part of the read pipeline a recall answered without or read only in
+/// part. Declared from most to least information lost, which is the order
+/// reports list reasons in.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum RecallDegradation {
@@ -155,6 +157,14 @@ pub enum RecallDegradation {
     /// the vector space or was unreachable — so the answer comes from term,
     /// entity and structured matches only.
     SemanticUnavailable,
+    /// The semantic lane stopped at its share of the deadline after scoring
+    /// part of the space, so a memory it did not reach can be missing from
+    /// the answer; every returned memory's rank and score are exact.
+    SemanticPartial,
+    /// The semantic lane's candidates came from the space's approximate
+    /// index, so a memory the index did not offer can be missing from the
+    /// answer; every returned memory was re-scored exactly.
+    SemanticApproximate,
     /// The graph walk of a chain of relations stopped at the deadline before
     /// its last relation, so the answer's paths include partial ones.
     GraphWalk,
@@ -170,6 +180,8 @@ impl RecallDegradation {
     ) -> Option<Self> {
         match answer {
             Some(RecallDegradedWire::SemanticUnavailable) => Some(Self::SemanticUnavailable),
+            Some(RecallDegradedWire::SemanticPartial) => Some(Self::SemanticPartial),
+            Some(RecallDegradedWire::SemanticApproximate) => Some(Self::SemanticApproximate),
             Some(RecallDegradedWire::GraphWalk) => Some(Self::GraphWalk),
             None if trace_semantic_unavailable => Some(Self::SemanticUnavailable),
             None => None,
@@ -181,6 +193,8 @@ impl RecallDegradation {
     pub const fn id(self) -> &'static str {
         match self {
             Self::SemanticUnavailable => "semantic_unavailable",
+            Self::SemanticPartial => "semantic_partial",
+            Self::SemanticApproximate => "semantic_approximate",
             Self::GraphWalk => "graph_walk",
         }
     }
@@ -445,5 +459,40 @@ mod tests {
                 .expect("a string id"),
             "the report id is the wire name"
         );
+    }
+
+    /// A recall whose semantic lane read only part of the space, or read it
+    /// through the approximate index, is degraded under its own reason; the
+    /// trace's embed flag never replaces a reason the answer reported.
+    #[test]
+    fn a_partial_or_approximate_semantic_read_is_degraded_under_its_own_reason() {
+        use super::RecallDegradation;
+        use brain_db_sdk::wire::types::RecallDegradedWire;
+        for (wire, reason, id) in [
+            (
+                RecallDegradedWire::SemanticPartial,
+                RecallDegradation::SemanticPartial,
+                "semantic_partial",
+            ),
+            (
+                RecallDegradedWire::SemanticApproximate,
+                RecallDegradation::SemanticApproximate,
+                "semantic_approximate",
+            ),
+            (
+                RecallDegradedWire::GraphWalk,
+                RecallDegradation::GraphWalk,
+                "graph_walk",
+            ),
+        ] {
+            assert_eq!(RecallDegradation::of(Some(wire), false), Some(reason));
+            assert_eq!(RecallDegradation::of(Some(wire), true), Some(reason));
+            assert_eq!(reason.id(), id);
+            assert_eq!(
+                serde_json::to_value(reason).expect("serialize"),
+                serde_json::json!(id),
+                "the report id is the wire name"
+            );
+        }
     }
 }
