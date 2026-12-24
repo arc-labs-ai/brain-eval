@@ -227,8 +227,12 @@ pub async fn next_stage_event(
         Some(Ok(event)) => match event.journal.map(|journal| *journal) {
             Some(SubscriptionJournalEvent::Lifecycle(event)) => JournalEvent::Lifecycle(event),
             Some(SubscriptionJournalEvent::Lagged(lag)) => JournalEvent::Lagged(lag.cursor),
+            // Lost live business events. This waiter reads lifecycle events,
+            // which come from the journal, and the journal lost nothing: the
+            // notice is no settlement evidence and needs no resume.
             Some(
-                SubscriptionJournalEvent::Superseded(_)
+                SubscriptionJournalEvent::LiveLagged(_)
+                | SubscriptionJournalEvent::Superseded(_)
                 | SubscriptionJournalEvent::Forgotten(_)
                 | SubscriptionJournalEvent::Restored(_),
             )

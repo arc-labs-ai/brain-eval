@@ -12,12 +12,12 @@ use brain_db_sdk::wire::frame::{FLAG_EOS, HEADER_SIZE, OFF_PAYLOAD_LEN};
 use brain_db_sdk::wire::types::{
     permissions, ActAs, AuthCredentials, AuthOkPayload, AuthPayload, EncodeRequest, EncodeResponse,
     ErrorCategoryWire, ErrorCodeWire, ErrorResponse, EventType, Known, LaggedEvent, LifecycleEvent,
-    LifecycleFailureCause, LifecycleObligation, LifecycleStage, LifecycleState, MemoryKindWire,
-    MemoryLifecycleWire, MemoryListResponseFrame, MemoryPipelineWire, MemoryResult, RecallRequest,
-    RecallResponseFrame, SchemaGetRequest, SchemaRederivationState, SchemaRederivationStatus,
-    SpaceCreateResponse, SpaceDeleteResponse, SpaceStatusFailure, SpaceStatusResponse, StageKind,
-    SubscribeRequest, SubscriptionCursor, SubscriptionEvent, SubscriptionJournalEvent,
-    UnknownReason, UnsubscribeRequest, UnsubscribeResponse, WaitMode,
+    LifecycleFailureCause, LifecycleObligation, LifecycleStage, LifecycleState, LiveLaggedEvent,
+    MemoryKindWire, MemoryLifecycleWire, MemoryListResponseFrame, MemoryPipelineWire, MemoryResult,
+    RecallRequest, RecallResponseFrame, SchemaGetRequest, SchemaRederivationState,
+    SchemaRederivationStatus, SpaceCreateResponse, SpaceDeleteResponse, SpaceStatusFailure,
+    SpaceStatusResponse, StageKind, SubscribeRequest, SubscriptionCursor, SubscriptionEvent,
+    SubscriptionJournalEvent, UnknownReason, UnsubscribeRequest, UnsubscribeResponse, WaitMode,
 };
 use brain_db_sdk::wire::{Frame, Opcode};
 use brain_db_sdk::{Receipt, RequestEnvelope, ResponseEnvelope, ServerRequestId};
@@ -55,6 +55,9 @@ pub enum Scenario {
     EncodeRefused,
     StageAck,
     StageAckLagged,
+    /// A `live_lagged` notice (lost live business events) precedes the
+    /// write's lifecycle events on the one subscription.
+    StageAckLiveLagged,
     StageAckFailed,
     /// The lifecycle stream ends after the first ACK; events arrive only on
     /// the subscription that replaces it.
@@ -81,6 +84,7 @@ impl Scenario {
             self,
             Self::StageAck
                 | Self::StageAckLagged
+                | Self::StageAckLiveLagged
                 | Self::StageAckFailed
                 | Self::StageAckClosed
                 | Self::StageAckStalled
@@ -914,6 +918,16 @@ fn serve(
                 );
                 continue;
             }
+            if matches!(scenario, Scenario::StageAckLiveLagged) {
+                send_journal(
+                    &mut stream,
+                    stream_id,
+                    SubscriptionJournalEvent::LiveLagged(LiveLaggedEvent {
+                        cursor: fixture_cursor(1),
+                        missed: 3,
+                    }),
+                );
+            }
             let obligation = LifecycleObligation {
                 stage: LifecycleStage::Extraction,
                 item: [0; 16],
@@ -984,7 +998,9 @@ fn send_journal(stream: &mut TcpStream, stream_id: u32, journal: SubscriptionJou
     let event = SubscriptionEvent {
         event_type: match journal {
             SubscriptionJournalEvent::Lifecycle(_) => EventType::Lifecycle,
-            SubscriptionJournalEvent::Lagged(_) => EventType::Lagged,
+            SubscriptionJournalEvent::Lagged(_) | SubscriptionJournalEvent::LiveLagged(_) => {
+                EventType::Lagged
+            }
             SubscriptionJournalEvent::Superseded(_) => EventType::Superseded,
             SubscriptionJournalEvent::Forgotten(_) => EventType::Forgotten,
             SubscriptionJournalEvent::Restored(_) => EventType::Restored,

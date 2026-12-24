@@ -897,6 +897,14 @@ async fn lifecycle_ingest_resumes_lagged_subscription() {
     assert_ingest_lifecycle(Scenario::StageAckLagged, false, 2).await;
 }
 
+/// Lost live business events are no settlement evidence and no journal gap:
+/// the write settles only on its lifecycle terminal, on the one subscription,
+/// without a resume or a reopen.
+#[tokio::test]
+async fn lifecycle_ingest_neither_settles_nor_resubscribes_on_a_live_feed_loss_notice() {
+    assert_ingest_lifecycle(Scenario::StageAckLiveLagged, false, 1).await;
+}
+
 #[tokio::test]
 async fn lifecycle_ingest_reopens_an_ended_subscription_and_still_observes_the_terminal() {
     assert_ingest_lifecycle(Scenario::StageAckClosed, false, 2).await;
