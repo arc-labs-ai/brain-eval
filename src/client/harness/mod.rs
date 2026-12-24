@@ -42,7 +42,7 @@ pub use recall::{
 pub use settlement::{LifecycleStream, SettlementError, SettlementProgress, SettlementStall};
 pub use stages::{
     MemoryStageCompletion, MemoryWriteLifecycle, MemoryWriteStage, ObservedLifecycleEvent,
-    ENV_STAGE_SUBSCRIBE,
+    StageOutcome, ENV_STAGE_SUBSCRIBE,
 };
 
 /// Errors surfaced by the harness.

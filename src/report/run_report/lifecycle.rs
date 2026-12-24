@@ -2,9 +2,9 @@
 
 use serde::{Deserialize, Serialize};
 
-use brain_db_sdk::wire::types::{
-    LifecycleObligation, LifecycleStage, LifecycleState, StageKind, StageOutcome,
-};
+use brain_db_sdk::wire::types::{LifecycleObligation, LifecycleStage, LifecycleState, StageKind};
+
+use crate::client::harness::StageOutcome;
 
 /// Durable write timing detail for one attempted memory.
 #[derive(Debug, Clone, Serialize, Deserialize)]

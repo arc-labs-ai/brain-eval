@@ -1,6 +1,8 @@
 //! The WRITE half of the probe: one controlled ENCODE checked stage by stage.
 
-use brain_db_sdk::wire::types::{StageKind, StageOutcome, WaitMode};
+use brain_db_sdk::wire::types::{StageKind, WaitMode};
+
+use crate::client::harness::StageOutcome;
 
 use crate::client::harness::{BrainEvalHarness, MemoryWriteLifecycle};
 use crate::client::turn::TurnRecord;

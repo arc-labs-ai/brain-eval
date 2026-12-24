@@ -3,7 +3,7 @@
 use brain_db_sdk::transport::BrainStream;
 use brain_db_sdk::wire::types::{
     EncodeTraceStageStatus, LifecycleEvent, LifecycleStage, LifecycleState, StageKind,
-    StageOutcome, SubscriptionCursor, SubscriptionJournalEvent, WireMemoryId,
+    SubscriptionCursor, SubscriptionJournalEvent, WireMemoryId,
 };
 use sha2::{Digest, Sha256};
 
@@ -41,6 +41,19 @@ pub struct ObservedLifecycleEvent {
     pub event: LifecycleEvent,
     /// Client wall-clock arrival time, in Unix nanoseconds.
     pub observed_at_unix_nanos: u128,
+}
+
+/// How one background stage of a write ended, read from its lifecycle
+/// verdict: `Completed` is `Ok`, `Skipped` is `Empty`, `Failed` is `Failed`.
+#[derive(Clone, Copy, Debug, Eq, PartialEq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum StageOutcome {
+    /// The stage completed.
+    Ok,
+    /// The stage had nothing to do for this write.
+    Empty,
+    /// The stage failed.
+    Failed,
 }
 
 /// A background stage completion observed on the subscription stream.

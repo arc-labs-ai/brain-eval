@@ -1,4 +1,6 @@
-use brain_db_sdk::wire::types::{StageKind, StageOutcome};
+use brain_db_sdk::wire::types::StageKind;
+
+use crate::client::harness::StageOutcome;
 
 use super::IngestOutcome;
 use crate::client::harness::{MemoryStageCompletion, MemoryWriteLifecycle};

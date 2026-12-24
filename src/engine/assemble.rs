@@ -17,6 +17,7 @@ use crate::bench::core::instance::EvalInstance;
 use crate::bench::core::outcome::QuestionResult;
 use crate::bench::datasets::ContentDigest;
 use crate::bench::score::metrics::{compute_full_metrics, ConversationWriteCounts};
+use crate::client::harness::StageOutcome;
 use crate::config::{OutputEncoding, Redactor};
 use crate::report::format::{
     html::write_complete_page,
@@ -29,7 +30,7 @@ use crate::report::shape::{
     BenchmarkReport, CapabilityBracketMetric, DatasetBundle, QuestionCounts,
 };
 use crate::run::Journal;
-use brain_db_sdk::wire::types::{StageKind, StageOutcome};
+use brain_db_sdk::wire::types::StageKind;
 
 pub async fn publish_reports(
     config: &RunSettings,

@@ -998,9 +998,6 @@ fn send_journal(stream: &mut TcpStream, stream_id: u32, journal: SubscriptionJou
         lsn: 0,
         graph_payload: None,
         edge_payload: None,
-        stage_kind: None,
-        stage_outcome: None,
-        stage_payload: None,
         journal: Some(Box::new(journal)),
     };
     let frame = Frame::new(

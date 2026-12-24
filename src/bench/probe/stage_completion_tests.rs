@@ -1,6 +1,8 @@
 //! How a write's completion stream is read for one stage.
 
-use brain_db_sdk::wire::types::{StageKind, StageOutcome};
+use brain_db_sdk::wire::types::StageKind;
+
+use crate::client::harness::StageOutcome;
 
 use super::write::stage_completion;
 use crate::client::harness::{MemoryStageCompletion, MemoryWriteLifecycle};
