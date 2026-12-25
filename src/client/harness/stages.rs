@@ -299,6 +299,9 @@ fn nanos_to_ms(nanos: u128) -> u64 {
 }
 
 #[cfg(test)]
+mod stage_outcome_contract;
+
+#[cfg(test)]
 mod tests {
     use super::*;
     use brain_db_sdk::wire::types::{LifecycleFailureCause, LifecycleObligation};
