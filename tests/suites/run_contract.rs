@@ -902,7 +902,12 @@ async fn lifecycle_ingest_resumes_lagged_subscription() {
 /// without a resume or a reopen.
 #[tokio::test]
 async fn lifecycle_ingest_neither_settles_nor_resubscribes_on_a_live_feed_loss_notice() {
-    assert_ingest_lifecycle(Scenario::StageAckLiveLagged, false, 1).await;
+    tokio::time::timeout(
+        Duration::from_secs(10),
+        assert_ingest_lifecycle(Scenario::StageAckLiveLagged, false, 1),
+    )
+    .await
+    .expect("the live feed loss notice must leave the lifecycle wait on its original subscription");
 }
 
 #[tokio::test]
