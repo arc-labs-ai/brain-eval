@@ -59,7 +59,13 @@ async fn run_txn(server: &ServerHandle) -> Result<ScenarioOutcome, HarnessError>
         .memories;
 
     h.client()
-        .txn_commit(&TxnCommitRequest { txn_id }, &CallOptions::default())
+        .txn_commit(
+            &TxnCommitRequest {
+                txn_id,
+                act_as: None,
+            },
+            &CallOptions::default(),
+        )
         .await?;
 
     // After commit, a plain (no-txn) read must see it. The commit is durable
@@ -179,7 +185,13 @@ async fn run_delegated_txn(server: &ServerHandle) -> Result<ScenarioOutcome, Har
         .value
         .memory_id;
     h.client()
-        .txn_commit(&TxnCommitRequest { txn_id }, &CallOptions::default())
+        .txn_commit(
+            &TxnCommitRequest {
+                txn_id,
+                act_as: None,
+            },
+            &CallOptions::default(),
+        )
         .await?;
 
     // The delegated identity must see the committed memory. The commit is
