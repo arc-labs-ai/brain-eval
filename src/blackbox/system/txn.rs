@@ -13,6 +13,17 @@ use crate::blackbox::marker::hex16;
 use crate::client::harness::{BrainEvalHarness, HarnessError};
 use crate::client::server::ServerHandle;
 
+#[cfg(test)]
+mod transaction_terminal_request;
+
+/// COMMIT is routed by the transaction ID under the identity fixed by BEGIN.
+fn terminal_commit_request(txn_id: [u8; 16]) -> TxnCommitRequest {
+    TxnCommitRequest {
+        txn_id,
+        act_as: None,
+    }
+}
+
 /// A write buffered in a txn is visible to reads in that txn, and to
 /// everyone after commit.
 pub async fn txn_read_your_writes(server: &ServerHandle) -> ScenarioOutcome {
@@ -59,13 +70,7 @@ async fn run_txn(server: &ServerHandle) -> Result<ScenarioOutcome, HarnessError>
         .memories;
 
     h.client()
-        .txn_commit(
-            &TxnCommitRequest {
-                txn_id,
-                act_as: None,
-            },
-            &CallOptions::default(),
-        )
+        .txn_commit(&terminal_commit_request(txn_id), &CallOptions::default())
         .await?;
 
     // After commit, a plain (no-txn) read must see it. The commit is durable
@@ -185,13 +190,7 @@ async fn run_delegated_txn(server: &ServerHandle) -> Result<ScenarioOutcome, Har
         .value
         .memory_id;
     h.client()
-        .txn_commit(
-            &TxnCommitRequest {
-                txn_id,
-                act_as: None,
-            },
-            &CallOptions::default(),
-        )
+        .txn_commit(&terminal_commit_request(txn_id), &CallOptions::default())
         .await?;
 
     // The delegated identity must see the committed memory. The commit is
