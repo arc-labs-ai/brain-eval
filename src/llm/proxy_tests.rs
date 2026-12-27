@@ -137,7 +137,6 @@ async fn shared_gateway_routes_and_decodes_both_dialects() {
                 "model": "gpt-6.2-sol",
                 "max_completion_tokens": 32,
                 "messages": [{"role": "user", "content": "Capital?"}],
-                "temperature": 0,
                 "seed": 42
             })
         } else {
@@ -213,8 +212,7 @@ async fn provider_overrides_route_structured_requests() {
                     "model": "gpt-6.2-sol",
                     "max_completion_tokens": 32,
                     "messages": [{"role": "user", "content": "Answer?"}],
-                    "response_format": {"type": "json_object"},
-                    "temperature": 0
+                    "response_format": {"type": "json_object"}
                 })
             );
         } else {
@@ -235,6 +233,34 @@ async fn provider_overrides_route_structured_requests() {
             );
         }
         assert_eq!(output.unwrap().text, r#"{"answer":true}"#);
+    }
+}
+
+#[tokio::test]
+async fn openai_sampling_respects_model_capabilities() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    for (model, expected_temperature) in [
+        ("gpt-6-fixture", Some(0.0)),
+        ("gpt-6.2-sol-2026-12-04", None),
+    ] {
+        let client = client(&listener, "/v1", model, "test-key");
+        let reply = response(
+            "200 OK",
+            "",
+            r#"{"choices":[{"message":{"content":"ok"}}]}"#,
+        );
+        let (request, output) = timeout(TEST_TIMEOUT, async {
+            tokio::join!(exchange(&listener, &reply), client.complete("test", 32))
+        })
+        .await
+        .unwrap();
+        assert_eq!(output.unwrap().text, "ok");
+        assert_eq!(client.request_temperature(), expected_temperature);
+        assert_eq!(
+            request.body.get("temperature").and_then(Value::as_f64),
+            expected_temperature
+        );
+        assert_eq!(request.body["seed"], 42);
     }
 }
 

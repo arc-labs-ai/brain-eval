@@ -6,8 +6,14 @@ use serde::Deserialize;
 use super::usage::{cost_of, salvage, AttemptCost, TokenUsage};
 use super::{parse_err, CallError, LlmClient};
 
-pub const REQUEST_TEMPERATURE: u8 = 0;
+const REQUEST_TEMPERATURE: u8 = 0;
 const READER_SEED: u32 = 42;
+
+/// The Sol model accepts only the provider's default temperature.
+pub fn request_temperature(model: &str) -> Option<u8> {
+    let sol = model == "gpt-6.2-sol" || model.starts_with("gpt-6.2-sol-");
+    (!sol).then_some(REQUEST_TEMPERATURE)
+}
 
 pub async fn call_openai(
     client: &LlmClient,
@@ -17,10 +23,12 @@ pub async fn call_openai(
 ) -> Result<(String, AttemptCost), CallError> {
     let mut body = serde_json::json!({
         "model": client.binding.model.model(),
-        "temperature": REQUEST_TEMPERATURE,
         "max_completion_tokens": max_tokens,
         "messages": [{ "role": "user", "content": prompt }],
     });
+    if let Some(temperature) = request_temperature(client.binding.model.model()) {
+        body["temperature"] = serde_json::json!(temperature);
+    }
     if json_mode {
         // Constrain the reply to a syntactically valid JSON object so the
         // grader never has to salvage a verdict from prose.
