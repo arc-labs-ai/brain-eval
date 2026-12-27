@@ -15,7 +15,6 @@ use crate::config::RunConfig;
 use crate::engine::RunSettings;
 
 /// Print the plan; exit 2 naming the first refused setting.
-#[must_use]
 pub fn plan(command: &PlanCommand) -> ExitCode {
     let PlanCommand::Run(args) = command;
     let config = match super::resolve(args.run()) {
