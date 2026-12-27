@@ -40,15 +40,32 @@ pub fn claim_line(claim: &HitClaim) -> String {
 pub fn set_block(sets: &[SetView], indent: &str) -> String {
     let mut out = String::new();
     for set in sets {
-        write_set(&mut out, set, indent);
+        write_set(&mut out, set, indent, None);
     }
     out
+}
+
+/// Render reader sets in a stable order with references to displayed memories.
+pub fn reader_set_block(sets: &[SetView], memory_numbers: &[Option<usize>]) -> String {
+    let mut blocks = Vec::with_capacity(sets.len());
+    for set in sets {
+        let mut block = String::new();
+        write_set(&mut block, set, "   ", Some(memory_numbers));
+        blocks.push(block);
+    }
+    blocks.sort_unstable();
+    blocks.concat()
 }
 
 /// `[set] holder · spans — total members`, with how many are listed and why
 /// the listing stopped when it is truncated. A deadline-truncated total is a
 /// lower bound and reads `at least`.
-fn write_set(out: &mut String, set: &SetView, indent: &str) {
+fn write_set(
+    out: &mut String,
+    set: &SetView,
+    indent: &str,
+    memory_numbers: Option<&[Option<usize>]>,
+) {
     let members = set.members();
     let spans = set
         .spans()
@@ -84,7 +101,7 @@ fn write_set(out: &mut String, set: &SetView, indent: &str) {
     });
     for member in members {
         write!(out, "{indent}  - ").expect("writing to String");
-        write_member(out, member, relations_only);
+        write_member(out, member, relations_only, memory_numbers);
         out.push('\n');
     }
 }
@@ -135,7 +152,12 @@ fn reading_text(reading: &SetReadingWire) -> String {
 /// of an object member when every span reads relations, which the header
 /// already names. Its listed occurrence days follow, with the total when more
 /// occurred, then the quote telling it or the hit that shows it.
-fn write_member(out: &mut String, member: &SetMemberWire, relations_only: bool) {
+fn write_member(
+    out: &mut String,
+    member: &SetMemberWire,
+    relations_only: bool,
+    memory_numbers: Option<&[Option<usize>]>,
+) {
     let claim = member.claim();
     match member.role() {
         MemberRoleWire::Object => {
@@ -170,7 +192,13 @@ fn write_member(out: &mut String, member: &SetMemberWire, relations_only: bool) 
     }
     match member.evidence() {
         MemberEvidenceWire::Hit { rank } => {
-            write!(out, " — see memory {}", u64::from(*rank) + 1).expect("writing to String");
+            let number = match memory_numbers {
+                Some(numbers) => numbers.get(*rank as usize).copied().flatten(),
+                None => Some(*rank as usize + 1),
+            };
+            if let Some(number) = number {
+                write!(out, " — see memory {number}").expect("writing to String");
+            }
         }
         MemberEvidenceWire::Quote { text, .. } => {
             let quote = text.as_str().trim();
@@ -472,6 +500,15 @@ pub mod tests {
              \x20    - adopted · Rex — 2023-05-07; 2023-06-07 — \"Rex came home\"\n\
              \x20    - adopted · Bella — see memory 1\n"
         );
+    }
+
+    #[test]
+    fn reader_set_hit_references_follow_display_order() {
+        let set = pets_set(&[("Bella", vec![])], 1, false);
+        let reordered = reader_set_block(std::slice::from_ref(&set), &[Some(2), Some(1)]);
+        assert!(reordered.contains("Bella — see memory 2"));
+        let omitted = reader_set_block(&[set], &[]);
+        assert!(!omitted.contains("see memory"));
     }
 
     #[test]

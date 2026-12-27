@@ -6,6 +6,9 @@ use serde::Deserialize;
 use super::usage::{cost_of, salvage, AttemptCost, TokenUsage};
 use super::{parse_err, CallError, LlmClient};
 
+pub const REQUEST_TEMPERATURE: u8 = 0;
+const READER_SEED: u32 = 42;
+
 pub async fn call_openai(
     client: &LlmClient,
     prompt: &str,
@@ -14,6 +17,7 @@ pub async fn call_openai(
 ) -> Result<(String, AttemptCost), CallError> {
     let mut body = serde_json::json!({
         "model": client.binding.model.model(),
+        "temperature": REQUEST_TEMPERATURE,
         "max_completion_tokens": max_tokens,
         "messages": [{ "role": "user", "content": prompt }],
     });
@@ -21,6 +25,9 @@ pub async fn call_openai(
         // Constrain the reply to a syntactically valid JSON object so the
         // grader never has to salvage a verdict from prose.
         body["response_format"] = serde_json::json!({ "type": "json_object" });
+    }
+    if !json_mode {
+        body["seed"] = serde_json::json!(READER_SEED);
     }
     if client.limiter.is_some() {
         body["stream"] = serde_json::Value::Bool(true);

@@ -136,7 +136,9 @@ async fn shared_gateway_routes_and_decodes_both_dialects() {
             json!({
                 "model": "gpt-6.2-sol",
                 "max_completion_tokens": 32,
-                "messages": [{"role": "user", "content": "Capital?"}]
+                "messages": [{"role": "user", "content": "Capital?"}],
+                "temperature": 0,
+                "seed": 42
             })
         } else {
             json!({
@@ -211,7 +213,8 @@ async fn provider_overrides_route_structured_requests() {
                     "model": "gpt-6.2-sol",
                     "max_completion_tokens": 32,
                     "messages": [{"role": "user", "content": "Answer?"}],
-                    "response_format": {"type": "json_object"}
+                    "response_format": {"type": "json_object"},
+                    "temperature": 0
                 })
             );
         } else {

@@ -292,7 +292,7 @@ impl LlmClient {
     pub fn request_temperature(&self) -> Option<f64> {
         match self.binding.model.provider() {
             ProviderDialect::Anthropic => Some(f64::from(anthropic::REQUEST_TEMPERATURE)),
-            ProviderDialect::OpenAi => None,
+            ProviderDialect::OpenAi => Some(f64::from(openai::REQUEST_TEMPERATURE)),
         }
     }
 

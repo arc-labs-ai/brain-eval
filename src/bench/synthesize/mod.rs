@@ -305,11 +305,16 @@ impl LlmSynthesizer {
                 tokens: None,
             };
         }
-        let context = prompt::reader_context(&outcome.memories, &outcome.sets, episodic_cap);
+        let context = prompt::stable_reader_context(&outcome.memories, &outcome.sets, episodic_cap);
         let verdict = outcome
             .premise
             .and_then(crate::client::harness::Premise::verdict);
         let prompt = prompt::render_reader_prompt(question, verdict, &context);
+        tracing::debug!(
+            question_sha256 = %crate::bench::datasets::ContentDigest::from_bytes(question.as_bytes()).into_hex(),
+            reader_prompt_sha256 = %crate::bench::datasets::ContentDigest::from_bytes(prompt.as_bytes()).into_hex(),
+            "reader request"
+        );
         let span = tracing::Span::current();
         let context_tokens = tokio::task::spawn_blocking(move || {
             span.in_scope(|| tiktoken_rs::o200k_base_singleton().count_ordinary(&context) as u64)

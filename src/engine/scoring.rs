@@ -233,7 +233,7 @@ mod judge_temperature_tests {
 
         #[cfg(feature = "live-llm")]
         for (model, judge_model, expected, display) in [
-            (DEFAULT_OPENAI_MODEL, "openai:gpt-6.2-sol", None, "not set"),
+            (DEFAULT_OPENAI_MODEL, "openai:gpt-6.2-sol", Some(0.0), "0"),
             (
                 "claude-sonnet-4-6",
                 "anthropic:claude-sonnet-4-6",

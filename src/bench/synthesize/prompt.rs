@@ -17,7 +17,7 @@ use brain_db_sdk::wire::types::{
 
 use crate::client::harness::PremiseVerdict;
 
-use super::evidence::{claim_line, set_block};
+use super::evidence::{claim_line, reader_set_block, set_block};
 use super::write_created_at;
 
 /// Bumped whenever the synthesis prompt's wording changes. Reports carry it
@@ -117,7 +117,7 @@ fn stated_at(memory: &MemoryResult) -> Option<&CreatedAt> {
 
 /// Each memory's position in write order among `memories`, 1-based; `None`
 /// for a memory without a write position (lsn 0).
-fn write_sequence(memories: &[MemoryResult]) -> Vec<Option<usize>> {
+fn write_sequence(memories: &[&MemoryResult]) -> Vec<Option<usize>> {
     let mut written: Vec<(u64, usize)> = memories
         .iter()
         .enumerate()
@@ -162,7 +162,7 @@ fn write_no_longer_holds(out: &mut String, memory: &MemoryResult) {
     out.push(']');
 }
 
-/// The reader's and support judge's evidence: the top-`cap` hits as
+/// The support judge's evidence: the top-`cap` hits as
 /// [`memory_block`], then the recall's sets under `Sets:` when it has any.
 #[must_use]
 pub fn reader_context(results: &[MemoryResult], sets: &[SetView], cap: usize) -> String {
@@ -174,12 +174,34 @@ pub fn reader_context(results: &[MemoryResult], sets: &[SetView], cap: usize) ->
     out
 }
 
+/// Order the selected recall hits by identity and renumber set evidence to match.
+#[must_use]
+pub fn stable_reader_context(results: &[MemoryResult], sets: &[SetView], cap: usize) -> String {
+    let mut hits: Vec<_> = results.iter().take(cap.max(1)).enumerate().collect();
+    hits.sort_unstable_by_key(|(_, memory)| (memory.lsn, memory.memory_id));
+    let memories: Vec<_> = hits.iter().map(|(_, memory)| *memory).collect();
+    let mut out = render_memory_block(&memories, true);
+    if !sets.is_empty() {
+        let mut memory_numbers = vec![None; hits.len()];
+        for (index, (rank, _)) in hits.into_iter().enumerate() {
+            memory_numbers[rank] = Some(index + 1);
+        }
+        out.push_str("Sets:\n");
+        out.push_str(&reader_set_block(sets, &memory_numbers));
+    }
+    out
+}
+
 /// Render the top-`cap` recall hits as numbered evidence. A hit without an
 /// exchange contributes its own text; each claim a hit evidences follows it
 /// on a `[claim]` line. Each hit with a write position carries its sequence
 /// among the rendered hits.
 pub fn memory_block(results: &[MemoryResult], cap: usize) -> String {
-    let shown = &results[..results.len().min(cap.max(1))];
+    let shown: Vec<_> = results.iter().take(cap.max(1)).collect();
+    render_memory_block(&shown, false)
+}
+
+fn render_memory_block(shown: &[&MemoryResult], stable: bool) -> String {
     let sequence = write_sequence(shown);
     let mut out = String::new();
     for (i, (m, sequence)) in shown.iter().zip(sequence).enumerate() {
@@ -214,8 +236,12 @@ pub fn memory_block(results: &[MemoryResult], cap: usize) -> String {
                 write_assertion_time(&mut out, turn.promoted_assertion.as_ref());
             }
         }
-        for claim in &m.claims {
-            writeln!(out, "   [claim] {}", claim_line(claim)).expect("writing to String");
+        let mut claims: Vec<_> = m.claims.iter().map(claim_line).collect();
+        if stable {
+            claims.sort_unstable();
+        }
+        for claim in claims {
+            writeln!(out, "   [claim] {claim}").expect("writing to String");
         }
     }
     out
@@ -486,6 +512,21 @@ mod tests {
         let context = super::memory_block(&[hit], 1);
         assert!(context.starts_with("1. Ada\n"), "{context}");
         assert!(context.contains("[matched] Ada: utterance"), "{context}");
+    }
+
+    #[test]
+    fn stable_reader_context_keeps_top_k_and_ignores_order_within_it() {
+        let mut first = mem("first");
+        first.memory_id = 1;
+        let mut second = mem("second");
+        second.memory_id = 2;
+        let excluded = mem("outside the top k");
+        let forward =
+            stable_reader_context(&[first.clone(), second.clone(), excluded.clone()], &[], 2);
+        let reversed = stable_reader_context(&[second, first, excluded], &[], 2);
+        assert_eq!(forward, reversed);
+        assert!(forward.find("first").unwrap() < forward.find("second").unwrap());
+        assert!(!forward.contains("outside the top k"));
     }
 
     #[test]
