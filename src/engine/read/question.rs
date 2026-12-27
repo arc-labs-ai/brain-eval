@@ -66,6 +66,7 @@ pub async fn run_question(
                     memories: Vec::new(),
                     sets: Default::default(),
                     premise: None,
+                    denial: None,
                     degraded: None,
                     latency_ms: 0,
                 },

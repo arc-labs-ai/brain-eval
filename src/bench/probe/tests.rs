@@ -113,6 +113,7 @@ fn sdk_optional_graph_answer_display_uses_the_harness_shape_owner() {
             memories: Vec::new(),
             sets: Default::default(),
             premise: None,
+            denial: None,
             degraded: None,
             latency_ms: 0,
         };

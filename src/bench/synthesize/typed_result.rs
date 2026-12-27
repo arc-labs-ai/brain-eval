@@ -391,11 +391,28 @@ pub enum ReplayError {
 /// A validated evaluator result with its complete publication evidence.
 #[derive(Debug, Serialize)]
 pub struct TypedAnswer {
-    fixture: Box<Fixture>,
+    #[serde(flatten)]
+    evidence: TypedEvidence,
     rendered: Option<String>,
 }
 
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "snake_case")]
+enum TypedEvidence {
+    #[serde(rename = "fixture")]
+    Replay(Box<Fixture>),
+    Denial(crate::client::harness::PublishedDenial),
+}
+
 impl TypedAnswer {
+    /// Render an abstention from the native response's delivered denial.
+    pub fn from_denial(denial: crate::client::harness::PublishedDenial) -> Self {
+        Self {
+            evidence: TypedEvidence::Denial(denial),
+            rendered: Some(super::DONT_KNOW.to_owned()),
+        }
+    }
+
     /// Read a bounded offline handoff under the caller's absolute deadline.
     pub async fn replay(
         reader: impl AsyncRead + Unpin,
@@ -498,7 +515,7 @@ impl TypedAnswer {
                 return Err(ReplayError::Deadline);
             }
             return Ok(Self {
-                fixture: Box::new(fixture),
+                evidence: TypedEvidence::Replay(Box::new(fixture)),
                 rendered,
             });
         }
@@ -507,11 +524,17 @@ impl TypedAnswer {
 
     /// Mandatory proof bundles in publication order, including their role and time links.
     pub fn evidence(&self) -> impl Iterator<Item = String> + '_ {
-        self.fixture
-            .pages
+        let (pages, denials) = match &self.evidence {
+            TypedEvidence::Replay(fixture) => (fixture.pages.as_slice(), &[][..]),
+            TypedEvidence::Denial(denial) => (&[][..], denial.claims()),
+        };
+        pages
             .iter()
             .flat_map(|page| &page.proofs)
             .map(|proof| serde_json::to_string(proof).expect("serializing validated proof data"))
+            .chain(denials.iter().map(|claim| {
+                serde_json::to_string(claim).expect("serializing admitted premise evidence")
+            }))
     }
 
     /// Deterministic answer or supported abstention, when the outcome authorizes one.

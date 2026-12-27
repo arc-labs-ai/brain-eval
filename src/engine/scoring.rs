@@ -85,13 +85,22 @@ impl Scoring {
         outcome: &RecallOutcome,
         cap: usize,
     ) -> SynthOutput {
-        let ReaderAnswer::Discovery(output) = self
-            .synthesize_read(instance, ReaderInput::Passages(outcome), cap)
-            .await
-        else {
-            unreachable!("passage input produces a discovery answer");
-        };
-        output
+        let input = outcome
+            .denial
+            .as_ref()
+            .map_or(ReaderInput::Passages(outcome), |denial| {
+                ReaderInput::Typed(Ok(crate::bench::synthesize::TypedAnswer::from_denial(
+                    denial.clone(),
+                )))
+            });
+        match self.synthesize_read(instance, input, cap).await {
+            ReaderAnswer::Discovery(output) => output,
+            typed => SynthOutput {
+                answer: typed.answer().unwrap_or_default().to_owned(),
+                tokens: None,
+                reader_context_tokens: 0,
+            },
+        }
     }
 
     /// Send an evaluator input through the selected reader.

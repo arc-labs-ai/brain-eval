@@ -3,8 +3,9 @@
 use std::time::Instant;
 
 use brain_db_sdk::wire::types::{
-    permissions, AnswerShapeWire, MemoryResult, PremiseStateWire, PremiseWire, RecallDegradedWire,
-    RecallTimeWindowWire, RecallTrace, Sets,
+    permissions, AnswerShapeWire, MemoryResult, PremiseClaimWire, PremiseContradictionWire,
+    PremiseStateWire, PremiseWire, RecallDegradedWire, RecallResponseFrame, RecallTimeWindowWire,
+    RecallTrace, Sets,
 };
 use brain_db_sdk::RecallBuilder;
 use brain_db_sdk::{BrainError, CallOptions};
@@ -51,6 +52,7 @@ impl BrainEvalHarness {
         request.act_as = self.act_as(permissions::RECALL);
         let options = CallOptions::default();
         let mut frames = self.client.recall_frames(&request, &options).await?.value;
+        let denial = PublishedDenial::from_frames(&frames);
         // The final frame carries the answer's shape, premise and trace. A
         // server that sent no frame said nothing about the shape, and
         // `Passages` is what an undeclared want resolves to.
@@ -86,6 +88,7 @@ impl BrainEvalHarness {
                 memories,
                 sets,
                 premise,
+                denial,
                 degraded,
                 latency_ms: elapsed_ms(start),
             },
@@ -139,12 +142,57 @@ pub struct RecallOutcome {
     /// entities it names. `None` when the recall did not check.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub premise: Option<Premise>,
+    /// An explicit premise denial with all its cited sources delivered.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub denial: Option<PublishedDenial>,
     /// The part of the read pipeline the answer was read without or read
     /// only in part. `None` when the recall ran whole.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub degraded: Option<RecallDegradation>,
     /// Wall-clock time for the RECALL, in milliseconds.
     pub latency_ms: u64,
+}
+
+/// The premise verdict and cited claims the native response published.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PublishedDenial {
+    claims: Vec<PremiseClaimWire>,
+}
+
+impl PublishedDenial {
+    fn from_frames(frames: &[RecallResponseFrame]) -> Option<Self> {
+        let last = frames.last()?;
+        let premise = last.premise.as_ref()?;
+        if !last.is_final
+            || !last.evidence_complete
+            || premise.state != PremiseStateWire::Contradicted
+            || premise.contradiction != Some(PremiseContradictionWire::Denied)
+            || premise.claims.is_empty()
+        {
+            return None;
+        }
+        Self::with_sources(premise, |memory| {
+            frames
+                .iter()
+                .flat_map(|frame| &frame.memories)
+                .any(|hit| hit.memory_id == memory)
+        })
+    }
+
+    fn with_sources(premise: &PremiseWire, delivered: impl Fn(u128) -> bool) -> Option<Self> {
+        premise
+            .claims
+            .iter()
+            .all(|claim| premise.asked.contains(&claim.subject) && delivered(claim.memory))
+            .then(|| Self {
+                claims: premise.claims.clone(),
+            })
+    }
+
+    /// The cited claims the native verdict relies on.
+    pub fn claims(&self) -> &[PremiseClaimWire] {
+        &self.claims
+    }
 }
 
 /// The part of the read pipeline a recall answered without or read only in
@@ -325,6 +373,45 @@ pub fn answer_kind(shape: AnswerShapeWire, memory_count: usize) -> AnswerKind {
 mod tests {
     use super::*;
 
+    #[tokio::test]
+    async fn delivered_premise_denials_bypass_the_passage_reader() {
+        use brain_db_sdk::wire::types::PremiseBasisWire;
+
+        let subject = [1; 16];
+        let memory = 7;
+        let premise = PremiseWire {
+            state: PremiseStateWire::Contradicted,
+            asked: vec![subject],
+            found: Vec::new(),
+            contradiction: Some(PremiseContradictionWire::Denied),
+            unknown: None,
+            claims: vec![PremiseClaimWire {
+                statement: [2; 16],
+                memory,
+                subject,
+                basis: PremiseBasisWire::Composer { label: None },
+            }],
+            memories: Vec::new(),
+        };
+        assert!(PublishedDenial::with_sources(&premise, |_| false).is_none());
+        let denial = PublishedDenial::with_sources(&premise, |id| id == memory).unwrap();
+        let answer = crate::bench::synthesize::TypedAnswer::from_denial(denial);
+        let outcome = crate::bench::synthesize::read_answer(
+            crate::bench::synthesize::ReaderInput::Typed(Ok(answer)),
+            "Can the station render the assigned reading?",
+            crate::domain::QuestionType::Adversarial,
+            0,
+            #[cfg(feature = "live-llm")]
+            None,
+        )
+        .await;
+        let crate::bench::synthesize::ReaderAnswer::Typed(Ok(outcome)) = outcome else {
+            panic!("delivered denial did not enter the typed reader")
+        };
+        assert!(outcome.answer().is_some());
+        assert_eq!(outcome.evidence().count(), 1);
+    }
+
     #[test]
     fn answer_kind_serialization_and_display_contract() {
         for (kind, spelling) in [
@@ -434,6 +521,7 @@ mod tests {
             memories: Vec::new(),
             sets: Sets::default(),
             premise: Option::None,
+            denial: Option::None,
             degraded: Option::None,
             latency_ms: 0,
         };

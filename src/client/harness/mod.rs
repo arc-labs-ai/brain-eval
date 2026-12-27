@@ -37,7 +37,8 @@ pub use ingest::{
     WriteObservation, WriteObserver,
 };
 pub use recall::{
-    answer_kind, AnswerKind, Premise, PremiseVerdict, RecallDegradation, RecallOutcome,
+    answer_kind, AnswerKind, Premise, PremiseVerdict, PublishedDenial, RecallDegradation,
+    RecallOutcome,
 };
 pub use settlement::{LifecycleStream, SettlementError, SettlementProgress, SettlementStall};
 pub use stages::{
