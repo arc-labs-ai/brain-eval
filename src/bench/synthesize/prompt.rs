@@ -59,14 +59,16 @@ use super::write_created_at;
 /// lines under it, and states that they are part of what that segment says.
 /// v9 renders each memory's claims as `[claim]` lines (holder · relation ·
 /// value, with what qualifies a claim that is not a plain current
-/// affirmation) and the recall's sets as `[set]` lists under `Sets:`,
+/// affirmation) and the recall's facets as `[facet]` lists under `Facets:`,
 /// states what both mean, and drops the HOLDER rule: who holds a claim is
 /// now in the claim itself.
 /// v10 renders each set with the spans its cue bound (readings, relaxed
 /// spans, occurrence counts), why a truncated set stopped, each member's
 /// occurrence total and the quote or hit that tells it, and states what they
 /// mean.
-pub const SYNTHESIS_PROMPT_VERSION: &str = "v10";
+/// v11 limits set answers to the holder and required spans and distinguishes
+/// member counts, occurrence counts and member list completeness.
+pub const SYNTHESIS_PROMPT_VERSION: &str = "v11";
 
 /// The marker a memory carries when every claim it states was superseded or
 /// withdrawn by a later memory. The template names it verbatim.
@@ -285,16 +287,18 @@ pub const SYNTHESIS_PROMPT_TEMPLATE: &str =
              qualify a claim that is not a plain, current affirmation: denied, \
              its modality (intended, possible, scheduled, ...), ended, \
              superseded or contested, one value at a time, and the date it \
-             happened. Under Sets, a [set] line names a holder, the relations \
-             or classes its question bound, and how many members memory holds \
-             for that holder under them, across all of memory and not only the \
-             memories shown; (relaxed) marks a relation or class no member \
-             needs to satisfy, and brackets after one count the holder's \
-             occurrences under it. Each member follows with the dates of its \
-             occurrences, how many it has when more are not listed, and a quote \
-             telling it or the memory number that shows it; (truncated) marks a \
-             set that lists fewer members than its count, and \"at least\" a \
-             count the deadline cut short. \
+             happened. Under Sets, a [set] line describes the members of one \
+             holder under the required spans, across memory beyond the numbered \
+             snippets. A span can have alternative readings joined by \"or\". \
+             A (relaxed) span imposes no requirement. Use a set to answer only \
+             when its holder and required spans match the question. Brackets on \
+             a span describe the holder's occurrences for that span. Member \
+             lines give occurrence dates, totals when fewer dates are listed, \
+             and source quotes or memory references. The member total counts \
+             members separately from occurrences. A budget-truncated list \
+             keeps its exact count. A deadline-truncated count marked \"at least\" \
+             is a lower bound. If the question asks for the whole set and the \
+             list is truncated, report the listed members as a partial list. \
              Read the segments in order and keep claims attributed to their source.\n\n\
              Rules:\n\
              - Give just the answer, concise and direct — no explanation.\n\
@@ -463,7 +467,11 @@ pub fn render_reader_prompt(
 
 #[cfg(test)]
 mod tests {
-    use brain_db_sdk::wire::types::{Capped, ClaimCurrencyWire, ClaimValueWire, Modality};
+    use brain_db_sdk::wire::types::{
+        Capped, ClaimCurrencyWire, ClaimValueWire, MemberEvidenceWire, MemberRoleWire, Modality,
+        OccurrenceQuote, SetMemberWire, SetOccurrenceWire, SetReadingKindWire, SetReadingWire,
+        SetSpanWire, SetTruncationWire,
+    };
 
     use super::*;
     use crate::bench::datasets::ContentDigest;
@@ -540,6 +548,125 @@ mod tests {
         assert!(rendered.contains("Question: where?"));
         assert!(rendered.contains("1.\n   [matched] Berlin is the capital"));
         assert!(rendered.ends_with("Answer:"));
+    }
+
+    fn generated_member(holder: &str, index: u32) -> SetMemberWire {
+        const NANOS_PER_DAY: u64 = 86_400_000_000_000;
+        let value = format!("value-{index}");
+        let occurrences = (0..=index)
+            .map(|day| SetOccurrenceWire {
+                memory_id: u128::from(day) + 1,
+                session_ordinal: None,
+                at_unix_nanos: Some(u64::from(day) * NANOS_PER_DAY),
+            })
+            .collect();
+        SetMemberWire::new(
+            claim(holder, "relation-0", literal(&value)),
+            MemberRoleWire::Object,
+            occurrences,
+            index + 1,
+            MemberEvidenceWire::Quote {
+                memory_id: 1,
+                text: OccurrenceQuote::new(format!("alias-0 relation-0 {value}")).unwrap(),
+            },
+        )
+        .unwrap()
+    }
+
+    #[test]
+    fn sets_answer_only_for_their_holder_and_required_spans() {
+        let required = SetSpanWire {
+            readings: vec![
+                SetReadingWire {
+                    label: "relation-0".into(),
+                    kind: SetReadingKindWire::Relation,
+                },
+                SetReadingWire {
+                    label: "type-0".into(),
+                    kind: SetReadingKindWire::Class,
+                },
+            ],
+            relaxed: false,
+            occurrences: None,
+        };
+        let relaxed = SetSpanWire {
+            readings: vec![SetReadingWire {
+                label: "relation-1".into(),
+                kind: SetReadingKindWire::Relation,
+            }],
+            relaxed: true,
+            occurrences: None,
+        };
+        let sets = [SetView::new(
+            entity("holder-0"),
+            vec![required, relaxed],
+            vec![generated_member("holder-0", 1)],
+            1,
+            None,
+        )
+        .unwrap()];
+        let memories = [mem("source-0"), mem("source-1")];
+        let prompt = synthesis_prompt("Which values match?", None, &memories, &sets, 1);
+        assert!(prompt.contains("A (relaxed) span imposes no requirement."));
+        assert!(prompt.contains("when its holder and required spans match the question."));
+        assert!(prompt.contains(
+            "[set] holder-0 · relation-0 or class type-0 + relation-1 (relaxed) — 1 member"
+        ));
+        assert!(prompt.contains("1970-01-01; 1970-01-02 — \"alias-0 relation-0 value-1\""));
+        assert!(!prompt.contains("source-1"));
+    }
+
+    #[test]
+    fn set_count_and_member_page_keep_separate_completeness() {
+        let memories = [mem("source-0")];
+        for (listed, total, truncation, expected) in [
+            (2, 2, None, "2 members"),
+            (
+                1,
+                2,
+                Some(SetTruncationWire::Budget),
+                "2 members, 1 listed (truncated: budget)",
+            ),
+            (
+                1,
+                2,
+                Some(SetTruncationWire::Deadline),
+                "at least 2 members, 1 listed (truncated: deadline)",
+            ),
+            (0, 0, None, "0 members"),
+        ] {
+            let sets = [SetView::new(
+                entity("holder-0"),
+                vec![SetSpanWire {
+                    readings: vec![SetReadingWire {
+                        label: "relation-0".into(),
+                        kind: SetReadingKindWire::Relation,
+                    }],
+                    relaxed: false,
+                    occurrences: None,
+                }],
+                (0..listed)
+                    .map(|index| generated_member("holder-0", index))
+                    .collect(),
+                total,
+                truncation,
+            )
+            .unwrap()];
+            let prompt = synthesis_prompt("Which values match?", None, &memories, &sets, 1);
+            assert!(prompt.contains("A budget-truncated list keeps its exact count."));
+            assert!(
+                prompt.contains("A deadline-truncated count marked \"at least\" is a lower bound.")
+            );
+            assert!(prompt.contains("report the listed members as a partial list."));
+            assert!(prompt.contains(&format!("[set] holder-0 · relation-0 — {expected}\n")));
+            assert_eq!(
+                prompt
+                    .lines()
+                    .filter(|line| line.starts_with("     - "))
+                    .count(),
+                listed as usize
+            );
+        }
     }
 
     #[test]
