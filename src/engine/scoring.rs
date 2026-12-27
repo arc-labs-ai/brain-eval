@@ -3,10 +3,9 @@
 use super::scheduler::PoolLimits;
 use crate::bench::core::instance::EvalInstance;
 use crate::bench::core::outcome::{JudgeResult, SupportGrade};
-use crate::bench::synthesize::{synthesize_answer, SynthOutput};
+use crate::bench::synthesize::{read_answer, ReaderAnswer, ReaderInput, SynthOutput};
 use crate::bench::Judge;
 use crate::client::harness::RecallOutcome;
-use crate::domain::QuestionType;
 use crate::llm::{LlmClientConfigError, ProviderBinding};
 use crate::report::shape::BenchmarkMeta;
 use crate::run::Journal;
@@ -27,30 +26,21 @@ impl SynthSlot {
         }
     }
 
-    /// Compose an answer from a RECALL outcome: the LLM synthesizer when
-    /// configured, else the heuristic. Both branch on the answer shape
-    /// (grounded value / honest abstention / episodic snippets).
     async fn synthesize(
         &self,
-        question: &str,
-        outcome: &RecallOutcome,
-        qtype: QuestionType,
+        instance: &EvalInstance,
+        input: ReaderInput<'_>,
         episodic_cap: usize,
-    ) -> SynthOutput {
-        #[cfg(feature = "live-llm")]
-        if let Some(synth) = &self.synth {
-            return synth
-                .synthesize(question, outcome, qtype, episodic_cap)
-                .await;
-        }
-        SynthOutput {
-            answer: synthesize_answer(question, outcome, qtype, episodic_cap),
-            // The heuristic path spends no provider tokens — unmeasured
-            // rather than zero, so the report cannot read a heuristic run as
-            // a metered run that happened to cost nothing.
-            tokens: None,
-            reader_context_tokens: 0,
-        }
+    ) -> ReaderAnswer {
+        read_answer(
+            input,
+            &instance.question,
+            instance.question_type,
+            episodic_cap,
+            #[cfg(feature = "live-llm")]
+            self.synth.as_ref(),
+        )
+        .await
     }
 }
 
@@ -95,9 +85,41 @@ impl Scoring {
         outcome: &RecallOutcome,
         cap: usize,
     ) -> SynthOutput {
-        self.synth
-            .synthesize(&instance.question, outcome, instance.question_type, cap)
+        let ReaderAnswer::Discovery(output) = self
+            .synthesize_read(instance, ReaderInput::Passages(outcome), cap)
             .await
+        else {
+            unreachable!("passage input produces a discovery answer");
+        };
+        output
+    }
+
+    /// Send an evaluator input through the selected reader.
+    pub async fn synthesize_read(
+        &self,
+        instance: &EvalInstance,
+        input: ReaderInput<'_>,
+        cap: usize,
+    ) -> ReaderAnswer {
+        self.synth.synthesize(instance, input, cap).await
+    }
+
+    /// Score an admitted answer while its typed evidence remains attached.
+    #[cfg(test)]
+    pub async fn judge_read_answer(
+        &self,
+        instance: &EvalInstance,
+        answer: &ReaderAnswer,
+    ) -> Option<((JudgeResult, bool), SupportGrade)> {
+        let text = answer.answer()?;
+        let ReaderAnswer::Typed(Ok(typed)) = answer else {
+            return None;
+        };
+        let evidence: Vec<_> = typed.evidence().collect();
+        Some(tokio::join!(
+            self.judge_answer(instance, text),
+            self.judge_support(instance, &evidence),
+        ))
     }
 
     /// Score one answer.
@@ -337,3 +359,6 @@ mod delegated_scoring_tests {
         assert!(matches!(scoring.judge, Judge::Heuristic));
     }
 }
+
+#[cfg(test)]
+mod typed_tests;

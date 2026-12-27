@@ -1,25 +1,65 @@
-//! Answer synthesis — turning a RECALL [`RecallOutcome`] into a
-//! candidate answer string the judge can grade.
-//!
-//! The read path is a smart router that returns memories, not a flat
-//! top-k list. Synthesis is therefore uniform over whatever the router
-//! surfaced:
-//!
-//! - **Abstention** (`None`, empty `memories`): the router honestly has
-//!   no answer → "I don't know." We never fabricate one.
-//! - **Single / Many**: the router returned the memories that answer the
-//!   cue. Synthesis composes the answer from their text:
-//!   - **Heuristic** ([`synthesize_answer`]): concatenates the memory
-//!     texts as a numbered list. Cheap and deterministic.
-//!   - **LLM** (`LlmSynthesizer`, behind `live-llm` + a key): composes
-//!     a concise answer from the snippets, or declines when they don't
-//!     contain it. It reads the recall's premise check: a contradicted
-//!     premise is corrected instead of answered. A premise with no evidence
-//!     is reported as not in memory only when no retrieved memory states the
-//!     answer directly. Falls back to the heuristic on a failed call.
+//! Typed recall dispatch and optional passage synthesis.
 
 pub mod evidence;
 pub mod prompt;
+mod typed_result;
+
+pub use typed_result::{ReplayError, TypedAnswer};
+
+/// Evaluator input selected before invoking a passage renderer.
+pub enum ReaderInput<'a> {
+    /// A recall with optional discovery context.
+    Passages(&'a RecallOutcome),
+    /// A typed publication or an explicit failure to obtain one.
+    Typed(Result<TypedAnswer, ReplayError>),
+}
+
+/// A reader result with its authority and supporting evidence intact.
+#[derive(Debug)]
+pub enum ReaderAnswer {
+    /// A discovery answer derived from optional passages.
+    Discovery(SynthOutput),
+    /// The typed disposition or replay diagnostic.
+    Typed(Result<TypedAnswer, ReplayError>),
+}
+
+impl ReaderAnswer {
+    /// Candidate text for answer grading.
+    pub fn answer(&self) -> Option<&str> {
+        match self {
+            Self::Discovery(output) => Some(&output.answer),
+            Self::Typed(Ok(output)) => output.answer(),
+            Self::Typed(Err(_)) => None,
+        }
+    }
+}
+
+/// Dispatch a recall before applying any passage cap or invoking a renderer.
+pub async fn read_answer(
+    input: ReaderInput<'_>,
+    question: &str,
+    qtype: QuestionType,
+    episodic_cap: usize,
+    #[cfg(feature = "live-llm")] synth: Option<&LlmSynthesizer>,
+) -> ReaderAnswer {
+    let outcome = match input {
+        ReaderInput::Typed(output) => return ReaderAnswer::Typed(output),
+        ReaderInput::Passages(outcome) => outcome,
+    };
+    #[cfg(feature = "live-llm")]
+    if let Some(synth) = synth {
+        return ReaderAnswer::Discovery(
+            synth
+                .synthesize(question, outcome, qtype, episodic_cap)
+                .await,
+        );
+    }
+    ReaderAnswer::Discovery(SynthOutput {
+        answer: synthesize_answer(question, outcome, qtype, episodic_cap),
+        tokens: None,
+        reader_context_tokens: 0,
+    })
+}
 
 use std::fmt::Write as _;
 
