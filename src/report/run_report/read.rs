@@ -4,8 +4,8 @@
 use serde::{Deserialize, Serialize};
 
 use brain_db_sdk::wire::types::{
-    Attachment, CreatedAt, ExchangeMember, HitClaim, MemoryResult, PromotedAssertion, RecallTrace,
-    RetrieverNameWire, Sets,
+    Attachment, CheckedAnswerWire, CreatedAt, ExchangeMember, HitClaim, MemoryResult, Paths,
+    PromotedAssertion, RecallTrace, RetrieverNameWire, Sets,
 };
 
 use crate::bench::core::outcome::QuestionResult;
@@ -44,6 +44,12 @@ pub struct QuestionRecord {
     /// bound, read past the hit limit; from the recall's final frame.
     #[serde(default, skip_serializing_if = "Sets::is_empty")]
     pub sets: Sets,
+    /// Ordered paths and their citing sources from the recall's final frame.
+    #[serde(default, skip_serializing_if = "Paths::is_empty")]
+    pub paths: Paths,
+    /// The checked value or reason the recall published on its final frame.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub checked_answer: Option<Box<CheckedAnswerWire>>,
     /// Which stage lost a non-correct answer, if attributable.
     pub fail_stage: Option<FailStage>,
     /// Rendered query diagnostic recorded in existing reports.
@@ -279,6 +285,8 @@ mod tests {
                 graph: Some(graph.clone()),
             }],
             sets: vec![pets_set(&[("Rex", vec![0])], 3, true)],
+            paths: Default::default(),
+            checked_answer: None,
             fail_stage: None,
             recall_trace: None,
             premise: None,

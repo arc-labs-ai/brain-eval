@@ -35,6 +35,8 @@ use crate::report::CompetitorBaselines;
 /// The settings file read when no `config` setting names one.
 pub const PROJECT_FILE: &str = "brain-eval.toml";
 
+const MAX_BENCHMARK_PASSAGES: usize = 10;
+
 macro_rules! refusal {
     ($($error:ty),+) => {$(
         impl From<$error> for ConfigError {
@@ -107,6 +109,7 @@ pub struct RunConfig {
     trace: TraceSet,
     top_k: NonZeroUsize,
     question_time: bool,
+    checked_recall: bool,
     methodology: Methodology,
     ingest: IngestTuning,
     execution: Execution,
@@ -289,10 +292,18 @@ impl Builder<'_> {
         })?;
         let repetition = Repetition::new(count, scope, tolerance, &target)?;
         let top_k = self.required("read.top_k", |text| {
-            text.parse::<NonZeroUsize>()
-                .map_err(|_| "requires a positive number")
+            let count = text
+                .parse::<NonZeroUsize>()
+                .map_err(|_| "requires a positive number".to_owned())?;
+            if count.get() > MAX_BENCHMARK_PASSAGES {
+                return Err(format!(
+                    "requires at most {MAX_BENCHMARK_PASSAGES} evidence passages"
+                ));
+            }
+            Ok(count)
         })?;
         let question_time = self.required("read.question_time", bool::from_str)?;
+        let checked_recall = self.required("read.checked", bool::from_str)?;
         self.live_llm_gate()?;
         let providers = self.providers()?;
         let scoring = self.scoring(&providers, &target, &repetition)?;
@@ -312,7 +323,8 @@ impl Builder<'_> {
             question_time,
             &scoring,
             current_prompts(),
-        );
+        )
+        .with_checked_recall(checked_recall);
         let secrets = bind_secrets(
             SecretBinder::new(self.env),
             &connection,
@@ -334,6 +346,7 @@ impl Builder<'_> {
             trace,
             top_k,
             question_time,
+            checked_recall,
             methodology,
             ingest,
             execution,

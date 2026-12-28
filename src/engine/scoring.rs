@@ -85,14 +85,7 @@ impl Scoring {
         outcome: &RecallOutcome,
         cap: usize,
     ) -> SynthOutput {
-        let input = outcome
-            .denial
-            .as_ref()
-            .map_or(ReaderInput::Passages(outcome), |denial| {
-                ReaderInput::Typed(Ok(crate::bench::synthesize::TypedAnswer::from_denial(
-                    denial.clone(),
-                )))
-            });
+        let input = ReaderInput::for_recall(outcome);
         match self.synthesize_read(instance, input, cap).await {
             ReaderAnswer::Discovery(output) => output,
             typed => SynthOutput {

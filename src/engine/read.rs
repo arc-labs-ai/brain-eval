@@ -5,7 +5,7 @@ use crate::bench::core::instance::EvalInstance;
 use crate::bench::core::outcome::QuestionResult;
 use crate::client::harness::Premise;
 use crate::report::run_report::{FailStage, PlanTrace, QuestionRecord, RetrievedMemory};
-use brain_db_sdk::wire::types::{RecallTrace, Sets};
+use brain_db_sdk::wire::types::{CheckedAnswerWire, Paths, RecallTrace, Sets};
 
 mod memory_list;
 mod question;
@@ -21,6 +21,12 @@ pub struct QuestionRun {
     retrieved: Vec<RetrievedMemory>,
     /// The recall's sets, from its final frame.
     sets: Sets,
+    /// The recall's paths, from its final frame.
+    #[serde(default, skip_serializing_if = "Paths::is_empty")]
+    paths: Paths,
+    /// The recall's checked disposition, when published on its final frame.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    checked_answer: Option<Box<CheckedAnswerWire>>,
     fail_stage: Option<FailStage>,
     plan_trace: Option<PlanTrace>,
     recall_trace: Option<Box<RecallTrace>>,
@@ -56,6 +62,8 @@ impl QuestionRun {
             result,
             retrieved,
             sets,
+            paths,
+            checked_answer,
             fail_stage,
             plan_trace,
             recall_trace,
@@ -69,6 +77,8 @@ impl QuestionRun {
             reader_context_tokens,
             retrieved,
             sets,
+            paths,
+            checked_answer,
             fail_stage,
             plan_trace,
             recall_trace,

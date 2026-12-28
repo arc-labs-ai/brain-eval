@@ -216,11 +216,13 @@ pub fn latency_block(f: &mut impl Write, report: &BenchmarkReport) -> std::io::R
     )?;
     writeln!(
         f,
-        "answer shape       : single {} (acc {})  many {} (acc {})  abstained {} (acc {})",
+        "answer shape       : single {} (acc {})  many {} (acc {})  passages {} (acc {})  abstained {} (acc {})",
         m.answer_shape.single,
         accuracy(m.answer_shape.single_accuracy),
         m.answer_shape.many,
         accuracy(m.answer_shape.many_accuracy),
+        m.answer_shape.passages,
+        accuracy(m.answer_shape.passages_accuracy),
         m.answer_shape.abstained,
         accuracy(m.answer_shape.abstained_accuracy)
     )?;

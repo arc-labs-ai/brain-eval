@@ -52,6 +52,7 @@ pub fn answer_kind_name(kind: AnswerKind) -> &'static str {
     match kind {
         AnswerKind::Single => "Single",
         AnswerKind::Many => "Many",
+        AnswerKind::Passages => "Passages",
         AnswerKind::None => "None",
         AnswerKind::Error => "Error",
     }

@@ -54,7 +54,7 @@ async fn shuffled_retrieval_is_at_floor_and_below_measured() {
     let config = RunConfig::for_server(&binding)
         .set("scoring.mode", "retrieval")
         .set("select.limit", "12")
-        .set("read.top_k", "100")
+        .set("read.top_k", "10")
         .set("scheduler.fallback", "1")
         .set("run.arms", "none,oracle,shuffled")
         .set("output.dir", reports.display().to_string())

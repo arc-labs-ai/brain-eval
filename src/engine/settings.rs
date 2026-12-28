@@ -10,7 +10,7 @@ use std::net::SocketAddr;
 use std::num::NonZeroUsize;
 use std::path::{Path, PathBuf};
 
-use brain_db_sdk::wire::types::RecallTimeWindowWire;
+use brain_db_sdk::wire::types::{RecallTimeWindowWire, WantWire};
 
 use crate::bench::config::{EvalArm, RepeatScope, ReporterKind};
 use crate::bench::core::EvalInstance;
@@ -50,6 +50,7 @@ pub struct RunSettings {
     answerable: Answerability,
     top_k: u32,
     question_time: bool,
+    measured_recall_want: Option<WantWire>,
     retrieval_only: bool,
     list_only: bool,
     full_trace: bool,
@@ -116,6 +117,7 @@ impl RunSettings {
             answerable: selection.answerable(),
             top_k,
             question_time: config.sends_question_time(),
+            measured_recall_want: config.checked_recall().then_some(WantWire::Checked),
             retrieval_only: matches!(scoring, ScoringMode::RetrievalOnly(_)),
             list_only: matches!(scoring, ScoringMode::ListOnly(_)),
             full_trace: config.trace().contains(Trace::Full),
@@ -183,6 +185,12 @@ impl RunSettings {
     #[must_use]
     pub const fn top_k(&self) -> u32 {
         self.top_k
+    }
+
+    /// The native selector for the measured arm.
+    #[must_use]
+    pub const fn measured_recall_want(&self) -> Option<WantWire> {
+        self.measured_recall_want
     }
 
     /// The window each recall of `instance` carries: the instant its question
@@ -365,6 +373,8 @@ pub fn settings_fixture(values: &[(&'static str, &str)]) -> RunSettings {
 
 #[cfg(test)]
 mod question_window_tests {
+    use brain_db_sdk::wire::types::WantWire;
+
     use super::settings_fixture;
     use crate::bench::core::{AskedAt, EvalInstance};
     use crate::bench::datasets::Evidence;
@@ -401,5 +411,15 @@ mod question_window_tests {
         let asked_at = AskedAt::from_unix_nanos(1_706_865_300_000_000_000);
         let settings = settings_fixture(&[("read.question_time", "false")]);
         assert_eq!(settings.question_window(&instance(Some(asked_at))), None);
+    }
+
+    #[test]
+    fn local_recall_request_selects_the_measured_want() {
+        for (options, want) in [
+            (&[][..], None),
+            (&[("read.checked", "true")][..], Some(WantWire::Checked)),
+        ] {
+            assert_eq!(settings_fixture(options).measured_recall_want(), want);
+        }
     }
 }

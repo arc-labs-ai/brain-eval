@@ -1,4 +1,4 @@
-//! Structured recall evidence as text: a hit's claims and a frame's sets,
+//! Structured recall evidence as text: a hit's claims and a frame's sets and paths,
 //! rendered the same way for the reader, the heuristic answer, the probes and
 //! the run report.
 //!
@@ -7,14 +7,15 @@
 //! denied, its modality, its currency, a one-value-at-a-time relation and the
 //! date it happened. A set renders as a header naming its holder, the spans
 //! its cue bound and its member count, then one line per listed member with
-//! its dated occurrences and where its words can be read.
+//! its relation, dated occurrences and where its words can be read.
 
 use std::fmt::Write as _;
 
 use brain_db_sdk::wire::types::{
     ClaimCurrencyWire, ClaimValueWire, EntityRefWire, HitClaim, MemberEvidenceWire, MemberRoleWire,
-    Modality, Polarity, PropertyCardinalityWire, RelationClassWire, SetMemberWire,
-    SetReadingKindWire, SetReadingWire, SetSpanWire, SetTruncationWire, SetView,
+    MemoryResult, Modality, PathCompletionWire, PathDirectionWire, PathStopWire, PathView,
+    Polarity, PropertyCardinalityWire, RelationClassWire, SetMemberWire, SetReadingKindWire,
+    SetReadingWire, SetSpanWire, SetTruncationWire, SetView,
 };
 
 use super::civil_date;
@@ -57,6 +58,114 @@ pub fn reader_set_block(sets: &[SetView], memory_numbers: &[Option<usize>]) -> S
     blocks.concat()
 }
 
+/// Paths in response order, keeping each cited source tied to its edge. A
+/// source among `shown` is referenced by its 1-based position there, which is
+/// the number the reader sees on that memory.
+pub fn write_paths(out: &mut String, paths: &[PathView], shown: &[&MemoryResult]) {
+    if paths.is_empty() {
+        return;
+    }
+    out.push_str("Paths:\n");
+    for (index, path) in paths.iter().enumerate() {
+        let anchor = path.anchor();
+        write!(
+            out,
+            "   [path {}] anchor {} (operand {})",
+            index + 1,
+            path_entity(&anchor.entity),
+            anchor.operand,
+        )
+        .expect("writing to String");
+        if anchor.ambiguous {
+            out.push_str(" (ambiguous anchor)");
+        }
+        match path.completion() {
+            PathCompletionWire::Complete => out.push_str(" · complete"),
+            PathCompletionWire::Partial { reached, of, stop } => {
+                let reason = match stop {
+                    PathStopWire::Deadline => "deadline",
+                    PathStopWire::Rows => "row budget",
+                    PathStopWire::NoEdge => "no continuing edge",
+                    PathStopWire::KindMismatch => "terminal class mismatch",
+                };
+                write!(out, " · partial {reached}/{of} ({reason})").expect("writing to String");
+            }
+        }
+        if path.truncated_steps() != 0 {
+            write!(out, " · truncated steps: {}", path.truncated_steps())
+                .expect("writing to String");
+        }
+        out.push('\n');
+        for (index, edge) in path.edges().iter().enumerate() {
+            let direction = match edge.direction {
+                PathDirectionWire::Forward => "forward",
+                PathDirectionWire::Backward => "backward",
+            };
+            write!(
+                out,
+                "     {}. {} · {direction} {} · {}",
+                index + 1,
+                path_entity(&edge.from),
+                path_string(&edge.relation.label),
+                path_value(&edge.to),
+            )
+            .expect("writing to String");
+            for source in edge.memories.iter() {
+                write!(out, " · source {}", source.memory_id).expect("writing to String");
+                if let Some(rank) = shown
+                    .iter()
+                    .position(|hit| hit.memory_id == source.memory_id)
+                {
+                    write!(out, " (memory {})", rank + 1).expect("writing to String");
+                } else if let Some(rank) = shown.iter().position(|hit| {
+                    hit.exchange
+                        .iter()
+                        .any(|turn| turn.memory_id == source.memory_id)
+                }) {
+                    write!(out, " (memory {} exchange)", rank + 1).expect("writing to String");
+                }
+                if let Some(quote) = &source.quote {
+                    write!(out, " quote {}", path_string(quote.as_str()))
+                        .expect("writing to String");
+                }
+            }
+            out.push('\n');
+        }
+        if let Some(endpoint) = path.answer().filter(|_| !anchor.ambiguous) {
+            writeln!(out, "     candidate endpoint {}", path_value(endpoint))
+                .expect("writing to String");
+        }
+    }
+}
+
+fn path_entity(entity: &EntityRefWire) -> String {
+    format!(
+        "{} ({})",
+        path_string(entity_name(entity)),
+        uuid::Uuid::from_bytes(entity.id)
+    )
+}
+
+fn path_value(value: &ClaimValueWire) -> String {
+    let kind = match value {
+        ClaimValueWire::Entity { entity, .. } => {
+            return format!(
+                "entity {} ({})",
+                path_string(&value_text(value)),
+                uuid::Uuid::from_bytes(entity.id)
+            );
+        }
+        ClaimValueWire::Literal { .. } => "literal",
+        ClaimValueWire::Quantity { .. } => "quantity",
+        ClaimValueWire::Time { .. } => "time",
+    };
+    format!("{kind} {}", path_string(&value_text(value)))
+}
+
+fn path_string(value: &str) -> String {
+    serde_json::to_string(value).expect("encoding a source string")
+}
+
 /// `[set] holder · spans — total members`, with how many are listed and why
 /// the listing stopped when it is truncated. A deadline-truncated total is a
 /// lower bound and reads `at least`.
@@ -94,14 +203,9 @@ fn write_set(
         write!(out, ", {} listed (truncated: {cause})", members.len()).expect("writing to String");
     }
     out.push('\n');
-    let relations_only = set.spans().iter().all(|span| {
-        span.readings
-            .iter()
-            .all(|reading| reading.kind == SetReadingKindWire::Relation)
-    });
     for member in members {
         write!(out, "{indent}  - ").expect("writing to String");
-        write_member(out, member, relations_only, memory_numbers);
+        write_member(out, member, memory_numbers);
         out.push('\n');
     }
 }
@@ -148,23 +252,24 @@ fn reading_text(reading: &SetReadingWire) -> String {
 }
 
 /// A member as its relation and value; a member that is its claim's subject
-/// renders the whole claim, the holder at its end. The relation is left out
-/// of an object member when every span reads relations, which the header
-/// already names. Its listed occurrence days follow, with the total when more
-/// occurred, then the quote telling it or the hit that shows it.
+/// renders the whole claim, the holder at its end. The listed occurrence
+/// days follow, with the total when more occurred, then the quote telling it
+/// or the hit that shows it.
 fn write_member(
     out: &mut String,
     member: &SetMemberWire,
-    relations_only: bool,
     memory_numbers: Option<&[Option<usize>]>,
 ) {
     let claim = member.claim();
     match member.role() {
         MemberRoleWire::Object => {
-            if !relations_only {
-                write!(out, "{} · ", claim.relation.label).expect("writing to String");
-            }
-            out.push_str(&value_text(&claim.value));
+            write!(
+                out,
+                "{} · {}",
+                claim.relation.label,
+                value_text(&claim.value)
+            )
+            .expect("writing to String");
         }
         MemberRoleWire::Subject => {
             write!(
@@ -339,6 +444,7 @@ pub mod tests {
             kind: ClaimKindWire::State,
             event_at_unix_nanos: None,
             currency: ClaimCurrencyWire::Current,
+            assertion_times: None,
             sources: ClaimSources::new(
                 1,
                 Capped::new(vec![ClaimSourceWire {
@@ -509,6 +615,37 @@ pub mod tests {
         assert!(reordered.contains("Bella — see memory 2"));
         let omitted = reader_set_block(&[set], &[]);
         assert!(!omitted.contains("see memory"));
+    }
+
+    #[test]
+    fn a_relation_only_set_keeps_the_members_actual_relation() {
+        let set = SetView::new(
+            entity("holder-0"),
+            vec![SetSpanWire {
+                readings: vec![SetReadingWire {
+                    label: "relation-0".into(),
+                    kind: SetReadingKindWire::Relation,
+                }],
+                relaxed: true,
+                occurrences: None,
+            }],
+            vec![SetMemberWire::new(
+                claim("holder-0", "relation-1", literal("value-0")),
+                MemberRoleWire::Object,
+                vec![occurrence(1, Some(MAY_7_2023))],
+                1,
+                MemberEvidenceWire::Hit { rank: 0 },
+            )
+            .unwrap()],
+            1,
+            None,
+        )
+        .unwrap();
+        assert_eq!(
+            set_block(&[set], ""),
+            "[set] holder-0 · relation-0 (relaxed) — 1 member\n\
+             \x20 - relation-1 · value-0 — 2023-05-07 — see memory 1\n"
+        );
     }
 
     #[test]

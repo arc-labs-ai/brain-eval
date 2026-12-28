@@ -4,8 +4,13 @@ use std::fmt::{self, Write};
 use std::io;
 use std::time::Instant;
 
+use brain_db_sdk::wire::types::{
+    CheckedAnswerWire, CheckedValueWire, ClaimValueWire, StatementObjectWire, StatementValueWire,
+};
 use serde::{Deserialize, Serialize};
 use tokio::io::{AsyncRead, AsyncReadExt};
+
+use crate::client::harness::RecallOutcome;
 
 #[derive(Debug, Deserialize, PartialEq, Serialize)]
 #[serde(deny_unknown_fields)]
@@ -402,6 +407,7 @@ enum TypedEvidence {
     #[serde(rename = "fixture")]
     Replay(Box<Fixture>),
     Denial(crate::client::harness::PublishedDenial),
+    Checked(Box<CheckedAnswerWire>),
 }
 
 impl TypedAnswer {
@@ -411,6 +417,26 @@ impl TypedAnswer {
             evidence: TypedEvidence::Denial(denial),
             rendered: Some(super::DONT_KNOW.to_owned()),
         }
+    }
+
+    /// Deterministically render a verified native checked projection.
+    pub fn from_checked(outcome: &RecallOutcome) -> Option<Self> {
+        let answer = outcome.verified_checked_answer()?;
+        let rendered = match answer {
+            CheckedAnswerWire::Value { row } => checked_value(&row.value),
+            CheckedAnswerWire::List { rows } => rows
+                .iter()
+                .map(|row| checked_value(&row.value))
+                .collect::<Vec<_>>()
+                .join("\n"),
+            CheckedAnswerWire::Count { count, .. } => count.to_string(),
+            CheckedAnswerWire::Absent => super::DONT_KNOW.into(),
+            CheckedAnswerWire::Ambiguous | CheckedAnswerWire::Incomplete { .. } => return None,
+        };
+        Some(Self {
+            evidence: TypedEvidence::Checked(Box::new(answer.clone())),
+            rendered: Some(rendered),
+        })
     }
 
     /// Read a bounded offline handoff under the caller's absolute deadline.
@@ -524,9 +550,10 @@ impl TypedAnswer {
 
     /// Mandatory proof bundles in publication order, including their role and time links.
     pub fn evidence(&self) -> impl Iterator<Item = String> + '_ {
-        let (pages, denials) = match &self.evidence {
-            TypedEvidence::Replay(fixture) => (fixture.pages.as_slice(), &[][..]),
-            TypedEvidence::Denial(denial) => (&[][..], denial.claims()),
+        let (pages, denials, checked) = match &self.evidence {
+            TypedEvidence::Replay(fixture) => (fixture.pages.as_slice(), &[][..], None),
+            TypedEvidence::Denial(denial) => (&[][..], denial.claims(), None),
+            TypedEvidence::Checked(answer) => (&[][..], &[][..], Some(answer)),
         };
         pages
             .iter()
@@ -535,10 +562,59 @@ impl TypedAnswer {
             .chain(denials.iter().map(|claim| {
                 serde_json::to_string(claim).expect("serializing admitted premise evidence")
             }))
+            .chain(checked.into_iter().map(|answer| {
+                serde_json::to_string(answer).expect("serializing admitted checked evidence")
+            }))
     }
 
     /// Deterministic answer or supported abstention, when the outcome authorizes one.
     pub fn answer(&self) -> Option<&str> {
         self.rendered.as_deref()
+    }
+}
+
+fn checked_value(value: &CheckedValueWire) -> String {
+    match value {
+        CheckedValueWire::Boolean { value } => if *value { "Yes" } else { "No" }.into(),
+        CheckedValueWire::Claim { value } => match value {
+            ClaimValueWire::Entity { entity, .. } => entity
+                .name
+                .clone()
+                .unwrap_or_else(|| uuid::Uuid::from_bytes(entity.id).to_string()),
+            ClaimValueWire::Literal { text } => text.clone(),
+            ClaimValueWire::Quantity { value, high, unit } => {
+                let mut rendered = value.clone();
+                if let Some(high) = high {
+                    write!(rendered, "–{high}").expect("writing to String");
+                }
+                if let Some(unit) = unit {
+                    write!(rendered, " {unit}").expect("writing to String");
+                }
+                rendered
+            }
+            ClaimValueWire::Time { stated } => stated.clone(),
+        },
+        CheckedValueWire::Statement { value } => match value {
+            StatementObjectWire::EntityRef(id) | StatementObjectWire::StatementRef(id) => {
+                uuid::Uuid::from_bytes(*id).to_string()
+            }
+            StatementObjectWire::MemoryRef(id) => u128::from_be_bytes(*id).to_string(),
+            StatementObjectWire::Value(value) => match value {
+                StatementValueWire::Text(text) => text.clone(),
+                StatementValueWire::Integer(value) => value.to_string(),
+                StatementValueWire::Float(value) => value.to_string(),
+                StatementValueWire::Bool(value) => if *value { "Yes" } else { "No" }.into(),
+                StatementValueWire::UnixNanos(value) => format!("{value} ns since Unix epoch"),
+                StatementValueWire::Time(value) => value.as_str().to_owned(),
+                StatementValueWire::Blob(bytes) => {
+                    let mut rendered = String::with_capacity(bytes.len().saturating_mul(2) + 2);
+                    rendered.push_str("0x");
+                    for byte in bytes {
+                        write!(rendered, "{byte:02x}").expect("writing to String");
+                    }
+                    rendered
+                }
+            },
+        },
     }
 }

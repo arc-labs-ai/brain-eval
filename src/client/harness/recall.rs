@@ -3,9 +3,10 @@
 use std::time::Instant;
 
 use brain_db_sdk::wire::types::{
-    permissions, AnswerShapeWire, MemoryResult, PremiseClaimWire, PremiseContradictionWire,
-    PremiseStateWire, PremiseWire, RecallDegradedWire, RecallResponseFrame, RecallTimeWindowWire,
-    RecallTrace, Sets,
+    permissions, AnswerShapeWire, CheckedAnswerWire, CheckedRowWire, CheckedSourcesWire,
+    CheckedValueWire, MemoryResult, Paths, PremiseClaimWire, PremiseContradictionWire,
+    PremiseStateWire, PremiseWire, RecallDegradedWire, RecallRequest, RecallResponseFrame,
+    RecallTimeWindowWire, RecallTrace, Sets, WantWire,
 };
 use brain_db_sdk::RecallBuilder;
 use brain_db_sdk::{BrainError, CallOptions};
@@ -15,14 +16,10 @@ use serde::{Deserialize, Serialize};
 use super::{elapsed_ms, BrainEvalHarness, HarnessError};
 
 impl BrainEvalHarness {
-    /// Run a RECALL and return the server's answer shape.
+    /// Run a free-text discovery RECALL and preserve the server's native shape.
     ///
-    /// There is no read mode: the server always runs the unified
-    /// real-memory path behind a smart router that decides whether to
-    /// return one memory (`Single`), a set (`Many`), or nothing at all
-    /// (`None`, an honest abstention). `max_results` is a safety cap on
-    /// the returned set size — not a ranking knob; the answer's shape
-    /// comes from the stored data, never from this count.
+    /// Discovery returns [`AnswerShapeWire::Passages`] at any hit count.
+    /// `max_results` caps the number of returned memories.
     pub async fn recall(&self, cue: &str, max_results: u32) -> Result<RecallOutcome, HarnessError> {
         Ok(self
             .recall_with_trace(cue, max_results, false, None)
@@ -40,77 +37,63 @@ impl BrainEvalHarness {
         trace: bool,
         time_window: Option<RecallTimeWindowWire>,
     ) -> Result<(RecallOutcome, Option<Box<RecallTrace>>), HarnessError> {
+        self.recall_measured(cue, max_results, trace, time_window, None)
+            .await
+    }
+
+    /// Run the measured query with its configured answer selection.
+    pub async fn recall_measured(
+        &self,
+        cue: &str,
+        max_results: u32,
+        trace: bool,
+        time_window: Option<RecallTimeWindowWire>,
+        want: Option<WantWire>,
+    ) -> Result<(RecallOutcome, Option<Box<RecallTrace>>), HarnessError> {
         let start = Instant::now();
-        let mut builder = RecallBuilder::new(cue)
-            .max_results(max_results)
-            .include_text(true)
-            .trace(trace);
-        if let Some(window) = time_window {
-            builder = builder.time_window(window);
-        }
-        let mut request = builder.build();
+        let mut request = recall_request(cue, max_results, trace, time_window, want);
         request.act_as = self.act_as(permissions::RECALL);
         let options = CallOptions::default();
-        let mut frames = self.client.recall_frames(&request, &options).await?.value;
-        let denial = PublishedDenial::from_frames(&frames);
-        // The final frame carries the answer's shape, premise and trace. A
-        // server that sent no frame said nothing about the shape, and
-        // `Passages` is what an undeclared want resolves to.
-        let (shape, premise, degraded, sets, trace) = match frames.last_mut() {
-            Some(last) => {
-                let trace = last.trace.take().filter(|_| trace);
-                let degraded = RecallDegradation::of(
-                    last.degraded,
-                    trace
-                        .as_deref()
-                        .is_some_and(|trace| trace.embed.semantic_unavailable),
-                );
-                (
-                    last.shape,
-                    last.premise.as_ref().map(Premise::from),
-                    degraded,
-                    std::mem::take(&mut last.sets),
-                    trace,
-                )
-            }
-            None if trace => {
-                return Err(BrainError::Protocol("traced RECALL returned no frames".into()).into())
-            }
-            None => (AnswerShapeWire::Passages, None, None, Sets::default(), None),
-        };
-        let memories = frames
-            .into_iter()
-            .flat_map(|frame| frame.memories)
-            .collect();
-        Ok((
-            RecallOutcome {
-                shape,
-                memories,
-                sets,
-                premise,
-                denial,
-                degraded,
-                latency_ms: elapsed_ms(start),
-            },
-            trace,
-        ))
+        let frames = self.client.recall_frames(&request, &options).await?.value;
+        RecallOutcome::from_frames(frames, trace, start)
     }
+}
+
+fn recall_request(
+    cue: &str,
+    max_results: u32,
+    trace: bool,
+    time_window: Option<RecallTimeWindowWire>,
+    want: Option<WantWire>,
+) -> RecallRequest {
+    let mut builder = RecallBuilder::new(cue)
+        .max_results(max_results)
+        .include_text(true)
+        .trace(trace);
+    if let Some(window) = time_window {
+        builder = builder.time_window(window);
+    }
+    if let Some(want) = want {
+        builder = builder.want(want);
+    }
+    builder.build()
 }
 
 /// Eval's classification of a recall result.
 /// [`RecallOutcome::answer_kind`] maps recall shapes to these kinds.
 /// `Singular` and `Scalar` map to `Single`, `Set` and `Contested` to
-/// `Many`, and `Empty` to `None`. For `Passages`, zero,
-/// one, or more returned memories map to `None`, `Single`, or `Many`
-/// respectively. `Error` represents a failed ingest or retrieval.
+/// `Many`, and `Empty` to `None`. `Passages` retains its shape at any
+/// result count. `Error` represents a failed ingest or retrieval.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum AnswerKind {
-    /// The router committed to one memory.
+    /// A published typed [`AnswerShapeWire::Singular`] or [`AnswerShapeWire::Scalar`] answer.
     Single,
-    /// The router returned a set of memories.
+    /// A published typed [`AnswerShapeWire::Set`] or [`AnswerShapeWire::Contested`] answer.
     Many,
-    /// The router honestly declined — no supporting memory found.
+    /// The router returned discovery passages.
+    Passages,
+    /// An explicit native [`AnswerShapeWire::Empty`] answer.
     None,
     /// Eval-only: ingest or retrieval failed before the router ran.
     Error,
@@ -121,6 +104,7 @@ impl std::fmt::Display for AnswerKind {
         f.write_str(match self {
             Self::Single => "single",
             Self::Many => "many",
+            Self::Passages => "passages",
             Self::None => "none",
             Self::Error => "error",
         })
@@ -138,6 +122,12 @@ pub struct RecallOutcome {
     /// bound, read past the hit limit; from the final frame.
     #[serde(default, skip_serializing_if = "Sets::is_empty")]
     pub sets: Sets,
+    /// The bounded paths published by the final frame.
+    #[serde(default, skip_serializing_if = "Paths::is_empty")]
+    pub paths: Paths,
+    /// The checked disposition published on the final frame.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub checked_answer: Option<Box<CheckedAnswerWire>>,
     /// Whether the evidence holds the premise the cue states about the
     /// entities it names. `None` when the recall did not check.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -341,37 +331,337 @@ impl std::fmt::Display for PremiseVerdict {
 }
 
 impl RecallOutcome {
+    fn from_frames(
+        mut frames: Vec<RecallResponseFrame>,
+        trace: bool,
+        start: Instant,
+    ) -> Result<(Self, Option<Box<RecallTrace>>), HarnessError> {
+        let denial = PublishedDenial::from_frames(&frames);
+        let (shape, premise, degraded, sets, paths, checked_answer, trace) = match frames.last_mut()
+        {
+            Some(last) => {
+                let trace = last.trace.take().filter(|_| trace);
+                let degraded = RecallDegradation::of(
+                    last.degraded,
+                    trace
+                        .as_deref()
+                        .is_some_and(|trace| trace.embed.semantic_unavailable),
+                );
+                (
+                    last.shape,
+                    last.premise.as_ref().map(Premise::from),
+                    degraded,
+                    std::mem::take(&mut last.sets),
+                    std::mem::take(&mut last.paths),
+                    last.checked_answer.take().filter(|_| last.is_final),
+                    trace,
+                )
+            }
+            None if trace => {
+                return Err(BrainError::Protocol("traced RECALL returned no frames".into()).into())
+            }
+            None => (
+                AnswerShapeWire::Passages,
+                None,
+                None,
+                Sets::default(),
+                Paths::default(),
+                None,
+                None,
+            ),
+        };
+        let memories = frames
+            .into_iter()
+            .flat_map(|frame| frame.memories)
+            .collect();
+        Ok((
+            Self {
+                shape,
+                memories,
+                sets,
+                paths,
+                checked_answer,
+                premise,
+                denial,
+                degraded,
+                latency_ms: elapsed_ms(start),
+            },
+            trace,
+        ))
+    }
+
     /// Classify the recall for eval.
     #[must_use]
     pub fn answer_kind(&self) -> AnswerKind {
-        answer_kind(self.shape, self.memories.len())
+        match self.verified_checked_answer() {
+            Some(CheckedAnswerWire::Value { .. } | CheckedAnswerWire::Count { .. }) => {
+                AnswerKind::Single
+            }
+            Some(CheckedAnswerWire::List { .. }) => AnswerKind::Many,
+            Some(CheckedAnswerWire::Absent) => AnswerKind::None,
+            _ => answer_kind(self.shape, self.memories.len()),
+        }
     }
 
-    /// Whether the recall is classified as [`AnswerKind::None`].
+    /// A complete checked projection with every cited source present on the recall page.
+    #[must_use]
+    pub fn verified_checked_answer(&self) -> Option<&CheckedAnswerWire> {
+        let answer = self.checked_answer.as_deref()?;
+        let delivered = |sources: &CheckedSourcesWire| {
+            sources
+                .iter()
+                .all(|id| self.memories.iter().any(|hit| hit.memory_id == *id))
+        };
+        let delivered_row =
+            |row: &CheckedRowWire| !row.sources.is_empty() && delivered(&row.sources);
+        let complete = match answer {
+            CheckedAnswerWire::Value { row } => {
+                delivered_row(row)
+                    || (row.sources.is_empty()
+                        && matches!(row.value, CheckedValueWire::Boolean { value: false }))
+            }
+            CheckedAnswerWire::List { rows } => !rows.is_empty() && rows.iter().all(delivered_row),
+            CheckedAnswerWire::Count { count, sources } => {
+                (*count == 0 || !sources.is_empty()) && delivered(sources)
+            }
+            CheckedAnswerWire::Absent => true,
+            CheckedAnswerWire::Incomplete { .. } | CheckedAnswerWire::Ambiguous => false,
+        };
+        complete.then_some(answer)
+    }
+
+    /// Whether the recall gave no usable result for a probe.
     #[must_use]
     pub fn is_abstention(&self) -> bool {
-        self.answer_kind() == AnswerKind::None
+        match self.answer_kind() {
+            AnswerKind::None => true,
+            AnswerKind::Passages => self.memories.is_empty(),
+            _ => false,
+        }
     }
 }
 
-/// Classify a recall shape for eval, using the memory count for passages.
+/// Classify a recall by its native shape independently of memory count.
 #[must_use]
-pub fn answer_kind(shape: AnswerShapeWire, memory_count: usize) -> AnswerKind {
+pub fn answer_kind(shape: AnswerShapeWire, _memory_count: usize) -> AnswerKind {
     match shape {
         AnswerShapeWire::Singular | AnswerShapeWire::Scalar => AnswerKind::Single,
         AnswerShapeWire::Set | AnswerShapeWire::Contested => AnswerKind::Many,
         AnswerShapeWire::Empty => AnswerKind::None,
-        AnswerShapeWire::Passages => match memory_count {
-            0 => AnswerKind::None,
-            1 => AnswerKind::Single,
-            _ => AnswerKind::Many,
-        },
+        AnswerShapeWire::Passages => AnswerKind::Passages,
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn local_recall_request_preserves_cue_and_evidence_grant() {
+        let cue = "À qui Lila a-t-elle transmis le dossier ?";
+        let window = RecallTimeWindowWire::reference(42);
+        for (want, selector) in [(None, None), (Some(WantWire::Checked), Some(4))] {
+            let request = recall_request(cue, 10, true, Some(window), want);
+            assert_eq!(request.cue_text, cue);
+            assert_eq!(request.want, want);
+            assert_eq!(request.max_results, 10);
+            assert_eq!(request.time_window, Some(window));
+            assert!(request.resolved_cell.is_none() && request.claims_cursor.is_empty());
+            assert!(request.trace && request.include_text);
+            let wire = serde_json::to_value(request).unwrap();
+            assert_eq!(
+                wire.get("want").and_then(serde_json::Value::as_u64),
+                selector
+            );
+        }
+    }
+
+    #[test]
+    fn native_checked_recall_retains_final_values_with_delivered_sources() {
+        use brain_db_sdk::wire::cbor::{from_cbor_bytes, to_cbor_bytes};
+        use brain_db_sdk::wire::envelope::ResponseEnvelope;
+        use brain_db_sdk::wire::types::CheckedStopWire;
+
+        let bytes =
+            include_bytes!("../../../../brain-sdk/conformance/corpus/resp_recall_trace.bin");
+        let (_, body) = ResponseEnvelope::decode_prefix(bytes).unwrap();
+        let mut final_frame: RecallResponseFrame = from_cbor_bytes(body).unwrap();
+        final_frame.memories.truncate(1);
+        let memory_id = (1_u128 << 112) + 79;
+        final_frame.memories[0].memory_id = memory_id;
+        let mut first_frame = final_frame.clone();
+        first_frame.is_final = false;
+        first_frame.trace = None;
+        final_frame.memories.clear();
+
+        for (answer, kind, verified) in [
+            (
+                CheckedAnswerWire::Count {
+                    count: 1,
+                    sources: CheckedSourcesWire::new(vec![memory_id]).unwrap(),
+                },
+                AnswerKind::Single,
+                true,
+            ),
+            (
+                CheckedAnswerWire::Count {
+                    count: 1,
+                    sources: CheckedSourcesWire::new(vec![memory_id + 1]).unwrap(),
+                },
+                AnswerKind::Passages,
+                false,
+            ),
+            (
+                CheckedAnswerWire::Incomplete {
+                    reason: CheckedStopWire::PageBudget,
+                },
+                AnswerKind::Passages,
+                false,
+            ),
+        ] {
+            final_frame.checked_answer = Some(Box::new(answer.clone()));
+            let frames = vec![
+                first_frame.clone(),
+                from_cbor_bytes(&to_cbor_bytes(&final_frame)).unwrap(),
+            ];
+            let recalled = RecallOutcome::from_frames(frames, true, Instant::now()).unwrap();
+            let saved = serde_json::to_vec(&recalled).unwrap();
+            let (restored, _): (RecallOutcome, Option<Box<RecallTrace>>) =
+                serde_json::from_slice(&saved).unwrap();
+            assert_eq!(restored.checked_answer.as_deref(), Some(&answer));
+            assert_eq!(restored.memories[0].memory_id, memory_id);
+            assert_eq!(restored.answer_kind(), kind);
+            assert_eq!(restored.verified_checked_answer().is_some(), verified);
+        }
+
+        final_frame.checked_answer = Some(Box::new(CheckedAnswerWire::Count {
+            count: 0,
+            sources: CheckedSourcesWire::default(),
+        }));
+        let (outcome, _) =
+            RecallOutcome::from_frames(vec![final_frame], true, Instant::now()).unwrap();
+        assert_eq!(outcome.answer_kind(), AnswerKind::Single);
+        assert!(!outcome.is_abstention());
+    }
+
+    #[test]
+    fn native_checked_recall_accepts_an_older_checkpoint() {
+        let saved = serde_json::json!([
+            {"shape": AnswerShapeWire::Passages, "memories": [], "latency_ms": 5},
+            null
+        ]);
+        let read: (RecallOutcome, Option<Box<RecallTrace>>) =
+            serde_json::from_value(saved.clone()).unwrap();
+        assert!(read.0.checked_answer.is_none());
+        assert_eq!(serde_json::to_value(read).unwrap(), saved);
+    }
+
+    #[test]
+    fn native_recall_paths_survive_the_final_frame_and_recall_checkpoint() {
+        use brain_db_sdk::wire::cbor::{from_cbor_bytes, to_cbor_bytes};
+        use brain_db_sdk::wire::envelope::ResponseEnvelope;
+        use brain_db_sdk::wire::types::{
+            Capped, ClaimRelationWire, ClaimValueWire, EntityRefWire, PathAnchorWire,
+            PathCompletionWire, PathDirectionWire, PathEdgeEvidenceWire, PathEdgeWire,
+            PathMemoryWire, PathStopWire, PathView, RelationClassWire,
+        };
+
+        let bytes =
+            include_bytes!("../../../../brain-sdk/conformance/corpus/resp_recall_trace.bin");
+        let (_, body) = ResponseEnvelope::decode_prefix(bytes).unwrap();
+        let mut final_frame: RecallResponseFrame = from_cbor_bytes(body).unwrap();
+        let memory_id = final_frame.memories[0].memory_id;
+        let mut first_frame = final_frame.clone();
+        first_frame.is_final = false;
+        first_frame.trace = None;
+        final_frame.memories.clear();
+
+        let entity = |id: u8| EntityRefWire {
+            id: [id; 16],
+            name: None,
+            kind: None,
+        };
+        let path = |completion, score| {
+            PathView::new(
+                PathAnchorWire {
+                    entity: entity(1),
+                    operand: 0,
+                    ambiguous: false,
+                },
+                Capped::new(vec![PathEdgeWire {
+                    evidence: PathEdgeEvidenceWire::Claim {
+                        statement_id: [3; 16],
+                    },
+                    relation: ClaimRelationWire {
+                        label: "r".into(),
+                        class: RelationClassWire::Declared,
+                    },
+                    direction: PathDirectionWire::Backward,
+                    from: entity(1),
+                    to: ClaimValueWire::Entity {
+                        entity: entity(2),
+                        classes: Capped::default(),
+                    },
+                    memories: Capped::new(vec![PathMemoryWire {
+                        memory_id,
+                        quote: None,
+                    }])
+                    .unwrap(),
+                }])
+                .unwrap(),
+                completion,
+                score,
+                0,
+            )
+            .unwrap()
+        };
+        let expected = Paths::new(
+            Capped::new(vec![
+                path(PathCompletionWire::Complete, 0.9),
+                path(
+                    PathCompletionWire::Partial {
+                        reached: 1,
+                        of: 2,
+                        stop: PathStopWire::NoEdge,
+                    },
+                    0.8,
+                ),
+            ])
+            .unwrap(),
+        )
+        .unwrap();
+        final_frame.paths = expected.clone();
+        let final_frame: RecallResponseFrame =
+            from_cbor_bytes(&to_cbor_bytes(&final_frame)).unwrap();
+
+        for trace_requested in [false, true] {
+            let read = RecallOutcome::from_frames(
+                vec![first_frame.clone(), final_frame.clone()],
+                trace_requested,
+                Instant::now(),
+            )
+            .unwrap();
+            assert_eq!(read.0.paths, expected);
+            assert_eq!(read.0.memories[0].memory_id, memory_id);
+            assert_eq!(read.1.is_some(), trace_requested);
+            let saved = serde_json::to_vec(&read).unwrap();
+            let restored: (RecallOutcome, Option<Box<RecallTrace>>) =
+                serde_json::from_slice(&saved).unwrap();
+            assert_eq!(restored.0.paths, expected);
+        }
+    }
+
+    #[test]
+    fn native_recall_paths_older_checkpoints_default_to_empty_and_omit_paths() {
+        let saved = serde_json::json!([
+            {"shape": AnswerShapeWire::Passages, "memories": [], "latency_ms": 5},
+            null
+        ]);
+        let read: (RecallOutcome, Option<Box<RecallTrace>>) =
+            serde_json::from_value(saved.clone()).unwrap();
+        assert!(read.0.paths.is_empty());
+        assert_eq!(serde_json::to_value(read).unwrap(), saved);
+    }
 
     #[tokio::test]
     async fn delivered_premise_denials_bypass_the_passage_reader() {
@@ -413,10 +703,11 @@ mod tests {
     }
 
     #[test]
-    fn answer_kind_serialization_and_display_contract() {
+    fn native_shape_serialization_and_display_contract() {
         for (kind, spelling) in [
             (AnswerKind::Single, "single"),
             (AnswerKind::Many, "many"),
+            (AnswerKind::Passages, "passages"),
             (AnswerKind::None, "none"),
             (AnswerKind::Error, "error"),
         ] {
@@ -495,14 +786,14 @@ mod tests {
     }
 
     #[test]
-    fn recall_classification_preserves_eval_kinds() {
+    fn native_shape_classification_is_independent_of_memory_count() {
         use AnswerKind::{Many, None, Single};
         use AnswerShapeWire::{Contested, Empty, Passages, Scalar, Set, Singular};
 
         for (shape, count, expected) in [
-            (Passages, 0, None),
-            (Passages, 1, Single),
-            (Passages, 3, Many),
+            (Passages, 0, AnswerKind::Passages),
+            (Passages, 1, AnswerKind::Passages),
+            (Passages, 10, AnswerKind::Passages),
             (Singular, 1, Single),
             (Scalar, 0, Single),
             (Set, 3, Many),
@@ -516,16 +807,21 @@ mod tests {
             );
         }
 
-        let outcome = RecallOutcome {
-            shape: Empty,
-            memories: Vec::new(),
-            sets: Sets::default(),
-            premise: Option::None,
-            denial: Option::None,
-            degraded: Option::None,
-            latency_ms: 0,
-        };
-        assert!(outcome.is_abstention());
+        for (shape, kind) in [(Empty, None), (Passages, AnswerKind::Passages)] {
+            let outcome = RecallOutcome {
+                shape,
+                memories: Vec::new(),
+                sets: Sets::default(),
+                paths: Paths::default(),
+                checked_answer: Option::None,
+                premise: Option::None,
+                denial: Option::None,
+                degraded: Option::None,
+                latency_ms: 0,
+            };
+            assert_eq!(outcome.answer_kind(), kind);
+            assert!(outcome.is_abstention());
+        }
     }
 
     /// The answer's `degraded` field and the trace's embed flag both report

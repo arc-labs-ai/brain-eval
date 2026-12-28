@@ -14,6 +14,17 @@ pub enum ReaderInput<'a> {
     Typed(Result<TypedAnswer, ReplayError>),
 }
 
+impl<'a> ReaderInput<'a> {
+    /// Select the native checked result or the passage reader for this recall.
+    pub fn for_recall(outcome: &'a RecallOutcome) -> Self {
+        if let Some(denial) = &outcome.denial {
+            return Self::Typed(Ok(TypedAnswer::from_denial(denial.clone())));
+        }
+        TypedAnswer::from_checked(outcome)
+            .map_or(Self::Passages(outcome), |answer| Self::Typed(Ok(answer)))
+    }
+}
+
 /// A reader result with its authority and supporting evidence intact.
 #[derive(Debug)]
 pub enum ReaderAnswer {
@@ -64,7 +75,7 @@ pub async fn read_answer(
 use std::fmt::Write as _;
 
 use brain_db_sdk::wire::types::{
-    CivilDateTime, CreatedAt, MemoryResult, TimePoint, TimePrecision, Zone,
+    CheckedAnswerWire, CivilDateTime, CreatedAt, MemoryResult, TimePoint, TimePrecision, Zone,
 };
 
 use crate::client::harness::RecallOutcome;
@@ -74,6 +85,30 @@ use crate::llm::{LlmClient, LlmClientConfigError, ProviderBinding};
 
 /// Sentinel answer for "no answer available".
 const DONT_KNOW: &str = "I don't know.";
+
+/// The verified typed projection and its delivered citing memories for support grading.
+pub fn checked_support_context(outcome: &RecallOutcome, retrieval_only: bool) -> Option<String> {
+    if retrieval_only || outcome.denial.is_some() {
+        return None;
+    }
+    let answer = outcome.verified_checked_answer()?;
+    let mut context = serde_json::to_string(answer).expect("serializing admitted checked evidence");
+    context.push('\n');
+    for hit in &outcome.memories {
+        let cites = |ids: &[u128]| ids.contains(&hit.memory_id);
+        let cited = match answer {
+            CheckedAnswerWire::Value { row } => cites(&row.sources),
+            CheckedAnswerWire::List { rows } => rows.iter().any(|row| cites(&row.sources)),
+            CheckedAnswerWire::Count { sources, .. } => cites(sources),
+            _ => false,
+        };
+        if cited {
+            writeln!(context, "Source {}", hit.memory_id).expect("writing to String");
+            context.push_str(&prompt::memory_block(std::slice::from_ref(hit), 1));
+        }
+    }
+    Some(context)
+}
 
 /// A synthesized answer and the harness-side LLM tokens it cost.
 ///
@@ -288,8 +323,8 @@ impl LlmSynthesizer {
 
     /// Compose an answer from a RECALL outcome.
     ///
-    /// Abstention (no memories) → "I don't know."; otherwise an
-    /// LLM-composed answer over the returned memory snippets, falling
+    /// An empty evidence page yields "I don't know." An answer over
+    /// returned snippets and paths uses the LLM, falling
     /// back to the heuristic numbered block on a failed / empty reply.
     pub async fn synthesize(
         &self,
@@ -298,18 +333,24 @@ impl LlmSynthesizer {
         qtype: QuestionType,
         episodic_cap: usize,
     ) -> SynthOutput {
-        if outcome.memories.is_empty() {
+        if outcome.memories.is_empty() && outcome.paths.is_empty() {
             return SynthOutput {
                 reader_context_tokens: 0,
                 answer: DONT_KNOW.to_owned(),
                 tokens: None,
             };
         }
-        let context = prompt::stable_reader_context(&outcome.memories, &outcome.sets, episodic_cap);
+        let context = prompt::stable_reader_context(
+            &outcome.memories,
+            &outcome.sets,
+            &outcome.paths,
+            episodic_cap,
+        );
         let verdict = outcome
             .premise
             .and_then(crate::client::harness::Premise::verdict);
-        let prompt = prompt::render_reader_prompt(question, verdict, &context);
+        let prompt =
+            prompt::render_reader_prompt(question, verdict, &context, !outcome.paths.is_empty());
         tracing::debug!(
             question_sha256 = %crate::bench::datasets::ContentDigest::from_bytes(question.as_bytes()).into_hex(),
             reader_prompt_sha256 = %crate::bench::datasets::ContentDigest::from_bytes(prompt.as_bytes()).into_hex(),
@@ -423,6 +464,8 @@ mod tests {
             shape,
             memories: texts.iter().map(|t| mem(t)).collect(),
             sets: Default::default(),
+            paths: Default::default(),
+            checked_answer: None,
             premise: None,
             denial: None,
             degraded: None,
@@ -435,11 +478,209 @@ mod tests {
             shape: AnswerShapeWire::Empty,
             memories: Vec::new(),
             sets: Default::default(),
+            paths: Default::default(),
+            checked_answer: None,
             premise: None,
             denial: None,
             degraded: None,
             latency_ms: 0,
         }
+    }
+
+    #[tokio::test]
+    async fn checked_reader_uses_verified_count_and_its_exact_support_sources() {
+        use brain_db_sdk::wire::types::Capped;
+
+        let mut outcome = memories(
+            AnswerShapeWire::Passages,
+            &["proved source", "optional hit"],
+        );
+        let source = (1 << 120) + 45;
+        outcome.memories[0].memory_id = source;
+        outcome.checked_answer = Some(Box::new(CheckedAnswerWire::Count {
+            count: 17,
+            sources: Capped::new(vec![source]).unwrap(),
+        }));
+
+        let answer = read_answer(
+            ReaderInput::for_recall(&outcome),
+            "How many established members are there?",
+            QuestionType::SingleHop,
+            1,
+            #[cfg(feature = "live-llm")]
+            None,
+        )
+        .await;
+        assert_eq!(answer.answer(), Some("17"));
+        let ReaderAnswer::Typed(Ok(answer)) = answer else {
+            panic!("verified checked values bypass passage synthesis");
+        };
+        let proof = answer.evidence().next().unwrap();
+        assert!(proof.contains(&source.to_string()));
+        let context = checked_support_context(&outcome, false).unwrap();
+        assert!(context.contains(&proof));
+        assert!(context.contains("proved source"));
+        assert!(!context.contains("optional hit"));
+        assert!(checked_support_context(&outcome, true).is_none());
+    }
+
+    #[test]
+    fn checked_reader_falls_back_for_unproved_or_ambiguous_results() {
+        use brain_db_sdk::wire::types::{Capped, CheckedStopWire};
+
+        let mut outcome = memories(AnswerShapeWire::Passages, &["discovery text"]);
+        for answer in [
+            CheckedAnswerWire::Incomplete {
+                reason: CheckedStopWire::PageBudget,
+            },
+            CheckedAnswerWire::Ambiguous,
+            CheckedAnswerWire::Count {
+                count: 3,
+                sources: Capped::new(vec![u128::MAX]).unwrap(),
+            },
+        ] {
+            outcome.checked_answer = Some(Box::new(answer));
+            assert!(matches!(
+                ReaderInput::for_recall(&outcome),
+                ReaderInput::Passages(_)
+            ));
+            assert!(checked_support_context(&outcome, false).is_none());
+        }
+        outcome.checked_answer = Some(Box::new(CheckedAnswerWire::Absent));
+        let ReaderInput::Typed(Ok(answer)) = ReaderInput::for_recall(&outcome) else {
+            panic!("verified absence is a typed answer");
+        };
+        assert_eq!(answer.answer(), Some(DONT_KNOW));
+    }
+
+    pub fn path_fixture(
+        completion: brain_db_sdk::wire::types::PathCompletionWire,
+        ambiguous: bool,
+    ) -> brain_db_sdk::wire::types::PathView {
+        use brain_db_sdk::wire::types::{
+            Capped, ClaimRelationWire, ClaimValueWire, EntityRefWire, OccurrenceQuote,
+            PathAnchorWire, PathCompletionWire, PathDirectionWire, PathEdgeEvidenceWire,
+            PathEdgeWire, PathMemoryWire, PathView, RelationClassWire,
+        };
+
+        let entity = |id, label: &str| EntityRefWire {
+            id: [id; 16],
+            name: Some(label.into()),
+            kind: None,
+        };
+        let anchor = entity(1, "anchor");
+        let bridge = entity(2, "bridge");
+        let mut edges = vec![
+            PathEdgeWire {
+                evidence: PathEdgeEvidenceWire::Claim {
+                    statement_id: [3; 16],
+                },
+                relation: ClaimRelationWire {
+                    label: "relation one".into(),
+                    class: RelationClassWire::Declared,
+                },
+                direction: PathDirectionWire::Backward,
+                from: anchor.clone(),
+                to: ClaimValueWire::Entity {
+                    entity: bridge.clone(),
+                    classes: Capped::default(),
+                },
+                memories: Capped::new(vec![PathMemoryWire {
+                    memory_id: 11,
+                    quote: Some(OccurrenceQuote::new("quoted\n\"source\"".into()).unwrap()),
+                }])
+                .unwrap(),
+            },
+            PathEdgeWire {
+                evidence: PathEdgeEvidenceWire::Claim {
+                    statement_id: [4; 16],
+                },
+                relation: ClaimRelationWire {
+                    label: "relation two".into(),
+                    class: RelationClassWire::Declared,
+                },
+                direction: PathDirectionWire::Forward,
+                from: bridge,
+                to: ClaimValueWire::Literal {
+                    text: "terminal".into(),
+                },
+                memories: Capped::new(vec![PathMemoryWire {
+                    memory_id: 22,
+                    quote: None,
+                }])
+                .unwrap(),
+            },
+        ];
+        let mut truncated = 0;
+        if let PathCompletionWire::Partial { reached, .. } = completion {
+            edges.truncate(usize::from(reached));
+            truncated = 1;
+        }
+        PathView::new(
+            PathAnchorWire {
+                entity: anchor,
+                operand: 0,
+                ambiguous,
+            },
+            Capped::new(edges).unwrap(),
+            completion,
+            0.0,
+            truncated,
+        )
+        .unwrap()
+    }
+
+    #[test]
+    fn path_reader_context_keeps_path_evidence_out_of_heuristic_answers() {
+        use brain_db_sdk::wire::types::{Capped, PathCompletionWire, PathStopWire, Paths};
+
+        let mut outcome = memories(AnswerShapeWire::Passages, &[]);
+        let partial = PathCompletionWire::Partial {
+            reached: 1,
+            of: 2,
+            stop: PathStopWire::NoEdge,
+        };
+        outcome.paths =
+            Paths::new(Capped::new(vec![path_fixture(partial, false)]).unwrap()).unwrap();
+        let context = prompt::reader_context(&[], &[], &outcome.paths, 10);
+        assert!(context.contains("partial 1/2"));
+        assert!(context.contains("\"bridge\""));
+        assert_eq!(
+            synthesize_answer("q", &outcome, QuestionType::SingleHop, 10),
+            DONT_KNOW
+        );
+
+        outcome.memories = vec![mem("First passage"), mem("Second passage")];
+        assert_eq!(
+            synthesize_answer("q", &outcome, QuestionType::SingleHop, 10),
+            "1. First passage\n2. Second passage"
+        );
+    }
+
+    #[cfg(feature = "live-llm")]
+    #[tokio::test]
+    async fn path_reader_context_path_only_reaches_live_synthesis() {
+        use crate::bench::score::llm_judge::tests::with_scoring_reply;
+        use brain_db_sdk::wire::types::{Capped, PathCompletionWire, Paths};
+
+        let reply =
+            serde_json::json!({"choices": [{"message": {"content": "answer"}}]}).to_string();
+        let (output, _) = with_scoring_reply("200 OK", &reply, |binding| async move {
+            let synth = LlmSynthesizer::from_binding(Some(&binding))
+                .unwrap()
+                .unwrap();
+            let mut outcome = memories(AnswerShapeWire::Passages, &[]);
+            outcome.paths = Paths::new(
+                Capped::new(vec![path_fixture(PathCompletionWire::Complete, false)]).unwrap(),
+            )
+            .unwrap();
+            synth
+                .synthesize("q", &outcome, QuestionType::SingleHop, 10)
+                .await
+        })
+        .await;
+        assert_eq!(output.answer, "answer");
+        assert!(output.reader_context_tokens > 0);
     }
 
     #[cfg(feature = "live-llm")]

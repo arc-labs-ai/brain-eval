@@ -77,6 +77,8 @@ mod tests {
             reader_context_tokens: 0,
             retrieved: Vec::new(),
             sets: Default::default(),
+            paths: Default::default(),
+            checked_answer: None,
             fail_stage: None,
             recall_trace: None,
             premise: None,

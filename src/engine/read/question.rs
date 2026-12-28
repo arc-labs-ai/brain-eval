@@ -1,5 +1,7 @@
 //! One question through recall, synthesis and both judges.
 
+use std::io;
+
 use tracing::warn;
 
 use super::{add_grading_tokens, oracle_cue, QuestionRun};
@@ -9,12 +11,41 @@ use crate::bench::core::instance::EvalInstance;
 use crate::bench::core::outcome::{AnswerKind, JudgeResult, QuestionResult, SupportGrade, Verdict};
 use crate::bench::score::{EvidenceRanks, TurnMemories};
 use crate::bench::synthesize::prompt::support_judge_context;
-use crate::bench::synthesize::SynthOutput;
-use crate::client::harness::RecallOutcome;
+use crate::bench::synthesize::{checked_support_context, SynthOutput};
+use crate::client::harness::{HarnessError, RecallOutcome};
 use crate::engine::EvalRunner;
 use crate::report::run_report::{FailStage, RetrievedMemory};
+use crate::report::shape::top_k_violation;
 use crate::run::{Event, Failure, SpaceJournal, Unit};
-use brain_db_sdk::wire::types::{AnswerShapeWire, Sets};
+use brain_db_sdk::wire::types::{AnswerShapeWire, Paths, RecallTrace, Sets};
+
+#[derive(Debug, thiserror::Error)]
+enum RecallFailure {
+    #[error(transparent)]
+    Native(#[from] HarnessError),
+    #[error("recall returned {delivered} passages for a grant of {granted}")]
+    PageOverGrant { delivered: usize, granted: u32 },
+}
+
+fn reader_page_grant(delivered: usize, granted: u32) -> Result<(), RecallFailure> {
+    if top_k_violation(delivered, granted) {
+        return Err(RecallFailure::PageOverGrant { delivered, granted });
+    }
+    Ok(())
+}
+
+fn restored_page_grant(
+    delivered: usize,
+    granted: u32,
+    checkpoint: impl FnOnce() -> String,
+) -> io::Result<()> {
+    reader_page_grant(delivered, granted).map_err(|error| {
+        io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("incompatible checkpoint {}: {error}", checkpoint()),
+        )
+    })
+}
 
 #[allow(clippy::too_many_arguments)]
 pub async fn run_question(
@@ -37,13 +68,28 @@ pub async fn run_question(
     let observed = evidence.filter(|_| observe);
     let harness = space.harness();
     let checkpoint = |stage: &str, question: usize| format!("{stage}-{}-{question}.json", arm.id());
-    if let Some((journal, question)) = evidence {
-        if let Some(run) = journal.find(checkpoint("question", question)).await? {
-            return Ok(run);
-        }
-    }
+    let grant = runner.config.top_k();
     let recovered = match evidence {
-        Some((journal, question)) => journal.find(checkpoint("recall", question)).await?,
+        Some((journal, question)) => {
+            let completed = || checkpoint("question", question);
+            if let Some(run) = journal.find::<QuestionRun>(completed()).await? {
+                let delivered = run
+                    .retrieved
+                    .len()
+                    .max(run.result.memories_retrieved)
+                    .max(run.result.retrieved_memory_contents.len());
+                restored_page_grant(delivered, grant, completed)?;
+                return Ok(run);
+            }
+            let recalled = || checkpoint("recall", question);
+            let page = journal
+                .find::<(RecallOutcome, Option<Box<RecallTrace>>)>(recalled())
+                .await?;
+            if let Some((outcome, _)) = &page {
+                restored_page_grant(outcome.memories.len(), grant, recalled)?;
+            }
+            page
+        }
         None => None,
     };
     let recall = if let Some(recalled) = recovered {
@@ -65,6 +111,8 @@ pub async fn run_question(
                     shape: AnswerShapeWire::Empty,
                     memories: Vec::new(),
                     sets: Default::default(),
+                    paths: Default::default(),
+                    checked_answer: None,
                     premise: None,
                     denial: None,
                     degraded: None,
@@ -74,22 +122,23 @@ pub async fn run_question(
             )),
             EvalArm::Measured => {
                 harness
-                    .recall_with_trace(
+                    .recall_measured(
                         &instance.question,
-                        runner.config.top_k(),
+                        grant,
                         full_trace,
                         window,
+                        runner.config.measured_recall_want(),
                     )
                     .await
             }
             EvalArm::Oracle => harness
-                .recall_with_trace(oracle_cue(instance), runner.config.top_k(), false, window)
+                .recall_with_trace(oracle_cue(instance), grant, false, window)
                 .await
                 .map(|(outcome, _)| (outcome, None)),
             EvalArm::Shuffled => harness
                 .recall_with_trace(
                     shuffled_instance.map_or(instance.question.as_str(), oracle_cue),
-                    runner.config.top_k(),
+                    grant,
                     false,
                     window,
                 )
@@ -98,13 +147,18 @@ pub async fn run_question(
         };
 
         drop(slot);
-        let recall = match (recall, evidence) {
-            (Ok(recall), Some((journal, question))) => Ok(journal
-                .save_evidence(checkpoint("recall", question), recall)
+        let recall = recall
+            .map_err(RecallFailure::from)
+            .and_then(|(outcome, trace)| {
+                reader_page_grant(outcome.memories.len(), grant)?;
+                Ok((outcome, trace))
+            });
+        match (recall, evidence) {
+            (Ok(page), Some((journal, question))) => Ok(journal
+                .save_evidence(checkpoint("recall", question), page)
                 .await?),
             (recall, _) => recall,
-        };
-        recall
+        }
     };
     if let Some((journal, question)) = observed {
         match &recall {
@@ -126,7 +180,10 @@ pub async fn run_question(
     let (
         answer_kind,
         retrieved,
+        memories_retrieved,
         sets,
+        paths,
+        checked_answer,
         read_latency_ms,
         retrieval_failed,
         system_answer,
@@ -184,16 +241,27 @@ pub async fn run_question(
                     runner.synth_answer(instance, &outcome).await
                 }
             };
-            let reader_context = support_judge_context(
-                &outcome.memories,
-                &outcome.sets,
-                runner.config.top_k() as usize,
-                runner.config.retrieval_only(),
-            );
+            let retrieval_only = runner.config.retrieval_only();
+            let reader_context = checked_support_context(&outcome, retrieval_only).or_else(|| {
+                support_judge_context(
+                    &outcome.memories,
+                    &outcome.sets,
+                    if outcome.denial.is_some() {
+                        &[]
+                    } else {
+                        &outcome.paths
+                    },
+                    outcome.memories.len(),
+                    retrieval_only,
+                )
+            });
             (
                 answer_kind,
                 retrieved,
+                outcome.memories.len(),
                 outcome.sets,
+                outcome.paths,
+                outcome.checked_answer,
                 latency,
                 false,
                 synth.answer,
@@ -212,10 +280,18 @@ pub async fn run_question(
                 error = %e,
                 "recall failed; recording as retrieval_failed",
             );
+            // Keep the returned count for contract reporting even when the page is rejected.
+            let memories_retrieved = match e {
+                RecallFailure::PageOverGrant { delivered, .. } => delivered,
+                RecallFailure::Native(_) => 0,
+            };
             (
                 AnswerKind::Error,
                 Vec::new(),
+                memories_retrieved,
                 Sets::default(),
+                Paths::default(),
+                None,
                 0,
                 true,
                 String::new(),
@@ -233,7 +309,6 @@ pub async fn run_question(
     // The summary result carries texts only (metrics read them); the
     // run-report record carries the full `retrieved` alongside.
     let retrieved_memory_contents: Vec<String> = retrieved.iter().map(|m| m.text.clone()).collect();
-    let memories_retrieved = retrieved_memory_contents.len();
     // Both judges are LLM calls scoring an ANSWER. In retrieval-only mode
     // there is no answer, so there is nothing to grade — and a fabricated
     // verdict would be worse than none: `Incorrect` would read as "the
@@ -365,6 +440,8 @@ pub async fn run_question(
         result,
         retrieved,
         sets,
+        paths,
+        checked_answer,
         fail_stage,
         plan_trace: None,
         recall_trace,
@@ -379,5 +456,39 @@ pub async fn run_question(
             .await
             .map_err(Into::into),
         _ => Ok(run),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{restored_page_grant, RecallFailure};
+
+    #[test]
+    fn reader_page_grant() {
+        for delivered in [0, 4, 10] {
+            assert!(super::reader_page_grant(delivered, 10).is_ok());
+        }
+        assert!(matches!(
+            super::reader_page_grant(11, 10),
+            Err(RecallFailure::PageOverGrant {
+                delivered: 11,
+                granted: 10,
+            })
+        ));
+    }
+
+    #[test]
+    fn reader_page_grant_on_restore() {
+        for name in ["question-measured-0.json", "recall-measured-0.json"] {
+            assert!(restored_page_grant(10, 10, || name.to_owned()).is_ok());
+            let error = restored_page_grant(11, 10, || name.to_owned()).unwrap_err();
+            assert_eq!(error.kind(), std::io::ErrorKind::InvalidData);
+            assert_eq!(
+                error.to_string(),
+                format!(
+                    "incompatible checkpoint {name}: recall returned 11 passages for a grant of 10"
+                )
+            );
+        }
     }
 }

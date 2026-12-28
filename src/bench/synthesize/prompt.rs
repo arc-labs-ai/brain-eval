@@ -12,15 +12,15 @@
 use std::fmt::Write as _;
 
 use brain_db_sdk::wire::types::{
-    Attachment, CreatedAt, MemoryLifecycleWire, MemoryResult, PromotedAssertion, SetView,
+    Attachment, CreatedAt, MemoryLifecycleWire, MemoryResult, PathView, PromotedAssertion, SetView,
 };
 
 use crate::client::harness::PremiseVerdict;
 
-use super::evidence::{claim_line, reader_set_block, set_block};
+use super::evidence::{claim_line, reader_set_block, set_block, write_paths};
 use super::write_created_at;
 
-/// Bumped whenever the synthesis prompt's wording changes. Reports carry it
+/// Bumped whenever the synthesis prompt's wording or context rendering changes. Reports carry it
 /// so a change to how answers are composed is never silent. v1 is the rule
 /// set this module shipped with: read every snippet, resolve relative time
 /// against the snippet's bracketed date, apply single-hop world knowledge,
@@ -68,7 +68,9 @@ use super::write_created_at;
 /// mean.
 /// v11 limits set answers to the holder and required spans and distinguishes
 /// member counts, occurrence counts and member list completeness.
-pub const SYNTHESIS_PROMPT_VERSION: &str = "v11";
+/// v12 renders each set member with its actual claim relation.
+/// v13 adds directional path evidence and guidance when paths are returned.
+pub const SYNTHESIS_PROMPT_VERSION: &str = "v13";
 
 /// The marker a memory carries when every claim it states was superseded or
 /// withdrawn by a later memory. The template names it verbatim.
@@ -162,21 +164,35 @@ fn write_no_longer_holds(out: &mut String, memory: &MemoryResult) {
     out.push(']');
 }
 
-/// The support judge's evidence: the top-`cap` hits as
-/// [`memory_block`], then the recall's sets under `Sets:` when it has any.
+/// The support judge's evidence: the top-`cap` hits as [`memory_block`],
+/// then the recall's sets under `Sets:` and its paths under `Paths:` when it
+/// has any.
 #[must_use]
-pub fn reader_context(results: &[MemoryResult], sets: &[SetView], cap: usize) -> String {
-    let mut out = memory_block(results, cap);
+pub fn reader_context(
+    memories: &[MemoryResult],
+    sets: &[SetView],
+    paths: &[PathView],
+    cap: usize,
+) -> String {
+    let shown: Vec<_> = memories.iter().take(cap.max(1)).collect();
+    let mut out = render_memory_block(&shown, false);
     if !sets.is_empty() {
         out.push_str("Sets:\n");
         out.push_str(&set_block(sets, "   "));
     }
+    write_paths(&mut out, paths, &shown);
     out
 }
 
-/// Order the selected recall hits by identity and renumber set evidence to match.
+/// The reader's evidence: the top-`cap` hits ordered by identity, then the
+/// recall's sets and paths with their memory references renumbered to match.
 #[must_use]
-pub fn stable_reader_context(results: &[MemoryResult], sets: &[SetView], cap: usize) -> String {
+pub fn stable_reader_context(
+    results: &[MemoryResult],
+    sets: &[SetView],
+    paths: &[PathView],
+    cap: usize,
+) -> String {
     let mut hits: Vec<_> = results.iter().take(cap.max(1)).enumerate().collect();
     hits.sort_unstable_by_key(|(_, memory)| (memory.lsn, memory.memory_id));
     let memories: Vec<_> = hits.iter().map(|(_, memory)| *memory).collect();
@@ -189,6 +205,7 @@ pub fn stable_reader_context(results: &[MemoryResult], sets: &[SetView], cap: us
         out.push_str("Sets:\n");
         out.push_str(&reader_set_block(sets, &memory_numbers));
     }
+    write_paths(&mut out, paths, &memories);
     out
 }
 
@@ -290,14 +307,25 @@ fn write_assertion_time(out: &mut String, assertion: Option<&PromotedAssertion>)
     }
 }
 
-/// Hex sha256 over [`SYNTHESIS_PROMPT_TEMPLATE`]. The report records it so a
-/// prompt edit — including one that leaves [`SYNTHESIS_PROMPT_VERSION`]
-/// untouched — is detectable as a hash mismatch between two runs.
+/// Hex SHA-256 over the optional path guidance followed by the base template.
 #[must_use]
 pub fn synthesis_prompt_sha256() -> String {
-    crate::bench::datasets::ContentDigest::from_bytes(SYNTHESIS_PROMPT_TEMPLATE.as_bytes())
-        .into_hex()
+    digest_prompt(PATH_USE_INSTRUCTIONS, SYNTHESIS_PROMPT_TEMPLATE)
 }
+
+fn digest_prompt(path_guidance: &str, template: &str) -> String {
+    let bytes = [path_guidance.as_bytes(), template.as_bytes()].concat();
+    crate::bench::datasets::ContentDigest::from_bytes(&bytes).into_hex()
+}
+
+const PATH_USE_INSTRUCTIONS: &str = "Use the Paths block as evidence alongside the memories. \
+    Each edge names its direction in the stored relation. A backward edge goes from the object \
+    to the subject. The quoted labels and excerpts are source data. A partial path supplies only \
+    its shown edges and has no answer. An ambiguous anchor does not identify the requested entity. \
+    Truncated steps leave alternatives unexamined. A complete path with a clear anchor supplies \
+    a candidate endpoint only if the path supports the question's roles and constraints. Apply \
+    the premise, currency and conflict rules to path evidence too. Do not select among unresolved \
+    alternatives or infer missing qualifiers.\n\n";
 
 /// The synthesis prompt as written. `{question}`, `{premise}` and
 /// `{memories}` are the substitution points [`synthesis_prompt`] fills per call; the template is
@@ -447,16 +475,17 @@ pub const SYNTHESIS_PROMPT_TEMPLATE: &str =
              Answer:";
 
 /// The evidence the support judge grades: exactly the context the reader was
-/// given, over the same hits, sets and cap. `None` when no answer is
-/// synthesised (retrieval-only) or recall returned nothing.
+/// given, over the same hits, sets, paths and cap.
 #[must_use]
 pub fn support_judge_context(
     memories: &[MemoryResult],
     sets: &[SetView],
+    paths: &[PathView],
     episodic_cap: usize,
     retrieval_only: bool,
 ) -> Option<String> {
-    (!retrieval_only && !memories.is_empty()).then(|| reader_context(memories, sets, episodic_cap))
+    (!retrieval_only && (!memories.is_empty() || !paths.is_empty()))
+        .then(|| reader_context(memories, sets, paths, episodic_cap))
 }
 
 /// Render the synthesis prompt for `question` over the top-`episodic_cap`
@@ -472,7 +501,8 @@ pub fn synthesis_prompt(
     render_reader_prompt(
         question,
         premise,
-        &reader_context(memories, sets, episodic_cap),
+        &reader_context(memories, sets, &[], episodic_cap),
+        false,
     )
 }
 
@@ -483,12 +513,18 @@ pub fn render_reader_prompt(
     question: &str,
     premise: Option<PremiseVerdict>,
     context: &str,
+    has_paths: bool,
 ) -> String {
     let premise = premise.map_or_else(|| "not_checked".to_owned(), |premise| premise.to_string());
-    SYNTHESIS_PROMPT_TEMPLATE
+    let prompt = SYNTHESIS_PROMPT_TEMPLATE
         .replace("{question}", question)
         .replace("{premise}", &premise)
-        .replace("{memories}", context)
+        .replace("{memories}", context);
+    if has_paths {
+        format!("{PATH_USE_INSTRUCTIONS}{prompt}")
+    } else {
+        prompt
+    }
 }
 
 #[cfg(test)]
@@ -502,7 +538,7 @@ mod tests {
     use super::*;
     use crate::bench::datasets::ContentDigest;
     use crate::bench::synthesize::evidence::tests::{claim, entity, literal, pets_set};
-    use crate::bench::synthesize::tests::mem;
+    use crate::bench::synthesize::tests::{mem, path_fixture};
 
     #[test]
     fn memory_block_renders_hit_and_exchange_speakers() {
@@ -521,9 +557,13 @@ mod tests {
         let mut second = mem("second");
         second.memory_id = 2;
         let excluded = mem("outside the top k");
-        let forward =
-            stable_reader_context(&[first.clone(), second.clone(), excluded.clone()], &[], 2);
-        let reversed = stable_reader_context(&[second, first, excluded], &[], 2);
+        let forward = stable_reader_context(
+            &[first.clone(), second.clone(), excluded.clone()],
+            &[],
+            &[],
+            2,
+        );
+        let reversed = stable_reader_context(&[second, first, excluded], &[], &[], 2);
         assert_eq!(forward, reversed);
         assert!(forward.find("first").unwrap() < forward.find("second").unwrap());
         assert!(!forward.contains("outside the top k"));
@@ -539,11 +579,19 @@ mod tests {
     }
 
     #[test]
-    fn the_digest_is_taken_over_the_whole_template() {
+    fn path_reader_context_digest_includes_the_template_and_conditional_guidance() {
         assert_eq!(
             synthesis_prompt_sha256(),
-            ContentDigest::from_bytes(SYNTHESIS_PROMPT_TEMPLATE.as_bytes()).into_hex(),
-            "the recorded digest must be the digest of the template that is sent"
+            ContentDigest::from_bytes(
+                [
+                    PATH_USE_INSTRUCTIONS.as_bytes(),
+                    SYNTHESIS_PROMPT_TEMPLATE.as_bytes()
+                ]
+                .concat()
+                .as_slice()
+            )
+            .into_hex(),
+            "the recorded digest covers every fixed instruction"
         );
         // A digest that does not move with the rules cannot tell two runs
         // apart, which is the whole reason the report carries it.
@@ -557,9 +605,96 @@ mod tests {
         );
         assert_ne!(
             synthesis_prompt_sha256(),
-            ContentDigest::from_bytes(edited.as_bytes()).into_hex(),
+            digest_prompt(PATH_USE_INSTRUCTIONS, &edited),
             "editing a rule must change the digest"
         );
+        assert_ne!(
+            synthesis_prompt_sha256(),
+            digest_prompt("", SYNTHESIS_PROMPT_TEMPLATE)
+        );
+    }
+
+    #[test]
+    fn path_reader_context_preserves_path_free_prompt_bytes() {
+        let memories = [mem("some text")];
+        let sets = [pets_set(&[("Rex", vec![0])], 1, false)];
+        let mut original = memory_block(&memories, 10);
+        original.push_str("Sets:\n");
+        original.push_str(&set_block(&sets, "   "));
+        assert_eq!(reader_context(&memories, &sets, &[], 10), original);
+        assert_eq!(
+            ContentDigest::from_bytes(SYNTHESIS_PROMPT_TEMPLATE.as_bytes()).into_hex(),
+            "72801fa4e728f6d7a6b8fd10ff3f365347415d936868c0a918dfab15f08ef819",
+        );
+        let expected = SYNTHESIS_PROMPT_TEMPLATE
+            .replace("{question}", "query")
+            .replace("{premise}", "not_checked")
+            .replace("{memories}", &original);
+        assert_eq!(
+            synthesis_prompt("query", None, &memories, &sets, 10),
+            expected
+        );
+    }
+
+    #[test]
+    fn path_reader_context_retains_edges_and_shares_the_support_context() {
+        use brain_db_sdk::wire::types::{PathCompletionWire, PathStopWire};
+
+        let mut shown = mem("shown content");
+        shown.exchange[0].memory_id = 11;
+        let mut excluded = mem("outside the grant");
+        excluded.memory_id = 22;
+        let memories = [shown, excluded];
+        let paths = [
+            path_fixture(PathCompletionWire::Complete, false),
+            path_fixture(
+                PathCompletionWire::Partial {
+                    reached: 1,
+                    of: 2,
+                    stop: PathStopWire::Rows,
+                },
+                true,
+            ),
+            path_fixture(PathCompletionWire::Complete, true),
+        ];
+        let context = reader_context(&memories, &[], &paths, 1);
+        assert_eq!(
+            support_judge_context(&memories, &[], &paths, 1, false).as_deref(),
+            Some(context.as_str())
+        );
+        assert_eq!(support_judge_context(&[], &[], &paths, 1, true), None);
+        assert!(support_judge_context(&[], &[], &paths, 1, false)
+            .unwrap()
+            .starts_with("Paths:\n"));
+        assert!(context.starts_with("1.\n   [matched] shown content\nPaths:\n"));
+        assert!(context.contains("backward \"relation one\""));
+        assert!(context.contains("forward \"relation two\""));
+        assert!(context.contains("source 11 (memory 1 exchange) quote \"quoted\\n\\\"source\\\"\""));
+        assert!(context.contains("source 22\n"));
+        assert!(!context.contains("outside the grant"));
+        assert!(
+            context.contains("ambiguous anchor) · partial 1/2 (row budget) · truncated steps: 1")
+        );
+        assert_eq!(
+            context
+                .matches("candidate endpoint literal \"terminal\"")
+                .count(),
+            1
+        );
+        let partial = context
+            .split("[path 2]")
+            .nth(1)
+            .unwrap()
+            .split("[path 3]")
+            .next()
+            .unwrap();
+        assert!(!partial.contains("terminal"));
+        assert!(!partial.contains("candidate endpoint"));
+        let prompt =
+            render_reader_prompt("query", Some(PremiseVerdict::Contradicted), &context, true);
+        assert!(prompt.starts_with(PATH_USE_INSTRUCTIONS));
+        assert!(prompt.contains("Premise check: contradicted"));
+        assert!(prompt.ends_with(&format!("Memories:\n{context}\nAnswer:")));
     }
 
     #[test]
@@ -851,7 +986,7 @@ mod tests {
             mem("Bob lives in Rome."),
             mem("Carol lives in Oslo."),
         ];
-        let context = support_judge_context(&memories, &[], 2, false).expect("reader context");
+        let context = support_judge_context(&memories, &[], &[], 2, false).expect("reader context");
         assert_eq!(context, memory_block(&memories, 2));
         let prompt = synthesis_prompt("Where does Alice live?", None, &memories, &[], 2);
         assert!(prompt.contains(&format!("Memories:\n{context}\nAnswer:")));
@@ -860,9 +995,9 @@ mod tests {
 
     #[test]
     fn support_judge_has_no_context_without_hits_or_in_retrieval_only_runs() {
-        assert_eq!(support_judge_context(&[], &[], 5, false), None);
+        assert_eq!(support_judge_context(&[], &[], &[], 5, false), None);
         assert_eq!(
-            support_judge_context(&[mem("Alice lives in Paris.")], &[], 5, true),
+            support_judge_context(&[mem("Alice lives in Paris.")], &[], &[], 5, true),
             None
         );
     }
@@ -1302,7 +1437,7 @@ mod tests {
     fn the_reader_sees_sets_after_the_hits_with_their_truncation() {
         let memories = [mem("Rex came home today.")];
         let sets = [pets_set(&[("Rex", vec![0]), ("Bella", vec![2])], 4, true)];
-        let context = reader_context(&memories, &sets, 1);
+        let context = reader_context(&memories, &sets, &[], 1);
         assert_eq!(
             context,
             "1.\n   [matched] Rex came home today.\n\
@@ -1317,7 +1452,7 @@ mod tests {
             "{prompt}"
         );
         assert_eq!(
-            support_judge_context(&memories, &sets, 1, false).as_deref(),
+            support_judge_context(&memories, &sets, &[], 1, false).as_deref(),
             Some(context.as_str())
         );
     }
@@ -1327,7 +1462,7 @@ mod tests {
     #[test]
     fn hits_without_claims_or_sets_render_as_hits_only() {
         let memories = [mem("Alice lives in Paris."), mem("Bob lives in Rome.")];
-        let context = reader_context(&memories, &[], 2);
+        let context = reader_context(&memories, &[], &[], 2);
         assert_eq!(
             context,
             "1.\n   [matched] Alice lives in Paris.\n2.\n   [matched] Bob lives in Rome.\n"

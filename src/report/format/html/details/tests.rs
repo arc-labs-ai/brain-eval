@@ -1131,3 +1131,85 @@ fn a_question_shows_its_memories_claims_and_the_recall_sets() {
     );
     assert_raw_round_trip(&report, &html);
 }
+
+#[test]
+fn question_details_show_recall_paths() {
+    use brain_db_sdk::wire::types::{
+        Capped, ClaimRelationWire, ClaimValueWire, EntityRefWire, OccurrenceQuote, PathAnchorWire,
+        PathCompletionWire, PathDirectionWire, PathEdgeEvidenceWire, PathEdgeWire, PathMemoryWire,
+        PathView, Paths, RelationClassWire,
+    };
+
+    let mut report = report();
+    report.read.per_question[0].result.question = "Which <part> is missing & why?".into();
+    let render = |report: &RunReport| {
+        let mut bytes = Vec::new();
+        write_complete_page(&summary(report), report, &mut bytes).expect("write complete report");
+        String::from_utf8(bytes).expect("UTF-8 HTML")
+    };
+    let question = "<dt>Question</dt><dd>Which &lt;part&gt; is missing &amp; why?</dd>";
+    let old_html = render(&report);
+    let old_entry = typed_entry(&old_html, "audit-question-0");
+    assert!(old_entry.contains(question));
+    assert!(!old_entry.contains("<dt>Paths</dt>"));
+
+    let anchor = PathAnchorWire {
+        entity: EntityRefWire {
+            id: [1; 16],
+            name: Some("Anchor".into()),
+            kind: None,
+        },
+        operand: 0,
+        ambiguous: false,
+    };
+    let edge = PathEdgeWire {
+        evidence: PathEdgeEvidenceWire::Claim {
+            statement_id: [2; 16],
+        },
+        relation: ClaimRelationWire {
+            class: RelationClassWire::Declared,
+            label: "rel <edge>".into(),
+        },
+        direction: PathDirectionWire::Forward,
+        from: anchor.entity.clone(),
+        to: ClaimValueWire::Literal {
+            text: "Endpoint".into(),
+        },
+        memories: Capped::new(vec![PathMemoryWire {
+            memory_id: 42,
+            quote: Some(OccurrenceQuote::new("<quote> & source".into()).unwrap()),
+        }])
+        .unwrap(),
+    };
+    let path = PathView::new(
+        anchor,
+        Capped::new(vec![edge]).unwrap(),
+        PathCompletionWire::Complete,
+        0.0,
+        0,
+    )
+    .unwrap();
+    report.read.per_question[0].paths = Paths::new(Capped::new(vec![path]).unwrap()).unwrap();
+
+    let html = render(&report);
+    let entry = typed_entry(&html, "audit-question-0");
+    assert!(entry.contains(question));
+    let path = entry
+        .split_once("<dt>Paths</dt><dd><pre>")
+        .expect("path field")
+        .1
+        .split_once("</pre></dd>")
+        .expect("path field end")
+        .0;
+    assert!(path.contains("· complete"), "{path}");
+    assert!(
+        path.contains("forward &quot;rel &lt;edge&gt;&quot;"),
+        "{path}"
+    );
+    assert!(
+        path.contains("source 42 quote &quot;&lt;quote&gt; &amp; source&quot;"),
+        "{path}"
+    );
+    assert!(!path.contains('<'), "{path}");
+    assert_raw_round_trip(&report, &html);
+}

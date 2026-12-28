@@ -2,7 +2,7 @@
 //!
 //! Two runs are comparable when their hashes match. The hash covers the
 //! profile and its dataset pins, `top_k`, whether each recall carries the
-//! instant its question is asked, the scoring mode, the judge and synthesis
+//! instant its question is asked, the recall selector, the scoring mode, the judge and synthesis
 //! models and whether each is called, and the prompt pins. It never
 //! covers the target, ingest scope or selection; those belong to the corpus
 //! selector.
@@ -69,6 +69,8 @@ impl PromptPins {
 /// always hashed, so the digest of an unchanged method never changes.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct Methodology {
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    checked_recall: bool,
     dataset_sha256: Option<BTreeMap<String, String>>,
     judge_enabled: bool,
     judge_model: String,
@@ -101,6 +103,7 @@ impl Methodology {
         };
         let (profile, dataset_sha256) = profile.map(|pin| (pin.name, pin.dataset_sha256)).unzip();
         Self {
+            checked_recall: false,
             dataset_sha256,
             judge_enabled,
             judge_model: models.judge().as_str().to_owned(),
@@ -113,6 +116,19 @@ impl Methodology {
             top_k,
             verify_memory_list: matches!(scoring, ScoringMode::ListOnly(_)),
         }
+    }
+
+    /// Bind the selected checked recall method to the run fingerprint.
+    #[must_use]
+    pub const fn with_checked_recall(mut self, checked_recall: bool) -> Self {
+        self.checked_recall = checked_recall;
+        self
+    }
+
+    /// Whether the run requests a checked relationship answer.
+    #[must_use]
+    pub const fn checked_recall(&self) -> bool {
+        self.checked_recall
     }
 
     /// Lowercase hex SHA-256 of the compact JSON serialisation.

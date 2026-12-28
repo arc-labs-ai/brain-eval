@@ -103,6 +103,12 @@ impl RunConfig {
         self.question_time
     }
 
+    /// Whether the checked relationship opt-in was enabled.
+    #[must_use]
+    pub const fn checked_recall(&self) -> bool {
+        self.checked_recall
+    }
+
     /// The hashed methodology.
     #[must_use]
     pub const fn methodology(&self) -> &Methodology {

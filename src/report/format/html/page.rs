@@ -228,9 +228,10 @@ fn latency_and_tokens(h: &mut String, report: &BenchmarkReport) {
     // browser, which renders these two notes ABOVE the figures they annotate.
     let _ = write!(h, "<p class=\"note\">write quality — store rate {} · dedup rate {} · committed precision {} </p>",
         rate(m.write_quality.store_rate), rate(m.write_quality.dedup_rate), rate(m.answer_shape.committed_precision));
-    let _ = write!(h, "<p class=\"note\">answer shape — single {} (acc {}) · many {} (acc {}) · abstained {} (acc {})</p>",
+    let _ = write!(h, "<p class=\"note\">answer shape — single {} (acc {}) · many {} (acc {}) · passages {} (acc {}) · abstained {} (acc {})</p>",
         m.answer_shape.single, rate(m.answer_shape.single_accuracy),
         m.answer_shape.many, rate(m.answer_shape.many_accuracy),
+        m.answer_shape.passages, rate(m.answer_shape.passages_accuracy),
         m.answer_shape.abstained, rate(m.answer_shape.abstained_accuracy));
     let _ = write!(
         h,

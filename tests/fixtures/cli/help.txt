@@ -110,7 +110,7 @@ Scoring:
 
 Execution:
       --top-k <TOP_K>
-          memories recalled per question [env: BRAIN_EVAL_READ_TOP_K] [default: 10]
+          maximum evidence passages per question (1–10) [env: BRAIN_EVAL_READ_TOP_K] [default: 10]
       --question-time[=<QUESTION_TIME>]
           send each recall the instant its question is asked, where the dataset defines one [env: BRAIN_EVAL_READ_QUESTION_TIME] [default: true]
       --repetitions <COUNT>
@@ -222,7 +222,7 @@ Scoring:
 
 Execution:
       --top-k <TOP_K>
-          memories recalled per question [env: BRAIN_EVAL_READ_TOP_K] [default: 10]
+          maximum evidence passages per question (1–10) [env: BRAIN_EVAL_READ_TOP_K] [default: 10]
       --question-time[=<QUESTION_TIME>]
           send each recall the instant its question is asked, where the dataset defines one [env: BRAIN_EVAL_READ_QUESTION_TIME] [default: true]
       --repetitions <COUNT>

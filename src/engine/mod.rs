@@ -4,7 +4,7 @@
 //! For each selected conversation a pass opens the space its target names,
 //! ingests the conversation's sessions in order, waits until the writes
 //! settle, then recalls with each question as the cue, synthesises an
-//! answer from the top-K hits and judges it against the ground truth.
+//! answer from the delivered evidence page and judges it against the ground truth.
 //! Instances sharing a non-empty `conversation_id` are ingested once per
 //! conversation and queried multiple times — the LongMemEval / LoCoMo
 //! shape. The phases of a pass live in the private `pass` module.
@@ -177,8 +177,9 @@ impl EvalRunner {
 
     /// Compose an answer from a RECALL outcome.
     async fn synth_answer(&self, instance: &EvalInstance, outcome: &RecallOutcome) -> SynthOutput {
-        let cap = self.config.top_k() as usize;
-        self.scoring.synth_answer(instance, outcome, cap).await
+        self.scoring
+            .synth_answer(instance, outcome, outcome.memories.len())
+            .await
     }
 
     /// Score one answer.

@@ -22,6 +22,7 @@ pub fn answer_kind_label(k: AnswerKind) -> &'static str {
     match k {
         AnswerKind::Single => "single",
         AnswerKind::Many => "many",
+        AnswerKind::Passages => "passages",
         AnswerKind::None => "none",
         AnswerKind::Error => "error",
     }

@@ -106,12 +106,14 @@ fn sdk_optional_graph_answer_display_uses_the_harness_shape_owner() {
         (AnswerShapeWire::Set, "Many"),
         (AnswerShapeWire::Contested, "Many"),
         (AnswerShapeWire::Empty, "None"),
-        (AnswerShapeWire::Passages, "None"),
+        (AnswerShapeWire::Passages, "Passages"),
     ] {
         let outcome = RecallOutcome {
             shape,
             memories: Vec::new(),
             sets: Default::default(),
+            paths: Default::default(),
+            checked_answer: None,
             premise: None,
             denial: None,
             degraded: None,
@@ -120,14 +122,12 @@ fn sdk_optional_graph_answer_display_uses_the_harness_shape_owner() {
         assert_eq!(answer_kind_name(outcome.answer_kind()), expected);
         assert_eq!(answer_kind_name(answer_kind(shape, 0)), expected);
     }
-    assert_eq!(
-        answer_kind_name(answer_kind(AnswerShapeWire::Passages, 1)),
-        "Single"
-    );
-    assert_eq!(
-        answer_kind_name(answer_kind(AnswerShapeWire::Passages, 2)),
-        "Many"
-    );
+    for count in [1, 10] {
+        assert_eq!(
+            answer_kind_name(answer_kind(AnswerShapeWire::Passages, count)),
+            "Passages"
+        );
+    }
     assert_eq!(
         answer_kind_name(answer_kind(AnswerShapeWire::Empty, 2)),
         "None"

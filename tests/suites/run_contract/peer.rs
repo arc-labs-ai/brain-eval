@@ -48,6 +48,7 @@ pub enum Scenario {
     OracleArm,
     Existing,
     PendingThenSettled,
+    ReplayWatermarkAdvances,
     SettlementDeadline,
     SettlementDenied,
     FailedPendingAck,
@@ -682,26 +683,30 @@ fn serve(
                     Scenario::PendingThenSettled
                     | Scenario::FailedPendingAck
                     | Scenario::SlidingWindow { stuck: false } => status_polls <= 2,
-                    Scenario::SettlementDeadline | Scenario::StageAckStalled => true,
+                    Scenario::ReplayWatermarkAdvances
+                    | Scenario::SettlementDeadline
+                    | Scenario::StageAckStalled => true,
                     Scenario::SlowSettlement => writes != 0 && slow_settled < SLOW_WRITES,
                     _ => false,
                 };
                 // A terminal failure settles its write: only pending work
                 // holds the watermark.
-                let settled = !pending;
-                let accepted = if matches!(scenario, Scenario::SlidingWindow { .. }) {
-                    4
-                } else if matches!(scenario, Scenario::SlowSettlement) {
-                    SLOW_WRITES
-                } else if matches!(scenario, Scenario::Backlog { .. }) {
-                    writes
-                } else {
-                    WRITE_LSN
+                let accepted = match scenario {
+                    Scenario::SlidingWindow { .. } => 4,
+                    Scenario::SlowSettlement => SLOW_WRITES,
+                    Scenario::Backlog { .. } => writes,
+                    Scenario::ReplayWatermarkAdvances if status_polls > 1 => WRITE_LSN + 1,
+                    _ => WRITE_LSN,
+                };
+                let settled_lsn = match scenario {
+                    Scenario::ReplayWatermarkAdvances if status_polls > 1 => WRITE_LSN,
+                    _ if pending => 0,
+                    _ => accepted,
                 };
                 let response = SpaceStatusResponse {
                     accepted_write_lsn: accepted,
-                    settled_through_lsn: if settled { accepted } else { 0 },
-                    settled,
+                    settled_through_lsn: settled_lsn,
+                    settled: settled_lsn == accepted,
                     embedding_pending: 0,
                     extraction_pending: 0,
                     entity_resolution_pending: 0,
@@ -749,6 +754,7 @@ fn serve(
                 ) || matches!(
                     scenario,
                     Scenario::PendingThenSettled
+                        | Scenario::ReplayWatermarkAdvances
                         | Scenario::SettlementDeadline
                         | Scenario::SettlementDenied
                         | Scenario::AckWithoutPending

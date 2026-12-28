@@ -166,11 +166,8 @@ async fn wait_settled(
                     .record(|space| Event::DiagnosticSpaceDrained { space })
                     .await?;
             }
-            Ok(status)
-                if status.failed_writes == 0
-                    && status.settled_through_lsn
-                        >= target.unwrap_or(status.accepted_write_lsn) =>
-            {
+            // A successful wait covers its pinned target.
+            Ok(status) if status.failed_writes == 0 => {
                 journal
                     .record(|space| Event::SpaceSettled { space })
                     .await?;

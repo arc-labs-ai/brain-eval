@@ -133,11 +133,9 @@ fn the_run_command_line_is_exactly_the_flagged_settings_and_the_provider_spec() 
         .map(|setting| setting.key())
         .filter(|key| *key != "bench" && !key.starts_with("scheduler."))
         .collect();
-    assert_eq!(
-        without_flag,
-        provider_settings(),
-        "only BENCH, providers and the pool limits have no flag of their own"
-    );
+    let mut expected = provider_settings();
+    expected.insert("read.checked");
+    assert_eq!(without_flag, expected);
 }
 
 #[test]
@@ -317,6 +315,151 @@ fn origins_render_as_the_plan_names_them() {
 fn connection_cli(extra: &[(&'static str, &str)]) -> CliLayer {
     let pairs: Vec<(&'static str, &str)> = CONNECTION.iter().chain(extra).copied().collect();
     cli(&pairs)
+}
+
+#[test]
+fn local_recall_config_records_checked_opt_in_without_changing_default_fingerprints() {
+    let command_line = connection_cli(&[]);
+    let secrets = env(&[(DATA_TOKEN_ENV, DATA_TOKEN)]);
+    let enabled = env(&[
+        (DATA_TOKEN_ENV, DATA_TOKEN),
+        ("BRAIN_EVAL_READ_CHECKED", "true"),
+    ]);
+    let disabled = env(&[
+        (DATA_TOKEN_ENV, DATA_TOKEN),
+        ("BRAIN_EVAL_READ_CHECKED", "false"),
+    ]);
+    let default = resolve_run(&command_line, &secrets, None).expect("valid baseline");
+    let explicitly_disabled = resolve_run(&command_line, &disabled, None).expect("valid opt-out");
+    let checked = resolve_run(&command_line, &enabled, None).expect("valid opt-in");
+
+    assert!(!default.checked_recall());
+    assert!(!explicitly_disabled.checked_recall());
+    assert!(checked.checked_recall());
+    assert_eq!(
+        default.profile_sha256(),
+        explicitly_disabled.profile_sha256()
+    );
+    assert_ne!(default.profile_sha256(), checked.profile_sha256());
+    assert!(serde_json::to_value(default.methodology())
+        .unwrap()
+        .get("checked_recall")
+        .is_none());
+    assert_eq!(
+        serde_json::to_value(checked.methodology()).unwrap()["checked_recall"],
+        true
+    );
+
+    let view = checked.view();
+    assert!(view
+        .text()
+        .contains("read.checked = true  # env:BRAIN_EVAL_READ_CHECKED"));
+    let resolved = view
+        .resolved_toml(Path::new("/work"))
+        .expect("recorded settings");
+    let recorded = TomlLayer::parse("resolved.toml", &resolved).expect("valid recorded settings");
+    let resumed = resolve_recorded(&recorded, &secrets).expect("valid resumed opt-in");
+    assert!(resumed.checked_recall());
+    assert_eq!(resumed.profile_sha256(), checked.profile_sha256());
+    assert_eq!(
+        origin_of(
+            &Resolver::new(&command_line, &disabled, Some(&recorded), None),
+            "read.checked"
+        ),
+        Some((
+            Raw::Text("false".to_owned()),
+            Origin::Env("BRAIN_EVAL_READ_CHECKED".to_owned())
+        ))
+    );
+}
+
+#[test]
+fn local_recall_config_refuses_invalid_checked_values() {
+    let invalid = env(&[
+        (DATA_TOKEN_ENV, DATA_TOKEN),
+        ("BRAIN_EVAL_READ_CHECKED", "yes"),
+    ]);
+    let error = resolve_run(&connection_cli(&[]), &invalid, None)
+        .err()
+        .expect("invalid environment boolean");
+    assert_eq!(error.setting(), "read.checked");
+    let error = TomlLayer::parse("eval.toml", "[read]\nchecked = \"yes\"\n")
+        .expect_err("invalid TOML boolean");
+    assert_eq!(error.setting(), "read.checked");
+}
+
+#[test]
+fn local_recall_config_refuses_the_removed_toml_setting() {
+    for value in ["true", "false"] {
+        let error = TomlLayer::parse(
+            "resolved.toml",
+            &format!("[read]\nconversational = {value}\n"),
+        )
+        .expect_err("recorded config rejects unsupported settings");
+        assert_eq!(error.setting(), "config");
+        assert!(error.to_string().contains("read.conversational"), "{error}");
+    }
+}
+
+#[test]
+fn local_recall_config_ignores_the_former_environment_input() {
+    let cli = connection_cli(&[]);
+    let checked = env(&[
+        (DATA_TOKEN_ENV, DATA_TOKEN),
+        ("BRAIN_EVAL_READ_CHECKED", "true"),
+    ]);
+    let with_removed_variable = env(&[
+        (DATA_TOKEN_ENV, DATA_TOKEN),
+        ("BRAIN_EVAL_READ_CHECKED", "true"),
+        ("BRAIN_EVAL_READ_CONVERSATIONAL", "true"),
+    ]);
+    let expected = resolve_run(&cli, &checked, None).expect("checked config");
+    let actual = resolve_run(&cli, &with_removed_variable, None).expect("checked config");
+    assert!(actual.checked_recall());
+    assert_eq!(actual.methodology(), expected.methodology());
+    assert_eq!(actual.profile_sha256(), expected.profile_sha256());
+}
+
+#[test]
+fn benchmark_passage_limit() {
+    let secrets = env(&[(DATA_TOKEN_ENV, DATA_TOKEN)]);
+    for (value, expected) in [
+        ("1", Some(1)),
+        ("10", Some(10)),
+        ("11", None),
+        ("50", None),
+        ("0", None),
+    ] {
+        let command_line = connection_cli(&[("read.top_k", value)]);
+        let variables = env(&[
+            (DATA_TOKEN_ENV, DATA_TOKEN),
+            ("BRAIN_EVAL_READ_TOP_K", value),
+        ]);
+        let recorded = TomlLayer::parse(
+            "resolved.toml",
+            &format!(
+                "[brain]\nendpoint = \"127.0.0.1:9\"\nnamespace = \"eval-ns\"\n\
+                 service_space = \"15a99947-619a-4e8d-b116-0a02e1283ab1\"\n\
+                 data_token_env = \"{DATA_TOKEN_ENV}\"\n[read]\ntop_k = {value}\n"
+            ),
+        )
+        .expect("valid TOML");
+        for (layer, result) in [
+            ("CLI", resolve_run(&command_line, &secrets, None)),
+            (
+                "environment",
+                resolve_run(&connection_cli(&[]), &variables, None),
+            ),
+            ("TOML", resolve_recorded(&recorded, &secrets)),
+        ] {
+            if let Some(expected) = expected {
+                assert_eq!(result.expect(layer).top_k().get(), expected, "{layer}");
+            } else {
+                let error = result.err().expect(layer);
+                assert_eq!(error.setting(), "read.top_k", "{layer}: {value}");
+            }
+        }
+    }
 }
 
 #[test]

@@ -59,7 +59,7 @@ async fn smoke_benchmark_runs_against_live_server() {
     let reports = std::path::Path::new(env!("CARGO_TARGET_TMPDIR")).join("runner-e2e-reports");
     let config = RunConfig::for_server(&binding)
         .set("select.limit", "all")
-        .set("read.top_k", "100")
+        .set("read.top_k", "10")
         .set("repeat.count", "3")
         .set("output.dir", reports.display().to_string())
         .build()

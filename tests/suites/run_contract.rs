@@ -2455,6 +2455,48 @@ fn a_run_whose_space_never_settles_fails_naming_the_stall_instead_of_reading() {
         .any(|event| event.opcode() == Opcode::RecallReq));
 }
 
+#[test]
+fn read_only_replay_keeps_its_settlement_target() {
+    let sandbox = Sandbox::new();
+    write_online_dataset(&sandbox);
+    let (fresh, _) = online_run(
+        &sandbox,
+        Scenario::Normal,
+        "fresh",
+        &["--record", "spaces.json", "--limit", "1"],
+    );
+    assert_success(&fresh);
+
+    let (replayed, events) = online_run(
+        &sandbox,
+        Scenario::ReplayWatermarkAdvances,
+        "replayed",
+        &["--target", "replay:spaces.json", "--limit", "1"],
+    );
+    assert_success(&replayed);
+    let operations: Vec<_> = events
+        .iter()
+        .filter(|event| {
+            matches!(
+                event.opcode(),
+                Opcode::SpaceStatusReq | Opcode::EncodeReq | Opcode::RecallReq
+            )
+        })
+        .map(|event| (event.opcode(), event.settled_through_lsn()))
+        .collect();
+    assert_eq!(
+        operations,
+        [
+            (Opcode::SpaceStatusReq, Some(0)),
+            (Opcode::SpaceStatusReq, Some(WRITE_LSN)),
+            (Opcode::RecallReq, None),
+        ]
+    );
+    assert!(report_files(&sandbox, "replayed")
+        .iter()
+        .any(|file| file.to_string_lossy().ends_with(".run.json")));
+}
+
 #[tokio::test]
 async fn runner_waits_for_space_settlement_before_first_question() {
     use brain_db_sdk::wire::types::{AuthOkPayload, LifecycleFailureCause, LifecycleStage};

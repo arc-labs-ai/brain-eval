@@ -5,7 +5,7 @@ use std::io::{self, Write};
 use super::graph::write_graph;
 use super::markup::{field, field_with, observed, optional, text, write_list};
 use super::timing::{ingest_latency, read_latency};
-use crate::bench::synthesize::evidence::{claim_line, set_block};
+use crate::bench::synthesize::evidence::{claim_line, set_block, write_paths};
 use crate::report::run_report::{QuestionRecord, RunMode, RunReport};
 
 pub fn write_reads<W: Write>(report: &RunReport, out: &mut W) -> io::Result<()> {
@@ -114,6 +114,16 @@ fn write_question<W: Write>(
     if !record.sets.is_empty() {
         out.write_all(b"<dt>Sets</dt><dd><pre>")?;
         text(out, &set_block(&record.sets, ""))?;
+        out.write_all(b"</pre></dd>")?;
+    }
+    if !record.paths.is_empty() {
+        let mut paths = String::new();
+        write_paths(&mut paths, &record.paths, &[]);
+        let body = paths
+            .split_once('\n')
+            .map_or(paths.as_str(), |(_, body)| body);
+        out.write_all(b"<dt>Paths</dt><dd><pre>")?;
+        text(out, body)?;
         out.write_all(b"</pre></dd>")?;
     }
     out.write_all(b"</dl><h4>Retrieved memories</h4>")?;
