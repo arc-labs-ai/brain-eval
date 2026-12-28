@@ -343,6 +343,7 @@ mod graph_capture_tests {
                 evidence: RelationEvidence {
                     count: 0,
                     sources: Vec::new(),
+                    assertion_times: Vec::new(),
                 },
             }),
             polarity: is_relation.then_some(Polarity::Positive),
