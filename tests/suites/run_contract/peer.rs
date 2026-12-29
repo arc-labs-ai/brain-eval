@@ -166,6 +166,7 @@ enum RecallTiming {
         entered: SyncSender<()>,
         release: Mutex<Option<Receiver<()>>>,
     },
+    #[cfg(target_os = "macos")]
     Delay(Duration),
 }
 
@@ -173,6 +174,7 @@ impl RecallTiming {
     fn before_reply(&self, payload: &[u8]) -> bool {
         match self {
             Self::Immediate => {}
+            #[cfg(target_os = "macos")]
             Self::Delay(delay) => thread::sleep(*delay),
             Self::Gate {
                 cue,
@@ -213,6 +215,7 @@ impl Peer {
         (peer, RecallGate { entered, release })
     }
 
+    #[cfg(target_os = "macos")]
     pub fn start_with_recall_delay(delay: Duration) -> Self {
         Self::start_with_timing(Scenario::Normal, RecallTiming::Delay(delay))
     }
