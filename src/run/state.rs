@@ -247,7 +247,7 @@ impl RunState {
                 judged_per_sec: totals.judged as f64 / duration,
             },
             mean_settle_lag_ms: (self.settle_count > 0)
-                .then(|| self.settle_sum_ms as f64 / self.settle_count as f64),
+                .then_some(self.settle_sum_ms as f64 / self.settle_count as f64),
             failures: self.failures.clone(),
             provider_retries: self.provider_retries,
             brain_metrics: self.brain_metrics,
