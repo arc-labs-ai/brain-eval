@@ -18,18 +18,17 @@
 //! There is no dedicated "supersede statement" SDK verb; supersession is
 //! exercised implicitly via a second create on the stateful predicate.
 
-use std::net::SocketAddr;
-
-use brain_db_sdk::new_id;
 use brain_db_sdk::wire::types::{
     EntityCreateRequest, EvidenceRefWire, StatementCreateRequest, StatementGetRequest,
     StatementKindWire, StatementListRequest, StatementObjectWire, StatementValueWire,
 };
+use brain_db_sdk::CallOptions;
 
 use super::super::ScenarioOutcome;
 use super::PERSON_TYPE_ID;
-use crate::blackbox::system::hex16;
-use crate::client::harness::{BrainEvalHarness, HarnessError};
+use crate::blackbox::marker::{hex16, unix_nanos_now};
+use crate::client::harness::HarnessError;
+use crate::client::server::ServerHandle;
 
 const NAME: &str = "tg_statement_lifecycle";
 /// `brain:behavior_tone` is declared `stateful: true`, object `Value<text>`
@@ -37,30 +36,33 @@ const NAME: &str = "tg_statement_lifecycle";
 const PREDICATE: &str = "brain:behavior_tone";
 
 /// Create a Preference statement, get + list it, then supersede it.
-pub async fn statement_lifecycle(endpoint: SocketAddr) -> ScenarioOutcome {
-    match run(endpoint).await {
+pub async fn statement_lifecycle(server: &ServerHandle) -> ScenarioOutcome {
+    match run(server).await {
         Ok(o) => o,
         Err(e) => ScenarioOutcome::fail(NAME, format!("sdk error: {e}")),
     }
 }
 
-async fn run(endpoint: SocketAddr) -> Result<ScenarioOutcome, HarnessError> {
-    let h = BrainEvalHarness::connect(endpoint).await?;
+async fn run(server: &ServerHandle) -> Result<ScenarioOutcome, HarnessError> {
+    let h = server.connect().await?;
     let suffix = &hex16(h.space_id())[..12];
 
     // --- subject entity ----------------------------------------------
     let subject = h
         .client()
-        .create_entity(&EntityCreateRequest {
-            session_id: 0,
-            entity_type_id: PERSON_TYPE_ID,
-            canonical_name: format!("Grace Hopper {suffix}"),
-            aliases: Vec::new(),
-            attributes_blob: Vec::new(),
-            request_id: new_id(),
-            act_as: None,
-        })
+        .create_entity(
+            &EntityCreateRequest {
+                session_id: 0,
+                entity_type_id: PERSON_TYPE_ID,
+                canonical_name: format!("Grace Hopper {suffix}"),
+                aliases: Vec::new(),
+                attributes_blob: Vec::new(),
+                act_as: None,
+            },
+            &CallOptions::default(),
+        )
         .await?
+        .value
         .entity_id;
 
     let now = unix_nanos_now();
@@ -69,23 +71,28 @@ async fn run(endpoint: SocketAddr) -> Result<ScenarioOutcome, HarnessError> {
     let tone_a = format!("concise {suffix}");
     let created = h
         .client()
-        .create_statement(&StatementCreateRequest {
-            session_id: 0,
-            kind: StatementKindWire::Preference,
-            subject,
-            predicate: PREDICATE.to_string(),
-            object: StatementObjectWire::Value(StatementValueWire::Text(tone_a.clone())),
-            confidence: 0.95,
-            evidence: EvidenceRefWire::Inline(Vec::new()),
-            extractor_id: 0,
-            valid_from_unix_nanos: now,
-            valid_to_unix_nanos: 0,
-            event_at_unix_nanos: 0,
-            schema_version: 0,
-            request_id: new_id(),
-            act_as: None,
-        })
-        .await?;
+        .create_statement(
+            &StatementCreateRequest {
+                session_id: 0,
+                kind: StatementKindWire::Preference,
+                subject,
+                predicate: PREDICATE.to_string(),
+                object: StatementObjectWire::Value(StatementValueWire::Text(tone_a.clone())),
+                confidence: 0.95,
+                evidence: EvidenceRefWire::Inline(vec![
+                    crate::blackbox::seed_evidence(h.client(), &tone_a).await?,
+                ]),
+                extractor_id: 0,
+                valid_from_unix_nanos: now,
+                valid_to_unix_nanos: 0,
+                event_at_unix_nanos: 0,
+                schema_version: 0,
+                act_as: None,
+            },
+            &CallOptions::default(),
+        )
+        .await?
+        .value;
     let stmt_id = created.statement_id;
     if stmt_id == [0u8; 16] {
         h.close().await?;
@@ -98,12 +105,16 @@ async fn run(endpoint: SocketAddr) -> Result<ScenarioOutcome, HarnessError> {
     // --- get by id ---------------------------------------------------
     let got = h
         .client()
-        .get_statement(&StatementGetRequest {
-            statement_id: stmt_id,
-            follow_supersession: false,
-            act_as: None,
-        })
-        .await?;
+        .get_statement(
+            &StatementGetRequest {
+                statement_id: stmt_id,
+                follow_supersession: false,
+                act_as: None,
+            },
+            &CallOptions::default(),
+        )
+        .await?
+        .value;
     if got.statement.statement_id != stmt_id {
         h.close().await?;
         return Ok(ScenarioOutcome::fail(
@@ -132,20 +143,24 @@ async fn run(endpoint: SocketAddr) -> Result<ScenarioOutcome, HarnessError> {
     // --- list statements for the subject (it must appear) ------------
     let listed = h
         .client()
-        .list_statements(&StatementListRequest {
-            subject,
-            predicate: String::new(),
-            kind: 0,
-            min_confidence: 0.0,
-            time_range_start_unix_nanos: 0,
-            time_range_end_unix_nanos: 0,
-            only_current: false,
-            include_tombstoned: false,
-            limit: 1000,
-            cursor: Vec::new(),
-            act_as: None,
-        })
-        .await?;
+        .list_statements(
+            &StatementListRequest {
+                subject,
+                predicate: String::new(),
+                kind: 0,
+                min_confidence: 0.0,
+                time_range_start_unix_nanos: 0,
+                time_range_end_unix_nanos: 0,
+                only_current: false,
+                include_tombstoned: false,
+                limit: 1000,
+                cursor: Vec::new(),
+                act_as: None,
+            },
+            &CallOptions::default(),
+        )
+        .await?
+        .value;
     if !listed.iter().any(|s| s.statement_id == stmt_id) {
         h.close().await?;
         return Ok(ScenarioOutcome::fail(
@@ -162,25 +177,29 @@ async fn run(endpoint: SocketAddr) -> Result<ScenarioOutcome, HarnessError> {
     // the first; the response reports the auto-superseded prior id and a
     // non-zero chain root.
     let tone_b = format!("verbose {suffix}");
+    let evidence = crate::blackbox::seed_evidence(h.client(), &tone_b).await?;
     let superseding = h
         .client()
-        .create_statement(&StatementCreateRequest {
-            session_id: 0,
-            kind: StatementKindWire::Preference,
-            subject,
-            predicate: PREDICATE.to_string(),
-            object: StatementObjectWire::Value(StatementValueWire::Text(tone_b)),
-            confidence: 0.97,
-            evidence: EvidenceRefWire::Inline(Vec::new()),
-            extractor_id: 0,
-            valid_from_unix_nanos: now + 1,
-            valid_to_unix_nanos: 0,
-            event_at_unix_nanos: 0,
-            schema_version: 0,
-            request_id: new_id(),
-            act_as: None,
-        })
-        .await?;
+        .create_statement(
+            &StatementCreateRequest {
+                session_id: 0,
+                kind: StatementKindWire::Preference,
+                subject,
+                predicate: PREDICATE.to_string(),
+                object: StatementObjectWire::Value(StatementValueWire::Text(tone_b)),
+                confidence: 0.97,
+                evidence: EvidenceRefWire::Inline(vec![evidence]),
+                extractor_id: 0,
+                valid_from_unix_nanos: now + 1,
+                valid_to_unix_nanos: 0,
+                event_at_unix_nanos: 0,
+                schema_version: 0,
+                act_as: None,
+            },
+            &CallOptions::default(),
+        )
+        .await?
+        .value;
 
     let superseded_prior = superseding.auto_superseded == stmt_id;
     let chain_linked = superseding.chain_root != [0u8; 16];
@@ -212,12 +231,4 @@ async fn run(endpoint: SocketAddr) -> Result<ScenarioOutcome, HarnessError> {
             listed.len()
         ),
     ))
-}
-
-fn unix_nanos_now() -> u64 {
-    use std::time::{SystemTime, UNIX_EPOCH};
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| u64::try_from(d.as_nanos()).unwrap_or(u64::MAX))
-        .unwrap_or(0)
 }

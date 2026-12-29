@@ -17,33 +17,31 @@
 //! (a stateful `Value<text>` predicate) so nothing here depends on a
 //! user-uploaded schema — the same proven shape the lifecycle scenario uses.
 
-use std::net::SocketAddr;
-
-use brain_db_sdk::new_id;
 use brain_db_sdk::wire::types::{
-    EntityCreateRequest, EvidenceRefWire, StatementCreateRequest, StatementHistoryRequest,
-    StatementKindWire, StatementListRequest, StatementObjectWire, StatementTombstoneRequest,
-    StatementValueWire,
+    EvidenceRefWire, StatementCreateRequest, StatementHistoryRequest, StatementKindWire,
+    StatementListRequest, StatementObjectWire, StatementTombstoneRequest, StatementValueWire,
 };
+use brain_db_sdk::CallOptions;
 
 use super::super::ScenarioOutcome;
-use super::PERSON_TYPE_ID;
-use crate::blackbox::system::hex16;
+use super::make_person;
+use crate::blackbox::marker::{hex16, unix_nanos_now};
 use crate::client::harness::{BrainEvalHarness, HarnessError};
+use crate::client::server::ServerHandle;
 
 const NAME: &str = "tg_statement_depth";
 const PREDICATE: &str = "brain:behavior_tone";
 
 /// Tombstone, retract-with-grace, and history-chain checks.
-pub async fn statement_depth(endpoint: SocketAddr) -> ScenarioOutcome {
-    match run(endpoint).await {
+pub async fn statement_depth(server: &ServerHandle) -> ScenarioOutcome {
+    match run(server).await {
         Ok(o) => o,
         Err(e) => ScenarioOutcome::fail(NAME, format!("sdk error: {e}")),
     }
 }
 
-async fn run(endpoint: SocketAddr) -> Result<ScenarioOutcome, HarnessError> {
-    let h = BrainEvalHarness::connect(endpoint).await?;
+async fn run(server: &ServerHandle) -> Result<ScenarioOutcome, HarnessError> {
+    let h = server.connect().await?;
     let suffix = &hex16(h.space_id())[..12];
     let now = unix_nanos_now();
 
@@ -68,14 +66,16 @@ async fn run(endpoint: SocketAddr) -> Result<ScenarioOutcome, HarnessError> {
     }
 
     h.client()
-        .tombstone_statement(&StatementTombstoneRequest {
-            statement_id: tomb_id,
-            // TombstoneReason::UserRequest (valid caller byte is 1..=4).
-            reason: 2,
-            reason_message: "eval tombstone".to_string(),
-            request_id: new_id(),
-            act_as: None,
-        })
+        .tombstone_statement(
+            &StatementTombstoneRequest {
+                statement_id: tomb_id,
+                // TombstoneReason::UserRequest (valid caller byte is 1..=4).
+                reason: 2,
+                reason_message: "eval tombstone".to_string(),
+                act_as: None,
+            },
+            &CallOptions::default(),
+        )
         .await?;
 
     let after_default = list_ids(&h, subj_tomb, false).await?;
@@ -89,8 +89,9 @@ async fn run(endpoint: SocketAddr) -> Result<ScenarioOutcome, HarnessError> {
     // Still recoverable with include_tombstoned, and flagged.
     let listed_tomb = h
         .client()
-        .list_statements(&list_req(subj_tomb, true))
-        .await?;
+        .list_statements(&list_req(subj_tomb, true), &CallOptions::default())
+        .await?
+        .value;
     let tomb_row = listed_tomb.iter().find(|s| s.statement_id == tomb_id);
     match tomb_row {
         None => {
@@ -114,16 +115,19 @@ async fn run(endpoint: SocketAddr) -> Result<ScenarioOutcome, HarnessError> {
     let retract_id = create_tone(&h, subj_retract, &format!("clipped {suffix}"), now + 1).await?;
     let retracted = h
         .client()
-        .retract_statement(&brain_db_sdk::wire::types::StatementRetractRequest {
-            statement_id: retract_id,
-            // Caller audit reason byte must be 1..=4; the retract handler stamps
-            // TombstoneReason::Retract (5) itself regardless of this value.
-            reason: 2,
-            reason_message: "eval retract".to_string(),
-            request_id: new_id(),
-            act_as: None,
-        })
-        .await?;
+        .retract_statement(
+            &brain_db_sdk::wire::types::StatementRetractRequest {
+                statement_id: retract_id,
+                // Caller audit reason byte must be 1..=4; the retract handler stamps
+                // TombstoneReason::Retract (5) itself regardless of this value.
+                reason: 2,
+                reason_message: "eval retract".to_string(),
+                act_as: None,
+            },
+            &CallOptions::default(),
+        )
+        .await?
+        .value;
     if retracted.retracted_at_unix_nanos == 0 {
         h.close().await?;
         return Ok(ScenarioOutcome::fail(
@@ -150,14 +154,18 @@ async fn run(endpoint: SocketAddr) -> Result<ScenarioOutcome, HarnessError> {
     let v2 = create_tone(&h, subj_hist, &format!("tone-v2 {suffix}"), now + 2).await?;
     let history = h
         .client()
-        .statement_history(&StatementHistoryRequest {
-            anchor_id: v2,
-            include_tombstoned: true,
-            limit: 1000,
-            cursor: Vec::new(),
-            act_as: None,
-        })
-        .await?;
+        .statement_history(
+            &StatementHistoryRequest {
+                anchor_id: v2,
+                include_tombstoned: true,
+                limit: 1000,
+                cursor: Vec::new(),
+                act_as: None,
+            },
+            &CallOptions::default(),
+        )
+        .await?
+        .value;
     let has_v1 = history.iter().any(|s| s.statement_id == v1);
     let has_v2 = history.iter().any(|s| s.statement_id == v2);
 
@@ -207,8 +215,12 @@ async fn list_ids(
 ) -> Result<Vec<[u8; 16]>, HarnessError> {
     let rows = h
         .client()
-        .list_statements(&list_req(subject, include_tombstoned))
-        .await?;
+        .list_statements(
+            &list_req(subject, include_tombstoned),
+            &CallOptions::default(),
+        )
+        .await?
+        .value;
     Ok(rows.into_iter().map(|s| s.statement_id).collect())
 }
 
@@ -219,45 +231,27 @@ async fn create_tone(
     valid_from: u64,
 ) -> Result<[u8; 16], HarnessError> {
     Ok(h.client()
-        .create_statement(&StatementCreateRequest {
-            session_id: 0,
-            kind: StatementKindWire::Preference,
-            subject,
-            predicate: PREDICATE.to_string(),
-            object: StatementObjectWire::Value(StatementValueWire::Text(value.to_string())),
-            confidence: 0.95,
-            evidence: EvidenceRefWire::Inline(Vec::new()),
-            extractor_id: 0,
-            valid_from_unix_nanos: valid_from,
-            valid_to_unix_nanos: 0,
-            event_at_unix_nanos: 0,
-            schema_version: 0,
-            request_id: new_id(),
-            act_as: None,
-        })
+        .create_statement(
+            &StatementCreateRequest {
+                session_id: 0,
+                kind: StatementKindWire::Preference,
+                subject,
+                predicate: PREDICATE.to_string(),
+                object: StatementObjectWire::Value(StatementValueWire::Text(value.to_string())),
+                confidence: 0.95,
+                evidence: EvidenceRefWire::Inline(vec![
+                    crate::blackbox::seed_evidence(h.client(), value).await?,
+                ]),
+                extractor_id: 0,
+                valid_from_unix_nanos: valid_from,
+                valid_to_unix_nanos: 0,
+                event_at_unix_nanos: 0,
+                schema_version: 0,
+                act_as: None,
+            },
+            &CallOptions::default(),
+        )
         .await?
+        .value
         .statement_id)
-}
-
-async fn make_person(h: &BrainEvalHarness, canonical: &str) -> Result<[u8; 16], HarnessError> {
-    Ok(h.client()
-        .create_entity(&EntityCreateRequest {
-            session_id: 0,
-            entity_type_id: PERSON_TYPE_ID,
-            canonical_name: canonical.to_string(),
-            aliases: Vec::new(),
-            attributes_blob: Vec::new(),
-            request_id: new_id(),
-            act_as: None,
-        })
-        .await?
-        .entity_id)
-}
-
-fn unix_nanos_now() -> u64 {
-    use std::time::{SystemTime, UNIX_EPOCH};
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| u64::try_from(d.as_nanos()).unwrap_or(u64::MAX))
-        .unwrap_or(0)
 }

@@ -66,10 +66,6 @@ pub struct Targets {
     /// Entity resolution tier 3 (embedding HNSW) latency budget. The
     /// acceptance gate bounds P50 only.
     pub entity_resolve_tier3: VerbTarget,
-    /// Sustained ENCODE throughput floor, ops/second per shard.
-    pub encode_ops_per_sec: f64,
-    /// Sustained RECALL/QUERY throughput floor, ops/second per shard.
-    pub recall_ops_per_sec: f64,
 }
 
 impl Default for Targets {
@@ -112,9 +108,6 @@ impl Default for Targets {
                 p50_ms: 10.0,
                 p99_ms: f64::INFINITY,
             },
-            // ENCODE ≥ 100/s, QUERY ≥ 1000/s per shard.
-            encode_ops_per_sec: 100.0,
-            recall_ops_per_sec: 1_000.0,
         }
     }
 }

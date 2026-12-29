@@ -1,4 +1,4 @@
-//! Lexical-stress — a compiled-in benchmark that defeats substring recall.
+//! Lexical-stress — a compiled-in benchmark that defeats gold-string matching.
 //!
 //! Every instance is hand-authored so the question shares NO content
 //! tokens with the gold answer OR the memory that stores it. The memory
@@ -11,22 +11,26 @@
 //!
 //! Run with `--features live-llm`:
 //!
-//! - **substring recall@k ≈ 0** — by construction; the gold string is
-//!   absent from every retrieved memory. This is the DEPRECATED
-//!   diagnostic, and here it is *designed* to be wrong.
+//! - **gold-string matching ≈ 0** — by construction; the gold string is
+//!   absent from every retrieved memory, so a matcher is *designed* to be
+//!   wrong here.
 //! - **context-recall + accuracy stay high** — a semantic retriever
 //!   surfaces the right memory and the support judge / answer judge both
 //!   confirm it.
 //!
 //! The gap between the two is the whole argument: Brain is not winning by
-//! lexical overlap. If substring recall ever rises on this set, the
+//! lexical overlap. If a gold string ever matches a memory on this set, the
 //! corpus has drifted (a gold token leaked into a memory) — the
 //! `no_token_overlap` test guards against exactly that.
 
 use std::path::Path;
+use std::sync::Arc;
 
 use crate::bench::core::benchmark::{Benchmark, EvalError};
-use crate::bench::core::instance::{EvalInstance, QuestionType, Session, TurnRecord};
+use crate::bench::core::instance::{EvalInstance, Session};
+use crate::bench::score::metrics::SignalMetric;
+use crate::client::turn::TurnRecord;
+use crate::domain::QuestionType;
 
 /// Compiled-in lexical-stress benchmark.
 pub struct LexicalStressBenchmark;
@@ -135,9 +139,10 @@ impl LexicalStressBenchmark {
             turns: CASES
                 .iter()
                 .map(|(_, memory, _, _, _)| TurnRecord {
+                    session_id: 0,
                     role: "user".to_owned(),
                     content: (*memory).to_owned(),
-                    occurred_at_unix_nanos: None,
+                    source_context: None,
                 })
                 .collect(),
         }
@@ -145,6 +150,11 @@ impl LexicalStressBenchmark {
 }
 
 impl Benchmark for LexicalStressBenchmark {
+    /// Answers are entailed, never quoted, so no gold string is a verbatim
+    /// substring of the memory that stores it.
+    fn signal_metric(&self) -> SignalMetric {
+        SignalMetric::ContextRecall
+    }
     fn id(&self) -> &'static str {
         "lexical-stress"
     }
@@ -161,23 +171,20 @@ impl Benchmark for LexicalStressBenchmark {
         false
     }
 
-    /// Answers are entailed, never quoted, so the heuristic top-K
-    /// concatenation would never produce them — synthesis is required.
-    fn requires_synthesis(&self) -> bool {
-        true
-    }
-
     fn load(&self, _datasets_dir: &Path) -> Result<Vec<EvalInstance>, EvalError> {
-        let session = Self::corpus_session();
+        let sessions: Arc<[Session]> = vec![Self::corpus_session()].into();
         let instances = CASES
             .iter()
             .map(|(qid, _memory, question, gold, qtype)| EvalInstance {
+                asked_at: None,
+                evidence: super::Evidence::Unknown,
                 question_id: (*qid).to_owned(),
                 question: (*question).to_owned(),
                 answer: (*gold).to_owned(),
                 question_type: *qtype,
+                dataset_category: None,
                 conversation_id: Some(CONVERSATION_ID.to_owned()),
-                sessions: vec![session.clone()],
+                sessions: Arc::clone(&sessions),
             })
             .collect();
         Ok(instances)
@@ -187,6 +194,19 @@ impl Benchmark for LexicalStressBenchmark {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn questions_share_one_session_allocation() {
+        let instances = LexicalStressBenchmark.load(Path::new(".")).expect("load");
+        assert!(instances.len() > 1);
+        for instance in &instances[1..] {
+            assert!(Arc::ptr_eq(&instances[0].sessions, &instance.sessions));
+            assert_eq!(
+                instances[0].sessions[0].turns[0].content.as_ptr(),
+                instance.sessions[0].turns[0].content.as_ptr()
+            );
+        }
+    }
     use std::collections::HashSet;
 
     /// Generic words that don't count as "content" overlap — they carry
@@ -245,10 +265,9 @@ mod tests {
         }
     }
 
-    /// The deprecated substring metric must score ~0 here by
-    /// construction: the gold answer string must NOT appear in its
-    /// storing memory. (If it did, substring recall@k would spuriously
-    /// pass and the benchmark would prove nothing.)
+    /// The gold answer string must NOT appear in its storing memory. (If it
+    /// did, gold-string matching would spuriously pass and the benchmark
+    /// would prove nothing.)
     #[test]
     fn gold_is_absent_from_memory() {
         for (qid, memory, _question, gold, _) in CASES {
@@ -260,7 +279,10 @@ mod tests {
     }
 
     #[test]
-    fn requires_synthesis_is_true() {
-        assert!(LexicalStressBenchmark.requires_synthesis());
+    fn no_overlap_declares_context_recall_as_signal() {
+        assert_eq!(
+            LexicalStressBenchmark.signal_metric(),
+            SignalMetric::ContextRecall
+        );
     }
 }

@@ -6,35 +6,36 @@
 //! errors, a `would_be_version`) and a malformed one (populated
 //! `validation_errors`).
 
-use std::net::SocketAddr;
-
-use brain_db_sdk::new_id;
-use brain_db_sdk::wire::types::{SchemaGetRequest, SchemaUploadRequest, SchemaValidateRequest};
+use brain_db_sdk::wire::types::{
+    SchemaGetRequest, SchemaScope, SchemaUploadRequest, SchemaValidateRequest,
+};
+use brain_db_sdk::CallOptions;
 
 use super::super::ScenarioOutcome;
-use crate::blackbox::system::hex16;
-use crate::client::harness::{BrainEvalHarness, HarnessError};
+use crate::blackbox::marker::hex16;
+use crate::client::harness::HarnessError;
+use crate::client::server::ServerHandle;
 
 const NAME: &str = "tg_schema_lifecycle";
 
 /// Upload a valid user schema, read it back, then validate a good and a
 /// bad document.
-pub async fn schema_lifecycle(endpoint: SocketAddr) -> ScenarioOutcome {
-    match run(endpoint).await {
+pub async fn schema_lifecycle(server: &ServerHandle) -> ScenarioOutcome {
+    match run(server).await {
         Ok(o) => o,
         Err(e) => ScenarioOutcome::fail(NAME, format!("sdk error: {e}")),
     }
 }
 
-async fn run(endpoint: SocketAddr) -> Result<ScenarioOutcome, HarnessError> {
+async fn run(server: &ServerHandle) -> Result<ScenarioOutcome, HarnessError> {
     // Unique namespace per run — SCHEMA_UPLOAD is additive + persistent.
     // Derive it from the space id *before* connecting: the key has to be
     // minted into this namespace, because Brain authorizes the upload
     // against the namespace the key is bound to (a default `eval` key
     // uploading to `e2_…` is a PermissionDenied).
-    let space_id = brain_db_sdk::new_id();
+    let space_id = *uuid::Uuid::new_v4().as_bytes();
     let ns = format!("e2_{}", &hex16(space_id)[..12]);
-    let h = BrainEvalHarness::connect_in_namespace(endpoint, space_id, ns.clone()).await?;
+    let h = server.connect_in_namespace(space_id, ns.clone()).await?;
 
     // A well-formed schema: one entity type, one predicate, one relation
     // type. `define` is the real DSL keyword (the SDK mock tests use a
@@ -60,14 +61,17 @@ async fn run(endpoint: SocketAddr) -> Result<ScenarioOutcome, HarnessError> {
     // --- upload (real apply, not dry-run) ----------------------------
     let up = h
         .client()
-        .upload_schema(&SchemaUploadRequest {
-            schema_document: doc.clone(),
-            dry_run: false,
-            allow_breaking: false,
-            request_id: new_id(),
-            act_as: None,
-        })
-        .await?;
+        .upload_schema(
+            &SchemaUploadRequest {
+                scope: SchemaScope::Namespace,
+                schema_document: doc.clone(),
+                dry_run: false,
+                act_as: None,
+            },
+            &CallOptions::default(),
+        )
+        .await?
+        .value;
 
     if !up.validation_errors.is_empty() {
         h.close().await?;
@@ -102,12 +106,16 @@ async fn run(endpoint: SocketAddr) -> Result<ScenarioOutcome, HarnessError> {
     // --- get it back at the active version (version == 0 selects active) ---
     let got = h
         .client()
-        .get_schema(&SchemaGetRequest {
-            namespace: ns.clone(),
-            version: 0,
-            act_as: None,
-        })
-        .await?;
+        .get_schema(
+            &SchemaGetRequest {
+                namespace: ns.clone(),
+                version: 0,
+                act_as: None,
+            },
+            &CallOptions::default(),
+        )
+        .await?
+        .value;
     if got.namespace != ns {
         h.close().await?;
         return Ok(ScenarioOutcome::fail(
@@ -132,11 +140,16 @@ async fn run(endpoint: SocketAddr) -> Result<ScenarioOutcome, HarnessError> {
     // --- validate a well-formed document (no errors expected) --------
     let valid = h
         .client()
-        .validate_schema(&SchemaValidateRequest {
-            schema_document: doc.clone(),
-            act_as: None,
-        })
-        .await?;
+        .validate_schema(
+            &SchemaValidateRequest {
+                scope: Some(SchemaScope::Namespace),
+                schema_document: doc.clone(),
+                act_as: None,
+            },
+            &CallOptions::default(),
+        )
+        .await?
+        .value;
     if !valid.validation_errors.is_empty() {
         h.close().await?;
         return Ok(ScenarioOutcome::fail(
@@ -154,11 +167,16 @@ async fn run(endpoint: SocketAddr) -> Result<ScenarioOutcome, HarnessError> {
     let bad_doc = format!("namespace {ns}\ndefine entity_type {{ this is not valid <<< }}\n");
     let invalid = h
         .client()
-        .validate_schema(&SchemaValidateRequest {
-            schema_document: bad_doc,
-            act_as: None,
-        })
-        .await?;
+        .validate_schema(
+            &SchemaValidateRequest {
+                scope: Some(SchemaScope::Namespace),
+                schema_document: bad_doc,
+                act_as: None,
+            },
+            &CallOptions::default(),
+        )
+        .await?
+        .value;
 
     h.close().await?;
 

@@ -20,23 +20,28 @@
 //! | [`client`]    | Shared adapter layer: connects to and drives a `brain-server` (auth, harness, metrics, the Docker-managed server handle). Used by both surfaces below. |
 //! | [`mod@bench`] | Surface (A): per-question dataset benchmarking — datasets, scoring, reporting, run orchestration. |
 //! | [`blackbox`]  | Surface (B): whole-server black-box suites — scale/load, durability + chaos scenarios, the v1.0 acceptance gate, long-running soak. |
-//! | [`llm`] (feature `live-llm`) | Shared LLM HTTP client backing the `live-llm` judge + answer synthesis. |
+//! | [`llm`]      | Shared LLM HTTP client, compiled unconditionally: the runner and the server lifecycle resolve the configured model and its provider whether or not the `live-llm` feature is on. The feature gates the judge and answer synthesis. |
 //!
 //! ## Quick start
 //!
 //! ```no_run
 //! # async fn run() -> Result<(), Box<dyn std::error::Error>> {
-//! use brain_eval::bench::{
-//!     datasets::dmr::DmrBenchmark,
-//!     report::dmr_competitor_baselines,
-//!     EvalRunner, RunConfig,
-//! };
+//! use brain_eval::bench::datasets::smoke::SmokeBenchmark;
+//! use brain_eval::client::ServerHandle;
+//! use brain_eval::config::{process_environment, RunConfig};
+//! use brain_eval::engine::{checked_service, EvalRunner, RunInputs};
 //!
-//! let endpoint = "127.0.0.1:9090".parse()?;
-//! let config = RunConfig::default_for(endpoint);
-//! let runner = EvalRunner::new(config, dmr_competitor_baselines);
-//! let report = runner.run(&DmrBenchmark).await?;
-//! println!("accuracy: {:.3}", report.metrics.accuracy);
+//! let server = ServerHandle::external("127.0.0.1:9090".parse()?, &process_environment());
+//! let config = RunConfig::for_server(&server.service_binding().await?)
+//!     .set("select.limit", "all")
+//!     .build()?;
+//! let (service, pools) = checked_service(&config).await?;
+//! let runner = EvalRunner::new(&RunInputs::from_config(&config)?, service)?.with_pools(pools);
+//! let report = runner.run(&SmokeBenchmark).await?;
+//! match report.metrics.accuracy {
+//!     Some(accuracy) => println!("accuracy: {accuracy:.3}"),
+//!     None => println!("accuracy: not measured"),
+//! }
 //! # Ok(()) }
 //! ```
 
@@ -57,6 +62,19 @@
 pub mod bench;
 pub mod blackbox;
 pub mod client;
-/// Shared LLM HTTP client for the `live-llm` synthesis + judge paths.
-#[cfg(feature = "live-llm")]
+/// Shared LLM configuration and HTTP client backing credential provisioning,
+/// the `live-llm` judge, and answer synthesis paths.
 pub mod llm;
+
+/// One use case per verb: plan, run, resume and the run inspections.
+pub mod app;
+/// The command line: verbs and their flags.
+pub mod cli;
+pub mod config;
+/// Run domain values: target, selection, scoring, repetition, trace and
+/// methodology.
+pub mod domain;
+pub mod engine;
+pub mod report;
+/// Durable evaluation run identity, journal, and snapshots.
+pub mod run;

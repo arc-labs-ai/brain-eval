@@ -19,9 +19,12 @@
 //! (`Person = EntityTypeId(1)`) and predicates (`brain:works_at`) directly —
 //! only the schema scenario uploads a fresh user namespace.
 
-use std::net::SocketAddr;
+use brain_db_sdk::wire::types::EntityCreateRequest;
+use brain_db_sdk::CallOptions;
 
 use super::ScenarioOutcome;
+use crate::client::harness::{BrainEvalHarness, HarnessError};
+use crate::client::server::ServerHandle;
 
 pub mod entity;
 pub mod entity_merge;
@@ -54,24 +57,47 @@ pub use statement_depth::statement_depth;
 /// Built-in `Person` entity type id, seeded by the `brain:` system schema
 /// at byte zero (see `crates/brain-metadata/src/system_schema/schema.brain`).
 /// Source order in that file pins it: `Person = EntityTypeId(1)`.
-pub(crate) const PERSON_TYPE_ID: u32 = 1;
+const PERSON_TYPE_ID: u32 = 1;
+
+/// Create a `Person` entity under `canonical`, returning its id.
+///
+/// The seed every scenario that needs a subject, a relation endpoint or a
+/// resolution target starts from. `canonical` carries the run's marker
+/// suffix, so the entity is this run's and no earlier run resolves to it.
+async fn make_person(h: &BrainEvalHarness, canonical: &str) -> Result<[u8; 16], HarnessError> {
+    Ok(h.client()
+        .create_entity(
+            &EntityCreateRequest {
+                session_id: 0,
+                entity_type_id: PERSON_TYPE_ID,
+                canonical_name: canonical.to_string(),
+                aliases: Vec::new(),
+                attributes_blob: Vec::new(),
+                act_as: None,
+            },
+            &CallOptions::default(),
+        )
+        .await?
+        .value
+        .entity_id)
+}
 
 /// Run the typed-graph ("E2") functional acceptance scenarios against
-/// `endpoint`. Mirrors [`super::run_core_scenarios`].
-pub async fn run_typed_graph_scenarios(endpoint: SocketAddr) -> Vec<ScenarioOutcome> {
+/// `server`. Mirrors [`super::run_core_scenarios`].
+pub async fn run_typed_graph_scenarios(server: &ServerHandle) -> Vec<ScenarioOutcome> {
     vec![
-        schema_lifecycle(endpoint).await,
-        schema_drop(endpoint).await,
-        entity_lifecycle(endpoint).await,
-        entity_merge_unmerge(endpoint).await,
-        resolution_breadth(endpoint).await,
-        statement_lifecycle(endpoint).await,
-        statement_depth(endpoint).await,
-        provenance_versioning(endpoint).await,
-        relation_lifecycle(endpoint).await,
-        relation_traversal(endpoint).await,
-        read_introspection(endpoint).await,
-        extraction_pipeline(endpoint).await,
+        schema_lifecycle(server).await,
+        schema_drop(server).await,
+        entity_lifecycle(server).await,
+        entity_merge_unmerge(server).await,
+        resolution_breadth(server).await,
+        statement_lifecycle(server).await,
+        statement_depth(server).await,
+        provenance_versioning(server).await,
+        relation_lifecycle(server).await,
+        relation_traversal(server).await,
+        read_introspection(server).await,
+        extraction_pipeline(server).await,
     ]
 }
 

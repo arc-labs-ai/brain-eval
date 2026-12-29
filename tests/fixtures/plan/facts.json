@@ -1,0 +1,919 @@
+{
+  "cases": {
+    "defaults": {
+      "connection": {
+        "data_token_env": "BRAIN_EVAL_FIXTURE_DATA_TOKEN",
+        "endpoint": "127.0.0.1:9",
+        "metrics_url": null,
+        "namespace": "eval-ns",
+        "require_schema": false,
+        "service_space": "15a99947-619a-4e8d-b116-0a02e1283ab1"
+      },
+      "files": {
+        "datasets_dir": null,
+        "output_dir": "eval-reports",
+        "runs_dir": "runs"
+      },
+      "ingest": {
+        "bounds_token_env": null,
+        "bounds_url": null,
+        "stall_timeout_secs": 1200,
+        "wait": "ack",
+        "window": null
+      },
+      "pools": {
+        "brain_reads": null,
+        "fallback": "machine",
+        "latency_samples": null,
+        "llm": null,
+        "provider_rpm": null,
+        "provider_tpm": null,
+        "question_error_limit": null,
+        "settle": null,
+        "spaces_writing": null
+      },
+      "profile": null,
+      "repetition": {
+        "count": 1,
+        "scope": "read",
+        "tolerance": 0.0
+      },
+      "scoring": {
+        "judge": {
+          "base_url": "https://api.openai.com/v1",
+          "enabled": false,
+          "key_env": null,
+          "model": "gpt-6.2-sol",
+          "provider": "openai"
+        },
+        "mode": "full",
+        "synth": {
+          "base_url": "https://api.openai.com/v1",
+          "enabled": false,
+          "key_env": null,
+          "model": "gpt-6.2-sol",
+          "provider": "openai"
+        }
+      },
+      "selection": {
+        "benchmark": "smoke",
+        "conversation": null,
+        "ids": null,
+        "limit": 3,
+        "offset": 0,
+        "types": null
+      },
+      "target": {
+        "gateway_url": null,
+        "kind": "fresh",
+        "provisioning": "service",
+        "record": null
+      },
+      "top_k": 10,
+      "trace": [
+        "write",
+        "stages"
+      ]
+    },
+    "existing-space": {
+      "connection": {
+        "data_token_env": "BRAIN_EVAL_FIXTURE_DATA_TOKEN",
+        "endpoint": "127.0.0.1:9",
+        "metrics_url": null,
+        "namespace": "eval-ns",
+        "require_schema": false,
+        "service_space": "15a99947-619a-4e8d-b116-0a02e1283ab1"
+      },
+      "files": {
+        "datasets_dir": null,
+        "output_dir": "eval-reports",
+        "runs_dir": "runs"
+      },
+      "ingest": {
+        "bounds_token_env": null,
+        "bounds_url": null,
+        "stall_timeout_secs": 1200,
+        "wait": "ack",
+        "window": null
+      },
+      "pools": {
+        "brain_reads": null,
+        "fallback": "machine",
+        "latency_samples": null,
+        "llm": null,
+        "provider_rpm": null,
+        "provider_tpm": null,
+        "question_error_limit": null,
+        "settle": null,
+        "spaces_writing": null
+      },
+      "profile": null,
+      "repetition": {
+        "count": 1,
+        "scope": "read",
+        "tolerance": 0.0
+      },
+      "scoring": {
+        "judge": {
+          "base_url": "https://api.openai.com/v1",
+          "enabled": false,
+          "key_env": null,
+          "model": "gpt-6.2-sol",
+          "provider": "openai"
+        },
+        "mode": "full",
+        "synth": {
+          "base_url": "https://api.openai.com/v1",
+          "enabled": false,
+          "key_env": null,
+          "model": "gpt-6.2-sol",
+          "provider": "openai"
+        }
+      },
+      "selection": {
+        "benchmark": "smoke",
+        "conversation": "conv-1",
+        "ids": null,
+        "limit": "all",
+        "offset": 0,
+        "types": null
+      },
+      "target": {
+        "kind": "existing",
+        "namespace": "eval-ns",
+        "space": "agent-space"
+      },
+      "top_k": 10,
+      "trace": [
+        "write",
+        "stages"
+      ]
+    },
+    "fresh-recorded-repetitions": {
+      "connection": {
+        "data_token_env": "BRAIN_EVAL_FIXTURE_DATA_TOKEN",
+        "endpoint": "127.0.0.1:9",
+        "metrics_url": null,
+        "namespace": "eval-ns",
+        "require_schema": false,
+        "service_space": "15a99947-619a-4e8d-b116-0a02e1283ab1"
+      },
+      "files": {
+        "datasets_dir": null,
+        "output_dir": "eval-reports",
+        "runs_dir": "runs"
+      },
+      "ingest": {
+        "bounds_token_env": null,
+        "bounds_url": null,
+        "stall_timeout_secs": 1200,
+        "wait": "ack",
+        "window": null
+      },
+      "pools": {
+        "brain_reads": null,
+        "fallback": "machine",
+        "latency_samples": null,
+        "llm": null,
+        "provider_rpm": null,
+        "provider_tpm": null,
+        "question_error_limit": null,
+        "settle": null,
+        "spaces_writing": null
+      },
+      "profile": null,
+      "repetition": {
+        "count": 3,
+        "scope": "read",
+        "tolerance": 0.5
+      },
+      "scoring": {
+        "judge": {
+          "base_url": "https://api.openai.com/v1",
+          "enabled": false,
+          "key_env": null,
+          "model": "gpt-6.2-sol",
+          "provider": "openai"
+        },
+        "mode": "full",
+        "synth": {
+          "base_url": "https://api.openai.com/v1",
+          "enabled": false,
+          "key_env": null,
+          "model": "gpt-6.2-sol",
+          "provider": "openai"
+        }
+      },
+      "selection": {
+        "benchmark": "smoke",
+        "conversation": null,
+        "ids": null,
+        "limit": 3,
+        "offset": 0,
+        "types": null
+      },
+      "target": {
+        "gateway_url": null,
+        "kind": "fresh",
+        "provisioning": "service",
+        "record": "spaces.json"
+      },
+      "top_k": 10,
+      "trace": [
+        "write",
+        "stages"
+      ]
+    },
+    "list-only-ingest": {
+      "connection": {
+        "data_token_env": "BRAIN_EVAL_FIXTURE_DATA_TOKEN",
+        "endpoint": "127.0.0.1:9",
+        "metrics_url": null,
+        "namespace": "eval-ns",
+        "require_schema": false,
+        "service_space": "15a99947-619a-4e8d-b116-0a02e1283ab1"
+      },
+      "files": {
+        "datasets_dir": null,
+        "output_dir": "eval-reports",
+        "runs_dir": "runs"
+      },
+      "ingest": {
+        "bounds_token_env": null,
+        "bounds_url": null,
+        "stall_timeout_secs": 1200,
+        "wait": "ack",
+        "window": null
+      },
+      "pools": {
+        "brain_reads": null,
+        "fallback": "machine",
+        "latency_samples": null,
+        "llm": null,
+        "provider_rpm": null,
+        "provider_tpm": null,
+        "question_error_limit": null,
+        "settle": null,
+        "spaces_writing": null
+      },
+      "profile": null,
+      "repetition": {
+        "count": 1,
+        "scope": "read",
+        "tolerance": 0.0
+      },
+      "scoring": {
+        "judge": {
+          "base_url": "https://api.openai.com/v1",
+          "enabled": false,
+          "key_env": null,
+          "model": "gpt-6.2-sol",
+          "provider": "openai"
+        },
+        "mode": "list_only",
+        "synth": {
+          "base_url": "https://api.openai.com/v1",
+          "enabled": false,
+          "key_env": null,
+          "model": "gpt-6.2-sol",
+          "provider": "openai"
+        }
+      },
+      "selection": {
+        "benchmark": "smoke",
+        "conversation": null,
+        "ids": null,
+        "limit": 3,
+        "offset": 0,
+        "types": null
+      },
+      "target": {
+        "gateway_url": null,
+        "kind": "fresh",
+        "provisioning": "service",
+        "record": "spaces.json"
+      },
+      "top_k": 10,
+      "trace": [
+        "write",
+        "stages"
+      ]
+    },
+    "pools-trace-ingest": {
+      "connection": {
+        "data_token_env": "BRAIN_EVAL_FIXTURE_DATA_TOKEN",
+        "endpoint": "127.0.0.1:9",
+        "metrics_url": "http://127.0.0.1:9091/metrics",
+        "namespace": "eval-ns",
+        "require_schema": true,
+        "service_space": "15a99947-619a-4e8d-b116-0a02e1283ab1"
+      },
+      "files": {
+        "datasets_dir": null,
+        "output_dir": "reports",
+        "runs_dir": "eval-runs"
+      },
+      "ingest": {
+        "bounds_token_env": "BRAIN_EVAL_FIXTURE_BOUNDS_TOKEN",
+        "bounds_url": "http://127.0.0.1:9092/v1/bounds",
+        "stall_timeout_secs": 45,
+        "wait": "ack",
+        "window": 6
+      },
+      "pools": {
+        "brain_reads": 4,
+        "fallback": 7,
+        "latency_samples": 11,
+        "llm": 5,
+        "provider_rpm": 600,
+        "provider_tpm": 90000,
+        "question_error_limit": 2,
+        "settle": 3,
+        "spaces_writing": 2
+      },
+      "profile": null,
+      "repetition": {
+        "count": 1,
+        "scope": "read",
+        "tolerance": 0.0
+      },
+      "scoring": {
+        "judge": {
+          "base_url": "https://api.openai.com/v1",
+          "enabled": false,
+          "key_env": null,
+          "model": "gpt-6.2-sol",
+          "provider": "openai"
+        },
+        "mode": "retrieval",
+        "synth": {
+          "base_url": "https://api.openai.com/v1",
+          "enabled": false,
+          "key_env": null,
+          "model": "gpt-6.2-sol",
+          "provider": "openai"
+        }
+      },
+      "selection": {
+        "benchmark": "smoke",
+        "conversation": null,
+        "ids": null,
+        "limit": 3,
+        "offset": 0,
+        "types": null
+      },
+      "target": {
+        "gateway_url": null,
+        "kind": "fresh",
+        "provisioning": "service",
+        "record": null
+      },
+      "top_k": 10,
+      "trace": [
+        "full"
+      ]
+    },
+    "recorded-namespace": {
+      "connection": {
+        "data_token_env": "BRAIN_EVAL_FIXTURE_DATA_TOKEN",
+        "endpoint": "127.0.0.1:9",
+        "metrics_url": null,
+        "namespace": "eval-ns",
+        "require_schema": false,
+        "service_space": "15a99947-619a-4e8d-b116-0a02e1283ab1"
+      },
+      "files": {
+        "datasets_dir": null,
+        "output_dir": "eval-reports",
+        "runs_dir": "runs"
+      },
+      "ingest": {
+        "bounds_token_env": null,
+        "bounds_url": null,
+        "stall_timeout_secs": 1200,
+        "wait": "ack",
+        "window": null
+      },
+      "pools": {
+        "brain_reads": null,
+        "fallback": "machine",
+        "latency_samples": null,
+        "llm": null,
+        "provider_rpm": null,
+        "provider_tpm": null,
+        "question_error_limit": null,
+        "settle": null,
+        "spaces_writing": null
+      },
+      "profile": null,
+      "repetition": {
+        "count": 1,
+        "scope": "read",
+        "tolerance": 0.0
+      },
+      "scoring": {
+        "judge": {
+          "base_url": "https://api.openai.com/v1",
+          "enabled": false,
+          "key_env": null,
+          "model": "gpt-6.2-sol",
+          "provider": "openai"
+        },
+        "mode": "full",
+        "synth": {
+          "base_url": "https://api.openai.com/v1",
+          "enabled": false,
+          "key_env": null,
+          "model": "gpt-6.2-sol",
+          "provider": "openai"
+        }
+      },
+      "selection": {
+        "benchmark": "smoke",
+        "conversation": "conv-1",
+        "ids": null,
+        "limit": 3,
+        "offset": 0,
+        "types": null
+      },
+      "target": {
+        "kind": "recorded",
+        "namespace": "eval-ns"
+      },
+      "top_k": 10,
+      "trace": [
+        "write",
+        "stages"
+      ]
+    },
+    "replay-manifest": {
+      "connection": {
+        "data_token_env": "BRAIN_EVAL_FIXTURE_DATA_TOKEN",
+        "endpoint": "127.0.0.1:9",
+        "metrics_url": null,
+        "namespace": "eval-ns",
+        "require_schema": false,
+        "service_space": "15a99947-619a-4e8d-b116-0a02e1283ab1"
+      },
+      "files": {
+        "datasets_dir": null,
+        "output_dir": "eval-reports",
+        "runs_dir": "runs"
+      },
+      "ingest": {
+        "bounds_token_env": null,
+        "bounds_url": null,
+        "stall_timeout_secs": 1200,
+        "wait": "ack",
+        "window": null
+      },
+      "pools": {
+        "brain_reads": null,
+        "fallback": "machine",
+        "latency_samples": null,
+        "llm": null,
+        "provider_rpm": null,
+        "provider_tpm": null,
+        "question_error_limit": null,
+        "settle": null,
+        "spaces_writing": null
+      },
+      "profile": null,
+      "repetition": {
+        "count": 2,
+        "scope": "read",
+        "tolerance": 0.0
+      },
+      "scoring": {
+        "judge": {
+          "base_url": "https://api.openai.com/v1",
+          "enabled": false,
+          "key_env": null,
+          "model": "gpt-6.2-sol",
+          "provider": "openai"
+        },
+        "mode": "retrieval",
+        "synth": {
+          "base_url": "https://api.openai.com/v1",
+          "enabled": false,
+          "key_env": null,
+          "model": "gpt-6.2-sol",
+          "provider": "openai"
+        }
+      },
+      "selection": {
+        "benchmark": "smoke",
+        "conversation": null,
+        "ids": null,
+        "limit": 3,
+        "offset": 0,
+        "types": null
+      },
+      "target": {
+        "kind": "replay",
+        "manifest": "spaces.json"
+      },
+      "top_k": 10,
+      "trace": [
+        "write",
+        "stages"
+      ]
+    },
+    "retrieval-provider-slots": {
+      "connection": {
+        "data_token_env": "BRAIN_EVAL_FIXTURE_DATA_TOKEN",
+        "endpoint": "127.0.0.1:9",
+        "metrics_url": null,
+        "namespace": "eval-ns",
+        "require_schema": false,
+        "service_space": "15a99947-619a-4e8d-b116-0a02e1283ab1"
+      },
+      "files": {
+        "datasets_dir": null,
+        "output_dir": "eval-reports",
+        "runs_dir": "runs"
+      },
+      "ingest": {
+        "bounds_token_env": null,
+        "bounds_url": null,
+        "stall_timeout_secs": 1200,
+        "wait": "ack",
+        "window": null
+      },
+      "pools": {
+        "brain_reads": null,
+        "fallback": "machine",
+        "latency_samples": null,
+        "llm": null,
+        "provider_rpm": null,
+        "provider_tpm": null,
+        "question_error_limit": null,
+        "settle": null,
+        "spaces_writing": null
+      },
+      "profile": null,
+      "repetition": {
+        "count": 1,
+        "scope": "read",
+        "tolerance": 0.0
+      },
+      "scoring": {
+        "judge": {
+          "base_url": "http://127.0.0.1:4000/v1",
+          "enabled": false,
+          "key_env": "BRAIN_EVAL_FIXTURE_ANTHROPIC_KEY",
+          "model": "claude-sonnet-4-6",
+          "provider": "anthropic"
+        },
+        "mode": "retrieval",
+        "synth": {
+          "base_url": "http://127.0.0.1:4001/v1",
+          "enabled": false,
+          "key_env": "BRAIN_EVAL_FIXTURE_PROXY_KEY",
+          "model": "gpt-6.2-sol",
+          "provider": "openai"
+        }
+      },
+      "selection": {
+        "benchmark": "smoke",
+        "conversation": null,
+        "ids": null,
+        "limit": 3,
+        "offset": 0,
+        "types": null
+      },
+      "target": {
+        "gateway_url": null,
+        "kind": "fresh",
+        "provisioning": "service",
+        "record": null
+      },
+      "top_k": 10,
+      "trace": [
+        "write",
+        "stages"
+      ]
+    },
+    "round11-proxy-dashboard": {
+      "connection": {
+        "data_token_env": "BRAIN_EVAL_FIXTURE_DATA_TOKEN",
+        "endpoint": "127.0.0.1:9",
+        "metrics_url": "http://127.0.0.1:9091/metrics",
+        "namespace": "eval-ns",
+        "require_schema": false,
+        "service_space": "15a99947-619a-4e8d-b116-0a02e1283ab1"
+      },
+      "files": {
+        "datasets_dir": "datasets",
+        "output_dir": "reports",
+        "runs_dir": "eval-runs"
+      },
+      "ingest": {
+        "bounds_token_env": null,
+        "bounds_url": null,
+        "stall_timeout_secs": 1200,
+        "wait": "ack",
+        "window": null
+      },
+      "pools": {
+        "brain_reads": null,
+        "fallback": "machine",
+        "latency_samples": null,
+        "llm": null,
+        "provider_rpm": null,
+        "provider_tpm": null,
+        "question_error_limit": null,
+        "settle": null,
+        "spaces_writing": null
+      },
+      "profile": "round11",
+      "repetition": {
+        "count": 1,
+        "scope": "read",
+        "tolerance": 0.0
+      },
+      "scoring": {
+        "judge": {
+          "base_url": "http://127.0.0.1:4000/v1",
+          "enabled": true,
+          "key_env": "BRAIN_EVAL_FIXTURE_PROXY_KEY",
+          "model": "gpt-6.2-sol",
+          "provider": "openai"
+        },
+        "mode": "full",
+        "synth": {
+          "base_url": "http://127.0.0.1:4000/v1",
+          "enabled": true,
+          "key_env": "BRAIN_EVAL_FIXTURE_PROXY_KEY",
+          "model": "gpt-6.2-sol",
+          "provider": "openai"
+        }
+      },
+      "selection": {
+        "benchmark": "locomo",
+        "conversation": "conv-42",
+        "ids": null,
+        "limit": "all",
+        "offset": 0,
+        "types": null
+      },
+      "target": {
+        "gateway_url": "http://127.0.0.1:8080/",
+        "kind": "fresh",
+        "provisioning": "dashboard",
+        "record": null
+      },
+      "top_k": 10,
+      "trace": [
+        "write",
+        "stages",
+        "full"
+      ]
+    },
+    "round11-top-k-5": {
+      "connection": {
+        "data_token_env": "BRAIN_EVAL_FIXTURE_DATA_TOKEN",
+        "endpoint": "127.0.0.1:9",
+        "metrics_url": null,
+        "namespace": "eval-ns",
+        "require_schema": false,
+        "service_space": "15a99947-619a-4e8d-b116-0a02e1283ab1"
+      },
+      "files": {
+        "datasets_dir": null,
+        "output_dir": "eval-reports",
+        "runs_dir": "runs"
+      },
+      "ingest": {
+        "bounds_token_env": null,
+        "bounds_url": null,
+        "stall_timeout_secs": 1200,
+        "wait": "ack",
+        "window": null
+      },
+      "pools": {
+        "brain_reads": null,
+        "fallback": "machine",
+        "latency_samples": null,
+        "llm": null,
+        "provider_rpm": null,
+        "provider_tpm": null,
+        "question_error_limit": null,
+        "settle": null,
+        "spaces_writing": null
+      },
+      "profile": "round11",
+      "repetition": {
+        "count": 1,
+        "scope": "read",
+        "tolerance": 0.0
+      },
+      "scoring": {
+        "judge": {
+          "base_url": "http://127.0.0.1:4000/v1",
+          "enabled": true,
+          "key_env": "BRAIN_EVAL_FIXTURE_PROXY_KEY",
+          "model": "gpt-6.2-sol",
+          "provider": "openai"
+        },
+        "mode": "full",
+        "synth": {
+          "base_url": "http://127.0.0.1:4000/v1",
+          "enabled": true,
+          "key_env": "BRAIN_EVAL_FIXTURE_PROXY_KEY",
+          "model": "gpt-6.2-sol",
+          "provider": "openai"
+        }
+      },
+      "selection": {
+        "benchmark": "smoke",
+        "conversation": null,
+        "ids": null,
+        "limit": 3,
+        "offset": 0,
+        "types": null
+      },
+      "target": {
+        "gateway_url": null,
+        "kind": "fresh",
+        "provisioning": "service",
+        "record": null
+      },
+      "top_k": 5,
+      "trace": [
+        "write",
+        "stages"
+      ]
+    },
+    "scored-provider-slots": {
+      "connection": {
+        "data_token_env": "BRAIN_EVAL_FIXTURE_DATA_TOKEN",
+        "endpoint": "127.0.0.1:9",
+        "metrics_url": null,
+        "namespace": "eval-ns",
+        "require_schema": false,
+        "service_space": "15a99947-619a-4e8d-b116-0a02e1283ab1"
+      },
+      "files": {
+        "datasets_dir": null,
+        "output_dir": "eval-reports",
+        "runs_dir": "runs"
+      },
+      "ingest": {
+        "bounds_token_env": null,
+        "bounds_url": null,
+        "stall_timeout_secs": 1200,
+        "wait": "ack",
+        "window": null
+      },
+      "pools": {
+        "brain_reads": null,
+        "fallback": "machine",
+        "latency_samples": null,
+        "llm": null,
+        "provider_rpm": null,
+        "provider_tpm": null,
+        "question_error_limit": null,
+        "settle": null,
+        "spaces_writing": null
+      },
+      "profile": null,
+      "repetition": {
+        "count": 1,
+        "scope": "read",
+        "tolerance": 0.0
+      },
+      "scoring": {
+        "judge": {
+          "base_url": "http://127.0.0.1:4000/v1",
+          "enabled": true,
+          "key_env": "BRAIN_EVAL_FIXTURE_ANTHROPIC_KEY",
+          "model": "claude-sonnet-4-6",
+          "provider": "anthropic"
+        },
+        "mode": "full",
+        "synth": {
+          "base_url": "http://127.0.0.1:4001/v1",
+          "enabled": true,
+          "key_env": "BRAIN_EVAL_FIXTURE_PROXY_KEY",
+          "model": "gpt-6.2-sol",
+          "provider": "openai"
+        }
+      },
+      "selection": {
+        "benchmark": "smoke",
+        "conversation": null,
+        "ids": null,
+        "limit": 3,
+        "offset": 0,
+        "types": null
+      },
+      "target": {
+        "gateway_url": null,
+        "kind": "fresh",
+        "provisioning": "service",
+        "record": null
+      },
+      "top_k": 10,
+      "trace": [
+        "write",
+        "stages"
+      ]
+    },
+    "selection-from-env": {
+      "connection": {
+        "data_token_env": "BRAIN_EVAL_FIXTURE_DATA_TOKEN",
+        "endpoint": "127.0.0.1:9",
+        "metrics_url": null,
+        "namespace": "eval-ns",
+        "require_schema": false,
+        "service_space": "15a99947-619a-4e8d-b116-0a02e1283ab1"
+      },
+      "files": {
+        "datasets_dir": "datasets",
+        "output_dir": "eval-reports",
+        "runs_dir": "runs"
+      },
+      "ingest": {
+        "bounds_token_env": null,
+        "bounds_url": null,
+        "stall_timeout_secs": 1200,
+        "wait": "ack",
+        "window": null
+      },
+      "pools": {
+        "brain_reads": null,
+        "fallback": "machine",
+        "latency_samples": null,
+        "llm": null,
+        "provider_rpm": null,
+        "provider_tpm": null,
+        "question_error_limit": null,
+        "settle": null,
+        "spaces_writing": null
+      },
+      "profile": null,
+      "repetition": {
+        "count": 1,
+        "scope": "read",
+        "tolerance": 0.0
+      },
+      "scoring": {
+        "judge": {
+          "base_url": "https://api.openai.com/v1",
+          "enabled": false,
+          "key_env": null,
+          "model": "gpt-6.2-sol",
+          "provider": "openai"
+        },
+        "mode": "full",
+        "synth": {
+          "base_url": "https://api.openai.com/v1",
+          "enabled": false,
+          "key_env": null,
+          "model": "gpt-6.2-sol",
+          "provider": "openai"
+        }
+      },
+      "selection": {
+        "benchmark": "dmr",
+        "conversation": null,
+        "ids": [
+          "q-1",
+          "q-2"
+        ],
+        "limit": 9,
+        "offset": 2,
+        "types": [
+          "single_hop",
+          "multi_hop"
+        ]
+      },
+      "target": {
+        "gateway_url": null,
+        "kind": "fresh",
+        "provisioning": "service",
+        "record": null
+      },
+      "top_k": 7,
+      "trace": [
+        "write",
+        "stages"
+      ]
+    }
+  },
+  "profile_sha256": {
+    "defaults": "c2095871c6ade8ec94207628404d8c7e91c7887b00e01ae3fe78663b5ad0be7b",
+    "existing-space": "c2095871c6ade8ec94207628404d8c7e91c7887b00e01ae3fe78663b5ad0be7b",
+    "fresh-recorded-repetitions": "c2095871c6ade8ec94207628404d8c7e91c7887b00e01ae3fe78663b5ad0be7b",
+    "list-only-ingest": "f171eb6b5ca7c7afa6603a94d913a6bcd3dac8e5b2a50c38f8073887dc976584",
+    "pools-trace-ingest": "139fb9f9fddf395ab0d6fc15281d5919db718ef88db9100c3b42e591dd424337",
+    "recorded-namespace": "c2095871c6ade8ec94207628404d8c7e91c7887b00e01ae3fe78663b5ad0be7b",
+    "replay-manifest": "139fb9f9fddf395ab0d6fc15281d5919db718ef88db9100c3b42e591dd424337",
+    "retrieval-provider-slots": "6475b04dd6af1296ba9f4cccffe317b634e588ed4605f6f53516561f471aee7a",
+    "round11-proxy-dashboard": "f18f21e1f7b44356011711fd7f811f85e9b459c50928e200cfef6d57b06181fd",
+    "round11-top-k-5": "06fc8242c8bad716518b507ae9559d6e9f5cd9334f7fba2ef2e49e636b3d1f9a",
+    "scored-provider-slots": "5a57ff31b571e19c4c383369be288fe7bfe511202eb797dbc16d2951665d63b8",
+    "selection-from-env": "a71f2be2a2160568a6d198f8f29440fcea7de9d5bb5f8fe70cea75b4711719b1"
+  }
+}
