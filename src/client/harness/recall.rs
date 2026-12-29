@@ -663,8 +663,8 @@ mod tests {
         assert_eq!(serde_json::to_value(read).unwrap(), saved);
     }
 
-    #[tokio::test]
-    async fn delivered_premise_denials_bypass_the_passage_reader() {
+    #[test]
+    fn a_premise_denial_is_published_only_when_every_cited_source_was_delivered() {
         use brain_db_sdk::wire::types::PremiseBasisWire;
 
         let subject = [1; 16];
@@ -685,21 +685,7 @@ mod tests {
         };
         assert!(PublishedDenial::with_sources(&premise, |_| false).is_none());
         let denial = PublishedDenial::with_sources(&premise, |id| id == memory).unwrap();
-        let answer = crate::bench::synthesize::TypedAnswer::from_denial(denial);
-        let outcome = crate::bench::synthesize::read_answer(
-            crate::bench::synthesize::ReaderInput::Typed(Ok(answer)),
-            "Can the station render the assigned reading?",
-            crate::domain::QuestionType::Adversarial,
-            0,
-            #[cfg(feature = "live-llm")]
-            None,
-        )
-        .await;
-        let crate::bench::synthesize::ReaderAnswer::Typed(Ok(outcome)) = outcome else {
-            panic!("delivered denial did not enter the typed reader")
-        };
-        assert!(outcome.answer().is_some());
-        assert_eq!(outcome.evidence().count(), 1);
+        assert_eq!(denial.claims(), premise.claims.as_slice());
     }
 
     #[test]

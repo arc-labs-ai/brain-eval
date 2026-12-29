@@ -488,6 +488,38 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn delivered_premise_denials_bypass_the_passage_reader() {
+        use brain_db_sdk::wire::types::{PremiseBasisWire, PremiseClaimWire};
+
+        let claim = PremiseClaimWire {
+            statement: [2; 16],
+            memory: 7,
+            subject: [1; 16],
+            basis: PremiseBasisWire::Composer { label: None },
+        };
+        let denial = serde_json::from_value(serde_json::json!({ "claims": [claim] }))
+            .expect("a published denial is its cited claims");
+        let mut outcome = memories(AnswerShapeWire::Passages, &["optional hit"]);
+        outcome.denial = Some(denial);
+
+        let answer = read_answer(
+            ReaderInput::for_recall(&outcome),
+            "Can the station render the assigned reading?",
+            QuestionType::Adversarial,
+            0,
+            #[cfg(feature = "live-llm")]
+            None,
+        )
+        .await;
+        let ReaderAnswer::Typed(Ok(answer)) = answer else {
+            panic!("delivered denial did not enter the typed reader")
+        };
+        assert!(answer.answer().is_some());
+        assert_eq!(answer.evidence().count(), 1);
+        assert!(checked_support_context(&outcome, false).is_none());
+    }
+
+    #[tokio::test]
     async fn checked_reader_uses_verified_count_and_its_exact_support_sources() {
         use brain_db_sdk::wire::types::Capped;
 
