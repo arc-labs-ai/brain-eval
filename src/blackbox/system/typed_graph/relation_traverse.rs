@@ -14,18 +14,17 @@
 //! `direction = 0` is Outgoing (`crates/brain-protocol/src/ops/relation.rs`:
 //! 0=Outgoing / 1=Incoming / 2=Both).
 
-use std::net::SocketAddr;
-
-use brain_db_sdk::new_id;
 use brain_db_sdk::wire::types::{
-    EntityCreateRequest, EvidenceRefWire, RelationCreateRequest, RelationTraverseRequest,
-    TraversalPathWire,
+    EvidenceRefWire, RelationCreateRequest, RelationTraverseRequest, TraversalPathWire,
+    ValidityFilterWire,
 };
+use brain_db_sdk::CallOptions;
 
 use super::super::ScenarioOutcome;
-use super::PERSON_TYPE_ID;
-use crate::blackbox::system::hex16;
+use super::make_person;
+use crate::blackbox::marker::{hex16, unix_nanos_now};
 use crate::client::harness::{BrainEvalHarness, HarnessError};
+use crate::client::server::ServerHandle;
 
 const NAME: &str = "tg_relation_traversal";
 const RELATION_TYPE: &str = "brain:related_to";
@@ -44,15 +43,15 @@ fn max_step_depth(paths: &[TraversalPathWire]) -> u32 {
 
 /// Traverse a 4-node chain and assert the depth cap is both reachable and
 /// enforced.
-pub async fn relation_traversal(endpoint: SocketAddr) -> ScenarioOutcome {
-    match run(endpoint).await {
+pub async fn relation_traversal(server: &ServerHandle) -> ScenarioOutcome {
+    match run(server).await {
         Ok(o) => o,
         Err(e) => ScenarioOutcome::fail(NAME, format!("sdk error: {e}")),
     }
 }
 
-async fn run(endpoint: SocketAddr) -> Result<ScenarioOutcome, HarnessError> {
-    let h = BrainEvalHarness::connect(endpoint).await?;
+async fn run(server: &ServerHandle) -> Result<ScenarioOutcome, HarnessError> {
+    let h = server.connect().await?;
     let suffix = &hex16(h.space_id())[..12];
     let now = unix_nanos_now();
 
@@ -66,7 +65,11 @@ async fn run(endpoint: SocketAddr) -> Result<ScenarioOutcome, HarnessError> {
     link(&h, c, d, now).await?;
 
     // --- depth reachable at max_depth = 3 --------------------------------
-    let deep = h.client().traverse_relations(&traverse_req(a, 3)).await?;
+    let deep = h
+        .client()
+        .traverse_relations(&traverse_req(a, 3), &CallOptions::default())
+        .await?
+        .value;
     if deep.is_empty() {
         h.close().await?;
         return Ok(ScenarioOutcome::fail(
@@ -91,7 +94,11 @@ async fn run(endpoint: SocketAddr) -> Result<ScenarioOutcome, HarnessError> {
     }
 
     // --- depth bounded at max_depth = 1 ----------------------------------
-    let shallow = h.client().traverse_relations(&traverse_req(a, 1)).await?;
+    let shallow = h
+        .client()
+        .traverse_relations(&traverse_req(a, 1), &CallOptions::default())
+        .await?
+        .value;
     let shallow_reached = max_step_depth(&shallow);
 
     h.close().await?;
@@ -116,12 +123,13 @@ fn traverse_req(start: [u8; 16], max_depth: u32) -> RelationTraverseRequest {
     RelationTraverseRequest {
         start_entity: start,
         relation_types: vec![RELATION_TYPE.to_string()],
+        labels: Vec::new(),
         direction: DIR_OUTGOING,
         max_depth,
         max_nodes: 1000,
-        time_at_unix_nanos: 0,
+        validity: ValidityFilterWire::Any,
         include_superseded: false,
-        request_id: new_id(),
+        include_qualified: true,
         act_as: None,
     }
 }
@@ -133,43 +141,29 @@ async fn link(
     now: u64,
 ) -> Result<(), HarnessError> {
     h.client()
-        .create_relation(&RelationCreateRequest {
-            session_id: 0,
-            relation_type: RELATION_TYPE.to_string(),
-            from_entity: from,
-            to_entity: to,
-            properties_blob: Vec::new(),
-            evidence: EvidenceRefWire::Inline(Vec::new()),
-            extractor_id: 0,
-            confidence: 0.9,
-            valid_from_unix_nanos: now,
-            valid_to_unix_nanos: 0,
-            request_id: new_id(),
-            act_as: None,
-        })
+        .create_relation(
+            &RelationCreateRequest {
+                session_id: 0,
+                relation_type: RELATION_TYPE.to_string(),
+                definition: None,
+                from_entity: from,
+                to_entity: to,
+                properties_blob: Vec::new(),
+                evidence: EvidenceRefWire::Inline(vec![
+                    crate::blackbox::seed_evidence(
+                        h.client(),
+                        &format!("Relation from {from:02x?} to {to:02x?}"),
+                    )
+                    .await?,
+                ]),
+                extractor_id: 0,
+                confidence: 0.9,
+                valid_from_unix_nanos: now,
+                valid_to_unix_nanos: 0,
+                act_as: None,
+            },
+            &CallOptions::default(),
+        )
         .await?;
     Ok(())
-}
-
-async fn make_person(h: &BrainEvalHarness, canonical: &str) -> Result<[u8; 16], HarnessError> {
-    Ok(h.client()
-        .create_entity(&EntityCreateRequest {
-            session_id: 0,
-            entity_type_id: PERSON_TYPE_ID,
-            canonical_name: canonical.to_string(),
-            aliases: Vec::new(),
-            attributes_blob: Vec::new(),
-            request_id: new_id(),
-            act_as: None,
-        })
-        .await?
-        .entity_id)
-}
-
-fn unix_nanos_now() -> u64 {
-    use std::time::{SystemTime, UNIX_EPOCH};
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| u64::try_from(d.as_nanos()).unwrap_or(u64::MAX))
-        .unwrap_or(0)
 }

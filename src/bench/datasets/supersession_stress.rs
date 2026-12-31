@@ -2,8 +2,9 @@
 //! update DIRECTION: can recall distinguish the current value from the
 //! superseded one?
 //!
-//! For each of ~20 entities the corpus states an OLD value in one turn and
-//! a NEW value in a LATER turn, e.g.
+//! For each of 20 entities — three attribute families of 7, 7 and 6 values —
+//! the corpus states an OLD value in one turn and a NEW value in a LATER
+//! turn, e.g.
 //!
 //! ```text
 //! Earlier, Maria's role was junior analyst.
@@ -15,7 +16,7 @@
 //! - **current** — "What is Maria's role now?" → gold `engineering manager`
 //! - **prior**   — "What was Maria's role before?" → gold `junior analyst`
 //!
-//! ~40 questions total. A retriever that just surfaces "the memory about
+//! 40 questions total. A retriever that just surfaces "the memory about
 //! Maria's role" without honouring temporal ordering will get exactly half
 //! wrong — the benchmark is a direct probe of supersession handling.
 //!
@@ -23,9 +24,13 @@
 //! fixed pool indexed by position. No `Date::now`, no entropy RNG.
 
 use std::path::Path;
+use std::sync::Arc;
 
 use crate::bench::core::benchmark::{Benchmark, EvalError};
-use crate::bench::core::instance::{EvalInstance, QuestionType, Session, TurnRecord};
+use crate::bench::core::instance::{EvalInstance, Session};
+use crate::bench::score::metrics::SignalMetric;
+use crate::client::turn::TurnRecord;
+use crate::domain::QuestionType;
 
 /// Compiled-in supersession-stress benchmark.
 pub struct SupersessionStressBenchmark;
@@ -50,7 +55,7 @@ struct Attribute {
     values: &'static [(&'static str, &'static str)],
 }
 
-/// Attribute families. Crossed with the name pool, these yield ~20
+/// Attribute families. Crossed with the name pool, these yield 20
 /// entities, each producing one current + one prior question.
 const ATTRIBUTES: &[Attribute] = &[
     Attribute {
@@ -158,14 +163,16 @@ impl SupersessionStressBenchmark {
         let mut turns = Vec::with_capacity(pairs.len() * 2);
         for p in pairs {
             turns.push(TurnRecord {
+                session_id: 0,
                 role: "user".to_owned(),
                 content: p.old_turn.clone(),
-                occurred_at_unix_nanos: None,
+                source_context: None,
             });
             turns.push(TurnRecord {
+                session_id: 0,
                 role: "user".to_owned(),
                 content: p.new_turn.clone(),
-                occurred_at_unix_nanos: None,
+                source_context: None,
             });
         }
         Session {
@@ -176,6 +183,11 @@ impl SupersessionStressBenchmark {
 }
 
 impl Benchmark for SupersessionStressBenchmark {
+    /// The answer must be selected by temporal direction (current vs prior),
+    /// not just surfaced, so surfacing a gold substring is not a verdict.
+    fn signal_metric(&self) -> SignalMetric {
+        SignalMetric::ContextRecall
+    }
     fn id(&self) -> &'static str {
         "supersession-stress"
     }
@@ -192,32 +204,32 @@ impl Benchmark for SupersessionStressBenchmark {
         false
     }
 
-    /// The answer must be selected by temporal direction (current vs
-    /// prior), not just surfaced — synthesis / judgement is required.
-    fn requires_synthesis(&self) -> bool {
-        true
-    }
-
     fn load(&self, _datasets_dir: &Path) -> Result<Vec<EvalInstance>, EvalError> {
         let pairs = generate_pairs();
-        let session = Self::corpus_session(&pairs);
+        let sessions: Arc<[Session]> = vec![Self::corpus_session(&pairs)].into();
         let mut instances = Vec::with_capacity(pairs.len() * 2);
         for p in &pairs {
             instances.push(EvalInstance {
+                asked_at: None,
+                evidence: super::Evidence::Unknown,
                 question_id: format!("{}-current", p.pair_id),
                 question: p.current_question.clone(),
                 answer: p.current_gold.clone(),
                 question_type: QuestionType::KnowledgeUpdate,
+                dataset_category: None,
                 conversation_id: Some(CONVERSATION_ID.to_owned()),
-                sessions: vec![session.clone()],
+                sessions: Arc::clone(&sessions),
             });
             instances.push(EvalInstance {
+                asked_at: None,
+                evidence: super::Evidence::Unknown,
                 question_id: format!("{}-prior", p.pair_id),
                 question: p.prior_question.clone(),
                 answer: p.prior_gold.clone(),
                 question_type: QuestionType::Temporal,
+                dataset_category: None,
                 conversation_id: Some(CONVERSATION_ID.to_owned()),
-                sessions: vec![session.clone()],
+                sessions: Arc::clone(&sessions),
             });
         }
         Ok(instances)
@@ -227,6 +239,21 @@ impl Benchmark for SupersessionStressBenchmark {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn questions_share_one_session_allocation() {
+        let instances = SupersessionStressBenchmark
+            .load(Path::new("."))
+            .expect("load");
+        assert!(instances.len() > 1);
+        for instance in &instances[1..] {
+            assert!(Arc::ptr_eq(&instances[0].sessions, &instance.sessions));
+            assert_eq!(
+                instances[0].sessions[0].turns[0].content.as_ptr(),
+                instance.sessions[0].turns[0].content.as_ptr()
+            );
+        }
+    }
     use std::collections::HashSet;
 
     #[test]
@@ -342,8 +369,57 @@ mod tests {
         assert_eq!(ids.len(), insts.len(), "duplicate question_id");
     }
 
+    /// No two pairs may ask the same question, and every gold value must
+    /// identify exactly one turn in the corpus.
+    ///
+    /// Both are what make this benchmark mean anything, and neither was
+    /// checked. `generate_pairs` draws names with `NAMES[cursor % NAMES.len()]`,
+    /// so adding a fourth attribute family — or growing the existing ones past
+    /// 30 entities in total — silently wraps the pool. Two entities in one
+    /// family would then share a name, producing two byte-identical questions
+    /// with two different gold answers: unscoreable rather than merely hard.
+    /// Duplicate question text is exactly that condition, which is why this
+    /// asserts on the questions rather than on the pool arithmetic.
+    ///
+    /// The gold-uniqueness half is [`smoke`]'s `corpus_uniqueness` invariant:
+    /// if a value appeared in two turns, "the memory about Maria's role" would
+    /// no longer pin down which value the retriever was supposed to find.
+    ///
+    /// [`smoke`]: crate::bench::datasets::smoke
     #[test]
-    fn requires_synthesis_is_true() {
-        assert!(SupersessionStressBenchmark.requires_synthesis());
+    fn questions_are_distinct_and_each_gold_matches_one_turn() {
+        let pairs = generate_pairs();
+        assert!(
+            pairs.len() <= NAMES.len(),
+            "{} entities cannot draw distinct names from a pool of {}",
+            pairs.len(),
+            NAMES.len(),
+        );
+
+        let questions: HashSet<&str> = pairs
+            .iter()
+            .flat_map(|p| [p.current_question.as_str(), p.prior_question.as_str()])
+            .collect();
+        assert_eq!(
+            questions.len(),
+            pairs.len() * 2,
+            "two pairs ask the same question; the name pool wrapped",
+        );
+
+        let session = SupersessionStressBenchmark::corpus_session(&pairs);
+        for p in &pairs {
+            for gold in [&p.current_gold, &p.prior_gold] {
+                let hits = session
+                    .turns
+                    .iter()
+                    .filter(|t| t.content.to_lowercase().contains(&gold.to_lowercase()))
+                    .count();
+                assert_eq!(
+                    hits, 1,
+                    "{}: gold {gold:?} matched {hits} turns; must be exactly 1",
+                    p.pair_id,
+                );
+            }
+        }
     }
 }

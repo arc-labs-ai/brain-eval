@@ -1,17 +1,29 @@
 //! The `Benchmark` trait — one impl per dataset.
 //!
-//! The [`crate::bench::EvalRunner`] is generic over `&dyn Benchmark`,
+//! The [`crate::engine::EvalRunner`] is generic over `&dyn Benchmark`,
 //! so adding a new dataset is mechanical: define a struct, implement
 //! the trait, drop it into `src/datasets/`.
 
-use std::path::Path;
+use std::collections::BTreeMap;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 use crate::bench::core::instance::EvalInstance;
+use crate::bench::datasets::EvidenceKind;
+use crate::bench::score::metrics::SignalMetric;
+use crate::llm::LlmClientConfigError;
+use crate::report::shape::DatasetBundle;
 
 /// Errors that surface during dataset loading or benchmark execution.
 #[derive(Debug, thiserror::Error)]
 #[non_exhaustive]
 pub enum EvalError {
+    /// Judge or synthesis setup failed before benchmark execution.
+    #[error("scoring configuration: {0}")]
+    ScoringConfiguration(#[source] Arc<LlmClientConfigError>),
+    /// Filesystem or execution failure with its original typed cause.
+    #[error("I/O error: {0}")]
+    Io(#[from] std::io::Error),
     /// The dataset file or directory was not found.
     #[error("dataset file not found: {path}")]
     DatasetNotFound {
@@ -26,17 +38,29 @@ pub enum EvalError {
         /// Description of the parse failure.
         reason: String,
     },
-    /// `BRAIN_EVAL_DATASETS_DIR` is not set — the runner can't locate
-    /// dataset files. Run `scripts/fetch-datasets.sh` (or set the
-    /// env var manually) before invoking the eval.
-    #[error("BRAIN_EVAL_DATASETS_DIR is not set; run scripts/fetch-datasets.sh first")]
+    /// The `data.dir` setting resolved to nothing — the runner can't locate
+    /// dataset files. Run `scripts/fetch-datasets.sh` and set `data.dir`
+    /// (`--datasets-dir` or `BRAIN_EVAL_DATA_DIR`) before invoking the eval.
+    #[error("data.dir is not set; run scripts/fetch-datasets.sh first")]
     DatasetsDirNotSet,
     /// Something went wrong driving the harness (TCP, handshake, op error).
     #[error("harness error: {0}")]
     Harness(#[from] crate::client::harness::HarnessError),
+    /// Brain could not confirm settlement before the conversation's first question.
+    #[error("conversation {conversation} settlement failed: {source}")]
+    Settlement {
+        /// Benchmark conversation whose writes were being checked.
+        conversation: String,
+        /// Brain's refusal, or the stall that ended the wait.
+        #[source]
+        source: crate::client::harness::SettlementError,
+    },
     /// Generic pipeline failure with a free-text description.
     #[error("pipeline error: {0}")]
     Pipeline(String),
+    /// The run cannot produce a meaningful benchmark result.
+    #[error("not a result: {0}")]
+    NotAResult(String),
 }
 
 /// A benchmark dataset that can be loaded and evaluated.
@@ -55,6 +79,17 @@ pub trait Benchmark: Send + Sync {
     /// URL to the paper or dataset repository.
     fn url(&self) -> &'static str;
 
+    /// Retrieval metric that carries this benchmark's primary signal.
+    fn signal_metric(&self) -> SignalMetric {
+        SignalMetric::ContextRecall
+    }
+
+    /// The evidence this benchmark's questions carry. A benchmark that
+    /// records none cannot score only the questions a turn cap answers.
+    fn evidence(&self) -> EvidenceKind {
+        EvidenceKind::Unknown
+    }
+
     /// Load all evaluation instances from `datasets_dir`.
     ///
     /// # Errors
@@ -63,15 +98,40 @@ pub trait Benchmark: Send + Sync {
     /// is missing, [`EvalError::ParseError`] when it can't be parsed.
     fn load(&self, datasets_dir: &Path) -> Result<Vec<EvalInstance>, EvalError>;
 
-    /// When `true`, the runner calls an LLM to synthesize the answer
-    /// from retrieved memories instead of concatenating them. Requires
-    /// the `live-llm` feature; defaults to `false`.
-    fn requires_synthesis(&self) -> bool {
-        false
+    /// Visit normalized instances in source order. File-backed benchmarks
+    /// override this to validate the source without retaining unrelated histories.
+    /// A streaming loader returns provenance for the files it consumed. Drop
+    /// emitted instances if the visitor returns an error.
+    fn visit_instances(
+        &self,
+        datasets_dir: &Path,
+        emit: &mut dyn FnMut(EvalInstance),
+    ) -> Result<Vec<DatasetBundle>, EvalError> {
+        for instance in self.load(datasets_dir)? {
+            emit(instance);
+        }
+        Ok(Vec::new())
+    }
+
+    /// Return the source files whose bytes define this dataset. Compiled-in
+    /// benchmarks return no files and are fingerprinted from their loaded rows.
+    fn dataset_files(&self, _datasets_dir: &Path) -> Vec<PathBuf> {
+        Vec::new()
+    }
+
+    /// Dataset-native category counts, when the loader has preserved them.
+    fn category_counts(&self, instances: &[EvalInstance]) -> BTreeMap<String, usize> {
+        let mut counts = BTreeMap::new();
+        for instance in instances {
+            if let Some(category) = &instance.dataset_category {
+                *counts.entry(category.clone()).or_insert(0) += 1;
+            }
+        }
+        counts
     }
 
     /// When `true` (the default), the runner refuses to start unless
-    /// `BRAIN_EVAL_DATASETS_DIR` is set — file-backed benchmarks need
+    /// the `data.dir` setting names a directory — file-backed benchmarks need
     /// it to locate their data. Compiled-in benchmarks (the smoke
     /// corpus) override this to `false` so they run with zero config.
     fn requires_datasets_dir(&self) -> bool {

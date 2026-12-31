@@ -5,31 +5,30 @@
 //! it by exact canonical name (resolution returns the same id), and list
 //! Person entities by type filter (the new entity appears).
 
-use std::net::SocketAddr;
-
-use brain_db_sdk::new_id;
 use brain_db_sdk::wire::types::{
     EntityCreateRequest, EntityGetRequest, EntityListRequest, EntityResolveRequest,
     ResolutionOutcomeWire,
 };
+use brain_db_sdk::CallOptions;
 
 use super::super::ScenarioOutcome;
 use super::PERSON_TYPE_ID;
-use crate::blackbox::system::hex16;
-use crate::client::harness::{BrainEvalHarness, HarnessError};
+use crate::blackbox::marker::hex16;
+use crate::client::harness::HarnessError;
+use crate::client::server::ServerHandle;
 
 const NAME: &str = "tg_entity_lifecycle";
 
 /// Create a Person, get it, resolve it by name, list it by type.
-pub async fn entity_lifecycle(endpoint: SocketAddr) -> ScenarioOutcome {
-    match run(endpoint).await {
+pub async fn entity_lifecycle(server: &ServerHandle) -> ScenarioOutcome {
+    match run(server).await {
         Ok(o) => o,
         Err(e) => ScenarioOutcome::fail(NAME, format!("sdk error: {e}")),
     }
 }
 
-async fn run(endpoint: SocketAddr) -> Result<ScenarioOutcome, HarnessError> {
-    let h = BrainEvalHarness::connect(endpoint).await?;
+async fn run(server: &ServerHandle) -> Result<ScenarioOutcome, HarnessError> {
+    let h = server.connect().await?;
     // Unique canonical name so repeated runs mint distinct entities.
     let suffix = &hex16(h.space_id())[..12];
     let canonical = format!("Ada Lovelace {suffix}");
@@ -37,16 +36,19 @@ async fn run(endpoint: SocketAddr) -> Result<ScenarioOutcome, HarnessError> {
     // --- create ------------------------------------------------------
     let created = h
         .client()
-        .create_entity(&EntityCreateRequest {
-            session_id: 0,
-            entity_type_id: PERSON_TYPE_ID,
-            canonical_name: canonical.clone(),
-            aliases: vec![format!("Ada {suffix}")],
-            attributes_blob: Vec::new(),
-            request_id: new_id(),
-            act_as: None,
-        })
-        .await?;
+        .create_entity(
+            &EntityCreateRequest {
+                session_id: 0,
+                entity_type_id: PERSON_TYPE_ID,
+                canonical_name: canonical.clone(),
+                aliases: vec![format!("Ada {suffix}")],
+                attributes_blob: Vec::new(),
+                act_as: None,
+            },
+            &CallOptions::default(),
+        )
+        .await?
+        .value;
     let entity_id = created.entity_id;
     if entity_id == [0u8; 16] {
         h.close().await?;
@@ -59,11 +61,15 @@ async fn run(endpoint: SocketAddr) -> Result<ScenarioOutcome, HarnessError> {
     // --- get by id (fields must round-trip) --------------------------
     let got = h
         .client()
-        .get_entity(&EntityGetRequest {
-            entity_id,
-            act_as: None,
-        })
-        .await?;
+        .get_entity(
+            &EntityGetRequest {
+                entity_id,
+                act_as: None,
+            },
+            &CallOptions::default(),
+        )
+        .await?
+        .value;
     if got.entity.entity_id != entity_id {
         h.close().await?;
         return Ok(ScenarioOutcome::fail(
@@ -71,13 +77,15 @@ async fn run(endpoint: SocketAddr) -> Result<ScenarioOutcome, HarnessError> {
             "get_entity returned a different entity_id than was created",
         ));
     }
-    if got.entity.canonical_name != canonical {
+    let actual_name = got.entity.canonical_name.as_deref();
+    if actual_name != Some(canonical.as_str()) {
         h.close().await?;
         return Ok(ScenarioOutcome::fail(
             NAME,
             format!(
                 "get_entity canonical_name {:?} != created {:?}",
-                got.entity.canonical_name, canonical
+                actual_name.unwrap_or_default(),
+                canonical
             ),
         ));
     }
@@ -96,15 +104,18 @@ async fn run(endpoint: SocketAddr) -> Result<ScenarioOutcome, HarnessError> {
     // allow_create=false: we expect to RESOLVE the existing one, not mint.
     let resolved = h
         .client()
-        .resolve_entity(&EntityResolveRequest {
-            candidate_name: canonical.clone(),
-            resolution_context: String::new(),
-            entity_type_hint: PERSON_TYPE_ID,
-            allow_create: false,
-            request_id: new_id(),
-            act_as: None,
-        })
-        .await?;
+        .resolve_entity(
+            &EntityResolveRequest {
+                candidate_name: canonical.clone(),
+                resolution_context: String::new(),
+                entity_type_hint: PERSON_TYPE_ID,
+                allow_create: false,
+                act_as: None,
+            },
+            &CallOptions::default(),
+        )
+        .await?
+        .value;
     if resolved.outcome != ResolutionOutcomeWire::Resolved {
         h.close().await?;
         return Ok(ScenarioOutcome::fail(
@@ -126,17 +137,22 @@ async fn run(endpoint: SocketAddr) -> Result<ScenarioOutcome, HarnessError> {
     // --- list by type (the new entity must appear) -------------------
     let listed = h
         .client()
-        .list_entities(&EntityListRequest {
-            entity_type_id: PERSON_TYPE_ID,
-            name_prefix: String::new(),
-            mention_count_min: 0,
-            include_tombstoned: false,
-            include_merged: false,
-            limit: 1000,
-            cursor: Vec::new(),
-            act_as: None,
-        })
-        .await?;
+        .list_entities(
+            &EntityListRequest {
+                entity_type_id: PERSON_TYPE_ID,
+                name_prefix: String::new(),
+                kind: String::new(),
+                mention_count_min: 0,
+                include_tombstoned: false,
+                include_merged: false,
+                limit: 1000,
+                cursor: Vec::new(),
+                act_as: None,
+            },
+            &CallOptions::default(),
+        )
+        .await?
+        .value;
     let appears = listed.iter().any(|it| it.entity.entity_id == entity_id);
 
     h.close().await?;

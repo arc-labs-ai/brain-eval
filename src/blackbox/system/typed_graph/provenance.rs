@@ -20,78 +20,91 @@
 //! confidence-aggregation formula or stale-schema flagging (server-internal
 //! behaviour that needs a live run to pin down, not a blind gate).
 
-use std::net::SocketAddr;
-
-use brain_db_sdk::new_id;
 use brain_db_sdk::wire::types::{
     EntityCreateRequest, EvidenceRefWire, StatementCreateRequest, StatementGetRequest,
     StatementKindWire, StatementObjectWire, StatementValueWire,
 };
+use brain_db_sdk::CallOptions;
 
 use super::super::ScenarioOutcome;
 use super::PERSON_TYPE_ID;
-use crate::blackbox::system::hex16;
-use crate::client::harness::{BrainEvalHarness, HarnessError};
+use crate::blackbox::marker::{hex16, unix_nanos_now};
+use crate::client::harness::HarnessError;
+use crate::client::server::ServerHandle;
 
 const NAME: &str = "tg_provenance_versioning";
 const PREDICATE: &str = "brain:behavior_tone";
 
 /// A fresh statement must carry consistent provenance + version-1 metadata.
-pub async fn provenance_versioning(endpoint: SocketAddr) -> ScenarioOutcome {
-    match run(endpoint).await {
+pub async fn provenance_versioning(server: &ServerHandle) -> ScenarioOutcome {
+    match run(server).await {
         Ok(o) => o,
         Err(e) => ScenarioOutcome::fail(NAME, format!("sdk error: {e}")),
     }
 }
 
-async fn run(endpoint: SocketAddr) -> Result<ScenarioOutcome, HarnessError> {
-    let h = BrainEvalHarness::connect(endpoint).await?;
+async fn run(server: &ServerHandle) -> Result<ScenarioOutcome, HarnessError> {
+    let h = server.connect().await?;
     let suffix = &hex16(h.space_id())[..12];
     let now = unix_nanos_now();
 
     let subject = h
         .client()
-        .create_entity(&EntityCreateRequest {
-            session_id: 0,
-            entity_type_id: PERSON_TYPE_ID,
-            canonical_name: format!("Provenance Subject {suffix}"),
-            aliases: Vec::new(),
-            attributes_blob: Vec::new(),
-            request_id: new_id(),
-            act_as: None,
-        })
+        .create_entity(
+            &EntityCreateRequest {
+                session_id: 0,
+                entity_type_id: PERSON_TYPE_ID,
+                canonical_name: format!("Provenance Subject {suffix}"),
+                aliases: Vec::new(),
+                attributes_blob: Vec::new(),
+                act_as: None,
+            },
+            &CallOptions::default(),
+        )
         .await?
+        .value
         .entity_id;
 
     let stmt_id = h
         .client()
-        .create_statement(&StatementCreateRequest {
-            session_id: 0,
-            kind: StatementKindWire::Preference,
-            subject,
-            predicate: PREDICATE.to_string(),
-            object: StatementObjectWire::Value(StatementValueWire::Text(format!("even {suffix}"))),
-            confidence: 0.9,
-            evidence: EvidenceRefWire::Inline(Vec::new()),
-            extractor_id: 0,
-            valid_from_unix_nanos: now,
-            valid_to_unix_nanos: 0,
-            event_at_unix_nanos: 0,
-            schema_version: 0,
-            request_id: new_id(),
-            act_as: None,
-        })
+        .create_statement(
+            &StatementCreateRequest {
+                session_id: 0,
+                kind: StatementKindWire::Preference,
+                subject,
+                predicate: PREDICATE.to_string(),
+                object: StatementObjectWire::Value(StatementValueWire::Text(format!(
+                    "even {suffix}"
+                ))),
+                confidence: 0.9,
+                evidence: EvidenceRefWire::Inline(vec![
+                    crate::blackbox::seed_evidence(h.client(), &format!("even {suffix}")).await?,
+                ]),
+                extractor_id: 0,
+                valid_from_unix_nanos: now,
+                valid_to_unix_nanos: 0,
+                event_at_unix_nanos: 0,
+                schema_version: 0,
+                act_as: None,
+            },
+            &CallOptions::default(),
+        )
         .await?
+        .value
         .statement_id;
 
     let got = h
         .client()
-        .get_statement(&StatementGetRequest {
-            statement_id: stmt_id,
-            follow_supersession: true,
-            act_as: None,
-        })
-        .await?;
+        .get_statement(
+            &StatementGetRequest {
+                statement_id: stmt_id,
+                follow_supersession: true,
+                act_as: None,
+            },
+            &CallOptions::default(),
+        )
+        .await?
+        .value;
     let s = &got.statement;
 
     // Collect every violated invariant so the failure detail names them all.
@@ -139,12 +152,4 @@ async fn run(endpoint: SocketAddr) -> Result<ScenarioOutcome, HarnessError> {
             s.extracted_at_unix_nanos
         ),
     ))
-}
-
-fn unix_nanos_now() -> u64 {
-    use std::time::{SystemTime, UNIX_EPOCH};
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| u64::try_from(d.as_nanos()).unwrap_or(u64::MAX))
-        .unwrap_or(0)
 }

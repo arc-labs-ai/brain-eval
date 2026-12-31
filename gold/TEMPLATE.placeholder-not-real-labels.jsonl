@@ -1,0 +1,54 @@
+# ============================================================================
+# THIS FILE CONTAINS NO LABELS. IT IS A SCHEMA TEMPLATE.
+#
+# Every text field below carries the token PLACEHOLDER, and `brain-eval
+# meta-judge` REFUSES any line carrying it in ANY field — id and note
+# included, anywhere in the value, regardless of case. The refusal is
+# deliberate: a template that parses is a template someone eventually runs and
+# quotes an agreement figure from, and a meta-evaluation against invented
+# labels is worse than none — it manufactures confidence in a judge nobody
+# checked.
+#
+# The check used to cover only question / system_answer / reference_answer,
+# the three fields step 2 below tells you to replace. Replacing exactly those
+# and stopping produced a file that parsed and reported perfect agreement
+# against the filler verdicts in `gold`. Editing step 2's three fields is
+# therefore NOT enough: every field has to go, or the line has to go.
+#
+# To make a real gold set:
+#   1. Copy this file to e.g. gold/locomo-conv26-human.jsonl.
+#   2. Replace every PLACEHOLDER field with real content — `id` and `note`
+#      too: the question as it was asked, the answer brain-eval actually
+#      recorded for it (take both from a run's `per_question` array or its
+#      .partial.jsonl), the dataset's reference answer, and an id that
+#      identifies the item.
+#   3. Grade each item YOURSELF — read the question, the reference and the
+#      system answer, and write correct / partial / incorrect in `gold`. Do
+#      not ask a model to fill this in: a label produced by a model cannot
+#      validate a model judge.
+#   4. Record WHY in `note`. When the judge disagrees, that note is the only
+#      thing that lets anyone decide who was right.
+#   5. Delete this header, or leave it — `#` lines are ignored.
+#
+# Format: one JSON object per line (JSONL). Blank lines and `#` lines are
+# ignored. Parsing is strict and all-or-nothing: a malformed line, an unknown
+# field, a missing field, an empty question or reference, a duplicate id, a
+# `gold` of `not_judged`, or a PLACEHOLDER left in any field fails the whole
+# file with its line number. Fields:
+#
+#   id               required, unique within the file
+#   question_type    required: single_hop | multi_hop | temporal |
+#                    knowledge_update | abstention | preference |
+#                    context_execution | adversarial | other
+#   question         required, the question as asked
+#   system_answer    required key; may be the empty string (an empty answer is
+#                    a real outcome worth grading)
+#   reference_answer required, the dataset's reference answer
+#   gold             required: correct | partial | incorrect
+#   note             optional, free text — your reasoning
+#
+# See the README's "Judge meta-evaluation" section.
+# ============================================================================
+{"id":"PLACEHOLDER-1","question_type":"single_hop","question":"PLACEHOLDER: the question, copied from the dataset","system_answer":"PLACEHOLDER: the answer brain-eval recorded for this question","reference_answer":"PLACEHOLDER: the dataset's reference answer","gold":"correct","note":"PLACEHOLDER: this verdict is schema filler, NOT a human label. Replace or delete this line."}
+{"id":"PLACEHOLDER-2","question_type":"temporal","question":"PLACEHOLDER: a question whose answer is a date or a duration","system_answer":"PLACEHOLDER: an answer that gets the month right and the year wrong","reference_answer":"PLACEHOLDER: the reference date","gold":"partial","note":"PLACEHOLDER: schema filler. Note that the LLM verdict prompt is binary, so a gold `partial` can never be matched exactly — see the README."}
+{"id":"PLACEHOLDER-3","question_type":"abstention","question":"PLACEHOLDER: a question the conversation never answers","system_answer":"PLACEHOLDER: a confident, concrete, invented answer","reference_answer":"PLACEHOLDER: the reference saying the information is unavailable","gold":"incorrect","note":"PLACEHOLDER: schema filler. An abstention item is graded on whether the system declined."}

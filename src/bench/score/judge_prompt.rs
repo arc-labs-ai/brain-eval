@@ -1,8 +1,8 @@
 //! Pinned judge prompts — the exact templates the LLM judge renders,
-//! plus the version + temperature recorded in every report.
+//! plus the prompt version recorded in every report.
 //!
 //! These live in their own always-compiled module (not behind
-//! `live-llm`) because the report's [`crate::bench::report::shape::BenchmarkMeta`]
+//! `live-llm`) because the report's [`crate::report::shape::BenchmarkMeta`]
 //! records the sha256 of the rendered templates even on heuristic runs.
 //! A silent edit to a prompt would otherwise let two runs claim the same
 //! methodology while grading differently — the hash makes the drift
@@ -15,7 +15,7 @@
 
 use sha2::{Digest, Sha256};
 
-use crate::bench::core::instance::QuestionType;
+use crate::domain::QuestionType;
 
 /// Bumped whenever a judge prompt's wording changes. Reports carry it so
 /// a methodology change is never silent. v3 switches the verdict to a
@@ -25,13 +25,6 @@ use crate::bench::core::instance::QuestionType;
 /// (temporal off-by-one, knowledge-update latest-value, strict all-present
 /// lists, gold-routed abstention) are spliced in by question category.
 pub const JUDGE_PROMPT_VERSION: &str = "v3";
-
-/// Grading temperature recorded in the report for transparency. This value
-/// is advisory: the judge does not thread it through to the API — the
-/// [`crate::llm::LlmClient`] pins temperature 0 on every call, so verdicts
-/// are deterministic regardless of what this constant says. Keep it at 0 so
-/// the recorded value matches the client's pinned behavior.
-pub const JUDGE_TEMPERATURE: f64 = 0.0;
 
 /// Verdict prompt: grade a system answer against the reference. Binary,
 /// category-aware, structured-JSON. The model reasons BEFORE it decides so
@@ -94,6 +87,10 @@ pub fn verdict_type_guidance(qtype: QuestionType) -> &'static str {
             "Category rule (preference): mark correct when the system captures the user's stated \
              preference (the liked / disliked / favorite thing); reasonable phrasing variants are \
              fine.\n\n"
+        }
+        QuestionType::ContextExecution => {
+            "Category rule (context-execution): apply the operative rule to the concrete case and \
+             require the prescribed value or format; mentioning an unrelated rule is incorrect.\n\n"
         }
         QuestionType::Abstention | QuestionType::Adversarial => {
             "Category rule (unanswerable): the reference indicates the information is unavailable. \
