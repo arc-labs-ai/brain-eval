@@ -2401,23 +2401,38 @@ fn online_ack_repetition_carries_corpus_wait_identity() {
                 .expect("persisted selector")
         });
         assert_ne!(selectors[0], selectors[1]);
+        // The recording pass writes and reads both conversations, pipelined:
+        // a conversation reads once its own write is acknowledged, while the
+        // other may still be writing. The replaying pass then reads both again.
         let ops = benchmark_events(&events);
-        assert_eq!(
-            ops.iter().map(|event| event.opcode()).collect::<Vec<_>>(),
-            [
-                Opcode::EncodeReq,
-                Opcode::EncodeReq,
-                Opcode::RecallReq,
-                Opcode::RecallReq,
-                Opcode::RecallReq,
-                Opcode::RecallReq,
-            ]
-        );
-        assert!(ops[..2]
+        assert_eq!(ops.len(), 6, "{ops:?}");
+        let (recording, replaying) = ops.split_at(4);
+        assert_eq!(recording[0].opcode(), Opcode::EncodeReq);
+        let (writes, recording_reads): (Vec<_>, Vec<_>) = recording
+            .iter()
+            .copied()
+            .partition(|event| event.opcode() == Opcode::EncodeReq);
+        assert_eq!(writes.len(), 2, "{ops:?}");
+        assert!(writes
             .iter()
             .all(|event| event.accepted_write() && event.wait() == Some(wait)));
-        for pass in ops.as_chunks::<2>().0 {
-            assert_selector_pair(pass, selectors);
+        assert_selector_pair(&writes, selectors);
+        assert!(recording_reads
+            .iter()
+            .chain(replaying)
+            .all(|event| event.opcode() == Opcode::RecallReq));
+        assert_selector_pair(&recording_reads, selectors);
+        assert_selector_pair(replaying, selectors);
+        for (index, read) in recording.iter().enumerate() {
+            if read.opcode() == Opcode::RecallReq {
+                assert!(
+                    recording[..index].iter().any(|event| {
+                        event.opcode() == Opcode::EncodeReq
+                            && event.identity().space == read.identity().space
+                    }),
+                    "a conversation is read before its write is acknowledged: {ops:?}"
+                );
+            }
         }
     }
 }

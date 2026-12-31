@@ -34,17 +34,11 @@ live-llm = ["dep:tiktoken-rs"]
 # ----------------------------------------------------------------------------
 # SDK dependency
 #
-# The eval uses only SDK wire APIs, never server internals. The committed
-# sibling patch supplies the matching namespace-credential wire contract.
-# Keep its package version compatible with the 0.4 requirement and verify
-# that Cargo resolves the sibling SDK rather than the registry copy.
+# The eval uses only SDK wire APIs, never server internals.
 # ----------------------------------------------------------------------------
 
-[patch.crates-io]
-brain-db-sdk = { path = "../brain-sdk/rust" }
-
 [dependencies]
-brain-db-sdk = "0.4"
+brain-db-sdk = "0.4.6"
 
 tokio = { version = "1", features = ["rt-multi-thread", "net", "io-util", "macros", "signal", "time", "sync", "process", "fs"] }
 serde = { version = "1", features = ["derive", "rc"] }
