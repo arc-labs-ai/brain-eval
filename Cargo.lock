@@ -146,9 +146,9 @@ dependencies = [
 
 [[package]]
 name = "brain-db-sdk"
-version = "0.4.6"
+version = "0.4.7"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "18c6aca5b781a072cc16413ff3eb3a35a1ea3ef469268711d07a56546502166c"
+checksum = "84a43b77e730732c16a50df6b5dbe29dd1b9f0bbdf0a4e237ce7627dd9d4dfa8"
 dependencies = [
  "bytes",
  "ciborium",
