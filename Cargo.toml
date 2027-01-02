@@ -38,7 +38,7 @@ live-llm = ["dep:tiktoken-rs"]
 # ----------------------------------------------------------------------------
 
 [dependencies]
-brain-db-sdk = "0.4.6"
+brain-db-sdk = "0.4.7"
 
 tokio = { version = "1", features = ["rt-multi-thread", "net", "io-util", "macros", "signal", "time", "sync", "process", "fs"] }
 serde = { version = "1", features = ["derive", "rc"] }
